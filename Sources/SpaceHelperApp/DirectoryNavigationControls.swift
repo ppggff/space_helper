@@ -61,20 +61,28 @@ enum DirectorySwipeUpdate {
     case ended(DirectorySwipeGesture.Direction?)
 }
 
+enum DashboardSwipePage: Equatable {
+    case directory(String)
+    case interval(directory: String, value: ChangeInterval)
+}
+
 /// Observe a trackpad gesture over this panel without intercepting its normal scrolling.
 struct DirectorySwipeRegion: NSViewRepresentable {
     let model: IndexViewModel
+    let visiblePage: () -> DashboardSwipePage?
     let report: (DirectorySwipeUpdate) -> Void
 
     func makeNSView(context: Context) -> Region { Region() }
 
     func updateNSView(_ view: Region, context: Context) {
         view.model = model
+        view.visiblePage = visiblePage
         view.report = report
     }
 
     static func dismantleNSView(_ view: Region, coordinator: ()) {
         view.stopObserving()
+        view.visiblePage = nil
         view.report = nil
     }
 
@@ -82,9 +90,10 @@ struct DirectorySwipeRegion: NSViewRepresentable {
         weak var model: IndexViewModel? {
             didSet { if oldValue !== model { gesture = nil } }
         }
+        var visiblePage: (() -> DashboardSwipePage?)?
         var report: ((DirectorySwipeUpdate) -> Void)?
         private var monitor: Any?
-        private var gesture: (directory: String, movement: DirectorySwipeGesture)?
+        private var gesture: (page: DashboardSwipePage, movement: DirectorySwipeGesture)?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -110,7 +119,7 @@ struct DirectorySwipeRegion: NSViewRepresentable {
 
         private func observe(_ event: NSEvent) {
             guard let window, event.window === window, event.momentumPhase.isEmpty else { return }
-            guard window.isKeyWindow, window.attachedSheet == nil, let model else {
+            guard window.isKeyWindow, window.attachedSheet == nil, let page = visiblePage?() else {
                 finishGesture(nil)
                 return
             }
@@ -119,9 +128,9 @@ struct DirectorySwipeRegion: NSViewRepresentable {
             case .began:
                 finishGesture(nil)
                 guard NSEvent.isSwipeTrackingFromScrollEventsEnabled, event.hasPreciseScrollingDeltas,
-                      model.canGoBack || model.canGoForward, !isHiddenOrHasHiddenAncestor,
+                      !isHiddenOrHasHiddenAncestor,
                       visibleRect.contains(convert(event.locationInWindow, from: nil)) else { return }
-                gesture = (model.currentDirectoryPath, DirectorySwipeGesture())
+                gesture = (page, DirectorySwipeGesture())
             case .changed, .ended: break
             case .cancelled:
                 finishGesture(nil)
@@ -129,7 +138,7 @@ struct DirectorySwipeRegion: NSViewRepresentable {
             default: return
             }
 
-            guard gesture?.directory == model.currentDirectoryPath else {
+            guard gesture?.page == page else {
                 finishGesture(nil)
                 return
             }
@@ -150,9 +159,14 @@ struct DirectorySwipeRegion: NSViewRepresentable {
     }
 }
 
-struct DirectorySwipePanel<Trailing: View, Content: View>: View {
+struct DashboardSwipePanel<Trailing: View, Content: View>: View {
+    enum Mode {
+        case directories, intervals
+    }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: IndexViewModel
+    var mode: Mode = .directories
     let title: String
     @ViewBuilder var trailing: Trailing
     @ViewBuilder var content: Content
@@ -160,8 +174,8 @@ struct DirectorySwipePanel<Trailing: View, Content: View>: View {
 
     private struct Navigation: Equatable {
         let direction: DirectorySwipeGesture.Direction
-        let source: String
-        let destination: String
+        let source: DashboardSwipePage
+        let destination: DashboardSwipePage
     }
 
     private enum Motion: Equatable {
@@ -209,15 +223,15 @@ struct DirectorySwipePanel<Trailing: View, Content: View>: View {
                 }
                 .clipped()
             }
-            .background { DirectorySwipeRegion(model: model, report: receive) }
+            .background { DirectorySwipeRegion(model: model, visiblePage: { visiblePage }, report: receive) }
         }
-        .onChange(of: model.currentDirectoryPath) {
+        .onChange(of: currentPage) {
             switch motion {
-            case let .entering(navigation) where navigation.destination == model.currentDirectoryPath: break
+            case let .entering(navigation) where navigation.destination == currentPage: break
             default: motion = .idle
             }
         }
-        .onChange(of: model.isNavigating ? nil : model.currentDirectoryPath) { _, presented in
+        .onChange(of: visiblePage) { _, presented in
             if case let .entering(navigation) = motion, presented == navigation.destination {
                 withAnimation(.easeOut(duration: 0.18)) { motion = .idle }
             }
@@ -225,6 +239,7 @@ struct DirectorySwipePanel<Trailing: View, Content: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
             if case .following = motion { settle() }
         }
+        .onChange(of: ObjectIdentifier(model)) { motion = .idle }
         .onChange(of: reduceMotion) { motion = .idle }
         .onDisappear { motion = .idle }
     }
@@ -245,39 +260,57 @@ struct DirectorySwipePanel<Trailing: View, Content: View>: View {
                 return
             }
             if reduceMotion {
-                navigate(direction)
+                navigate(to: destination, direction: direction)
                 return
             }
-            let navigation = Navigation(direction: direction, source: model.currentDirectoryPath, destination: destination)
+            let navigation = Navigation(direction: direction, source: currentPage, destination: destination)
             withAnimation(.easeOut(duration: 0.12), completionCriteria: .logicallyComplete) {
                 motion = .leaving(navigation)
             } completion: {
                 guard motion == .leaving(navigation) else { return }
-                guard model.currentDirectoryPath == navigation.source,
+                guard currentPage == navigation.source,
                       self.destination(for: direction) == destination else {
                     motion = .idle
                     return
                 }
-                // Both positions are outside the crop. Switch edges before loading the incoming directory.
+                // Both positions are outside the crop. Switch edges before applying the next page.
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { motion = .entering(navigation) }
-                navigate(direction)
+                navigate(to: destination, direction: direction)
             }
         }
     }
 
-    private func destination(for direction: DirectorySwipeGesture.Direction) -> String? {
-        switch direction {
-        case .back: model.canGoBack ? model.previousDirectoryPath : nil
-        case .forward: model.canGoForward ? model.nextDirectoryPath : nil
+    private var currentPage: DashboardSwipePage {
+        switch mode {
+        case .directories: .directory(model.currentDirectoryPath)
+        case .intervals: .interval(directory: model.currentDirectoryPath, value: model.changeInterval)
         }
     }
 
-    private func navigate(_ direction: DirectorySwipeGesture.Direction) {
-        switch direction {
-        case .back: model.goBack()
-        case .forward: model.goForward()
+    private var visiblePage: DashboardSwipePage? {
+        model.isMonitoring && !model.isNavigating && model.query.isEmpty ? currentPage : nil
+    }
+
+    private func destination(for direction: DirectorySwipeGesture.Direction) -> DashboardSwipePage? {
+        guard visiblePage != nil else { return nil }
+        switch mode {
+        case .directories:
+            let path = direction == .back ? model.previousDirectoryPath : model.nextDirectoryPath
+            return path.map(DashboardSwipePage.directory)
+        case .intervals:
+            return model.changeInterval.adjacent(direction == .back ? -1 : 1).map {
+                .interval(directory: model.currentDirectoryPath, value: $0)
+            }
+        }
+    }
+
+    private func navigate(to page: DashboardSwipePage, direction: DirectorySwipeGesture.Direction) {
+        switch page {
+        case .directory:
+            if direction == .back { model.goBack() } else { model.goForward() }
+        case let .interval(_, interval): model.changeInterval = interval
         }
     }
 

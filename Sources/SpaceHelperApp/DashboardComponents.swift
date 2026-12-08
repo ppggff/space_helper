@@ -184,7 +184,7 @@ struct SpaceMapView: View {
     }
 
     var body: some View {
-        DirectorySwipePanel(model: model, title: language.text("空间分布"), trailing: {
+        DashboardSwipePanel(model: model, title: language.text("空间分布"), trailing: {
             DirectoryNavigationButtons(model: model)
             Picker(language.text("空间分布显示方式"), selection: $style) {
                 Text(language.text("横条")).tag(SpaceMapStyle.bars)
@@ -387,8 +387,7 @@ struct ChangeView: View {
     }
 
     private func panel(changes: [(path: String, delta: Int64)], compactIntervals: Bool) -> some View {
-        DirectorySwipePanel(model: model, title: language.text("实时变化"), trailing: {
-            DirectoryNavigationButtons(model: model)
+        DashboardSwipePanel(model: model, mode: .intervals, title: language.text("实时变化"), trailing: {
             IntervalPicker(interval: $model.changeInterval, compact: compactIntervals)
                 .fixedSize()
                 .accessibilityIdentifier("change-interval")
@@ -463,8 +462,11 @@ struct DirectoryTableView: View {
             let compact = geometry.size.width < 480
             let isSearching = !model.query.isEmpty
             let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
-            PanelView(title: isSearching ? language.text("搜索结果") : language.text("当前目录与变化"),
-                      trailing: isSearching ? language.text("\(language.text(model.searchScope.label)) · 最多 100 项") : language.text(model.changeInterval.label)) {
+            DashboardSwipePanel(model: model, title: isSearching ? language.text("搜索结果") : language.text("当前目录与变化"), trailing: {
+                if !isSearching { DirectoryNavigationButtons(model: model) }
+                Text(isSearching ? language.text("\(language.text(model.searchScope.label)) · 最多 100 项") : language.text(model.changeInterval.label))
+                    .font(.caption2).foregroundStyle(.secondary)
+            }) {
                 VStack(spacing: 0) {
                     HStack {
                         sortButton(.name).frame(maxWidth: .infinity, alignment: .leading)

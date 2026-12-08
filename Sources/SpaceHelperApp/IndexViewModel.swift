@@ -1441,6 +1441,10 @@ enum SelfTest {
         guard vertical.displacement == 0, vertical.direction == nil else {
             throw Failure("Vertical scrolling moved the directory panel")
         }
+        guard ChangeInterval.day.adjacent(-1) == .hour, ChangeInterval.day.adjacent(1) == .week,
+              ChangeInterval.minute.adjacent(-1) == nil, ChangeInterval.session.adjacent(1) == nil else {
+            throw Failure("Swipe intervals did not follow picker order")
+        }
         let probeCases: [([Int32], DiskAccessStatus)] = [
             ([0, ENOENT], .granted), ([ENOENT, ENOENT], .inconclusive),
             ([0, EIO], .inconclusive), ([EIO, 0], .inconclusive),

@@ -22,6 +22,12 @@ enum ChangeInterval: String, CaseIterable {
     var usesPersistentHistory: Bool {
         self == .day || self == .week
     }
+
+    func adjacent(_ offset: Int) -> Self? {
+        let options = Self.allCases
+        guard let index = options.firstIndex(of: self), options.indices.contains(index + offset) else { return nil }
+        return options[index + offset]
+    }
 }
 
 struct ChangeSample: Codable, Sendable {
