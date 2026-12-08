@@ -1,0 +1,527 @@
+import Combine
+import Darwin
+import Foundation
+import ServiceManagement
+import SpaceHelperCore
+
+struct MonitorLocation: Codable, Identifiable, Equatable {
+    enum Kind: String, Codable {
+        case startupVolume
+        case customDirectory
+    }
+
+    var id: UUID
+    var path: String
+    var kind: Kind
+    var isEnabled: Bool
+    var excludedPaths: [String]
+
+    func displayName(in language: InterfaceLanguage) -> String {
+        kind == .startupVolume ? language.text("内置启动磁盘") : PathRules.name(of: path)
+    }
+}
+
+enum FileEventLatency: Int, CaseIterable {
+    case responsive = 120
+    case standard = 200
+
+    var seconds: TimeInterval { TimeInterval(rawValue) / 1_000 }
+}
+
+private struct StoredMonitoringSettings: Codable {
+    var locations: [MonitorLocation]
+    var selectedID: UUID
+    var activeIDs: Set<UUID>
+    var showWindowAtLaunch: Bool
+    var calibrationMinutes: Double
+    var historyRetentionDays: Int
+    var lowIOCalibration: Bool?
+    var fullDiskAccessAcknowledged: Bool?
+    var spaceMapStyle: String?
+    var dashboardArrangement: DashboardArrangement?
+    var appearance: String?
+    var interfaceLanguage: String?
+    var fileEventLatencyMS: Int?
+}
+
+enum MonitorLocationError: LocalizedError {
+    case invalidDirectory
+    case externalVolume
+    case alreadyCovered
+    case lastLocation
+
+    var errorDescription: String? {
+        InterfaceLanguage.simplifiedChinese.text(message)
+    }
+
+    var message: String.LocalizationValue {
+        switch self {
+        case .invalidDirectory: "请选择启动磁盘上存在的目录"
+        case .externalVolume: "不支持外置盘、网络卷或其他挂载位置"
+        case .alreadyCovered: "该目录已被现有监控位置覆盖"
+        case .lastLocation: "至少需要保留一个监控位置"
+        }
+    }
+}
+
+@MainActor
+final class MonitoringCatalog: ObservableObject {
+    @Published private(set) var locations: [MonitorLocation]
+    @Published private(set) var selectedID: UUID {
+        didSet {
+            updatePresentation()
+            models[selectedID]?.updateVolumeCapacity()
+            scheduleModelUpdate()
+        }
+    }
+    @Published private(set) var launchAtLogin = false
+    @Published private(set) var fullDiskAccessAcknowledged = false
+    @Published private(set) var diskAccessStatus = DiskAccessStatus.inconclusive
+    @Published private(set) var isTerminating = false
+    @Published var interfaceLanguage: InterfaceLanguage = .simplifiedChinese {
+        didSet { if oldValue != interfaceLanguage { saveSettings() } }
+    }
+    @Published var showWindowAtLaunch = true {
+        didSet { saveSettings() }
+    }
+    @Published var spaceMapStyle: SpaceMapStyle = .bars {
+        didSet { saveSettings() }
+    }
+    @Published var dashboardArrangement = DashboardArrangement() {
+        didSet { saveSettings() }
+    }
+    @Published var appearance: AppAppearance = .system {
+        didSet { if oldValue != appearance { saveSettings() } }
+    }
+    @Published var calibrationMinutes = 4_320.0 {
+        didSet {
+            applyPerformanceSettings()
+            saveSettings()
+        }
+    }
+    @Published var lowIOCalibration = true {
+        didSet {
+            applyPerformanceSettings()
+            saveSettings()
+        }
+    }
+    @Published var historyRetentionDays = 7 {
+        didSet {
+            applyPerformanceSettings()
+            saveSettings()
+        }
+    }
+    @Published var fileEventLatency: FileEventLatency = .standard {
+        didSet {
+            guard oldValue != fileEventLatency else { return }
+            for (id, model) in models {
+                model.fseventsLatency = fileEventLatency.seconds
+                restartMonitoringIfActive(model, id: id)
+            }
+            saveSettings()
+        }
+    }
+
+    private let settingsURL: URL
+    private let dataDirectory: URL
+    /// 完全磁盘访问探测。生产使用真实探测，自检注入固定结果，避免测试依赖宿主 TCC 状态。
+    private let diskAccessProbe: () -> DiskAccessStatus
+    private var models: [UUID: IndexViewModel] = [:]
+    private(set) var windowSection: MainWindowView.Section? = .monitoring
+    private var modelUpdateScheduled = false
+    let statusItemTitle = CurrentValueSubject<String, Never>("—")
+
+    func setWindowSection(_ section: MainWindowView.Section?) {
+        guard windowSection != section else { return }
+        windowSection = section
+        updatePresentation()
+        if section != nil { objectWillChange.send() }
+    }
+
+    private func updatePresentation() {
+        for (id, model) in models {
+            model.setWindowVisible(windowSection == .monitoring && id == selectedID)
+        }
+    }
+
+    private var subscriptions: [UUID: AnyCancellable] = [:]
+    private var activeIDs: Set<UUID> = []
+    private var ruleRestarts: [UUID: Task<Void, Never>] = [:]
+
+    var selectedModel: IndexViewModel {
+        models[selectedID] ?? models.values.first!
+    }
+
+    func model(for id: UUID) -> IndexViewModel? {
+        models[id]
+    }
+
+    var selectedLocation: MonitorLocation {
+        locations.first { $0.id == selectedID } ?? locations[0]
+    }
+
+    var calibrationDays: Int {
+        get { max(1, min(7, Int((calibrationMinutes / 1_440).rounded()))) }
+        set { calibrationMinutes = Double(max(1, min(7, newValue))) * 1_440 }
+    }
+
+    var volumeUsageText: String {
+        let model = selectedModel
+        return model.totalCapacity > 0 ? UIFormat.percent(model.volumeUsageRatio) : "—"
+    }
+
+    static var defaultSettingsURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SpaceHelper", isDirectory: true)
+            .appendingPathComponent("settings.json")
+    }
+
+    static func savedInterfaceLanguage(at url: URL) -> InterfaceLanguage {
+        loadSettings(from: url)?.interfaceLanguage.flatMap(InterfaceLanguage.init(rawValue:)) ?? .simplifiedChinese
+    }
+
+    init(
+        settingsURL: URL? = nil,
+        migrateLegacyDefaults: Bool = true,
+        diskAccessProbe: @escaping () -> DiskAccessStatus = DiskAccessSettings.probe
+    ) {
+        self.settingsURL = settingsURL ?? Self.defaultSettingsURL
+        self.diskAccessProbe = diskAccessProbe
+        dataDirectory = self.settingsURL.deletingLastPathComponent()
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+
+        if let stored = Self.loadSettings(from: self.settingsURL), !stored.locations.isEmpty {
+            locations = stored.locations
+            selectedID = stored.locations.contains { $0.id == stored.selectedID } ? stored.selectedID : stored.locations[0].id
+            activeIDs = stored.activeIDs
+            showWindowAtLaunch = stored.showWindowAtLaunch
+            spaceMapStyle = stored.spaceMapStyle.flatMap(SpaceMapStyle.init(rawValue:)) ?? .bars
+            dashboardArrangement = stored.dashboardArrangement ?? DashboardArrangement()
+            appearance = stored.appearance.flatMap(AppAppearance.init(rawValue:)) ?? .system
+            interfaceLanguage = stored.interfaceLanguage.flatMap(InterfaceLanguage.init(rawValue:)) ?? .simplifiedChinese
+            calibrationMinutes = stored.calibrationMinutes < 1_440 ? 4_320 : stored.calibrationMinutes
+            lowIOCalibration = stored.lowIOCalibration ?? true
+            historyRetentionDays = stored.historyRetentionDays
+            fileEventLatency = stored.fileEventLatencyMS.flatMap(FileEventLatency.init(rawValue:)) ?? .standard
+            fullDiskAccessAcknowledged = stored.fullDiskAccessAcknowledged ?? false
+        } else {
+            let startup = MonitorLocation(id: UUID(), path: "/", kind: .startupVolume, isEnabled: true, excludedPaths: [])
+            locations = [startup]
+            selectedID = startup.id
+            if migrateLegacyDefaults,
+               let legacyRoot = UserDefaults.standard.string(forKey: "rootPath"), legacyRoot != "/" {
+                let custom = MonitorLocation(id: UUID(), path: legacyRoot, kind: .customDirectory, isEnabled: true, excludedPaths: [])
+                locations[0].isEnabled = false
+                locations.append(custom)
+                selectedID = custom.id
+                if UserDefaults.standard.bool(forKey: "restoreMonitoring") {
+                    activeIDs = [custom.id]
+                }
+            }
+        }
+        for location in locations {
+            installModel(for: location)
+        }
+    }
+
+    func select(_ id: UUID) {
+        guard models[id] != nil, selectedID != id else { return }
+        selectedID = id
+        saveSettings()
+    }
+
+    func toggleSelectedMonitoring() {
+        if selectedModel.isMonitoring {
+            selectedModel.stopMonitoring()
+            return
+        }
+        guard selectedLocation.isEnabled else {
+            if selectedLocation.kind == .startupVolume {
+                selectedModel.reportConfigurationError("请先在设置中启用内置启动磁盘")
+            } else {
+                selectedModel.reportConfigurationError("请先在设置中启用“\(PathRules.name(of: selectedLocation.path))”")
+            }
+            return
+        }
+        let status = verifyDiskAccess()
+        guard status.isGranted else {
+            selectedModel.reportConfigurationError(status.failureMessage ?? "完全磁盘访问验证失败，未开始监控")
+            return
+        }
+        selectedModel.startMonitoring()
+    }
+
+    /// 重新探测并返回状态，供 UI 与启动检查共用。
+    @discardableResult
+    func verifyDiskAccess() -> DiskAccessStatus {
+        let status = diskAccessProbe()
+        diskAccessStatus = status
+        fullDiskAccessAcknowledged = status.isGranted
+        if !status.isGranted {
+            for task in ruleRestarts.values { task.cancel() }
+            ruleRestarts.removeAll()
+            for model in models.values {
+                model.stopMonitoring()
+            }
+        }
+        saveSettings()
+        return status
+    }
+
+    @discardableResult
+    func verifyFullDiskAccess() -> Bool {
+        verifyDiskAccess().isGranted
+    }
+
+    func restoreMonitoring() {
+        guard verifyDiskAccess().isGranted else { return }
+        for location in locations where location.isEnabled && activeIDs.contains(location.id) {
+            models[location.id]?.startMonitoring()
+        }
+    }
+
+    func prepareForTermination() {
+        for task in ruleRestarts.values { task.cancel() }
+        for model in models.values {
+            model.prepareForTermination()
+        }
+    }
+
+    func beginTermination() -> [@Sendable () async throws -> Void] {
+        isTerminating = true
+        for task in ruleRestarts.values { task.cancel() }
+        return models.values.map { $0.terminationWork() }
+    }
+
+    func overlaps(for path: String) -> [MonitorLocation] {
+        let normalized = PathRules.normalize(path)
+        return locations.filter {
+            let existing = PathRules.normalize($0.path)
+            return $0.isEnabled && existing != normalized &&
+                (PathRules.contains(normalized, under: existing) || PathRules.contains(existing, under: normalized))
+        }
+    }
+
+    func addLocation(path: String, switchOverlaps: Bool = false, selectAfterAdding: Bool = true) throws {
+        let normalized = PathRules.normalize(path)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: normalized, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw MonitorLocationError.invalidDirectory
+        }
+        var rootInfo = stat()
+        var pathInfo = stat()
+        guard "/".withCString({ stat($0, &rootInfo) }) == 0,
+              normalized.withCString({ stat($0, &pathInfo) }) == 0 else {
+            throw MonitorLocationError.invalidDirectory
+        }
+        guard pathInfo.st_dev == rootInfo.st_dev, !PathRules.contains(normalized, under: "/Volumes") else {
+            throw MonitorLocationError.externalVolume
+        }
+        let overlaps = overlaps(for: normalized)
+        guard overlaps.isEmpty || switchOverlaps else { throw MonitorLocationError.alreadyCovered }
+        for location in overlaps { setLocationEnabled(false, id: location.id) }
+        if let existing = locations.first(where: { PathRules.normalize($0.path) == normalized }) {
+            setLocationEnabled(true, id: existing.id)
+            if selectAfterAdding { select(existing.id) }
+            return
+        }
+        let location = MonitorLocation(id: UUID(), path: normalized, kind: .customDirectory, isEnabled: true, excludedPaths: [])
+        locations.append(location)
+        installModel(for: location)
+        if selectAfterAdding { selectedID = location.id }
+        saveSettings()
+    }
+
+    func removeLocation(_ id: UUID) throws {
+        guard locations.count > 1 else { throw MonitorLocationError.lastLocation }
+        guard let location = locations.first(where: { $0.id == id }), let model = models[id] else { return }
+        ruleRestarts.removeValue(forKey: id)?.cancel()
+        model.stopMonitoring()
+        activeIDs.remove(id)
+        locations.removeAll { $0.id == id }
+        models.removeValue(forKey: id)
+        subscriptions.removeValue(forKey: id)
+        scheduleModelUpdate()
+        if selectedID == id, let first = locations.first {
+            selectedID = first.id
+        }
+        saveSettings()
+        Task { @MainActor in
+            while model.isStopping {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            let snapshot = snapshotURL(for: location.id)
+            try? FileManager.default.removeItem(at: snapshot)
+            try? FileManager.default.removeItem(at: SnapshotStore.deltaURL(for: snapshot))
+            try? FileManager.default.removeItem(at: ChangeHistoryStore.legacyURL(for: snapshot))
+            try? FileManager.default.removeItem(at: ChangeHistoryStore.activityURL(for: snapshot))
+            let calibration = snapshot.deletingPathExtension().appendingPathExtension("calibration.json")
+            try? FileManager.default.removeItem(at: calibration)
+        }
+    }
+
+    func setLocationEnabled(_ enabled: Bool, id: UUID, switchOverlaps: Bool = false) {
+        guard let index = locations.firstIndex(where: { $0.id == id }), locations[index].isEnabled != enabled else { return }
+        if enabled {
+            let overlaps = overlaps(for: locations[index].path)
+            guard overlaps.isEmpty || switchOverlaps else { return }
+            for other in overlaps { setLocationEnabled(false, id: other.id) }
+        }
+        locations[index].isEnabled = enabled
+        if !enabled {
+            ruleRestarts.removeValue(forKey: id)?.cancel()
+            models[id]?.stopMonitoring()
+        }
+        saveSettings()
+    }
+
+    func setFullDiskAccessAcknowledged(_ enabled: Bool) {
+        fullDiskAccessAcknowledged = enabled
+        if !enabled {
+            for task in ruleRestarts.values { task.cancel() }
+            ruleRestarts.removeAll()
+            for model in models.values {
+                model.stopMonitoring()
+            }
+        }
+        saveSettings()
+    }
+
+    func setExcludedPaths(_ paths: [String], id: UUID) {
+        guard let index = locations.firstIndex(where: { $0.id == id }) else { return }
+        let normalized = Array(Set(paths.map(PathRules.normalize))).sorted()
+        guard normalized != locations[index].excludedPaths, let model = models[id] else { return }
+        locations[index].excludedPaths = normalized
+        model.updateExcludedPaths(exclusions(for: locations[index]))
+        restartMonitoringIfActive(model, id: id)
+        saveSettings()
+    }
+
+    private func restartMonitoringIfActive(_ model: IndexViewModel, id: UUID) {
+        guard model.isMonitoring, !isTerminating else { return }
+        model.stopMonitoring()
+        ruleRestarts[id] = Task {
+            while model.isStopping && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            guard !Task.isCancelled else { return }
+            ruleRestarts.removeValue(forKey: id)
+            guard locations.contains(where: { $0.id == id && $0.isEnabled }), verifyDiskAccess().isGranted else { return }
+            model.startMonitoring()
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            selectedModel.reportConfigurationError("登录启动设置失败：\(error.localizedDescription)")
+        }
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    func snapshotURL(for id: UUID) -> URL {
+        dataDirectory.appendingPathComponent("locations", isDirectory: true)
+            .appendingPathComponent("\(id.uuidString).shidx")
+    }
+
+    private func exclusions(for location: MonitorLocation) -> Set<String> {
+        var paths = Set(location.excludedPaths)
+        let root = PathRules.normalize(location.path)
+        let support = PathRules.normalize(dataDirectory.path)
+        if support != root, PathRules.contains(support, under: root) {
+            paths.insert(support)
+        } else {
+            paths.insert(settingsURL.path)
+            let snapshots = PathRules.normalize(snapshotURL(for: location.id).deletingLastPathComponent().path)
+            if snapshots != root, PathRules.contains(snapshots, under: root) { paths.insert(snapshots) }
+        }
+        return paths
+    }
+
+    private func installModel(for location: MonitorLocation) {
+        let model = IndexViewModel(
+            snapshotURL: snapshotURL(for: location.id),
+            calibrationInterval: calibrationMinutes * 60,
+            historyRetentionDays: historyRetentionDays,
+            lowIOCalibration: lowIOCalibration,
+            fseventsLatency: fileEventLatency.seconds,
+            excludedPaths: exclusions(for: location)
+        )
+        model.rootPath = location.path
+        models[location.id] = model
+        model.setWindowVisible(windowSection == .monitoring && location.id == selectedID)
+        subscriptions[location.id] = model.objectWillChange.sink { [weak self] _ in
+            self?.scheduleModelUpdate()
+        }
+    }
+
+    private func scheduleModelUpdate() {
+        guard !modelUpdateScheduled else { return }
+        modelUpdateScheduled = true
+        // Published properties notify before assignment. Read the completed model
+        // update once, even when one poll changes several displayed values.
+        Task { @MainActor in
+            modelUpdateScheduled = false
+            syncActivity()
+            let title = volumeUsageText
+            if title != statusItemTitle.value { statusItemTitle.send(title) }
+            if windowSection != nil { objectWillChange.send() }
+        }
+    }
+
+    private func syncActivity() {
+        let current = Set(models.compactMap { id, model in
+            (model.isMonitoring || ruleRestarts[id] != nil) && locations.first(where: { $0.id == id })?.isEnabled == true ? id : nil
+        })
+        guard activeIDs != current else { return }
+        activeIDs = current
+        saveSettings()
+    }
+
+    private func applyPerformanceSettings() {
+        for model in models.values {
+            model.updateSettings(calibrationMinutes: calibrationMinutes, historyRetentionDays: historyRetentionDays, lowIOCalibration: lowIOCalibration)
+        }
+    }
+
+    private func saveSettings() {
+        guard !locations.isEmpty else { return }
+        let stored = StoredMonitoringSettings(
+            locations: locations,
+            selectedID: selectedID,
+            activeIDs: activeIDs,
+            showWindowAtLaunch: showWindowAtLaunch,
+            calibrationMinutes: calibrationMinutes,
+            historyRetentionDays: historyRetentionDays,
+            lowIOCalibration: lowIOCalibration,
+            fullDiskAccessAcknowledged: fullDiskAccessAcknowledged,
+            spaceMapStyle: spaceMapStyle.rawValue,
+            dashboardArrangement: dashboardArrangement,
+            appearance: appearance == .system ? nil : appearance.rawValue,
+            interfaceLanguage: interfaceLanguage.rawValue,
+            fileEventLatencyMS: fileEventLatency.rawValue
+        )
+        do {
+            try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+            try JSONEncoder().encode(stored).write(to: settingsURL, options: .atomic)
+        } catch {
+            selectedModel.reportConfigurationError("设置保存失败：\(error.localizedDescription)")
+        }
+    }
+
+    private static func loadSettings(from url: URL) -> StoredMonitoringSettings? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(StoredMonitoringSettings.self, from: data)
+    }
+}
+
+private extension Sequence where Element == Double {
+    func sum() -> Double {
+        reduce(0, +)
+    }
+}

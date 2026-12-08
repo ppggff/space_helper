@@ -1,0 +1,605 @@
+import CryptoKit
+import Darwin
+import Foundation
+import os
+
+enum BinaryColumn: UInt32, CaseIterable {
+    case names = 1
+    case nameOffsets
+    case nameLengths
+    case parents
+    case deviceIDs
+    case fileIDs
+    case physicalDeviceIDs
+    case kinds
+    case logicalSizes
+    case allocatedSizes
+    case dataAllocatedSizes
+    case linkCounts
+    case cloneIDs
+    case cloneReferenceCounts
+    case flags
+    case extendedFlags
+    case modificationSeconds
+    case modificationNanoseconds
+    case logicalTotals
+    case allocatedTotals
+    case fileCounts
+    case directoryCounts
+    case deleted
+    case totalIndices
+    // v3 起新增：去重后分配与可释放空间汇总，只有目录条目持有
+    case uniqueAllocatedTotals
+    case freeableTotals
+
+    var stride: Int {
+        switch self {
+        case .names, .kinds, .deleted: 1
+        case .nameOffsets, .nameLengths, .parents, .deviceIDs, .linkCounts, .cloneReferenceCounts, .flags, .totalIndices: 4
+        default: 8
+        }
+    }
+
+    var isTotals: Bool {
+        switch self {
+        case .logicalTotals, .allocatedTotals, .fileCounts, .directoryCounts, .uniqueAllocatedTotals, .freeableTotals: true
+        default: false
+        }
+    }
+
+    var isStored: Bool {
+        switch self {
+        case .nameOffsets, .deleted, .totalIndices: false
+        default: true
+        }
+    }
+
+    var usesBlockDeltas: Bool { self == .parents || self == .fileIDs }
+
+    var usesBytePlanes: Bool {
+        switch self {
+        case .deviceIDs, .physicalDeviceIDs, .cloneIDs, .modificationSeconds: false
+        default: stride > 1
+        }
+    }
+
+    var xorReference: BinaryColumn? {
+        switch self {
+        case .dataAllocatedSizes: .allocatedSizes
+        case .cloneIDs: .fileIDs
+        default: nil
+        }
+    }
+
+    var loadsAtOpen: Bool {
+        switch self {
+        case .nameLengths, .kinds, .parents, .deviceIDs, .fileIDs: true
+        default: false
+        }
+    }
+
+    var blockBytes: Int {
+        switch self {
+        case .names, .nameLengths, .parents, .deviceIDs, .fileIDs, .kinds: SnapshotBlock.byteLimit
+        default: 64 * 1024
+        }
+    }
+
+}
+
+enum BinaryFormatError: Error, LocalizedError {
+    case invalid(String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .invalid(message): message
+        }
+    }
+}
+
+struct SnapshotCoverage: Codable, Equatable {
+    var excludedPaths: Set<String> = []
+    var retryPaths: [String: Int32] = [:]
+}
+
+final class SnapshotSearchNames {
+    let bytes: UnsafeBufferPointer<UInt8>
+    private let allocation: UnsafeMutableRawPointer
+
+    init(allocation: UnsafeMutableRawPointer, byteCount: Int) {
+        self.allocation = allocation
+        bytes = .init(start: allocation.assumingMemoryBound(to: UInt8.self), count: byteCount)
+    }
+
+    deinit { munmap(allocation, bytes.count) }
+
+    func withName<R>(offset: Int, length: Int, _ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
+        try body(UnsafeBufferPointer(rebasing: bytes[offset..<(offset + length)]))
+    }
+}
+
+/// Compressed immutable columns. The identity and navigation columns stay
+/// decoded. Other reads retain a bounded cache of blocks per column.
+final class MappedBinaryBase {
+    static let currentVersion: UInt32 = 6
+    static let headerSize = 128
+    static let digestOffset = 96
+    static let magic = Array("SHIDX001".utf8)
+    static let storedColumns = BinaryColumn.allCases.filter(\.isStored)
+
+    private let address: UnsafeRawPointer
+    let byteCount: Int
+    let header: Data
+    let rootPath: String
+    let lastEventID: UInt64
+    let coverage: SnapshotCoverage
+    let fsEventsUUID: String?
+    let savedAt: Date
+    let calibrationDate: Date
+    let recordCount: Int
+    let directoryCount: Int
+    let nameByteCount: Int
+    let rootID: UInt32
+    var logicalByteCount: Int {
+        Self.storedColumns.reduce(0) { size, column in
+            size + (column == .names ? nameByteCount : column.isTotals ? directoryCount : recordCount) * column.stride
+        }
+    }
+
+    private let columns: [[SnapshotBlockLocation]]
+    private let kinds: Data
+    private let nameOffsets: SnapshotResidentColumn
+    private let parents: SnapshotResidentColumn
+    private let devices: SnapshotResidentColumn
+    private let inodes: SnapshotResidentColumn
+    let directoryRanks: DirectoryRanks
+    private let blockCache = SnapshotBlockCache()
+
+    init(url: URL, reusingValidationFrom previous: MappedBinaryBase? = nil) throws {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        var status = stat()
+        guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG, status.st_size >= Self.headerSize else {
+            throw BinaryFormatError.invalid("Snapshot is not a regular index file")
+        }
+        let byteCount = Int(status.st_size)
+        let raw = mmap(nil, byteCount, PROT_READ, MAP_PRIVATE, fd, 0)
+        guard raw != MAP_FAILED, let raw else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOMEM) }
+        let address = UnsafeRawPointer(raw)
+        do {
+            let layout = try Layout(address: address, count: byteCount)
+            var kinds = Data(capacity: (layout.records + 3) / 4)
+            var nameOffsets = SnapshotResidentColumn()
+            var parents = SnapshotResidentColumn()
+            var devices = SnapshotResidentColumn()
+            var inodes = SnapshotResidentColumn()
+            var ranks = DirectoryRanks()
+            nameOffsets.reserveCapacity(layout.records)
+            parents.reserveCapacity(layout.records)
+            inodes.reserveCapacity(layout.records)
+            ranks.reserveCapacity(layout.records)
+            var end: UInt32 = 0
+            try Self.validateColdBlocks(layout.columns, address: address, byteCount: byteCount, previous: previous)
+            for column in Self.storedColumns where column.loadsAtOpen {
+                for block in layout.columns[Int(column.rawValue)] {
+                    let data = try block.decode(from: address, column: column)
+                    switch column {
+                    case .nameLengths:
+                        try data.withUnsafeBytes { bytes in
+                            try withUnsafeTemporaryAllocation(of: UInt32.self, capacity: bytes.count / 4) { converted in
+                                for row in converted.indices {
+                                    converted[row] = end
+                                    let length = bytes.loadUnaligned(fromByteOffset: row * 4, as: UInt32.self)
+                                    let (next, overflow) = end.addingReportingOverflow(length)
+                                    guard !overflow, next <= layout.names else {
+                                        throw BinaryFormatError.invalid("Snapshot names exceed their arena")
+                                    }
+                                    end = next
+                                }
+                                nameOffsets.append(UnsafeRawBufferPointer(converted), as: UInt32.self)
+                            }
+                        }
+                    case .kinds:
+                        var packed: UInt8 = 0
+                        // Nonfinal blocks have a multiple of four rows.
+                        for (index, kind) in data.enumerated() {
+                            guard kind < 4, ItemKind(rawValue: kind) != nil else {
+                                throw BinaryFormatError.invalid("Snapshot item kind is invalid")
+                            }
+                            ranks.append(isDirectory: kind == ItemKind.directory.rawValue)
+                            packed |= kind << ((index & 3) * 2)
+                            if index & 3 == 3 {
+                                kinds.append(packed)
+                                packed = 0
+                            }
+                        }
+                        if data.count & 3 != 0 { kinds.append(packed) }
+                    case .parents:
+                        try data.withUnsafeBytes { bytes in
+                            for offset in stride(from: 0, to: bytes.count, by: 4) {
+                                let parent = bytes.loadUnaligned(fromByteOffset: offset, as: Int32.self)
+                                guard parent >= -1, parent < layout.records else {
+                                    throw BinaryFormatError.invalid("Snapshot parent is out of range")
+                                }
+                            }
+                            parents.append(bytes, as: UInt32.self)
+                        }
+                    case .deviceIDs: data.withUnsafeBytes { devices.append($0, as: UInt32.self) }
+                    case .fileIDs: data.withUnsafeBytes { inodes.append($0, as: UInt64.self) }
+                    default: break
+                    }
+                }
+            }
+            guard end == layout.names, ranks.directoryCount == layout.directories else {
+                throw BinaryFormatError.invalid("Snapshot records do not match the header")
+            }
+            self.address = address
+            self.byteCount = byteCount
+            header = Data(bytes: address, count: Self.headerSize)
+            rootPath = layout.rootPath
+            lastEventID = layout.eventID
+            coverage = layout.coverage
+            fsEventsUUID = layout.uuid
+            savedAt = layout.savedAt
+            calibrationDate = layout.calibrationDate
+            recordCount = layout.records
+            directoryCount = layout.directories
+            nameByteCount = layout.names
+            rootID = layout.rootID
+            columns = layout.columns
+            self.kinds = kinds
+            self.nameOffsets = nameOffsets
+            self.parents = parents
+            self.devices = devices
+            self.inodes = inodes
+            directoryRanks = ranks
+        } catch {
+            munmap(raw, byteCount)
+            throw error
+        }
+    }
+
+    private static func validateColdBlocks(
+        _ columns: [[SnapshotBlockLocation]], address: UnsafeRawPointer, byteCount: Int, previous: MappedBinaryBase?
+    ) throws {
+        let blocks = storedColumns.filter { !$0.loadsAtOpen }.flatMap { column in
+            let slot = Int(column.rawValue)
+            let oldBlocks = previous?.columns[slot] ?? []
+            return columns[slot].enumerated().compactMap { index, block -> (BinaryColumn, SnapshotBlockLocation)? in
+                guard block.compressed else { return nil }
+                if let previous, index < oldBlocks.count {
+                    let old = oldBlocks[index]
+                    // The whole new file was authenticated above. Reuse the
+                    // decode check only for identical bytes in this column.
+                    if old.compressed, old.decodedBytes == block.decodedBytes, old.storedBytes == block.storedBytes,
+                       memcmp(previous.address + old.offset, address + block.offset, block.storedBytes) == 0 {
+                        return nil
+                    }
+                }
+                return (column, block)
+            }
+        }
+        guard !blocks.isEmpty else { return }
+        let workerCount = byteCount >= 16 * 1024 * 1024 ? min(4, blocks.count) : 1
+        let failure = OSAllocatedUnfairLock<Error?>(initialState: nil)
+        // The read-only mapping stays alive until all validators return.
+        let input = UncheckedTransfer(address)
+        let validate: @Sendable (Int) -> Void = { worker in
+            do {
+                var scratch = Data(count: SnapshotBlock.byteLimit + 1)
+                try scratch.withUnsafeMutableBytes { buffer in
+                    for index in stride(from: worker, to: blocks.count, by: workerCount) {
+                        let (column, block) = blocks[index]
+                        try block.validate(from: input.value, column: column, using: buffer)
+                    }
+                }
+            } catch {
+                failure.withLock { if $0 == nil { $0 = error } }
+            }
+        }
+        if workerCount == 1 { validate(0) }
+        else { DispatchQueue.concurrentPerform(iterations: workerCount, execute: validate) }
+        if let error = failure.withLock({ $0 }) { throw error }
+    }
+
+    deinit {
+        munmap(UnsafeMutableRawPointer(mutating: address), byteCount)
+    }
+
+    func withParentIDs<R>(_ body: ((Int) -> Int32) -> R) -> R {
+        withParentColumn { reader in
+            body { Int32(bitPattern: UInt32(reader[$0])) }
+        }
+    }
+
+    func withParentColumn<R>(_ body: (SnapshotResidentColumn.Reader) throws -> R) rethrows -> R {
+        try parents.withReader(body)
+    }
+
+    func withIdentities<R>(_ body: ((Int) -> FileIdentity) -> R) -> R {
+        devices.withReader { devices in
+            inodes.withReader { inodes in
+                body { FileIdentity(deviceID: Int32(bitPattern: UInt32(devices[$0])), fileID: inodes[$0]) }
+            }
+        }
+    }
+
+    func withNameOffsets<R>(
+        _ body: (SnapshotResidentColumn.Reader, (Int) -> UInt32) throws -> R
+    ) rethrows -> R {
+        try nameOffsets.withReader { reader in
+            // The final offset is also needed for the last name.
+            try body(reader) { $0 == recordCount ? UInt32(nameByteCount) : UInt32(reader[$0]) }
+        }
+    }
+
+    private func nameOffset(_ row: Int) -> UInt32 {
+        row == recordCount ? UInt32(nameByteCount) : UInt32(nameOffsets[row])
+    }
+
+    func value<T>(_ column: BinaryColumn, _ id: UInt32, as type: T.Type) -> T {
+        let row = Int(id)
+        switch column {
+        case .nameOffsets: return nameOffset(row) as! T
+        case .nameLengths: return (nameOffset(row + 1) - nameOffset(row)) as! T
+        case .parents: return Int32(bitPattern: UInt32(parents[row])) as! T
+        case .kinds: return ((kinds[row / 4] >> ((row & 3) * 2)) & 3) as! T
+        case .deviceIDs: return Int32(bitPattern: UInt32(devices[row])) as! T
+        case .fileIDs: return inodes[row] as! T
+        case .totalIndices: return directoryRanks[row] as! T
+        case .deleted: return UInt8(0) as! T
+        default: break
+        }
+        let position = row * column.stride
+        if let reference = column.xorReference {
+            let stored: UInt64 = storedValue(column, position: position)
+            return (stored ^ value(reference, id, as: UInt64.self)) as! T
+        }
+        return storedValue(column, position: position)
+    }
+
+    private func storedValue<T>(_ column: BinaryColumn, position: Int) -> T {
+        block(column, at: position / column.blockBytes).withUnsafeBytes {
+            $0.loadUnaligned(fromByteOffset: position % column.blockBytes, as: T.self)
+        }
+    }
+
+    /// A single writer traverses a column in row order. Keep its current
+    /// decoded block locally so it only visits the shared cache at block boundaries.
+    func sequentialStoredValues<T>(_ column: BinaryColumn, as type: T.Type) -> (UInt32) -> T {
+        let stride = column.stride
+        let blockBytes = column.blockBytes
+        var blockIndex = -1
+        var bytes = Data()
+        return { row in
+            let position = Int(row) * stride
+            let index = position / blockBytes
+            if blockIndex != index {
+                bytes = self.block(column, at: index)
+                blockIndex = index
+            }
+            return bytes.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: position % blockBytes, as: type)
+            }
+        }
+    }
+
+    func makeSearchNames(isCancelled: () -> Bool) -> SnapshotSearchNames? {
+        guard nameByteCount > 0, nameByteCount <= 128 * 1024 * 1024, !isCancelled() else { return nil }
+        // Release the decoded bytes promptly when the search ends.
+        let mapped = mmap(nil, nameByteCount, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0)
+        guard mapped != MAP_FAILED, let mapped else { return nil }
+        var installed = false
+        defer { if !installed { munmap(mapped, nameByteCount) } }
+        let names = mapped.bindMemory(to: UInt8.self, capacity: nameByteCount)
+
+        let namesOutput = UncheckedTransfer(names)
+        let source = UncheckedTransfer(address)
+        let blocks = columns[Int(BinaryColumn.names.rawValue)]
+        let workers = nameByteCount >= 4 * 1024 * 1024 ? 4 : 1
+        let failed = OSAllocatedUnfairLock(initialState: false)
+        for start in stride(from: 0, to: blocks.count, by: 64) {
+            guard !isCancelled() else { return nil }
+            let end = min(start + 64, blocks.count)
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                for i in stride(from: start + worker, to: end, by: workers) {
+                    let destination = namesOutput.value + i * SnapshotBlock.byteLimit
+                    if !blocks[i].decodeNames(from: source.value, to: destination) {
+                        failed.withLock { $0 = true }
+                        return
+                    }
+                }
+            }
+            guard !failed.withLock({ $0 }) else { return nil }
+        }
+
+        guard !isCancelled() else { return nil }
+        installed = true
+        return SnapshotSearchNames(allocation: mapped, byteCount: nameByteCount)
+    }
+
+    func withNameBytes<R>(offset: Int, length: Int, _ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
+        guard length > 0 else { return try body(.init(start: nil, count: 0)) }
+        let first = offset / SnapshotBlock.byteLimit
+        let localOffset = offset % SnapshotBlock.byteLimit
+        let bytes = block(.names, at: first)
+        if localOffset + length <= bytes.count {
+            return try bytes.withUnsafeBytes { raw in
+                try body(.init(start: raw.baseAddress!.assumingMemoryBound(to: UInt8.self) + localOffset, count: length))
+            }
+        }
+        var joined = Data(capacity: length)
+        joined.append(bytes[localOffset...])
+        for index in (first + 1)...((offset + length - 1) / SnapshotBlock.byteLimit) {
+            joined.append(block(.names, at: index).prefix(length - joined.count))
+        }
+        return try joined.withUnsafeBytes { try body($0.bindMemory(to: UInt8.self)) }
+    }
+
+    /// Copies complete blocks when the writer has a matching block boundary.
+    /// A partial or shifted block is emitted as decoded bytes.
+    func writeSnapshotBytes(
+        _ range: Range<Int>, column: BinaryColumn,
+        decoded: (UnsafeRawBufferPointer) throws -> Void,
+        copyBlock: (UnsafeRawBufferPointer) throws -> Bool
+    ) throws {
+        let blockBytes = column.blockBytes
+        let locations = columns[Int(column.rawValue)]
+        var position = range.lowerBound
+        while position < range.upperBound {
+            let index = position / blockBytes
+            let offset = position % blockBytes
+            let blockLocation = locations[index]
+            let count = min(range.upperBound - position, blockLocation.decodedBytes - offset)
+            // A short final block may be followed by newly appended rows.
+            let copied = offset == 0 && count == blockBytes
+                ? try copyBlock(.init(start: address + blockLocation.offset - 4, count: blockLocation.storedBytes + 4))
+                : false
+            if !copied {
+                try block(column, at: index).withUnsafeBytes { bytes in
+                    try decoded(.init(rebasing: bytes[offset..<(offset + count)]))
+                }
+            }
+            position += count
+        }
+    }
+
+    private func block(_ column: BinaryColumn, at index: Int) -> Data {
+        blockCache.data(for: column, index: index) {
+            // The immutable file was authenticated and every block decoded at open.
+            try! columns[Int(column.rawValue)][index].decode(from: address, column: column)
+        }
+    }
+
+    private struct Layout {
+        let records: Int
+        let names: Int
+        let directories: Int
+        let rootID: UInt32
+        let rootPath: String
+        let eventID: UInt64
+        let uuid: String?
+        let savedAt: Date
+        let calibrationDate: Date
+        let coverage: SnapshotCoverage
+        let columns: [[SnapshotBlockLocation]]
+
+        init(address: UnsafeRawPointer, count: Int) throws {
+            func read<T: FixedWidthInteger>(_ offset: Int) -> T {
+                address.loadUnaligned(fromByteOffset: offset, as: T.self)
+            }
+            guard UnsafeRawBufferPointer(start: address, count: 8).elementsEqual(magic) else {
+                throw BinaryFormatError.invalid("Snapshot magic does not match")
+            }
+            let version: UInt32 = read(8)
+            guard version == currentVersion else { throw SnapshotError.unsupportedVersion(version) }
+            let headerLength: UInt32 = read(12)
+            let recordCount: UInt64 = read(16)
+            let nameCount: UInt64 = read(24)
+            let rootID: UInt32 = read(32)
+            let rootLength: UInt32 = read(36)
+            let uuidLength: UInt32 = read(48)
+            let columnCount: UInt32 = read(52)
+            let directoryCount: UInt64 = read(72)
+            let coverageLength: UInt32 = read(88)
+            guard headerLength == headerSize, recordCount > 0, recordCount <= Int32.max,
+                  rootID < recordCount, directoryCount <= recordCount, nameCount <= UInt32.max,
+                  rootLength > 0, rootLength <= 16 * 1024, uuidLength <= 1024, columnCount == storedColumns.count else {
+                throw BinaryFormatError.invalid("Snapshot header values are invalid")
+            }
+            let uuidOffset = headerSize + Int(rootLength)
+            let coverageOffset = uuidOffset + Int(uuidLength)
+            let directoryOffset = coverageOffset + Int(coverageLength)
+            var offset = directoryOffset + storedColumns.count * 8
+            guard offset <= count else { throw BinaryFormatError.invalid("Snapshot directory is truncated") }
+            var digest = SHA256()
+            digest.update(bufferPointer: .init(start: address + headerSize, count: count - headerSize))
+            digest.update(bufferPointer: .init(start: address, count: digestOffset))
+            guard digest.finalize().elementsEqual(UnsafeRawBufferPointer(start: address + digestOffset, count: 32)) else {
+                throw BinaryFormatError.invalid("Snapshot SHA-256 does not match")
+            }
+            func string(offset: Int, length: Int) throws -> String {
+                let bytes = UnsafeRawBufferPointer(start: address + offset, count: length)
+                guard let value = String(bytes: bytes, encoding: .utf8) else {
+                    throw BinaryFormatError.invalid("Snapshot text is not valid UTF-8")
+                }
+                return value
+            }
+            records = Int(recordCount)
+            names = Int(nameCount)
+            directories = Int(directoryCount)
+            self.rootID = rootID
+            let normalizedRoot = PathRules.normalize(try string(offset: headerSize, length: Int(rootLength)))
+            rootPath = normalizedRoot
+            uuid = uuidLength == 0 ? nil : try string(offset: uuidOffset, length: Int(uuidLength))
+            eventID = read(40)
+            savedAt = Date(timeIntervalSince1970: TimeInterval(read(64) as Int64))
+            calibrationDate = Date(timeIntervalSince1970: TimeInterval(read(80) as Int64))
+            coverage = try JSONDecoder().decode(SnapshotCoverage.self,
+                from: Data(bytes: address + coverageOffset, count: Int(coverageLength)))
+            guard coverage.retryPaths.keys.allSatisfy({ $0.hasPrefix("/") && PathRules.contains($0, under: normalizedRoot) }) else {
+                throw BinaryFormatError.invalid("Invalid retry scope")
+            }
+            var blocks = [[SnapshotBlockLocation]](repeating: [], count: BinaryColumn.allCases.count + 1)
+            for (index, column) in storedColumns.enumerated() {
+                let storedLength: UInt64 = read(directoryOffset + index * 8)
+                guard storedLength <= UInt64(count - offset) else {
+                    throw BinaryFormatError.invalid("Snapshot column is truncated")
+                }
+                let columnEnd = offset + Int(storedLength)
+                var remaining = (column == .names ? names : column.isTotals ? directories : records) * column.stride
+                while remaining > 0 {
+                    guard columnEnd - offset >= 4 else {
+                        throw BinaryFormatError.invalid("Snapshot block header is truncated")
+                    }
+                    let field: UInt32 = read(offset)
+                    let compressed = field & SnapshotBlock.compressedFlag != 0
+                    let stored = Int(field & ~SnapshotBlock.compressedFlag)
+                    let decoded = min(remaining, column.blockBytes)
+                    offset += 4
+                    guard stored > 0, stored <= columnEnd - offset,
+                          compressed ? stored < decoded : stored == decoded else {
+                        throw BinaryFormatError.invalid("Snapshot block length is invalid")
+                    }
+                    blocks[Int(column.rawValue)].append(.init(offset: offset, storedBytes: stored,
+                                                              decodedBytes: decoded, compressed: compressed))
+                    offset += stored
+                    remaining -= decoded
+                }
+                guard offset == columnEnd else { throw BinaryFormatError.invalid("Snapshot column length does not match") }
+            }
+            guard offset == count else { throw BinaryFormatError.invalid("Snapshot has trailing bytes") }
+            columns = blocks
+        }
+    }
+}
+
+private final class SnapshotBlockCache {
+    private struct Entry {
+        let index: Int
+        let data: Data
+    }
+
+    private let lock = NSLock()
+    private var entries = [[Entry]](repeating: [], count: BinaryColumn.allCases.count + 1)
+    private let blocksPerColumn = 4
+
+    func data(for column: BinaryColumn, index: Int, decode: () -> Data) -> Data {
+        let key = Int(column.rawValue)
+        if let cached = lock.withLock({ () -> Data? in
+            guard let hit = entries[key].firstIndex(where: { $0.index == index }) else { return nil }
+            if hit == 0 { return entries[key][0].data }
+            let entry = entries[key].remove(at: hit)
+            entries[key].insert(entry, at: 0)
+            return entry.data
+        }) { return cached }
+        let decoded = decode()
+        lock.withLock {
+            if entries[key].contains(where: { $0.index == index }) { return }
+            if entries[key].count == blocksPerColumn { entries[key].removeLast() }
+            entries[key].insert(Entry(index: index, data: decoded), at: 0)
+        }
+        return decoded
+    }
+}

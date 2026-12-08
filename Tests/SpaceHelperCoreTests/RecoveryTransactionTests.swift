@@ -1,0 +1,1360 @@
+import CoreServices
+import Darwin
+import XCTest
+@testable import SpaceHelperCore
+
+private final class FakeWatcher: FileSystemWatching {
+    let sinceWhen: UInt64
+    private let handler: ([FileSystemEvent]) -> Void
+    private let history: [FileSystemEvent]
+    private let lock = NSLock()
+    private var latest = UInt64(0)
+    private var running = false
+
+    init(sinceWhen: UInt64, history: [FileSystemEvent] = [], handler: @escaping ([FileSystemEvent]) -> Void) {
+        self.sinceWhen = sinceWhen
+        self.history = history
+        self.handler = handler
+        latest = sinceWhen == UInt64(kFSEventStreamEventIdSinceNow) ? 0 : sinceWhen
+    }
+
+    func start() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        running = true
+        if sinceWhen != UInt64(kFSEventStreamEventIdSinceNow) {
+            handler(history + [FileSystemEvent(path: "/", flags: UInt32(kFSEventStreamEventFlagHistoryDone), eventID: sinceWhen)])
+        }
+        return true
+    }
+
+    func flushPendingEvents() {}
+
+    func stop() {
+        lock.lock()
+        running = false
+        lock.unlock()
+    }
+
+    var latestEventID: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return latest
+    }
+
+    func emit(_ events: [FileSystemEvent]) {
+        lock.lock()
+        for event in events {
+            latest = max(latest, event.eventID)
+        }
+        lock.unlock()
+        handler(events)
+    }
+}
+
+private final class FakeWatcherFactory {
+    private let lock = NSLock()
+    private var created: [FakeWatcher] = []
+
+    var watchers: [FakeWatcher] {
+        lock.lock()
+        defer { lock.unlock() }
+        return created
+    }
+
+    func make(rootPath: String, sinceWhen: UInt64, latency: CFTimeInterval, handler: @escaping ([FileSystemEvent]) -> Void) -> FileSystemWatching {
+        let watcher = FakeWatcher(sinceWhen: sinceWhen, handler: handler)
+        lock.lock()
+        created.append(watcher)
+        lock.unlock()
+        return watcher
+    }
+}
+
+final class RecoveryTransactionTests: XCTestCase {
+    private var temporaryDirectory: URL!
+
+    override func setUpWithError() throws {
+        temporaryDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("space-helper-recovery-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let temporaryDirectory {
+            try? FileManager.default.removeItem(at: temporaryDirectory)
+        }
+    }
+
+    func testScanDropsAChildThatDisappearsAfterItsParentWasListed() throws {
+        let gone = temporaryDirectory.appendingPathComponent("go-build-vanished")
+        let protected = temporaryDirectory.appendingPathComponent("protected")
+        try FileManager.default.createDirectory(at: gone, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: protected, withIntermediateDirectories: true)
+        let index = IndexStore(rootPath: temporaryDirectory.path)
+        index.beginReplaceAll(publishingPartialTotals: false)
+        var scanner = DirectoryScanner()
+        scanner.workers = 1
+        var removed = false
+        let progress = try scanner.scanIndexed(root: index.rootPath, onRoot: { record, estimatedRows in
+            index.appendInitialScanRoot(record, estimatedRows: estimatedRows, indexIdentities: false)
+        }) { batch, parent in
+            let first = index.appendInitialIndexedBatch(batch, parent: parent, indexIdentities: false)
+            if parent == 0, !removed {
+                removed = true
+                do {
+                    try FileManager.default.removeItem(at: gone)
+                } catch {
+                    XCTFail("Could not remove the temporary scan fixture: \(error)")
+                }
+            }
+            return first
+        }
+        index.finishScanRebuildingIdentities()
+        let vanished = ScanIssue(path: gone.path, code: ENOENT)
+        let denied = ScanIssue(path: protected.path, code: EACCES)
+        let stillExists = ScanIssue(path: protected.path, code: ENOENT)
+        let rootError = ScanIssue(path: index.rootPath, code: ENOTDIR)
+        XCTAssertTrue(progress.issues.contains(vanished))
+        XCTAssertNotNil(index.record(at: gone.path))
+        XCTAssertEqual(scanner.retainingScanIssues(progress.issues + [denied, stillExists, rootError], in: index),
+                       [denied, stillExists, rootError])
+        XCTAssertNil(index.record(at: gone.path))
+        XCTAssertNotNil(index.record(at: protected.path))
+        XCTAssertThrowsError(try scanner.scan(root: gone.path)) { error in
+            guard case let ScanError.posix(_, path, code) = error else { return XCTFail("Expected a missing-root error") }
+            XCTAssertEqual(path, gone.path)
+            XCTAssertEqual(code, ENOENT)
+        }
+    }
+
+    func testResumeClearsPersistedMissingChildrenAndPreservesUnresolvedIssues() throws {
+        let gone = temporaryDirectory.appendingPathComponent("go-build-vanished")
+        let protected = temporaryDirectory.appendingPathComponent("protected")
+        defer { chmod(protected.path, 0o700) }
+        for directory in [gone, protected] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let scanner = DirectoryScanner()
+        let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        try FileManager.default.removeItem(at: gone)
+        guard chmod(protected.path, 0) == 0 else { throw XCTSkip("Unable to restrict the permission fixture") }
+        let updatedRoot = try XCTUnwrap(scanner.metadata(at: temporaryDirectory.path))
+        XCTAssertTrue(store.apply(updatedRoot))
+        let denied = ScanIssue(path: protected.path, code: EACCES)
+        store.recordScanCoverage(excludedPaths: [], issues: [
+            ScanIssue(path: gone.path, code: ENOENT), denied
+        ], since: 1)
+
+        let controller = makeController(scanner: scanner, factory: FakeWatcherFactory(), store: store)
+        try controller.start()
+        defer { controller.stop() }
+        XCTAssertEqual(controller.coverageIssues(), [denied])
+        XCTAssertNil(controller.withStore { $0.record(at: gone.path) })
+        XCTAssertNotNil(controller.withStore { $0.record(at: protected.path) })
+        let status = controller.currentStatus()
+        XCTAssertEqual(status.totalIssueCount, 1)
+        XCTAssertEqual(status.issueCounts[EACCES], 1)
+        XCTAssertNil(status.issueCounts[ENOENT])
+        XCTAssertNil(status.lastError)
+    }
+
+    private func makeController(
+        scanner: DirectoryScanner,
+        factory: FakeWatcherFactory,
+        store: IndexStore? = nil
+    ) -> IndexController {
+        let store = store ?? IndexStore(rootPath: temporaryDirectory.path, records: try! DirectoryScanner().scan(root: temporaryDirectory.path).records)
+        store.setLastEventID(1)
+        return IndexController(
+            rootPath: temporaryDirectory.path,
+            store: store,
+            savedFSEventsUUID: FSEventsWatcher.volumeUUID(for: temporaryDirectory.path),
+            scanner: scanner,
+            snapshotStore: SnapshotStore(),
+            excludedPaths: [],
+            latency: 0.01,
+            diagnostics: nil,
+            eventClock: { 1 },
+            watcherFactory: factory.make
+        )
+    }
+
+    func testSnapshotSearchDuringStartupRescanSwitchesAfterInstallation() throws {
+        let root = temporaryDirectory.path
+        let old = temporaryDirectory.appendingPathComponent("match-old")
+        let new = temporaryDirectory.appendingPathComponent("match-new")
+        let excluded = temporaryDirectory.appendingPathComponent("match-excluded")
+        try Data([1]).write(to: old)
+        try Data([2]).write(to: excluded)
+        let saved = IndexStore(rootPath: root, records: try DirectoryScanner().scan(root: root).records, lastEventID: 15)
+        try FileManager.default.moveItem(at: old, to: new)
+
+        let allowScan = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = { XCTAssertEqual(allowScan.wait(timeout: .now() + 5), .success) }
+        let controller = IndexController(rootPath: root, store: saved, savedFSEventsUUID: "old-journal",
+            scanner: scanner, snapshotStore: SnapshotStore(), excludedPaths: [excluded.path], latency: 0.01,
+            diagnostics: nil, eventClock: { 30 }, watcherFactory: FakeWatcherFactory().make)
+        defer { controller.stop() }
+        try controller.start {
+            defer { allowScan.signal() }
+            XCTAssertTrue(controller.currentStatus().isRebuilding)
+            XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
+            XCTAssertEqual(controller.withStore { $0.activeNameSearch("match-").results.map(\.id) }, [old.path])
+        }
+        XCTAssertEqual(controller.withStore { $0.activeNameSearch("match-").results.map(\.id) }, [new.path])
+        XCTAssertFalse(controller.currentStatus().isRebuilding)
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
+    }
+
+    func testFailedStartupRescanCannotReportThePreviousIndexAsRecovered() throws {
+        let root = temporaryDirectory.appendingPathComponent("removed")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let saved = IndexStore(rootPath: root.path, records: try DirectoryScanner().scan(root: root.path).records)
+        try FileManager.default.removeItem(at: root)
+        let controller = IndexController(rootPath: root.path, store: saved, savedFSEventsUUID: "old-journal",
+            scanner: DirectoryScanner(), snapshotStore: SnapshotStore(), excludedPaths: [], latency: 0.01,
+            diagnostics: nil, watcherFactory: FakeWatcherFactory().make)
+        defer { controller.stop() }
+        XCTAssertThrowsError(try controller.start())
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 0)
+    }
+
+    func testBrowseReadBudgetAllowsBriefBurstsAndBoundsSustainedWork() {
+        var budget = BrowseReadBudget()
+        var start = 10.0
+        var finish = start
+        var delays: [TimeInterval] = []
+        for _ in 0..<20 {
+            budget.noteChange(at: start - 0.025)
+            budget.noteChange(at: start)
+            finish = start + 0.05
+            let delay = budget.cooldown(start: start, end: finish, work: 0.05, cpu: 0.05, compared: true)
+            delays.append(delay)
+            start = finish + delay
+        }
+        XCTAssertEqual(delays[0], 0.08, accuracy: 0.001)
+        XCTAssertEqual(delays.last!, 0.4, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(start - 10, 9 * 20 * 0.05 - 0.401)
+        var sparse = BrowseReadBudget()
+        var sparseStart = 10.0
+        for _ in 0..<20 {
+            sparse.noteChange(at: sparseStart)
+            let delay = sparse.cooldown(start: sparseStart, end: sparseStart + 0.06, work: 0.06, cpu: 0.06, compared: true)
+            XCTAssertLessThanOrEqual(delay, 0.08)
+            sparseStart += 0.32
+        }
+        // A pause waiting for the index queue earns time back.
+        XCTAssertEqual(budget.cooldown(start: start, end: start + 1, work: 0.05, cpu: 0.05, compared: true), 0.08, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(budget.cooldown(start: start + 2, end: start + 2.05, work: 0.05, cpu: 0.05, compared: false), 2)
+    }
+
+    func testSettledEditsUseTheIsolatedReadBudget() {
+        var budget = BrowseReadBudget()
+        budget.noteChange(at: 10)
+        budget.noteChange(at: 10.19)
+        XCTAssertEqual(budget.cooldown(start: 10.19, end: 10.51, work: 0.32,
+                                       cpu: 0.04, compared: true), 0.08, accuracy: 0.001)
+    }
+
+    func testIsolatedReadStallDoesNotMultiplyTheNextNotificationDelay() {
+        var isolated = BrowseReadBudget()
+        isolated.noteChange(at: 10)
+        // The read and comparison take 320 ms, including 280 ms off CPU
+        // inside enumeration. A later, isolated rename can run promptly.
+        XCTAssertEqual(isolated.cooldown(start: 10, end: 10.32, work: 0.32,
+                                         cpu: 0.04, compared: true), 0.08, accuracy: 0.001)
+        var busy = BrowseReadBudget()
+        busy.noteChange(at: 10)
+        busy.noteChange(at: 10.025)
+        XCTAssertEqual(busy.cooldown(start: 10.025, end: 10.345, work: 0.32,
+                                     cpu: 0.04, compared: true), 2.16, accuracy: 0.001)
+        var cpuBound = BrowseReadBudget()
+        XCTAssertEqual(cpuBound.cooldown(start: 10, end: 10.32, work: 0.32,
+                                         cpu: 0.32, compared: true), 0.88, accuracy: 0.001)
+    }
+
+    func testCoalescedRenameBurstChargesCPUAfterAnOffCPURead() {
+        var budget = BrowseReadBudget()
+        for notice in [9.95, 9.975, 10.0] { budget.noteChange(at: notice) }
+        // The 32k listing and comparison took 175.57 ms of wall time and
+        // 40.49 ms on their threads. The former busy charge gave a 1 s delay.
+        let work = 0.159613 + 0.015955
+        let cpu = 0.029318 + 0.011170
+        var cpuBound = budget, failed = budget
+        XCTAssertEqual(budget.cooldown(start: 10, end: 10.176030, work: work, cpu: cpu,
+                                       compared: true, coalesced: true), 0.08, accuracy: 0.001)
+        XCTAssertEqual(cpuBound.cooldown(start: 10, end: 10.176030, work: work, cpu: work,
+                                         compared: true, coalesced: true), 1.004082, accuracy: 0.001)
+        XCTAssertEqual(failed.cooldown(start: 10, end: 10.4, work: 0.4, cpu: cpu,
+                                       compared: false, coalesced: true), 2.8, accuracy: 0.001)
+    }
+
+    func testEarlyBurstTimerPreservesTheFullBudgetUntilWritingStops() {
+        var initial = BrowseReadBudget()
+        for t in [9.95, 9.975, 10.0] { initial.noteChange(at: t) }
+        // A slow coalesced read starts at 10 and finishes at 10.25. Its
+        // elapsed-work deadline is 11.85, beyond the one-second coalescing cap.
+        XCTAssertEqual(initial.cooldown(start: 10, end: 10.25, work: 0.25, cpu: 0.04,
+                                        compared: true, coalesced: true), 0.08, accuracy: 0.001)
+        XCTAssertEqual(initial.fullCooldownDeadline, 11.85, accuracy: 0.001)
+
+        var writing = initial
+        for tick in 0...64 {
+            let notice = 10.25 + Double(tick) * 0.025
+            writing.noteChange(at: notice)
+            let wait = writing.coalescingDelay(requested: 10.25, now: notice)
+            XCTAssertEqual(wait, min(0.12, 11.85 - notice), accuracy: 0.001)
+        }
+        XCTAssertEqual(writing.fullCooldownDeadline, 11.85, accuracy: 0.001)
+
+        var stopped = initial
+        stopped.noteChange(at: 10.65)
+        XCTAssertEqual(stopped.coalescingDelay(requested: 10.25, now: 10.70), 0.07, accuracy: 0.001)
+        XCTAssertEqual(stopped.coalescingDelay(requested: 10.25, now: 10.78), 0)
+        XCTAssertEqual(stopped.cooldown(start: 10.78, end: 10.80, work: 0.02, cpu: 0.01,
+                                        compared: true), 0.08, accuracy: 0.001)
+    }
+
+    func testOffCPUComparisonDoesNotChargeTheNextIsolatedRename() {
+        var budget = BrowseReadBudget()
+        budget.noteChange(at: 10)
+        // Measured on a 32k-entry directory. The comparison occupied its
+        // queue for 375 ms, of which the index thread ran for 9 ms.
+        let work = 0.021 + 0.375
+        let cpu = 0.020 + 0.009
+        let finished = 10 + work
+        let delay = budget.cooldown(start: 10, end: finished, work: work, cpu: cpu, compared: true)
+        XCTAssertEqual(delay, 0.08, accuracy: 0.001)
+        let nextNotice = finished + 0.37
+        budget.noteChange(at: nextNotice)
+        XCTAssertLessThan(finished + delay, nextNotice)
+        XCTAssertEqual(budget.cooldown(start: nextNotice, end: nextNotice + 0.04, work: 0.04,
+                                       cpu: 0.03, compared: true), 0.08, accuracy: 0.001)
+    }
+
+    func testBrowseReadsCoalesceUntilQuietWithABoundedWait() {
+        var budget = BrowseReadBudget()
+        XCTAssertFalse(budget.isQuiet(at: 10))
+        budget.noteChange(at: 10)
+        budget.noteChange(at: 10.025)
+        XCTAssertEqual(budget.coalescingDelay(requested: 10, now: 10.04), 0)
+        XCTAssertNil(budget.burstQuietDeadline)
+        budget.noteChange(at: 10.05)
+        XCTAssertFalse(budget.isQuiet(at: 10.16))
+        XCTAssertTrue(budget.isQuiet(at: 10.18))
+        XCTAssertEqual(budget.burstQuietDeadline ?? 0, 10.17, accuracy: 0.001)
+        XCTAssertEqual(budget.coalescingDelay(requested: 10, now: 10.08), 0.09, accuracy: 0.001)
+        XCTAssertEqual(budget.coalescingDelay(requested: 10, now: 10.18), 0)
+        for tick in 3...40 { budget.noteChange(at: 10 + Double(tick) * 0.025) }
+        XCTAssertEqual(budget.coalescingDelay(requested: 10, now: 11), 0)
+        // The bounded vnode read can run even while a speculative full
+        // metadata listing would still collide with the active burst.
+        XCTAssertEqual(budget.burstQuietDeadline ?? 0, 11.12, accuracy: 0.001)
+        budget.noteChange(at: 11.3)
+        XCTAssertFalse(budget.isQuiet(at: 11.315))
+        XCTAssertNil(budget.burstQuietDeadline)
+        XCTAssertEqual(budget.coalescingDelay(requested: 11.3, now: 11.315), 0)
+    }
+
+    func testBrowsedDirectoryTracksMembershipWithoutAdvancingPrimaryCursor() throws {
+        let dir = temporaryDirectory.appendingPathComponent("view")
+        let old = dir.appendingPathComponent("old"), new = dir.appendingPathComponent("new")
+        let excluded = dir.appendingPathComponent("excluded")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: DirectoryScanner(excludedPaths: [excluded.path]), factory: factory)
+        try controller.start()
+        defer { controller.stop() }
+        controller.setBrowsedDirectory(dir.path) { _ in }
+        try Data([1, 2]).write(to: old)
+        try Data([3]).write(to: excluded)
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: old.path) != nil } })
+        try FileManager.default.moveItem(at: old, to: new)
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: old.path) == nil && $0.record(at: new.path) != nil } })
+        controller.withStore {
+            XCTAssertEqual($0.totals(at: dir.path)?.logicalSize, 2)
+            XCTAssertNil($0.record(at: excluded.path))
+            XCTAssertEqual($0.lastEventID, 1)
+        }
+        let checkpoint = temporaryDirectory.appendingPathComponent("view.shidx")
+        try controller.saveSnapshot(to: checkpoint)
+        let snapshots = SnapshotStore()
+        let restored = try snapshots.store(from: snapshots.load(from: checkpoint))
+        XCTAssertEqual(restored.lastEventID, 1)
+        XCTAssertNotNil(restored.record(at: new.path))
+        XCTAssertNil(restored.record(at: old.path))
+        controller.setBrowsedDirectory(nil) { _ in }
+        _ = controller.currentStatus() // Drain the stop request before the file operation.
+        try FileManager.default.removeItem(at: new)
+        let stillIndexed = controller.withStore { $0.record(at: new.path) != nil }
+        XCTAssertTrue(stillIndexed)
+        controller.setBrowsedDirectory(dir.path) { _ in }
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: new.path) == nil } })
+        factory.watchers.first?.emit([FileSystemEvent(path: new.path, flags: UInt32(kFSEventStreamEventFlagItemRemoved), eventID: 80)])
+        XCTAssertTrue(waitUntil { controller.withStore { $0.lastEventID == 80 } })
+    }
+
+    func testBrowsedDirectoryPicksUpFinalRenameAfterWriteBurstWithoutPrimaryEvents() throws {
+        let directory = temporaryDirectory.appendingPathComponent("view")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let first = directory.appendingPathComponent("first")
+        let second = directory.appendingPathComponent("second")
+        let settled = directory.appendingPathComponent("settled")
+        try Data([1, 2, 3]).write(to: first)
+        let controller = makeController(scanner: DirectoryScanner(), factory: FakeWatcherFactory())
+        try controller.start()
+        defer { controller.stop() }
+
+        let registered = expectation(description: "initial directory comparison")
+        registered.assertForOverFulfill = false
+        controller.setBrowsedDirectory(directory.path) { _ in registered.fulfill() }
+        wait(for: [registered], timeout: 5)
+        for _ in 0..<10 {
+            try FileManager.default.moveItem(at: first, to: second)
+            Thread.sleep(forTimeInterval: 0.02)
+            try FileManager.default.moveItem(at: second, to: first)
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        try FileManager.default.moveItem(at: first, to: settled)
+        XCTAssertTrue(waitUntil {
+            controller.withStore { $0.childPaths(at: directory.path) == [settled.path] }
+        })
+        controller.withStore {
+            XCTAssertEqual($0.totals(at: directory.path)?.logicalSize, 3)
+            XCTAssertEqual($0.lastEventID, 1)
+        }
+    }
+
+    func testBrowsedDirectoryRebindsAfterRenameAndReplacement() throws {
+        let dir = temporaryDirectory.appendingPathComponent("view")
+        let moved = temporaryDirectory.appendingPathComponent("moved")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data([1]).write(to: dir.appendingPathComponent("original"))
+        let controller = makeController(scanner: DirectoryScanner(), factory: FakeWatcherFactory())
+        try controller.start()
+        defer { controller.stop() }
+        controller.setBrowsedDirectory(dir.path) { _ in }
+        _ = controller.currentStatus()
+        try FileManager.default.moveItem(at: dir, to: moved)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let child = dir.appendingPathComponent("replacement")
+        try Data([1, 2, 3]).write(to: child)
+        XCTAssertTrue(waitUntil {
+            controller.setBrowsedDirectory(dir.path) { _ in }
+            return controller.withStore { $0.record(at: child.path) != nil && $0.record(at: dir.path + "/original") == nil }
+        })
+        try Data([1]).write(to: dir.appendingPathComponent("after"))
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: dir.path + "/after") != nil } })
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
+    }
+
+    func testDescendantEventAttachesNewAncestorsAndIndexesTheirSiblings() throws {
+        let controller = makeController(scanner: DirectoryScanner(), factory: FakeWatcherFactory())
+        try controller.start()
+        defer { controller.stop() }
+        let moved = temporaryDirectory.appendingPathComponent("incoming")
+        let nested = moved.appendingPathComponent("child/grandchild")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let first = nested.appendingPathComponent("reported")
+        let sibling = moved.appendingPathComponent("unreported")
+        try Data([1]).write(to: first)
+        try Data([2]).write(to: sibling)
+        controller.process([FileSystemEvent(path: first.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 50)])
+        controller.withStore {
+            XCTAssertNotNil($0.record(at: first.path))
+            XCTAssertNotNil($0.record(at: sibling.path))
+            XCTAssertEqual($0.totals(at: moved.path)?.fileCount, 2)
+        }
+        XCTAssertEqual(controller.currentStatus().totalIssueCount, 0)
+    }
+
+    func testResumeKeepsCheckpointUntilArchivedStartupChangesAreReplayed() throws {
+        let root = temporaryDirectory.path
+        let store = IndexStore(rootPath: root, records: try DirectoryScanner().scan(root: root).records)
+        store.setLastEventID(1)
+        let offline = temporaryDirectory.appendingPathComponent("offline-tail")
+        let live = temporaryDirectory.appendingPathComponent("live")
+        try Data([1]).write(to: offline)
+        try Data([2]).write(to: live)
+        let factory = FakeWatcherFactory()
+        let missed = FileSystemEvent(path: offline.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 25)
+        var calls = 0
+        let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: FSEventsWatcher.volumeUUID(for: root),
+            scanner: DirectoryScanner(), snapshotStore: SnapshotStore(), excludedPaths: [], latency: 0.01,
+            diagnostics: nil, archivedEventClock: { calls += 1; return calls == 1 ? 10 : 100 },
+            watcherFactory: { root, since, latency, handler in
+                if since == 10 { return FakeWatcher(sinceWhen: since, history: [missed], handler: handler) }
+                return factory.make(rootPath: root, sinceWhen: since, latency: latency, handler: handler)
+            })
+        try controller.start()
+        defer { controller.stop() }
+        factory.watchers[0].emit([FileSystemEvent(path: live.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 40)])
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: live.path) != nil } })
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
+        XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: offline.path) != nil && $0.lastEventID == 40 } })
+        XCTAssertTrue(controller.currentStatus().eventQueueCaughtUp)
+    }
+
+    func testDeepReplayPublishesReadableSiblingsWhilePreservingDeniedDirectory() throws {
+        let scope = temporaryDirectory.appendingPathComponent("scope")
+        let locked = scope.appendingPathComponent("locked")
+        let retained = locked.appendingPathComponent("retained")
+        let created = scope.appendingPathComponent("new")
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try Data([1]).write(to: retained)
+        let controller = makeController(scanner: DirectoryScanner(), factory: FakeWatcherFactory())
+        defer { controller.stop() }
+        try Data([2]).write(to: created)
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        defer { chmod(locked.path, 0o700) }
+        controller.process([FileSystemEvent(path: scope.path, flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs), eventID: 2)])
+        controller.withStore {
+            XCTAssertNotNil($0.record(at: created.path))
+            XCTAssertNotNil($0.record(at: retained.path))
+            XCTAssertEqual(Set($0.coverage.retryPaths.keys), [locked.path])
+        }
+    }
+
+    func testFailedRecoveryReplayStaysIncompleteUntilDirectoryEventRepairsIt() throws {
+        let dir = temporaryDirectory.appendingPathComponent("locked")
+        let file = dir.appendingPathComponent("after")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { chmod(dir.path, 0o700) }
+        let factory = FakeWatcherFactory()
+        var scanner = DirectoryScanner()
+        let flags = UInt32(kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemIsDir)
+        var firstScan = true
+        scanner.scanFinishedObserver = {
+            guard firstScan else { return }
+            firstScan = false
+            chmod(dir.path, 0)
+            factory.watchers.last?.emit([FileSystemEvent(path: dir.path, flags: flags, eventID: 22)])
+        }
+        let controller = IndexController(rootPath: temporaryDirectory.path, store: nil, savedFSEventsUUID: nil, scanner: scanner,
+            snapshotStore: SnapshotStore(), excludedPaths: [], latency: 0.01, diagnostics: nil, eventClock: { 20 }, watcherFactory: factory.make)
+        try controller.start()
+        defer { controller.stop() }
+        XCTAssertTrue(controller.currentStatus().hasIncompleteSubtrees)
+        XCTAssertNil(controller.currentStatus().lastError)
+        XCTAssertFalse(controller.currentStatus().isCaughtUp)
+        XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
+        XCTAssertEqual(chmod(dir.path, 0o700), 0)
+        try Data([1]).write(to: file)
+        controller.process([FileSystemEvent(path: dir.path, flags: flags, eventID: 23)])
+        XCTAssertTrue(controller.currentStatus().isCaughtUp)
+        XCTAssertNotNil(controller.withStore { $0.record(at: file.path) })
+    }
+
+    func testChangedCustomRootRestoresOfflineChildrenWithoutHistory() throws {
+        let root = temporaryDirectory.path
+        let removed = temporaryDirectory.appendingPathComponent("before")
+        try Data([1]).write(to: removed)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 12345)], ofItemAtPath: root)
+        let store = IndexStore(rootPath: root, records: try DirectoryScanner().scan(root: root).records, lastEventID: 10)
+        let added = temporaryDirectory.appendingPathComponent("after")
+        try FileManager.default.moveItem(at: removed, to: added)
+        let excluded = temporaryDirectory.appendingPathComponent("ignored")
+        try Data([2]).write(to: excluded)
+        let factory = FakeWatcherFactory()
+        let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: FSEventsWatcher.volumeUUID(for: root),
+            scanner: DirectoryScanner(), snapshotStore: SnapshotStore(), excludedPaths: [excluded.path], latency: 0.01,
+            diagnostics: nil, watcherFactory: factory.make)
+        try controller.start()
+        defer { controller.stop() }
+        controller.withStore {
+            XCTAssertNotNil($0.record(at: added.path))
+            XCTAssertNil($0.record(at: removed.path))
+            XCTAssertNil($0.record(at: excluded.path))
+            XCTAssertEqual($0.lastEventID, 10)
+        }
+    }
+
+    func testSnapshotRestartsFailedAndNewlyIncludedScopesWithoutFileEvents() throws {
+        let locked = temporaryDirectory.appendingPathComponent("locked")
+        let excluded = temporaryDirectory.appendingPathComponent("excluded")
+        for dir in [locked, excluded] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        try Data([2]).write(to: excluded.appendingPathComponent("existing"))
+        let factory = FakeWatcherFactory()
+        let source = makeController(scanner: DirectoryScanner(excludedPaths: [excluded.path]), factory: factory)
+        try source.start()
+        defer { source.stop() }
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        defer { chmod(locked.path, 0o700) }
+        source.process([FileSystemEvent(path: locked.path, flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs), eventID: 30)])
+        XCTAssertTrue(source.currentStatus().hasIncompleteSubtrees)
+        XCTAssertEqual(source.currentStatus().issueCounts[EACCES], 1)
+        XCTAssertNil(source.currentStatus().lastError)
+        let sibling = temporaryDirectory.appendingPathComponent("still-indexed")
+        try Data([3]).write(to: sibling)
+        source.process([FileSystemEvent(path: sibling.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 31)])
+        XCTAssertNotNil(source.withStore { $0.record(at: sibling.path) })
+        try source.rebuild()
+        XCTAssertEqual(source.currentStatus().issueCounts[EACCES], 1)
+        XCTAssertNil(source.currentStatus().lastError)
+        let url = temporaryDirectory.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".shidx")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try source.saveSnapshot(to: url)
+        source.stop()
+        XCTAssertEqual(chmod(locked.path, 0o700), 0)
+        try Data([1]).write(to: locked.appendingPathComponent("added-offline"))
+        let snapshots = SnapshotStore()
+        let snapshot = try snapshots.load(from: url)
+        let restored = IndexController(rootPath: temporaryDirectory.path, store: snapshots.store(from: snapshot),
+            savedFSEventsUUID: snapshot.fsEventsUUID, scanner: DirectoryScanner(), snapshotStore: snapshots,
+            excludedPaths: [], latency: 0.01, diagnostics: nil, watcherFactory: factory.make)
+        try restored.start()
+        defer { restored.stop() }
+        XCTAssertTrue(waitUntil { restored.currentStatus().isCaughtUp })
+        let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try DirectoryScanner().scan(root: temporaryDirectory.path).records)
+        try restored.saveSnapshot(to: url)
+        let reloaded = try snapshots.store(from: snapshots.load(from: url))
+        XCTAssertEqual(Set(reloaded.records.keys), Set(fresh.records.keys))
+        XCTAssertEqual(reloaded.totals, fresh.totals)
+        XCTAssertTrue(reloaded.coverage.retryPaths.isEmpty)
+    }
+
+    func testAccessDeniedForMonitoringRootRemainsAnError() throws {
+        let controller = makeController(scanner: DirectoryScanner(), factory: FakeWatcherFactory())
+        defer { controller.stop() }
+        XCTAssertEqual(chmod(temporaryDirectory.path, 0), 0)
+        defer { chmod(temporaryDirectory.path, 0o700) }
+        controller.process([FileSystemEvent(path: temporaryDirectory.path,
+            flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs), eventID: 41)])
+        let status = controller.currentStatus()
+        XCTAssertEqual(status.issueCounts[EACCES], 1)
+        XCTAssertTrue(try XCTUnwrap(status.lastError).contains(temporaryDirectory.path))
+    }
+
+    private func waitUntil(timeout: TimeInterval = 10, condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        return condition()
+    }
+
+    func testLateEventsFromReplacedStreamCannotAdvanceRecoveryCursor() throws {
+        let factory = FakeWatcherFactory()
+        let scanStarted = DispatchSemaphore(value: 0)
+        let allowScan = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            scanStarted.signal()
+            allowScan.wait()
+        }
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            controller.process([FileSystemEvent(
+                path: self.temporaryDirectory.path,
+                flags: UInt32(kFSEventStreamEventFlagUserDropped),
+                eventID: 10
+            )])
+            group.leave()
+        }
+        XCTAssertEqual(scanStarted.wait(timeout: .now() + 2), .success)
+        let watchers = factory.watchers
+        XCTAssertEqual(watchers.count, 2)
+        let file = temporaryDirectory.appendingPathComponent("current.txt")
+        try Data("current".utf8).write(to: file)
+        watchers[1].emit([FileSystemEvent(path: file.path, flags: 0x100, eventID: 20)])
+        watchers[0].emit([FileSystemEvent(path: temporaryDirectory.appendingPathComponent("stale.txt").path, flags: 0x100, eventID: 9_999)])
+        allowScan.signal()
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 20)
+        XCTAssertNotNil(controller.withStore { $0.record(at: file.path) })
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
+        controller.stop()
+    }
+
+    func testRepeatedUncertaintyDuringRecoveryCoalescesIntoOneFollowingTransaction() throws {
+        let factory = FakeWatcherFactory()
+        let scanStarted = DispatchSemaphore(value: 0)
+        let allowScan = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var scanCount = 0
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            lock.lock()
+            scanCount += 1
+            let current = scanCount
+            lock.unlock()
+            if current == 1 {
+                scanStarted.signal()
+                allowScan.wait()
+            }
+        }
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            controller.process([FileSystemEvent(
+                path: self.temporaryDirectory.path,
+                flags: UInt32(kFSEventStreamEventFlagUserDropped),
+                eventID: 10
+            )])
+            group.leave()
+        }
+        XCTAssertEqual(scanStarted.wait(timeout: .now() + 2), .success)
+        let recoveryWatcher = factory.watchers[1]
+        for eventID in 11...13 {
+            recoveryWatcher.emit([FileSystemEvent(
+                path: self.temporaryDirectory.path,
+                flags: UInt32(kFSEventStreamEventFlagUserDropped),
+                eventID: UInt64(eventID)
+            )])
+        }
+        allowScan.signal()
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 2)
+        XCTAssertEqual(factory.watchers.count, 3)
+        XCTAssertFalse(controller.currentStatus().isRebuilding)
+        controller.stop()
+    }
+
+    func testRecoveryInboxOverflowUsesKnownSubtreeWithoutAnotherFullRecovery() throws {
+        let factory = FakeWatcherFactory()
+        let lock = NSLock()
+        var didInject = false
+        var scanner = DirectoryScanner()
+        scanner.scanFinishedObserver = {
+            lock.lock()
+            let shouldInject = !didInject
+            didInject = true
+            lock.unlock()
+            guard shouldInject else { return }
+            let events = (1...5_000).map {
+                FileSystemEvent(path: self.temporaryDirectory.appendingPathComponent("missing.txt").path, flags: 0x1000, eventID: UInt64($0))
+            }
+            factory.watchers[1].emit(events)
+        }
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        controller.process([FileSystemEvent(
+            path: temporaryDirectory.path,
+            flags: UInt32(kFSEventStreamEventFlagUserDropped),
+            eventID: 10
+        )])
+
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
+        XCTAssertEqual(factory.watchers.count, 2)
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 5_000)
+        XCTAssertFalse(controller.currentStatus().isRebuilding)
+        controller.stop()
+    }
+
+    func testRecoveryCursorWaitsForBufferedDirectoryDeepScan() throws {
+        let factory = FakeWatcherFactory()
+        let deepScanStarted = DispatchSemaphore(value: 0)
+        let allowDeepScan = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var scanCount = 0
+        var didInject = false
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            lock.lock()
+            scanCount += 1
+            let current = scanCount
+            lock.unlock()
+            if current == 2 {
+                deepScanStarted.signal()
+                allowDeepScan.wait()
+            }
+        }
+        scanner.scanFinishedObserver = {
+            lock.lock()
+            let shouldInject = !didInject
+            didInject = true
+            lock.unlock()
+            guard shouldInject else { return }
+            let directory = self.temporaryDirectory.appendingPathComponent("created-directory")
+            try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try! Data("nested".utf8).write(to: directory.appendingPathComponent("nested.txt"))
+            factory.watchers[1].emit([FileSystemEvent(path: directory.path, flags: 0x100, eventID: 20)])
+        }
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            controller.process([FileSystemEvent(
+                path: self.temporaryDirectory.path,
+                flags: UInt32(kFSEventStreamEventFlagUserDropped),
+                eventID: 10
+            )])
+            group.leave()
+        }
+        XCTAssertEqual(deepScanStarted.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
+        XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
+        allowDeepScan.signal()
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 20)
+        XCTAssertNotNil(controller.withStore { $0.record(at: temporaryDirectory.appendingPathComponent("created-directory/nested.txt").path) })
+        controller.stop()
+    }
+
+    func testChangesAfterScanBeforeInstallAreReplayedAndMatchFreshScan() throws {
+        let movedFrom = temporaryDirectory.appendingPathComponent("old")
+        try FileManager.default.createDirectory(at: movedFrom, withIntermediateDirectories: true)
+        try Data("move".utf8).write(to: movedFrom.appendingPathComponent("file.txt"))
+        let removed = temporaryDirectory.appendingPathComponent("removed.txt")
+        try Data("remove".utf8).write(to: removed)
+        let factory = FakeWatcherFactory()
+        let lock = NSLock()
+        var didInject = false
+        var scanner = DirectoryScanner()
+        scanner.scanFinishedObserver = {
+            lock.lock()
+            let shouldInject = !didInject
+            didInject = true
+            lock.unlock()
+            guard shouldInject else { return }
+            let created = self.temporaryDirectory.appendingPathComponent("created.txt")
+            let movedTo = self.temporaryDirectory.appendingPathComponent("new")
+            try! Data("created".utf8).write(to: created)
+            try! FileManager.default.moveItem(at: movedFrom, to: movedTo)
+            try! FileManager.default.removeItem(at: removed)
+            factory.watchers[1].emit([
+                FileSystemEvent(path: created.path, flags: 0x100, eventID: 20),
+                FileSystemEvent(path: movedFrom.path, flags: 0x800, eventID: 21),
+                FileSystemEvent(path: movedTo.path, flags: 0x800, eventID: 22),
+                FileSystemEvent(path: removed.path, flags: 0x200, eventID: 23),
+            ])
+        }
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        controller.process([FileSystemEvent(
+            path: temporaryDirectory.path,
+            flags: UInt32(kFSEventStreamEventFlagUserDropped),
+            eventID: 10
+        )])
+
+        let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try DirectoryScanner().scan(root: temporaryDirectory.path).records)
+        XCTAssertEqual(controller.withStore { Set($0.records.keys) }, Set(fresh.records.keys))
+        XCTAssertEqual(controller.withStore { $0.record(at: temporaryDirectory.appendingPathComponent("created.txt").path) }, fresh.record(at: temporaryDirectory.appendingPathComponent("created.txt").path))
+        XCTAssertEqual(controller.withStore { $0.record(at: temporaryDirectory.appendingPathComponent("new/file.txt").path) }, fresh.record(at: temporaryDirectory.appendingPathComponent("new/file.txt").path))
+        XCTAssertEqual(controller.withStore { $0.totals }, fresh.totals)
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 23)
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
+        controller.stop()
+    }
+
+    func testDeepScanReplaysOnlyRelevantEventsInsteadOfRescanningForGlobalRevision() throws {
+        let directory = temporaryDirectory.appendingPathComponent("directory")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let nested = directory.appendingPathComponent("nested.txt")
+        try Data("old".utf8).write(to: nested)
+        let scanStarted = DispatchSemaphore(value: 0)
+        let allowScan = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var scanCount = 0
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            lock.lock()
+            scanCount += 1
+            let current = scanCount
+            lock.unlock()
+            if current == 1 {
+                scanStarted.signal()
+                allowScan.wait()
+            }
+        }
+        let controller = makeController(scanner: scanner, factory: FakeWatcherFactory())
+        let first = DispatchGroup()
+        first.enter()
+        DispatchQueue.global().async {
+            controller.process([FileSystemEvent(
+                path: directory.path,
+                flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs),
+                eventID: 1
+            )])
+            first.leave()
+        }
+        XCTAssertEqual(scanStarted.wait(timeout: .now() + 2), .success)
+        let outside = temporaryDirectory.appendingPathComponent("outside.txt")
+        try Data(repeating: 1, count: 32).write(to: nested)
+        try Data("outside".utf8).write(to: outside)
+        let second = DispatchGroup()
+        second.enter()
+        DispatchQueue.global().async {
+            controller.process([
+                FileSystemEvent(path: nested.path, flags: 0x1000, eventID: 2),
+                FileSystemEvent(path: outside.path, flags: 0x100, eventID: 3),
+            ])
+            second.leave()
+        }
+        var applied = false
+        for _ in 0..<2_000 {
+            applied = controller.withStore { $0.record(at: nested.path)?.logicalSize == 32 && $0.record(at: outside.path) != nil }
+            if applied { break }
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        XCTAssertTrue(applied)
+        allowScan.signal()
+        XCTAssertEqual(first.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(second.wait(timeout: .now() + 5), .success)
+
+        XCTAssertEqual(controller.withStore { $0.record(at: nested.path)?.logicalSize }, 32)
+        XCTAssertNotNil(controller.withStore { $0.record(at: outside.path) })
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 3)
+        lock.lock()
+        let completedScans = scanCount
+        lock.unlock()
+        XCTAssertEqual(completedScans, 1)
+        controller.stop()
+    }
+
+    func testExistingDirectoryStructuralEventUsesShallowReconciliation() throws {
+        let lock = NSLock()
+        var scanCount = 0
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            lock.lock()
+            scanCount += 1
+            lock.unlock()
+        }
+        let controller = makeController(scanner: scanner, factory: FakeWatcherFactory())
+        let file = temporaryDirectory.appendingPathComponent("created.txt")
+        try Data("new".utf8).write(to: file)
+        controller.process([FileSystemEvent(path: temporaryDirectory.path, flags: 0x100, eventID: 1)])
+
+        XCTAssertNotNil(controller.withStore { $0.record(at: file.path) })
+        lock.lock()
+        let completedScans = scanCount
+        lock.unlock()
+        XCTAssertEqual(completedScans, 0)
+        controller.stop()
+    }
+
+    func testSingleParentHintReconcilesSilentSiblingChanges() throws {
+        let fm = FileManager.default
+        let root = temporaryDirectory!
+        let edited = root.appendingPathComponent("edited")
+        let renamed = root.appendingPathComponent("renamed")
+        let removed = root.appendingPathComponent("removed")
+        let replaced = root.appendingPathComponent("replaced")
+        let alias = root.appendingPathComponent("alias")
+        for file in [edited, renamed, removed, replaced] { try Data([1]).write(to: file) }
+        let scanner = DirectoryScanner()
+        let controller = makeController(scanner: scanner, factory: FakeWatcherFactory())
+        defer { controller.stop() }
+
+        try Data([1, 2, 3]).write(to: edited)
+        try fm.linkItem(at: edited, to: alias)
+        try fm.moveItem(at: renamed, to: root.appendingPathComponent("moved"))
+        try fm.removeItem(at: removed)
+        try fm.removeItem(at: replaced)
+        try fm.createDirectory(at: replaced, withIntermediateDirectories: false)
+        try Data([4, 5]).write(to: replaced.appendingPathComponent("nested"))
+        controller.process([FileSystemEvent(path: root.path, flags: 0, eventID: 2)])
+
+        let expected = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+        controller.withStore { store in
+            let actual = store.records
+            let fresh = expected.records
+            XCTAssertEqual(Set(actual.keys), Set(fresh.keys))
+            for (path, record) in fresh {
+                XCTAssertEqual(actual[path]?.isSemanticallyEqual(to: record), true, path)
+            }
+            XCTAssertEqual(store.totals(at: root.path), expected.totals(at: root.path))
+            XCTAssertEqual(store.lastEventID, 2)
+        }
+    }
+
+    func testShallowReconciliationDeepScansOnlyNewChildDirectory() throws {
+        let directory = temporaryDirectory.appendingPathComponent("new-directory")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let nested = directory.appendingPathComponent("nested.txt")
+        try Data("nested".utf8).write(to: nested)
+        let controller = makeController(scanner: DirectoryScanner(), factory: FakeWatcherFactory())
+        controller.process([FileSystemEvent(path: temporaryDirectory.path, flags: 0, eventID: 1)])
+
+        XCTAssertNotNil(controller.withStore { $0.record(at: nested.path) })
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
+        controller.stop()
+    }
+
+    func testNewDirectoryDeepScanUsesInitialCoalescingWindow() throws {
+        let controller = makeController(scanner: DirectoryScanner(), factory: FakeWatcherFactory())
+        let directory = temporaryDirectory.appendingPathComponent("delayed")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("nested".utf8).write(to: directory.appendingPathComponent("nested.txt"))
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            controller.process([FileSystemEvent(path: directory.path, flags: 0x100, eventID: 1)])
+            group.leave()
+        }
+        XCTAssertTrue(waitUntil { controller.currentStatus().queuedDeepScanCount == 1 })
+        let status = controller.currentStatus()
+        XCTAssertEqual(status.queuedDeepScanCount, 1)
+        XCTAssertEqual(status.activeDeepScanElapsedMilliseconds, 0)
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+        XCTAssertNotNil(controller.withStore { $0.record(at: directory.appendingPathComponent("nested.txt").path) })
+        controller.stop()
+    }
+
+    func testDirectoryDeletedBeforeDeepScanConvergesWithoutPermanentIssue() throws {
+        let directory = temporaryDirectory.appendingPathComponent("transient")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let scanStarted = DispatchSemaphore(value: 0)
+        let allowScan = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            scanStarted.signal()
+            allowScan.wait()
+        }
+        let controller = makeController(scanner: scanner, factory: FakeWatcherFactory())
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            controller.process([FileSystemEvent(
+                path: directory.path,
+                flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs),
+                eventID: 1
+            )])
+            group.leave()
+        }
+        XCTAssertEqual(scanStarted.wait(timeout: .now() + 2), .success)
+        try FileManager.default.removeItem(at: directory)
+        let deletionGroup = DispatchGroup()
+        deletionGroup.enter()
+        DispatchQueue.global().async {
+            controller.process([FileSystemEvent(path: directory.path, flags: 0x200, eventID: 2)])
+            deletionGroup.leave()
+        }
+        allowScan.signal()
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(deletionGroup.wait(timeout: .now() + 5), .success)
+
+        XCTAssertNil(controller.withStore { $0.record(at: directory.path) })
+        XCTAssertEqual(controller.currentStatus().totalIssueCount, 0)
+        XCTAssertTrue(controller.currentStatus().eventQueueCaughtUp)
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 2)
+        controller.stop()
+    }
+
+    func testDirectoryReplacedByFileDuringDeepScanKeepsTheFile() throws {
+        let directory = temporaryDirectory.appendingPathComponent("replaced")
+        let child = directory.appendingPathComponent("old-child")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data([1]).write(to: child)
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            do {
+                try FileManager.default.removeItem(at: directory)
+                try Data([2]).write(to: directory)
+            } catch {
+                XCTFail(String(describing: error))
+            }
+        }
+        let controller = makeController(scanner: scanner, factory: FakeWatcherFactory())
+        defer { controller.stop() }
+        controller.process([FileSystemEvent(path: directory.path, flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs), eventID: 2)])
+        controller.withStore {
+            XCTAssertEqual($0.kind(at: directory.path), .file)
+            XCTAssertNil($0.record(at: child.path))
+        }
+        XCTAssertEqual(controller.currentStatus().totalIssueCount, 0)
+    }
+
+    func testNewDirectoryStormDuringDeepScanDoesNotDiscardLocalWorkForFullRecovery() throws {
+        let scanning = temporaryDirectory.appendingPathComponent("scanning")
+        try FileManager.default.createDirectory(at: scanning, withIntermediateDirectories: true)
+        let scanStarted = DispatchSemaphore(value: 0)
+        let allowScan = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var scanCount = 0
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            lock.lock()
+            scanCount += 1
+            let current = scanCount
+            lock.unlock()
+            if current == 1 {
+                scanStarted.signal()
+                allowScan.wait()
+            }
+        }
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        let first = DispatchGroup()
+        first.enter()
+        DispatchQueue.global().async {
+            controller.process([FileSystemEvent(
+                path: scanning.path,
+                flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs),
+                eventID: 1
+            )])
+            first.leave()
+        }
+        XCTAssertEqual(scanStarted.wait(timeout: .now() + 2), .success)
+        var events: [FileSystemEvent] = []
+        for index in 0..<32 {
+            let directory = temporaryDirectory.appendingPathComponent("new-\(index)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data("new".utf8).write(to: directory.appendingPathComponent("file.txt"))
+            events.append(FileSystemEvent(path: directory.path, flags: 0x100, eventID: UInt64(index + 2)))
+        }
+        let second = DispatchGroup()
+        second.enter()
+        DispatchQueue.global().async {
+            controller.process(events)
+            second.leave()
+        }
+        XCTAssertTrue(waitUntil {
+            controller.withStore { $0.record(at: temporaryDirectory.appendingPathComponent("new-31").path) != nil }
+        })
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 0)
+        allowScan.signal()
+        XCTAssertEqual(first.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(second.wait(timeout: .now() + 5), .success)
+
+        let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try DirectoryScanner().scan(root: temporaryDirectory.path).records)
+        XCTAssertEqual(controller.withStore { Set($0.records.keys) }, Set(fresh.records.keys))
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 0)
+        controller.stop()
+    }
+
+    private func makeLargeDeferredDirectory(_ name: String = "wide") throws -> URL {
+        let dir = temporaryDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for i in 0..<4096 { try Data().write(to: dir.appendingPathComponent("f\(i)")) }
+        return dir
+    }
+
+    func testDeferredListingRetriesOffQueueForANewerSilentSiblingChange() throws {
+        let dir = try makeLargeDeferredDirectory()
+        let reported = dir.appendingPathComponent("f0"), silent = dir.appendingPathComponent("f1")
+        let factory = FakeWatcherFactory()
+        var first = true // The deferred reader is serial.
+        let read = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0), retried = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.deferredReadFinishedObserver = { _ in
+            if first {
+                first = false
+                read.signal()
+                XCTAssertEqual(release.wait(timeout: .now() + 6), .success)
+            } else { retried.signal() }
+        }
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        defer { release.signal(); controller.stop() }
+        let watcher = try XCTUnwrap(factory.watchers.first)
+        let created = UInt32(kFSEventStreamEventFlagItemCreated)
+        watcher.emit([FileSystemEvent(path: reported.path, flags: created, eventID: 2)])
+        guard read.wait(timeout: .now() + 5) == .success else { return XCTFail("No background read") }
+        let before = controller.withStore { $0.revision }
+        try Data([1, 2, 3]).write(to: silent)
+        // Only the already indexed sibling is named. Its newer parent hint
+        // must survive even if neither the store revision nor parent mtime changes.
+        watcher.emit([FileSystemEvent(path: reported.path, flags: created, eventID: 3)])
+        _ = controller.currentStatus() // Drain enqueue, then its scheduled batch.
+        let status = controller.currentStatus()
+        XCTAssertEqual(status.deferredEventCount, 1)
+        XCTAssertFalse(status.eventQueueCaughtUp)
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
+        XCTAssertEqual(controller.withStore { $0.revision }, before)
+        release.signal()
+        XCTAssertEqual(retried.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(waitUntil { controller.withStore { $0.lastEventID == 3 } })
+        XCTAssertEqual(controller.withStore { $0.record(at: silent.path)?.logicalSize }, 3)
+        XCTAssertEqual(controller.withStore { $0.totals(at: dir.path)?.logicalSize }, 3)
+    }
+
+    func testDeferredBatchKeepsUnaffectedSiblingListingOnRetry() throws {
+        let small = try makeLargeDeferredDirectory("small"), large = try makeLargeDeferredDirectory("large")
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var reads: [String: Int] = [:]
+        var scanner = DirectoryScanner()
+        scanner.deferredReadFinishedObserver = { path in
+            let count = lock.withLock { reads[path, default: 0] += 1; return reads[path]! }
+            if path == large.path && count == 1 {
+                entered.signal()
+                XCTAssertEqual(resume.wait(timeout: .now() + 6), .success)
+            }
+        }
+        let factory = FakeWatcherFactory(), controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        defer { resume.signal(); controller.stop() }
+        let watcher = try XCTUnwrap(factory.watchers.first)
+        let created = UInt32(kFSEventStreamEventFlagItemCreated)
+        watcher.emit([FileSystemEvent(path: small.appendingPathComponent("f0").path, flags: created, eventID: 2),
+                      FileSystemEvent(path: large.appendingPathComponent("f0").path, flags: created, eventID: 3)])
+        guard entered.wait(timeout: .now() + 5) == .success else { return XCTFail("No sibling read") }
+        let added = small.appendingPathComponent("new")
+        try Data([1]).write(to: added)
+        try Data([2, 3]).write(to: small.appendingPathComponent("f2"))
+        watcher.emit([FileSystemEvent(path: added.path, flags: created, eventID: 4)])
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: added.path) != nil } })
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
+        resume.signal()
+        XCTAssertTrue(waitUntil { controller.withStore { $0.lastEventID == 4 } })
+        XCTAssertEqual(controller.withStore { $0.totals(at: small.path)?.logicalSize }, 3)
+        XCTAssertEqual(controller.withStore { $0.totals(at: large.path)?.fileCount }, 4096)
+        XCTAssertEqual(lock.withLock { reads }, [small.path: 2, large.path: 1])
+    }
+
+    func testStoppingWithDeferredListingKeepsPreviousCheckpointCursor() throws {
+        let dir = try makeLargeDeferredDirectory()
+        let factory = FakeWatcherFactory()
+        let read = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.deferredReadFinishedObserver = { _ in
+            read.signal()
+            XCTAssertEqual(release.wait(timeout: .now() + 6), .success)
+            finished.signal()
+        }
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        defer { release.signal(); controller.stop() }
+        let checkpoint = temporaryDirectory.appendingPathComponent("stop.shidx")
+        try controller.saveSnapshot(to: checkpoint)
+        let silent = dir.appendingPathComponent("unreported")
+        try Data([1]).write(to: silent)
+        try XCTUnwrap(factory.watchers.first).emit([FileSystemEvent(path: dir.appendingPathComponent("f0").path,
+            flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 7)])
+        guard read.wait(timeout: .now() + 5) == .success else { return XCTFail("No background read") }
+        controller.stop()
+        let snapshots = SnapshotStore()
+        let saved = snapshots.store(from: try snapshots.load(from: checkpoint))
+        XCTAssertEqual(saved.lastEventID, 1)
+        XCTAssertNil(saved.record(at: silent.path))
+        release.signal()
+        XCTAssertEqual(finished.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
+        XCTAssertNil(controller.withStore { $0.record(at: silent.path) })
+        XCTAssertFalse(controller.currentStatus().isWatching)
+    }
+
+    func testSynchronousDrainAndRecoveryRejectOlderBackgroundListings() throws {
+        for recover in [false, true] {
+            let dir = try makeLargeDeferredDirectory()
+            let file = dir.appendingPathComponent("f1")
+            let factory = FakeWatcherFactory()
+            let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            var scanner = DirectoryScanner()
+            scanner.deferredReadFinishedObserver = { _ in
+                entered.signal()
+                XCTAssertEqual(resume.wait(timeout: .now() + 8), .success)
+            }
+            let controller = makeController(scanner: scanner, factory: factory)
+            try controller.start()
+            defer { resume.signal(); controller.stop() }
+            let hint = { (id: UInt64) in
+                FileSystemEvent(path: dir.appendingPathComponent("f0").path,
+                                flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: id)
+            }
+            try XCTUnwrap(factory.watchers.last).emit([hint(2)])
+            guard entered.wait(timeout: .now() + 5) == .success else { return XCTFail("No first listing") }
+            try Data([1, 2, 3, 4]).write(to: file)
+            if recover {
+                try XCTUnwrap(factory.watchers.last).emit([FileSystemEvent(path: dir.path,
+                    flags: UInt32(kFSEventStreamEventFlagUserDropped), eventID: 9)])
+                XCTAssertTrue(waitUntil { controller.currentStatus().recoveryCount > 0 && !controller.currentStatus().isRebuilding })
+            } else {
+                controller.process([hint(9)])
+                XCTAssertEqual(controller.withStore { $0.lastEventID }, 9)
+            }
+            XCTAssertEqual(controller.withStore { $0.record(at: file.path)?.logicalSize }, 4)
+            resume.signal()
+            // A second read on the same serial reader fences completion of
+            // the cancelled read and its attempted hand-off to the index queue.
+            try XCTUnwrap(factory.watchers.last).emit([hint(20)])
+            guard entered.wait(timeout: .now() + 5) == .success else { return XCTFail("No second listing") }
+            XCTAssertEqual(controller.withStore { $0.record(at: file.path)?.logicalSize }, 4)
+            XCTAssertEqual(controller.currentStatus().deferredEventCount, 1)
+            resume.signal()
+            XCTAssertTrue(waitUntil { controller.withStore { $0.lastEventID == 20 } })
+            controller.stop()
+            try FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    func testPrefetchRejectsOverflowCancellationAndDirectoryReplacement() throws {
+        let dir = temporaryDirectory.appendingPathComponent("bounded")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for i in 0..<3 { try Data().write(to: dir.appendingPathComponent("f\(i)")) }
+        let scanner = DirectoryScanner(), ticket = ScanCancellation()
+        let directory = try XCTUnwrap(scanner.metadata(at: dir.path))
+        XCTAssertEqual(try scanner.prefetchDirectory(directory, limit: 3, cancellation: ticket).count, 3)
+        func checkFailure(_ limit: Int, _ cancel: ScanCancellation, _ expected: Int32) {
+            XCTAssertThrowsError(try scanner.prefetchDirectory(directory, limit: limit, cancellation: cancel)) { error in
+                guard case ScanError.posix(_, _, let code) = error else { return XCTFail("Unexpected error \(error)") }
+                XCTAssertEqual(code, expected)
+            }
+        }
+        checkFailure(2, ticket, EOVERFLOW)
+        ticket.cancel()
+        checkFailure(3, ticket, ECANCELED)
+        try FileManager.default.moveItem(at: dir, to: temporaryDirectory.appendingPathComponent("original"))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        checkFailure(3, ScanCancellation(), ESTALE)
+    }
+
+    func testRepeatedLiveWritesCoalesceAndAdvanceCursor() throws {
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: DirectoryScanner(), factory: factory)
+        try controller.start()
+        let file = temporaryDirectory.appendingPathComponent("hot.log")
+        for eventID in 1...5_000 {
+            try Data(repeating: UInt8(eventID % 251), count: eventID % 128).write(to: file)
+            factory.watchers[0].emit([FileSystemEvent(path: file.path, flags: 0x1000, eventID: UInt64(eventID))])
+        }
+
+        XCTAssertTrue(waitUntil {
+            controller.withStore { $0.lastEventID == 5_000 && $0.record(at: file.path)?.logicalSize == 8 }
+        })
+        let status = controller.currentStatus()
+        XCTAssertTrue(status.eventQueueCaughtUp)
+        XCTAssertEqual(status.recoveryCount, 0)
+        XCTAssertEqual(status.pendingEventCount, 0)
+        XCTAssertEqual(status.deferredEventCount, 0)
+        XCTAssertEqual(status.queuedDeepScanCount, 0)
+        XCTAssertEqual(status.processedEventID, 5_000)
+        XCTAssertEqual(controller.withStore { $0.totals(at: temporaryDirectory.path)?.logicalSize }, 8)
+        controller.stop()
+    }
+
+    func testFiveThousandUniquePathsConvergeThroughLocalParentScans() throws {
+        let first = temporaryDirectory.appendingPathComponent("first")
+        let second = temporaryDirectory.appendingPathComponent("second")
+        try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: DirectoryScanner(), factory: factory)
+        try controller.start()
+        var events: [FileSystemEvent] = []
+        events.reserveCapacity(5_000)
+        for index in 0..<5_000 {
+            let file = (index.isMultiple(of: 2) ? first : second).appendingPathComponent("file-\(index).txt")
+            try Data(repeating: UInt8(index % 251), count: 16).write(to: file)
+            events.append(FileSystemEvent(path: file.path, flags: 0x100, eventID: UInt64(index + 1)))
+        }
+        factory.watchers[0].emit(events)
+
+        XCTAssertTrue(waitUntil(timeout: 60) {
+            controller.withStore { $0.lastEventID == 5_000 } && controller.currentStatus().eventQueueCaughtUp
+        })
+        let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try DirectoryScanner().scan(root: temporaryDirectory.path).records)
+        XCTAssertEqual(controller.withStore { Set($0.records.keys) }, Set(fresh.records.keys))
+        XCTAssertEqual(controller.withStore { $0.totals }, fresh.totals)
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 0)
+        controller.stop()
+    }
+}

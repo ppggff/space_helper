@@ -1,0 +1,166 @@
+import SwiftUI
+import SpaceHelperCore
+
+enum ActivityPathStatus: Sendable {
+    case indexed(FileMetadata)
+    case missing(hasChildren: Bool)
+    case unindexed(hasChildren: Bool)
+}
+
+struct ActivityPathRow: View {
+    @Environment(\.interfaceLanguage) private var language
+    let path: String
+    let delta: Int64
+    let status: ActivityPathStatus?
+    let model: IndexViewModel
+    let openDirectory: (String) -> Void
+    let locate: (FileMetadata) -> Void
+    var selected = false
+
+    var body: some View {
+        activityRow.pathContextMenu(path, detail: spaceDetail, canReveal: canReveal)
+    }
+
+    private var spaceDetail: PathSpaceDetail? {
+        guard case .indexed(let record) = status else { return nil }
+        return PathSpaceDetail(record: record, model: model)
+    }
+
+    private var canReveal: Bool {
+        if case .missing = status { return false }
+        return true
+    }
+
+    @ViewBuilder private var activityRow: some View {
+        switch status {
+        case .indexed(let record):
+            Button {
+                guard startsBrowseClick() else { return }
+                if record.kind == .directory { openDirectory(path) }
+                else { locate(record) }
+            } label: {
+                row(icon: record.kind == .directory ? "chevron.right" : "scope")
+            }
+            .buttonStyle(BrowseButtonStyle(selected: selected))
+        case .missing(let hasChildren):
+            historicalRow(language.text("已删除或移走"), hasChildren: hasChildren)
+        case .unindexed(let hasChildren):
+            historicalRow(language.text("当前未纳入索引"), hasChildren: hasChildren)
+        case nil:
+            row()
+        }
+    }
+
+    @ViewBuilder private func historicalRow(_ label: String, hasChildren: Bool) -> some View {
+        if hasChildren {
+            Button { if startsBrowseClick() { openDirectory(path) } } label: { row(status: label, icon: "chevron.right") }
+                .buttonStyle(BrowseButtonStyle())
+        } else {
+            row(status: label)
+        }
+    }
+
+    private func row(status: String? = nil, icon: String? = nil) -> some View {
+        HStack(spacing: 6) {
+            Text(PathRules.name(of: path)).lineLimit(1).truncationMode(.middle)
+            if let status { Text(status).foregroundStyle(.secondary) }
+            Spacer()
+            Text(language.signedBytes(delta)).monospacedDigit().foregroundStyle(delta > 0 ? .orange : .green)
+            if let icon { Image(systemName: icon).accessibilityHidden(true) }
+        }
+        .font(.caption2)
+        .padding(.horizontal, 3).padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .help(path)
+    }
+}
+
+struct ActivityBrowser: View {
+    @Environment(\.interfaceLanguage) private var language
+    @ObservedObject var model: IndexViewModel
+    @State var directory: String
+    @State private var trail = DirectoryTrail()
+    @Environment(\.dismiss) private var dismiss
+    @State private var statuses: [String: ActivityPathStatus] = [:]
+
+    private struct HistorySelection: Equatable {
+        let directory: String
+        let interval: ChangeInterval
+        let changes: [String: Int64]
+    }
+
+    var body: some View {
+        let report = model.historyReport(at: directory)
+        let changes = report?.children ?? [:]
+        let rows = changes.sorted {
+            $0.value.magnitude == $1.value.magnitude ? $0.key < $1.key : $0.value.magnitude > $1.value.magnitude
+        }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(language.text("全部变化")).font(.headline)
+                Spacer()
+                IntervalPicker(interval: $model.changeInterval)
+                    .fixedSize()
+                Button(language.text("完成")) { dismiss() }
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
+            }
+            DirectoryBreadcrumb(root: model.rootPath, rootName: PathRules.name(of: model.rootPath),
+                                path: directory, trail: trail, model: model, open: browseDirectory)
+                .dashboardCard()
+            if let report {
+                HStack(spacing: 8) {
+                    MetricView(title: language.text("净变化"), value: language.signedBytes(report.net),
+                               detail: language.text(model.changeInterval.label), tint: MetricView.changeTint(report.net))
+                    MetricView(title: language.text("净速率"), value: language.rate(report.directoryRate), detail: language.text("最近 60 秒"))
+                }
+                if report.resolution > 1 {
+                    let from = report.from.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: language.locale))
+                    Text(language.text("统计起点 \(from)") + (report.resolution == 3600 ? language.text(" · 按小时汇总") : language.text(" · 按分钟汇总")))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !report.complete {
+                    Text([report.gap ? language.text("含监控中断") : nil, report.incompleteCoverage ? language.text("含未覆盖路径") : nil,
+                          report.limited ? language.text("部分路径只保留上级汇总") : nil, language.text("仅显示已记录时段")].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(report.sources.keys.sorted(), id: \.self) { source in
+                    let labels = ["coverage": language.text("权限补读"), "replay": language.text("启动补放"), "calibration": language.text("校准"), "recovery": language.text("恢复重扫")]
+                    Text((labels[source] ?? source) + " " + language.signedBytes(report.sources[source] ?? 0))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            PanelView(title: language.text("增长与缩小"), trailing: language.text("\(rows.count) 项")) {
+                if rows.isEmpty {
+                    Text(language.text("没有已记录的子项变化")).font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(rows, id: \.key) { row in
+                                ActivityPathRow(path: row.key, delta: row.value, status: statuses[row.key], model: model,
+                                                openDirectory: browseDirectory, locate: { record in
+                                    dismiss()
+                                    model.locate(record)
+                                })
+                                Divider()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(minWidth: 520, idealWidth: 640, minHeight: 380, idealHeight: 480, alignment: .topLeading)
+        .background(.quaternary.opacity(0.1))
+        .task(id: HistorySelection(directory: directory, interval: model.changeInterval, changes: changes)) {
+            let resolved = await model.activityPaths(rows.map(\.key), includeHistory: true)
+            if !Task.isCancelled { statuses = resolved }
+        }
+    }
+
+    private func browseDirectory(_ path: String) {
+        trail.visit(directory)
+        trail.visit(path)
+        directory = path
+    }
+}

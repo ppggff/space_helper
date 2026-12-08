@@ -1,0 +1,101 @@
+import Foundation
+import SpaceHelperCore
+
+struct LocalCalibrationRecord: Codable, Equatable, Sendable {
+    var fileID: UInt64
+    var path: String
+    var date: Date
+    var deviationBytes: Int64
+    var isRisky: Bool
+}
+
+struct CalibrationJournal: Codable, Sendable {
+    var version = 1
+    var volumeUUID: String?
+    var lastFullCalibrationDate: Date?
+    var nextFullCalibrationDate: Date?
+    var lastFullAllocatedBytes: Int64 = 0
+    var lastFullDeviationBytes: Int64 = 0
+    var localRecords: [String: LocalCalibrationRecord] = [:]
+
+    func effectiveDate(for metadata: FileMetadata) -> Date {
+        let local = localRecords[String(metadata.identity.fileID)].map { $0.date } ?? .distantPast
+        return max(lastFullCalibrationDate ?? .distantPast, local)
+    }
+
+    func isRisky(_ metadata: FileMetadata) -> Bool {
+        localRecords[String(metadata.identity.fileID)]?.isRisky ?? false
+    }
+
+    mutating func recordLocal(metadata: FileMetadata, previousAllocated: Int64, currentAllocated: Int64, date: Date) {
+        let deviation = abs(currentAllocated - previousAllocated)
+        let threshold = max(1_048_576, Int64(Double(max(1, currentAllocated)) * 0.001))
+        let key = String(metadata.identity.fileID)
+        localRecords[key] = LocalCalibrationRecord(
+            fileID: metadata.identity.fileID,
+            path: metadata.path,
+            date: date,
+            deviationBytes: deviation,
+            isRisky: deviation >= threshold
+        )
+        if localRecords.count > 256 {
+            let candidates = localRecords.values.sorted {
+                if $0.isRisky != $1.isRisky { return $0.isRisky }
+                return $0.date < $1.date
+            }
+            for record in candidates.prefix(localRecords.count - 256) {
+                localRecords.removeValue(forKey: String(record.fileID))
+            }
+        }
+    }
+
+    mutating func recordFull(previousAllocated: Int64, currentAllocated: Int64, baseDays: Int, date: Date) {
+        let hadFullCalibration = lastFullCalibrationDate != nil
+        let deviation = abs(currentAllocated - previousAllocated)
+        let highThreshold = max(67_108_864, Int64(Double(max(1, currentAllocated)) * 0.01))
+        let lowThreshold = max(1_048_576, Int64(Double(max(1, currentAllocated)) * 0.001))
+        var days = max(1, min(7, baseDays))
+        if hadFullCalibration {
+            if deviation >= highThreshold {
+                days = max(1, days / 2)
+            } else if deviation <= lowThreshold {
+                days = min(7, days * 2)
+            }
+        }
+        lastFullCalibrationDate = date
+        nextFullCalibrationDate = date.addingTimeInterval(TimeInterval(days * 86400))
+        lastFullAllocatedBytes = currentAllocated
+        lastFullDeviationBytes = deviation
+    }
+}
+
+enum CalibrationStore {
+    private static let writeQueue = DispatchQueue(label: "com.spacehelper.calibration")
+
+    static func load(from url: URL, expectedVolumeUUID: String?) -> CalibrationJournal {
+        guard let data = try? Data(contentsOf: url),
+              let journal = try? JSONDecoder().decode(CalibrationJournal.self, from: data),
+              journal.version == 1,
+              journal.volumeUUID == expectedVolumeUUID else {
+            return CalibrationJournal(volumeUUID: expectedVolumeUUID)
+        }
+        return journal
+    }
+
+    static func saveAsync(_ journal: CalibrationJournal, to url: URL) {
+        writeQueue.async {
+            try? write(journal, to: url)
+        }
+    }
+
+    static func saveSync(_ journal: CalibrationJournal, to url: URL) throws {
+        try writeQueue.sync {
+            try write(journal, to: url)
+        }
+    }
+
+    private static func write(_ journal: CalibrationJournal, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(journal).write(to: url, options: .atomic)
+    }
+}

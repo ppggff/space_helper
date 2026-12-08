@@ -1,0 +1,11 @@
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+build/
+xcuserdata/
+*.xcuserstate
+*.profraw
+*.profdata
+benchmarks/fixtures/
+benchmarks/results/

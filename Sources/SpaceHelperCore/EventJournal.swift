@@ -1,0 +1,165 @@
+import CoreServices
+import Foundation
+
+struct EventJournal {
+    static let defaultLimit = 4_096
+
+    private let rootPath: String
+    private let limit: Int
+    private var eventsByPath: [String: FileSystemEvent] = [:]
+    private var uncertaintyEvent: FileSystemEvent?
+    private var historyDoneEvent: FileSystemEvent?
+    private var oldestEventDate: Date?
+    private(set) var latestEventID: UInt64 = 0
+    private(set) var didPrune = false
+
+    init(rootPath: String, limit: Int = EventJournal.defaultLimit) {
+        self.rootPath = PathRules.normalize(rootPath)
+        self.limit = max(1, limit)
+    }
+
+    var isEmpty: Bool {
+        eventsByPath.isEmpty && uncertaintyEvent == nil && historyDoneEvent == nil && latestEventID == 0
+    }
+
+    var count: Int {
+        eventsByPath.count + (uncertaintyEvent == nil ? 0 : 1) + (historyDoneEvent == nil ? 0 : 1)
+    }
+
+    var containsUncertainty: Bool {
+        uncertaintyEvent != nil
+    }
+
+    var oldestEventAgeMilliseconds: Double {
+        oldestEventDate.map { max(0, Date().timeIntervalSince($0) * 1000) } ?? 0
+    }
+
+    var events: [FileSystemEvent] {
+        var result = eventsByPath.values.sorted { $0.path < $1.path }
+        if let uncertaintyEvent {
+            result.insert(uncertaintyEvent, at: 0)
+        }
+        if let historyDoneEvent {
+            result.append(historyDoneEvent)
+        }
+        if result.isEmpty, latestEventID > 0 {
+            result.append(FileSystemEvent(path: rootPath, flags: 0, eventID: latestEventID))
+        }
+        guard !result.isEmpty, result.map(\.eventID).max() != latestEventID else { return result }
+        let first = result[0]
+        result[0] = FileSystemEvent(path: first.path, flags: first.flags, eventID: latestEventID)
+        return result
+    }
+
+    @discardableResult
+    mutating func append(contentsOf incoming: [FileSystemEvent]) -> Bool {
+        var prunedNow = false
+        if !incoming.isEmpty {
+            let now = Date()
+            oldestEventDate = min(oldestEventDate ?? now, now)
+        }
+        for event in incoming {
+            latestEventID = max(latestEventID, event.eventID)
+            if event.uncertaintyFlags != 0 {
+                uncertaintyEvent = FileSystemEvent(
+                    path: rootPath,
+                    flags: (uncertaintyEvent?.flags ?? 0) | event.uncertaintyFlags | UInt32(kFSEventStreamEventFlagMustScanSubDirs),
+                    eventID: latestEventID
+                )
+                continue
+            }
+            if event.flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 {
+                historyDoneEvent = event
+                continue
+            }
+            let path = PathRules.normalize(PathRules.canonicalEventPath(event.path, under: rootPath))
+            guard PathRules.contains(path, under: rootPath) else { continue }
+            if let existing = eventsByPath[path] {
+                eventsByPath[path] = FileSystemEvent(
+                    path: path,
+                    flags: existing.flags | event.flags,
+                    eventID: max(existing.eventID, event.eventID)
+                )
+            } else {
+                eventsByPath[path] = FileSystemEvent(path: path, flags: event.flags, eventID: event.eventID)
+            }
+        }
+        if uncertaintyEvent != nil, !eventsByPath.isEmpty, eventsByPath.count > limit {
+            eventsByPath.removeAll(keepingCapacity: true)
+            didPrune = true
+            prunedNow = true
+        } else {
+            if eventsByPath.count > limit {
+                compactToLimit()
+                didPrune = true
+                prunedNow = true
+            }
+        }
+        return prunedNow
+    }
+
+    private mutating func compactToLimit() {
+        let mustScan = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
+        while eventsByPath.count > limit {
+            let covered = Set(eventsByPath.values.filter { $0.flags & mustScan != 0 }.map(\.path))
+            if !covered.isEmpty {
+                eventsByPath = eventsByPath.filter { path, _ in
+                    var ancestor = path
+                    while ancestor != rootPath, let parent = PathRules.parent(of: ancestor) {
+                        if covered.contains(parent) { return false }
+                        ancestor = parent
+                    }
+                    return true
+                }
+                if eventsByPath.count <= limit { return }
+            }
+            let groups = Dictionary(grouping: eventsByPath.values.filter { $0.path != rootPath }) {
+                PathRules.parent(of: $0.path) ?? rootPath
+            }
+            var parents = groups.keys.filter { groups[$0]!.count > 1 }.sorted {
+                let left = groups[$0]!.count, right = groups[$1]!.count
+                return left == right ? $0.count > $1.count : left > right
+            }
+            if parents.isEmpty {
+                // Disjoint branches must eventually meet. Advance the deepest
+                // ones first so an unrelated shallow scope need not become "/".
+                let depths = groups.keys.map { ($0, $0 == "/" ? 0 : $0.utf8.filter { $0 == 47 }.count) }
+                let deepest = depths.map(\.1).max()
+                parents = depths.filter { $0.1 == deepest }.map(\.0)
+            }
+            let target = max(1, limit - limit / 8)
+            var projected = eventsByPath.count
+            var promoted: [FileSystemEvent] = []
+            for path in parents {
+                let siblings = groups[path]!
+                for event in siblings { eventsByPath.removeValue(forKey: event.path) }
+                let leafFlags = UInt32(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemIsSymlink)
+                let onlyLeaves = siblings.allSatisfy { $0.flags & (mustScan | UInt32(kFSEventStreamEventFlagItemIsDir)) == 0 && $0.flags & leafFlags != 0 }
+                promoted.append(FileSystemEvent(path: path, flags: onlyLeaves ? 0 : mustScan, eventID: siblings.map(\.eventID).max()!))
+                projected -= siblings.count - 1
+                if projected <= target { break }
+            }
+            for event in promoted {
+                let existing = eventsByPath[event.path]
+                eventsByPath[event.path] = FileSystemEvent(path: event.path, flags: event.flags | ((existing?.flags ?? 0) & mustScan),
+                    eventID: max(eventsByPath[event.path]?.eventID ?? 0, event.eventID))
+            }
+        }
+    }
+
+    mutating func drain() -> [FileSystemEvent] {
+        let result = events
+        removeAll()
+        return result
+    }
+
+    mutating func removeAll() {
+        eventsByPath.removeAll(keepingCapacity: true)
+        uncertaintyEvent = nil
+        historyDoneEvent = nil
+        oldestEventDate = nil
+        latestEventID = 0
+        didPrune = false
+    }
+
+}

@@ -1,0 +1,74 @@
+import SwiftUI
+import SpaceHelperCore
+
+struct SpaceMapDetailsView: View {
+    @Environment(\.interfaceLanguage) private var language
+    let title: String
+    let rows: ArraySlice<SearchResult>
+    @State private var selected: SearchResult?
+    @ObservedObject var model: IndexViewModel
+    let close: () -> Void
+
+    var body: some View {
+        let current = selected.flatMap { item in model.results.first { $0.id == item.id } }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                if selected != nil && !rows.isEmpty { Button(language.text("返回项目")) { selected = nil } }
+                Text(selected?.metadata.name ?? title).font(.headline).textSelection(.enabled)
+                    .pathContextMenu(for: current?.metadata, model: model)
+                Spacer(minLength: 10)
+                Button(language.text("返回图表"), action: close).buttonStyle(PanelLinkStyle())
+            }
+            if let selected = current {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                    let path = model.relativePath(selected.id)
+                    if path != selected.metadata.name {
+                        Text(path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            .pathContextMenu(for: selected.metadata, model: model)
+                    }
+                    LabeledContent(language.text("按路径分配量"), value: language.bytes(selected.displayAllocatedSize))
+                    let total = max(1, model.currentDirectoryTotals?.allocatedSize ?? 0)
+                    LabeledContent(language.text("占当前目录"), value: UIFormat.percent(Double(selected.displayAllocatedSize) / Double(total)))
+                    let delta = model.directoryChanges[selected.id] ?? 0
+                    LabeledContent(language.text("\(language.text(model.changeInterval.label))净变化"), value: language.signedBytes(delta))
+                        .foregroundStyle(MetricView.changeTint(delta))
+                    HStack {
+                        Spacer()
+                        if selected.metadata.kind == .directory {
+                            Button(language.text("进入目录")) { close(); model.open(selected) }
+                        } else {
+                            Button(language.text("在列表中定位")) { close(); model.locate(selected.metadata) }
+                        }
+                    }
+                    }
+                }
+            } else if selected != nil || rows.isEmpty {
+                Text(language.text("当前目录中已没有这些项目")).foregroundStyle(.secondary)
+            } else {
+                Text(language.text("\(rows.count) 项")).font(.caption).foregroundStyle(.secondary)
+                List(rows) { item in
+                    Button {
+                        guard startsBrowseClick() else { return }
+                        if item.metadata.kind == .directory { model.select(item.metadata) }
+                        else { selected = item; model.select(item.metadata) }
+                    } label: {
+                        HStack {
+                            Text(item.metadata.name).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Text(language.bytes(item.displayAllocatedSize)).monospacedDigit()
+                            Image(systemName: "chevron.right").font(.caption2).accessibilityHidden(true)
+                        }
+                        .font(.caption2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == item.id))
+                    .help(item.id)
+                    .pathContextMenu(for: item.metadata, model: model)
+                }
+                .listStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}

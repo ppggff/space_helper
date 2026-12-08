@@ -1,0 +1,1741 @@
+import Combine
+import Darwin
+import Foundation
+import ServiceManagement
+import SwiftUI
+import SpaceHelperCore
+
+private struct ContentSnapshot: Sendable {
+    let requestUptime: TimeInterval
+    let revision: UInt64
+    let recordsCount: Int
+    let rootTotals: DirectoryTotals
+    let coveragePaths: [String]
+    let currentTotals: DirectoryTotals?
+    let calibrationDate: Date?
+    let directoryPath: String
+    var results: [SearchResult]
+    var searchHighlights: [String: FileSearchHighlight] = [:]
+    var changedPaths: Set<String>?
+    var directoryPage: IndexStore.DirectoryPageToken?
+    var strictRowOrder: DirectoryRowOrder?
+    let scannedSearchIndex: Bool?
+    var queueWaitMilliseconds: Double = 0
+    var readDurationMilliseconds: Double = 0
+}
+
+private enum CalibrationScope {
+    case directory(String)
+    case full
+}
+
+enum DirectorySort: String {
+    case name = "名称", allocated = "已分配", logical = "逻辑", files = "文件数", change = "变化"
+
+    var label: String.LocalizationValue { String.LocalizationValue(rawValue) }
+
+    func comparator(ascending: Bool) -> KeyPathComparator<SearchResult> {
+        let order: SortOrder = ascending ? .forward : .reverse
+        switch self {
+        case .name: return KeyPathComparator(\.metadata.name, order: order)
+        case .allocated, .change: return KeyPathComparator(\.displayAllocatedSize, order: order)
+        case .logical: return KeyPathComparator(\.displayLogicalSize, order: order)
+        case .files: return KeyPathComparator(\.displayFileCount, order: order)
+        }
+    }
+}
+
+enum FileSearchScope: String, CaseIterable {
+    case location, directory
+
+    var symbol: String {
+        switch self {
+        case .location: "scope"
+        case .directory: "folder"
+        }
+    }
+
+    var label: String.LocalizationValue {
+        switch self {
+        case .location: return "整个监控位置"
+        case .directory: return "此目录及子目录"
+        }
+    }
+}
+
+@MainActor
+final class IndexViewModel: ObservableObject {
+    @Published var rootPath = NSHomeDirectory() {
+        didSet { if oldValue != rootPath { directoryTrail = DirectoryTrail() } }
+    }
+    @Published var query = "" {
+        didSet {
+            if query.isEmpty != oldValue.isEmpty {
+                updateChangeOrder()
+                if query.isEmpty { controller?.releaseNameSearchResources() }
+                else { locatedPath = nil }
+                if refreshTimer != nil {
+                    scheduleRefresh()
+                    updateBrowsedDirectory()
+                }
+            }
+        }
+    }
+    @Published var fuzzySearch = false
+    @Published var searchScope = FileSearchScope.location
+    @Published private(set) var searchHighlights: [String: FileSearchHighlight] = [:]
+    @Published private(set) var sortField = DirectorySort.allocated
+    @Published private(set) var ascending = false
+    @Published var changeInterval: ChangeInterval = .minute {
+        didSet { if changeInterval != oldValue { updateChangeMetrics() } }
+    }
+    @Published private(set) var availableCapacity: Int64 = 0
+    @Published private(set) var totalCapacity: Int64 = 0
+    @Published private(set) var sessionChangeBytes: Int64 = 0
+    @Published private(set) var intervalChangeBytes: Int64 = 0
+    @Published private(set) var directoryRatePerSecond: Double = 0
+    @Published private(set) var changeRatePerSecond: Double = 0
+    @Published private(set) var directoryTrend: ActivityTrend?
+    @Published private(set) var directoryChanges: [String: Int64] = [:] {
+        didSet { updateChangeOrder() }
+    }
+    @Published private(set) var hasFullChangeHistory = false
+    private(set) var directoryTrail = DirectoryTrail()
+    @Published private(set) var currentDirectoryPath = NSHomeDirectory() {
+        didSet { directoryTrail.visit(currentDirectoryPath) }
+    }
+    @Published private(set) var currentDirectoryTotals: DirectoryTotals?
+    private var presentedDirectoryPath: String?
+    var isNavigating: Bool { presentedDirectoryPath != currentDirectoryPath }
+    @Published private(set) var results: [SearchResult] = [] {
+        didSet { updateChangeOrder() }
+    }
+    @Published private(set) var locatedPath: String?
+    private var changeOrderedResults: [SearchResult]?
+    var tableResults: [SearchResult] { changeOrderedResults ?? results }
+    var tableSortField: DirectorySort { sortField == .change && !query.isEmpty ? .allocated : sortField }
+    var tableAscending: Bool { sortField == tableSortField && ascending }
+    @Published private(set) var recordsCount = 0
+    @Published private(set) var totals = DirectoryTotals.zero
+    @Published private(set) var statusMessage: String.LocalizationValue = "未启动"
+    @Published private(set) var isMonitoring = false
+    @Published private(set) var isStopping = false
+    @Published private(set) var isLoading = false
+    @Published private(set) var isCalibrating = false
+    @Published private(set) var lastCalibrationDate: Date?
+    @Published private(set) var lastLocalCalibrationDate: Date?
+    @Published private(set) var nextFullCalibrationDate: Date?
+    @Published private(set) var lastCalibrationDurationMilliseconds = 0.0
+    @Published private(set) var lastCalibrationDirectoryCount = 0
+    @Published private(set) var lastCalibrationDirectoriesPerSecond = 0.0
+    private(set) var lastQueryDurationMilliseconds = 0.0
+    private let queryTiming = CurrentValueSubject<Double, Never>(0)
+    var lastQueryEndToEndMilliseconds: Double { queryTiming.value }
+    var queryTimingUpdates: AnyPublisher<Double, Never> { queryTiming.eraseToAnyPublisher() }
+    @Published private(set) var errorText: String.LocalizationValue?
+    @Published private(set) var issueCount = 0
+    @Published private(set) var permissionIssueCount = 0
+    @Published private(set) var coverageRevision: UInt64 = 0
+    @Published private(set) var hasIncompleteSubtrees = false
+    @Published private(set) var launchAtLogin = false
+
+    private var controller: IndexController?
+    private var diagnostics: DiagnosticsRecorder?
+    private var lastRecordedCatchUp: Bool?
+    private(set) var windowVisible = true
+    private var lastStatusPoll = Date.distantPast
+    private var refreshTimer: Timer?
+    private var pollingGeneration: UInt64?
+    private var startupTask: Task<Void, Never>?
+    private var isPresentingPreviousIndex = false
+    private var contentTask: Task<Void, Never>?
+    private var stoppingTask: Task<MonitoringStatus, Never>?
+    private var generation: UInt64 = 0
+    private var queryGeneration: UInt64 = 0
+    private var displayedPage: IndexStore.DirectoryPageToken?
+    private var displayedRowOrder: DirectoryRowOrder?
+    private var requiredBrowseRevision: UInt64 = 0
+    private var lastRevision: UInt64?
+    private let snapshotURLOverride: URL?
+    private var calibrationInterval: TimeInterval
+    private var historyRetentionInterval: TimeInterval
+    var fseventsLatency: TimeInterval
+    private var configuredExcludedPaths: Set<String>
+    private let persistsPreferences: Bool
+    private var lowIOCalibration = true
+    private var historyURL: URL?
+    private var legacyHistoryURL: URL?
+    private var calibrationJournalURL: URL?
+    private var calibrationJournal = CalibrationJournal()
+    private var lastAutomaticLocalCalibration = Date.distantPast
+    private var activity: SpaceActivity?
+    @Published private(set) var activitySources: [String: Int64] = [:]
+    @Published private(set) var pastCoverageIncomplete = false
+    @Published private(set) var activityCorrection: Int64 = 0
+    @Published private(set) var activityLimited = false
+    @Published private(set) var activityGap = false
+    @Published private(set) var activityResolution = 1
+    @Published private(set) var uncoveredPaths: [String] = []
+
+    private var activityScope: [String] = []
+    private var historyGeneration: UInt64 = 0
+    private var historyIsDirty = false
+    private var lastHistorySave = Date.distantPast
+
+    var volumeUsageRatio: Double {
+        guard totalCapacity > 0 else { return 0 }
+        return 1 - Double(availableCapacity) / Double(totalCapacity)
+    }
+
+    var volumeUsedCapacity: Int64 {
+        max(0, totalCapacity - availableCapacity)
+    }
+
+    var canCalibrate: Bool { controller != nil && startupTask == nil && !isPresentingPreviousIndex && isMonitoring && !isStopping && !isCalibrating }
+
+    var indexedSpaceDetail: String {
+        Self.indexedSpaceDetail(issueCount: issueCount, hasIncompleteSubtrees: hasIncompleteSubtrees)
+    }
+
+    static func indexedSpaceDetail(issueCount: Int, hasIncompleteSubtrees: Bool) -> String {
+        if hasIncompleteSubtrees || issueCount > 0 {
+            return "按路径 · \(issueCount) 个路径未覆盖"
+        }
+        return "按路径汇总"
+    }
+
+    var statusText: String { InterfaceLanguage.simplifiedChinese.text(statusMessage) }
+    var errorMessage: String? { errorText.map(InterfaceLanguage.simplifiedChinese.text) }
+
+    static func monitoringStatusMessage(for status: MonitoringStatus) -> String.LocalizationValue {
+        if status.isRebuilding { return "正在重新扫描" }
+        guard status.eventQueueCaughtUp else {
+            return status.hasIncompleteSubtrees ? "补扫中 · \(status.totalIssueCount) 个路径未覆盖" : "正在补齐变化"
+        }
+        if status.hasIncompleteSubtrees || status.totalIssueCount > 0 {
+            return "监控中 · \(status.totalIssueCount) 个路径未覆盖"
+        }
+        return "监控中"
+    }
+
+    private static func monitoringErrorText(for status: MonitoringStatus) -> String.LocalizationValue? {
+        guard let issue = status.lastScanIssue else {
+            return status.lastError.map { String.LocalizationValue($0) }
+        }
+        if issue.code == EACCES || issue.code == EPERM {
+            return "无权读取监控位置 \(issue.path)（\(issue.code)）"
+        }
+        return "扫描失败 \(issue.path)（\(String(cString: strerror(issue.code)))，\(issue.code)）"
+    }
+
+    private var calibrationBaseDays: Int {
+        calibrationInterval.isFinite ? max(1, Int((calibrationInterval / 86_400).rounded())) : 3
+    }
+
+    init(
+        snapshotURL: URL? = nil,
+        calibrationInterval: TimeInterval = 259_200,
+        historyRetentionDays: Int = 7,
+        lowIOCalibration: Bool = true,
+        fseventsLatency: TimeInterval = FSEventsWatcher.defaultLatency,
+        excludedPaths: Set<String> = []
+    ) {
+        snapshotURLOverride = snapshotURL
+        self.calibrationInterval = calibrationInterval
+        historyRetentionInterval = TimeInterval(max(1, historyRetentionDays) * 86400)
+        self.lowIOCalibration = lowIOCalibration
+        self.fseventsLatency = fseventsLatency
+        configuredExcludedPaths = excludedPaths
+        persistsPreferences = snapshotURL == nil
+        if snapshotURL == nil {
+            rootPath = UserDefaults.standard.string(forKey: "rootPath") ?? NSHomeDirectory()
+            currentDirectoryPath = rootPath
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
+    }
+
+    func updateSettings(calibrationMinutes: Double, historyRetentionDays: Int, lowIOCalibration: Bool) {
+        calibrationInterval = max(86_400, calibrationMinutes * 60)
+        self.lowIOCalibration = lowIOCalibration
+        let retention = TimeInterval(max(1, historyRetentionDays) * 86400)
+        guard retention != historyRetentionInterval else { return }
+        historyRetentionInterval = retention
+        activity?.setRetention(days: historyRetentionDays)
+        updateChangeMetrics()
+    }
+
+    func reportConfigurationError(_ message: String.LocalizationValue) {
+        publishIfChanged(message, at: \.errorText)
+    }
+
+    func updateExcludedPaths(_ paths: Set<String>) {
+        configuredExcludedPaths = paths
+    }
+
+    func restoreMonitoringIfNeeded() {
+        guard persistsPreferences,
+              UserDefaults.standard.bool(forKey: "restoreMonitoring"),
+              !isMonitoring else { return }
+        startMonitoring()
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            errorText = "登录启动设置失败：\(error.localizedDescription)"
+        }
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    func startMonitoring() {
+        guard !isMonitoring, !isStopping else { return }
+        if persistsPreferences {
+            UserDefaults.standard.set(rootPath, forKey: "rootPath")
+        }
+        query = ""
+        generation &+= 1
+        queryGeneration &+= 1
+        let generation = generation
+        let normalized = PathRules.normalize(rootPath)
+        let snapshotURL = snapshotURLOverride ?? Self.snapshotURL(for: normalized)
+        let legacyHistory = ChangeHistoryStore.legacyURL(for: snapshotURL)
+        let history = ChangeHistoryStore.activityURL(for: snapshotURL)
+        let journal = snapshotURL.deletingPathExtension().appendingPathExtension("calibration.json")
+        let retention = historyRetentionInterval
+        let diagnosticURL = CommandLine.arguments.contains("--record-diagnostics")
+            ? snapshotURL.deletingLastPathComponent().appendingPathComponent("diagnostics-\(UUID().uuidString).jsonl")
+            : nil
+        let exclusions = configuredExcludedPaths.union([snapshotURL, SnapshotStore.deltaURL(for: snapshotURL), history, legacyHistory, journal, diagnosticURL].compactMap { $0?.path })
+        diagnostics = nil
+        lastRecordedCatchUp = nil
+        historyURL = history
+        legacyHistoryURL = legacyHistory
+        let startingHistoryGeneration = historyGeneration
+        historyIsDirty = false
+        calibrationJournalURL = nil
+        let activity = SpaceActivity(root: normalized)
+        self.activity = activity
+        activity.setRetention(days: Int(retention / 86400))
+        rootPath = normalized
+        currentDirectoryPath = normalized
+        resetChangeTracking()
+        updateVolumeCapacity()
+        contentTask?.cancel()
+        contentTask = nil
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        isPresentingPreviousIndex = false
+        results = []
+        recordsCount = 0
+        totals = .zero
+        currentDirectoryTotals = nil
+        displayedPage = nil
+        displayedRowOrder = nil
+        requiredBrowseRevision = 0
+        lastRevision = nil
+        lastCalibrationDate = nil
+        isCalibrating = false
+        isMonitoring = true
+        isLoading = true
+        statusMessage = "正在初始化索引"
+        errorText = nil
+        // Start validating the checkpoint while SwiftUI builds the first window.
+        let selfExclusions = configuredExcludedPaths
+        let latency = fseventsLatency
+        let load = Task.detached(priority: windowVisible ? .userInitiated : .utility) {
+            let recorder = diagnosticURL.flatMap { try? DiagnosticsRecorder(url: $0) }
+            let snapshots = SnapshotStore()
+            let saved = try? snapshots.load(from: snapshotURL, expectedRoot: normalized, diagnostics: recorder)
+            let controller = IndexController(rootPath: normalized, store: saved.map { snapshots.store(from: $0) },
+                                             savedFSEventsUUID: saved?.fsEventsUUID, excludedPaths: exclusions,
+                                             latency: latency, diagnostics: recorder)
+            let scope = [FSEventsWatcher.volumeUUID(for: normalized) ?? "unknown"] + selfExclusions.sorted()
+            if let old = ChangeHistoryStore.load(from: history) ?? ChangeHistoryStore.load(from: legacyHistory) {
+                if let archive = old.activity {
+                    controller.withStore { store in
+                        activity.restore(archive, scope: scope, eventID: store.lastEventID, records: store.recordCount,
+                                         allocated: store.totals(at: normalized)?.allocatedSize ?? 0)
+                    }
+                } else { ChangeHistoryStore.migrate(old, into: activity, root: normalized) }
+            }
+            controller.observeActivity(activity)
+            return (controller, CalibrationStore.load(from: journal, expectedVolumeUUID: FSEventsWatcher.volumeUUID(for: normalized)),
+                    scope, recorder)
+        }
+        startupTask = Task {
+            let (controller, savedJournal, scope, recorder) = await load.value
+            guard self.generation == generation, !Task.isCancelled else { return }
+            self.controller = controller
+            diagnostics = recorder
+            calibrationJournalURL = journal
+            calibrationJournal = savedJournal
+            lastLocalCalibrationDate = savedJournal.localRecords.values.map(\.date).max()
+            nextFullCalibrationDate = savedJournal.nextFullCalibrationDate
+            activityScope = scope
+            if historyGeneration != startingHistoryGeneration { activity.clear() }
+            activity.setRetention(days: Int(historyRetentionInterval / 86400))
+            let result = await Task.detached(priority: windowVisible ? .userInitiated : .utility) {
+                let started = ProcessInfo.processInfo.systemUptime
+                defer {
+                    if let recorder {
+                        var event = DiagnosticsEvent(category: "monitor_start")
+                        event.durationMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
+                        recorder.record(event)
+                    }
+                }
+                try controller.start(onInitialProgress: {
+                    Task { @MainActor in
+                        guard self.generation == generation, self.controller === controller, self.startupTask != nil,
+                              controller.hasInitialPreview else { return }
+                        self.isPresentingPreviousIndex = true
+                        self.statusMessage = "首次扫描中 · 显示已读取部分"
+                        if self.windowVisible && self.contentTask == nil { self.refreshContent(userInitiated: false) }
+                    }
+                }) {
+                    Task { @MainActor in
+                        guard self.generation == generation, self.controller === controller,
+                              self.startupTask != nil else { return }
+                        self.isPresentingPreviousIndex = true
+                        self.statusMessage = "正在重新扫描 · 显示上次索引"
+                        self.refresh()
+                    }
+                }
+            }.result
+            guard self.generation == generation, !Task.isCancelled else {
+                await Task.detached(priority: .utility) { controller.stop() }.value
+                return
+            }
+            startupTask = nil
+            switch result {
+            case .success:
+                controller.configurePersistence(at: snapshotURL, options: PersistenceOptions(initialSaveDelay: 1))
+                finishStart(controller: controller, generation: generation)
+            case .failure(let error):
+                controller.stop()
+                failStart(controller: controller, generation: generation, error: error)
+            }
+        }
+    }
+
+    func prepareForTermination() {
+        generation &+= 1
+        startupTask?.cancel()
+        contentTask?.cancel()
+        refreshTimer?.invalidate()
+        persistChangeHistory(force: true)
+        persistCalibrationJournal(sync: true)
+        controller?.stop()
+        diagnostics?.flush()
+    }
+
+    func terminationWork() -> @Sendable () async throws -> Void {
+        generation &+= 1
+        startupTask?.cancel()
+        contentTask?.cancel()
+        refreshTimer?.invalidate()
+
+        let stopping = stoppingTask
+        let controller = controller
+        let activity = startupTask == nil ? activity : nil
+        let historyURL = historyURL
+        let scope = activityScope
+        let journalURL = calibrationJournalURL
+        let journal = calibrationJournal
+        let recorder = diagnostics
+        return {
+            _ = await stopping?.value
+            try controller?.stopForTermination()
+            if let activity, let controller, let historyURL {
+                let archive = controller.withStore { store in
+                    activity.archive(scope: scope, eventID: store.lastEventID, records: store.recordCount,
+                                     allocated: store.totals(at: store.rootPath)?.allocatedSize ?? 0)
+                }
+                try ChangeHistoryStore.saveSync(StoredChangeHistory(activity: archive), to: historyURL)
+            }
+            if let journalURL { try CalibrationStore.saveSync(journal, to: journalURL) }
+            recorder?.flush()
+        }
+    }
+
+    func stopMonitoring() {
+        guard !isStopping, isMonitoring || controller != nil else { return }
+        let startup = startupTask
+        startupTask?.cancel()
+        startupTask = nil
+        isPresentingPreviousIndex = false
+        persistChangeHistory(force: true)
+        persistCalibrationJournal(sync: true)
+        if persistsPreferences {
+            UserDefaults.standard.set(false, forKey: "restoreMonitoring")
+        }
+        generation &+= 1
+        queryGeneration &+= 1
+        let generation = generation
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        contentTask?.cancel()
+        contentTask = nil
+        isMonitoring = false
+        isLoading = false
+        results = []
+        recordsCount = 0
+        totals = .zero
+        currentDirectoryTotals = nil
+        displayedPage = nil
+        displayedRowOrder = nil
+        requiredBrowseRevision = 0
+        lastRevision = nil
+        lastCalibrationDate = nil
+        isCalibrating = false
+        activity = nil
+        resetChangeTracking()
+        guard let controller else {
+            isStopping = false
+            statusMessage = "已停止"
+            return
+        }
+        self.controller = nil
+        isStopping = true
+        statusMessage = "正在停止并保存"
+        let stopping = Task.detached(priority: .utility) {
+            controller.stop()
+            return controller.currentStatus()
+        }
+        stoppingTask = stopping
+        Task {
+            let status = await stopping.value
+            await startup?.value
+            self.finishStop(generation: generation, status: status)
+        }
+    }
+
+    func coverageIssues() async -> [ScanIssue] {
+        guard let controller else { return [] }
+        return await Task.detached(priority: .utility) { controller.coverageIssues() }.value
+    }
+
+    func setWindowVisible(_ visible: Bool) {
+        guard windowVisible != visible else { return }
+        windowVisible = visible
+        if !visible {
+            displayedPage = nil
+            displayedRowOrder = nil
+            controller?.releaseNameSearchResources()
+        }
+        if refreshTimer != nil { scheduleRefresh() }
+        if isMonitoring, startupTask == nil || isPresentingPreviousIndex {
+            refresh()
+            if visible { poll() }
+        }
+    }
+
+    func refresh() {
+        refreshContent(userInitiated: true)
+    }
+
+    /// Wait for the initial index and the requested presentation read to publish.
+    var isScanningFirstIndex: Bool { controller?.hasInitialPreview ?? false }
+
+    func waitForContent(allowPreview: Bool = false) async {
+        if !allowPreview || !isScanningFirstIndex { await startupTask?.value }
+        await contentTask?.value
+    }
+
+    var monitoringStatus: MonitoringStatus? { controller?.currentStatus() }
+
+    private func updateBrowsedDirectory() {
+        guard let controller else { return }
+        if startupTask != nil { controller.prioritizeInitialDirectory(currentDirectoryPath) }
+        let path = isMonitoring && windowVisible && query.isEmpty && startupTask == nil ? currentDirectoryPath : nil
+        controller.setBrowsedDirectory(path) { [weak self, weak controller] revision in
+            Task { @MainActor in
+                guard let self, let controller, self.controller === controller, self.windowVisible,
+                      self.query.isEmpty, self.currentDirectoryPath == path else { return }
+                self.requiredBrowseRevision = max(self.requiredBrowseRevision, revision)
+                if self.contentTask == nil, self.lastRevision.map({ $0 < revision }) ?? true {
+                    self.refreshContent(userInitiated: false)
+                }
+            }
+        }
+    }
+
+    private func refreshContent(userInitiated: Bool) {
+        updateBrowsedDirectory()
+        guard let controller, startupTask == nil || isPresentingPreviousIndex else {
+            results = []
+            if !searchHighlights.isEmpty { searchHighlights = [:] }
+            recordsCount = 0
+            totals = .zero
+            currentDirectoryTotals = nil
+            isLoading = isMonitoring
+            return
+        }
+        queryGeneration &+= 1
+        let requestStarted = ProcessInfo.processInfo.systemUptime
+        let queryGeneration = queryGeneration
+        let generation = generation
+        let root = rootPath
+        let directory = currentDirectoryPath
+        let query = query
+        let fuzzy = fuzzySearch
+        let searchDirectory = searchScope == .directory ? directory : nil
+        let indexSort = sortField == .change ? DirectorySort.allocated : sortField
+        let indexAscending = sortField != .change && ascending
+        let rootOrdered = query.isEmpty && directory == root && indexSort == .allocated && !indexAscending
+        let sortOrder = [indexSort.comparator(ascending: indexAscending), KeyPathComparator<SearchResult>(\.metadata.path)]
+        let window = windowVisible
+        let sampleDirectory = query.isEmpty && window
+        let previous = window && query.isEmpty && DirectoryRowOrder.eligibleCounts.contains(results.count) ? results : []
+        let priorOrder = displayedRowOrder
+        let order = DirectoryRowOrder(comparators: sortOrder)
+        let trackRows = window && query.isEmpty && (directory != root || rootOrdered)
+        let token = trackRows && !userInitiated && priorOrder == order ? displayedPage : nil
+        let recorder = diagnostics
+        contentTask?.cancel()
+        if userInitiated && window { isLoading = true }
+        contentTask = Task.detached(priority: window ? .userInitiated : .utility) {
+            guard !Task.isCancelled else { return }
+            let fileQuery = window && !query.isEmpty ? FileSearchQuery(query, fuzzy: fuzzy) : nil
+            func readSnapshot(since token: IndexStore.DirectoryPageToken?) -> ContentSnapshot? {
+                let queuedAt = ProcessInfo.processInfo.systemUptime
+                return controller.withPresentationStore { store -> ContentSnapshot? in
+                    let readStarted = ProcessInfo.processInfo.systemUptime
+                    guard !Task.isCancelled else { return nil }
+                    var results: [SearchResult] = []
+                    var scanned: Bool?
+                    var changes: Set<String>?
+                    if let fileQuery {
+                        guard let search = store.activeFileSearch(fileQuery, inDirectory: searchDirectory,
+                                                                 isCancelled: { Task.isCancelled }) else { return nil }
+                        results = search.results
+                        scanned = search.scannedIndex
+                        if let recorder {
+                            var event = DiagnosticsEvent(category: "name_search")
+                            event.revision = store.revision
+                            event.durationMilliseconds = (ProcessInfo.processInfo.systemUptime - readStarted) * 1000
+                            event.queueWaitMilliseconds = (readStarted - queuedAt) * 1000
+                            event.records = store.recordCount
+                            event.details = ["strategy": search.strategy, "fullIndex": String(search.scannedIndex),
+                                             "returnedRows": String(results.count),
+                                             "queryUTF8Bytes": String(query.utf8.count), "fuzzy": String(fuzzy)]
+                            recorder.record(event)
+                        }
+                    } else if let token, let delta = store.directoryRowChanges(at: directory, since: token) {
+                        results = delta.rows
+                        changes = delta.paths
+                    } else if sampleDirectory {
+                        results = store.directoryContents(at: directory)
+                    }
+                    if !window, let recorder {
+                        var event = DiagnosticsEvent(category: "background_summary")
+                        event.details = ["directoryHistory": String(sampleDirectory)]
+                        recorder.record(event)
+                    }
+                    return ContentSnapshot(
+                        requestUptime: requestStarted,
+                        revision: store.revision,
+                        recordsCount: store.recordCount,
+                        rootTotals: store.totals(at: root) ?? .zero,
+                        coveragePaths: window ? store.uncoveredPaths(under: directory) : [],
+                        currentTotals: window ? store.totals(at: directory) : nil,
+                        calibrationDate: store.lastCalibrationDate,
+                        directoryPath: directory,
+                        results: results, changedPaths: changes,
+                        directoryPage: trackRows && (changes != nil || DirectoryRowOrder.eligibleCounts.contains(results.count))
+                            ? store.trackDirectoryPage(at: directory) : nil,
+                        scannedSearchIndex: scanned,
+                        queueWaitMilliseconds: (readStarted - queuedAt) * 1000,
+                        readDurationMilliseconds: (ProcessInfo.processInfo.systemUptime - readStarted) * 1000
+                    )
+                }
+            }
+            guard var snapshot = readSnapshot(since: token) else { return }
+            guard !Task.isCancelled else { return }
+            if window {
+                if query.isEmpty {
+                    if let paths = snapshot.changedPaths,
+                       let patched = order.applying(paths: paths, replacements: snapshot.results, to: previous) {
+                        snapshot.results = patched
+                        snapshot.strictRowOrder = order
+                    } else {
+                        if snapshot.changedPaths != nil {
+                            guard let full = readSnapshot(since: nil) else { return }
+                            snapshot = full
+                        }
+                        snapshot.strictRowOrder = order.sort(&snapshot.results, previous: previous, priorOrder: priorOrder)
+                    }
+                } else {
+                    snapshot.results.sort(using: sortOrder)
+                    if let fileQuery {
+                        for result in snapshot.results {
+                            guard !Task.isCancelled else { return }
+                            snapshot.searchHighlights[result.id] = fileQuery.highlight(for: result.metadata, relativeTo: root)
+                        }
+                    }
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await self.applyContent(snapshot, controller: controller, generation: generation, queryGeneration: queryGeneration)
+        }
+    }
+
+    func open(_ result: SearchResult) {
+        if !query.isEmpty {
+            locate(result.metadata)
+        } else if result.metadata.kind == .directory {
+            openDirectory(result.id)
+        }
+    }
+
+    func locate(_ record: FileMetadata) {
+        let parent = PathRules.parent(of: record.path) ?? rootPath
+        openDirectory(PathRules.contains(parent, under: rootPath) ? parent : rootPath, locating: record.path)
+    }
+
+    func select(_ record: FileMetadata) {
+        guard PathRules.contains(record.path, under: rootPath) else { return }
+        if record.kind == .directory { openDirectory(record.path) }
+        else if !query.isEmpty || PathRules.parent(of: record.path) != currentDirectoryPath { locate(record) }
+        else { locatedPath = record.path }
+    }
+
+    func openDirectory(_ path: String, locating item: String? = nil) {
+        guard isMonitoring, PathRules.contains(path, under: rootPath) else { return }
+        guard !query.isEmpty || currentDirectoryPath != path || item != nil else { return }
+        query = ""
+        if currentDirectoryPath != path {
+            resetDirectoryChangeTracking()
+            currentDirectoryPath = path
+        }
+        locatedPath = item
+        refresh()
+    }
+
+    func sort(by field: DirectorySort) {
+        guard field != .change || query.isEmpty else { return }
+        let previous = tableSortField
+        let reverse = !tableAscending
+        ascending = previous == field ? reverse : field == .name
+        sortField = field
+        updateChangeOrder()
+        if field == .change, previous == .change { return }
+        refresh()
+    }
+
+    private func updateChangeOrder() {
+        guard sortField == .change, query.isEmpty, !directoryChanges.isEmpty else {
+            changeOrderedResults = nil
+            return
+        }
+        var changed: [(offset: Int, delta: Int64)] = []
+        var unchanged: [SearchResult] = []
+        for (offset, row) in results.enumerated() {
+            let delta = directoryChanges[row.id] ?? 0
+            if delta == 0 { unchanged.append(row) }
+            else { changed.append((offset, delta)) }
+        }
+        guard !changed.isEmpty else { changeOrderedResults = nil; return }
+        changed.sort { lhs, rhs in
+            if lhs.delta == rhs.delta { return lhs.offset < rhs.offset }
+            return ascending ? lhs.delta < rhs.delta : lhs.delta > rhs.delta
+        }
+        let split = changed.firstIndex { ascending ? $0.delta > 0 : $0.delta < 0 } ?? changed.endIndex
+        var ordered = changed[..<split].map { results[$0.offset] }
+        ordered.append(contentsOf: unchanged)
+        ordered.append(contentsOf: changed[split...].map { results[$0.offset] })
+        changeOrderedResults = ordered
+    }
+
+    func relativePath(_ path: String) -> String {
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        return path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : path
+    }
+
+    func goToParent() {
+        guard query.isEmpty, currentDirectoryPath != rootPath,
+              let parent = PathRules.parent(of: currentDirectoryPath),
+              PathRules.contains(parent, under: rootPath) else { return }
+        openDirectory(parent)
+    }
+
+    func calibrateCurrentDirectory() {
+        calibrate(scope: .directory(currentDirectoryPath))
+    }
+
+    func calibrate() {
+        calibrate(scope: .full)
+    }
+
+    private func calibrate(scope: CalibrationScope) {
+        guard let controller, canCalibrate else { return }
+        let generation = generation
+        let previousAllocated: Int64
+        switch scope {
+        case .full:
+            previousAllocated = totals.allocatedSize
+            statusMessage = "正在完整校准"
+        case let .directory(path):
+            previousAllocated = currentDirectoryTotals?.allocatedSize ?? 0
+            statusMessage = "正在刷新 \(PathRules.name(of: path))"
+        }
+        isCalibrating = true
+        let delay = lowIOCalibration ? 0.005 : 0
+        Task.detached(priority: .utility) {
+            do {
+                switch scope {
+                case .full:
+                    try controller.rebuild(directoryDelay: delay)
+                case let .directory(path):
+                    try controller.rebuild(at: path, directoryDelay: delay)
+                }
+                await self.finishCalibrate(controller: controller, generation: generation, scope: scope, previousAllocated: previousAllocated, error: nil)
+            } catch {
+                await self.finishCalibrate(controller: controller, generation: generation, scope: scope, previousAllocated: previousAllocated, error: error)
+            }
+        }
+    }
+
+    private func finishCalibrate(
+        controller: IndexController,
+        generation: UInt64,
+        scope: CalibrationScope,
+        previousAllocated: Int64,
+        error: Error?
+    ) {
+        guard self.generation == generation, self.controller === controller else { return }
+        isCalibrating = false
+        let status = controller.currentStatus()
+        lastCalibrationDate = status.lastCalibrationDate
+        lastCalibrationDurationMilliseconds = status.lastRebuildDurationMilliseconds
+        lastCalibrationDirectoryCount = status.lastRebuildDirectoryCount
+        lastCalibrationDirectoriesPerSecond = status.lastRebuildDurationMilliseconds > 0
+            ? Double(status.lastRebuildDirectoryCount) * 1000 / status.lastRebuildDurationMilliseconds
+            : 0
+        if error == nil && status.issues.isEmpty {
+            let date = Date()
+            switch scope {
+            case .full:
+                let current = controller.withStore { $0.totals(at: rootPath)?.allocatedSize ?? 0 }
+                calibrationJournal.recordFull(
+                    previousAllocated: previousAllocated,
+                    currentAllocated: current,
+                    baseDays: calibrationBaseDays,
+                    date: date
+                )
+            case let .directory(path):
+                if let result = controller.withStore({ $0.record(at: path) }) {
+                    let current = controller.withStore { $0.totals(at: path)?.allocatedSize ?? 0 }
+                    calibrationJournal.recordLocal(metadata: result, previousAllocated: previousAllocated, currentAllocated: current, date: date)
+                }
+            }
+            lastLocalCalibrationDate = calibrationJournal.localRecords.values.map(\.date).max()
+            nextFullCalibrationDate = calibrationJournal.nextFullCalibrationDate
+            persistCalibrationJournal(sync: false)
+        }
+        statusMessage = error == nil ? "校准完成" : "校准失败"
+        errorText = error.map(InterfaceLanguage.message(for:)) ?? Self.monitoringErrorText(for: status)
+        refresh()
+    }
+
+    private func finishStart(controller: IndexController, generation: UInt64) {
+        guard self.generation == generation, self.controller === controller else {
+            Task.detached(priority: .utility) { controller.stop() }
+            return
+        }
+        let status = controller.currentStatus()
+        publishCoverageStatus(status)
+        if calibrationJournal.lastFullCalibrationDate == nil,
+           status.isCaughtUp,
+           let calibrationDate = status.lastCalibrationDate {
+            let current = controller.withStore { $0.totals(at: rootPath)?.allocatedSize ?? 0 }
+            calibrationJournal.recordFull(
+                previousAllocated: current,
+                currentAllocated: current,
+                baseDays: calibrationBaseDays,
+                date: calibrationDate
+            )
+            nextFullCalibrationDate = calibrationJournal.nextFullCalibrationDate
+            persistCalibrationJournal(sync: false)
+        }
+        if persistsPreferences {
+            UserDefaults.standard.set(true, forKey: "restoreMonitoring")
+        }
+        scheduleRefresh()
+        refresh()
+    }
+
+    private func failStart(controller: IndexController, generation: UInt64, error: Error) {
+        guard self.generation == generation, self.controller === controller else { return }
+        isPresentingPreviousIndex = false
+        isMonitoring = false
+        isLoading = false
+        self.controller = nil
+        statusMessage = "启动失败"
+        errorText = InterfaceLanguage.message(for: error)
+    }
+
+    private func finishStop(generation: UInt64, status: MonitoringStatus) {
+        guard self.generation == generation else { return }
+        stoppingTask = nil
+        isStopping = false
+        statusMessage = "已停止"
+        lastCalibrationDate = status.lastCalibrationDate
+        errorText = Self.monitoringErrorText(for: status)
+    }
+
+    private func applyContent(_ snapshot: ContentSnapshot, controller: IndexController, generation: UInt64, queryGeneration: UInt64) {
+        guard self.generation == generation,
+              self.queryGeneration == queryGeneration,
+              self.controller === controller else { return }
+        let publishStarted = ProcessInfo.processInfo.systemUptime
+        contentTask = nil
+        lastRevision = snapshot.revision
+        publishIfChanged(snapshot.recordsCount, at: \.recordsCount)
+        publishIfChanged(snapshot.rootTotals, at: \.totals)
+        publishIfChanged(snapshot.calibrationDate, at: \.lastCalibrationDate)
+        if isPresentingPreviousIndex, startupTask == nil {
+            // finishStart issued a new query generation against the replacement.
+            isPresentingPreviousIndex = false
+            statusMessage = Self.monitoringStatusMessage(for: controller.currentStatus())
+        }
+        if !isPresentingPreviousIndex {
+            historyIsDirty = true
+            updateChangeMetrics()
+        }
+        if !windowVisible {
+            publishIfChanged(false, at: \.isLoading)
+            return
+        }
+        presentedDirectoryPath = snapshot.directoryPath
+        publishIfChanged(snapshot.coveragePaths, at: \.uncoveredPaths)
+        publishIfChanged(snapshot.currentTotals, at: \.currentDirectoryTotals)
+        displayedPage = snapshot.strictRowOrder == nil ? nil : snapshot.directoryPage
+        displayedRowOrder = snapshot.strictRowOrder
+        publishIfChanged(snapshot.searchHighlights, at: \.searchHighlights)
+        publishIfChanged(snapshot.results, at: \.results)
+        lastQueryDurationMilliseconds = snapshot.readDurationMilliseconds
+        let published = ProcessInfo.processInfo.systemUptime
+        let queryMilliseconds = (published - snapshot.requestUptime) * 1000
+        queryTiming.send(queryMilliseconds)
+        publishIfChanged(false, at: \.isLoading)
+        if let diagnostics {
+            var event = DiagnosticsEvent(category: "ui_content")
+            event.records = snapshot.recordsCount
+            event.revision = snapshot.revision
+            event.durationMilliseconds = queryMilliseconds
+            event.queueWaitMilliseconds = snapshot.queueWaitMilliseconds
+            event.details = ["uptime": String(published),
+                             "search": String(!query.isEmpty), "results": String(results.count),
+                             "readMilliseconds": String(snapshot.readDurationMilliseconds),
+                             "publishMilliseconds": String((published - publishStarted) * 1000)]
+            if let changes = snapshot.changedPaths { event.details["changedDirectoryRows"] = String(changes.count) }
+            if let scanned = snapshot.scannedSearchIndex { event.details["fullSearch"] = String(scanned) }
+            diagnostics.record(event)
+        }
+        if query.isEmpty && snapshot.revision < requiredBrowseRevision {
+            refreshContent(userInitiated: false)
+        }
+    }
+
+    private func publishIfChanged<Value: Equatable>(_ value: Value, at keyPath: ReferenceWritableKeyPath<IndexViewModel, Value>) {
+        guard self[keyPath: keyPath] != value else { return }
+        self[keyPath: keyPath] = value
+    }
+
+    func historyReport(at directory: String) -> ActivityReport? {
+        guard PathRules.contains(directory, under: rootPath) else { return nil }
+        return activity?.report(directory: directory, interval: changeInterval.seconds)
+    }
+
+    func indexedDirectoryTotals(at path: String) async -> DirectoryTotals? {
+        guard let controller, PathRules.contains(path, under: rootPath) else { return nil }
+        let totals = await Task.detached(priority: .userInitiated) {
+            controller.withPresentationStore { $0.totals(at: path) }
+        }.value
+        return self.controller === controller ? totals : nil
+    }
+
+    func activityPaths(_ paths: [String], includeHistory: Bool) async -> [String: ActivityPathStatus] {
+        guard let controller, !paths.isEmpty else { return [:] }
+        let activity = self.activity
+        let interval = changeInterval.seconds
+        let job = Task.detached(priority: .userInitiated) { () -> [String: ActivityPathStatus] in
+            var statuses = controller.withPresentationStore { store in
+                var indexed: [String: ActivityPathStatus] = [:]
+                for path in paths {
+                    if let record = store.record(at: path) { indexed[path] = .indexed(record) }
+                }
+                return indexed
+            }
+            for path in paths where statuses[path] == nil {
+                if Task.isCancelled { return [:] }
+                var information = stat()
+                let missing = lstat(path, &information) != 0 && (errno == ENOENT || errno == ENOTDIR)
+                let hasChildren = includeHistory && activity?.report(directory: path, interval: interval).children.isEmpty == false
+                statuses[path] = missing ? .missing(hasChildren: hasChildren) : .unindexed(hasChildren: hasChildren)
+            }
+            return statuses
+        }
+        return await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+    }
+
+    func updateChangeMetrics() {
+        let now = Date()
+        guard let activity else { return }
+        let report = activity.report(directory: currentDirectoryPath, interval: changeInterval.seconds,
+                                     summaryOnly: !windowVisible, now: now)
+        publishIfChanged(report.rootSession, at: \.sessionChangeBytes)
+        publishIfChanged(report.rootRate, at: \.changeRatePerSecond)
+        guard windowVisible else { return }
+        publishIfChanged(report.directoryRate, at: \.directoryRatePerSecond)
+        publishIfChanged(report.net, at: \.intervalChangeBytes)
+        publishIfChanged(report.children, at: \.directoryChanges)
+        publishIfChanged(report.correction, at: \.activityCorrection)
+        publishIfChanged(report.limited, at: \.activityLimited)
+        publishIfChanged(report.sources, at: \.activitySources)
+        publishIfChanged(report.incompleteCoverage, at: \.pastCoverageIncomplete)
+        publishIfChanged(report.gap, at: \.activityGap)
+        publishIfChanged(report.resolution, at: \.activityResolution)
+        publishIfChanged(report.trend, at: \.directoryTrend)
+        publishIfChanged(report.complete, at: \.hasFullChangeHistory)
+    }
+
+    private func resetDirectoryChangeTracking() {
+        directoryRatePerSecond = 0
+        intervalChangeBytes = 0
+        directoryChanges = [:]
+        directoryTrend = nil
+        hasFullChangeHistory = false
+    }
+
+    private func resetChangeTracking() {
+        resetDirectoryChangeTracking()
+        presentedDirectoryPath = nil
+        locatedPath = nil
+        sessionChangeBytes = 0
+        changeRatePerSecond = 0
+        availableCapacity = 0
+        totalCapacity = 0
+        issueCount = 0
+        permissionIssueCount = 0
+        coverageRevision = 0
+        hasIncompleteSubtrees = false
+        uncoveredPaths = []
+    }
+
+    func clearChangeHistory() {
+        historyGeneration &+= 1
+        let current = historyURL ?? snapshotURLOverride.map(ChangeHistoryStore.activityURL(for:))
+        let legacy = legacyHistoryURL ?? snapshotURLOverride.map(ChangeHistoryStore.legacyURL(for:))
+        if let current { ChangeHistoryStore.delete(at: current) }
+        if let legacy { ChangeHistoryStore.delete(at: legacy) }
+        activity?.clear()
+        historyIsDirty = false
+        updateChangeMetrics()
+    }
+
+    private func persistCalibrationJournal(sync: Bool) {
+        guard let calibrationJournalURL else { return }
+        if sync {
+            try? CalibrationStore.saveSync(calibrationJournal, to: calibrationJournalURL)
+        } else {
+            CalibrationStore.saveAsync(calibrationJournal, to: calibrationJournalURL)
+        }
+    }
+
+    private func persistChangeHistory(force: Bool = false) {
+        guard let activity, let controller, startupTask == nil, let historyURL, historyIsDirty || force,
+              force || Date().timeIntervalSince(lastHistorySave) >= 60 else { return }
+        historyIsDirty = false
+        lastHistorySave = Date()
+        let archive = controller.withStore { store in
+            activity.archive(scope: activityScope, eventID: store.lastEventID, records: store.recordCount,
+                             allocated: store.totals(at: store.rootPath)?.allocatedSize ?? 0)
+        }
+        let history = StoredChangeHistory(activity: archive)
+        if force {
+            try? ChangeHistoryStore.saveSync(history, to: historyURL)
+        } else {
+            ChangeHistoryStore.saveAsync(history, to: historyURL)
+        }
+    }
+
+    func updateVolumeCapacity() {
+        guard let attributes = try? FileManager.default.attributesOfFileSystem(forPath: rootPath) else { return }
+        let available = (attributes[FileAttributeKey(rawValue: "NSFileSystemFreeSize")] as? NSNumber)?.int64Value ?? 0
+        let total = (attributes[FileAttributeKey(rawValue: "NSFileSystemSize")] as? NSNumber)?.int64Value ?? 0
+        publishIfChanged(available, at: \.availableCapacity)
+        publishIfChanged(total, at: \.totalCapacity)
+    }
+
+    private func poll() {
+        guard let controller, !isStopping, pollingGeneration != generation else { return }
+        let generation = generation
+        pollingGeneration = generation
+        let now = Date()
+        let includeStatus = now.timeIntervalSince(lastStatusPoll) >= 0.9
+        if includeStatus { lastStatusPoll = now }
+        Task.detached(priority: .utility) {
+            let state = controller.presentationState(includeStatus: includeStatus)
+            await self.applyPoll(revision: state.revision, status: state.status, controller: controller, generation: generation)
+        }
+    }
+
+    private func publishCoverageStatus(_ status: MonitoringStatus) {
+        publishIfChanged(status.totalIssueCount, at: \.issueCount)
+        publishIfChanged((status.issueCounts[EPERM] ?? 0) + (status.issueCounts[EACCES] ?? 0), at: \.permissionIssueCount)
+        publishIfChanged(status.hasIncompleteSubtrees, at: \.hasIncompleteSubtrees)
+        publishIfChanged(status.coverageRevision, at: \.coverageRevision)
+    }
+
+    private func applyPoll(revision: UInt64, status: MonitoringStatus?, controller: IndexController, generation: UInt64) {
+        guard self.generation == generation, self.controller === controller else { return }
+        pollingGeneration = nil
+        if lastRevision != revision, contentTask == nil { refreshContent(userInitiated: false) }
+        guard let status else { return }
+        // Retry binding the current path if its vnode was moved or replaced.
+        if windowVisible && query.isEmpty { updateBrowsedDirectory() }
+        if let diagnostics, lastRecordedCatchUp != status.eventQueueCaughtUp {
+            lastRecordedCatchUp = status.eventQueueCaughtUp
+            var event = DiagnosticsEvent(category: "ui_catchup")
+            event.issueCount = status.totalIssueCount
+            event.details = ["caughtUp": String(status.eventQueueCaughtUp), "incomplete": String(status.hasIncompleteSubtrees),
+                             "uptime": String(ProcessInfo.processInfo.systemUptime)]
+            diagnostics.record(event)
+        }
+        if windowVisible { updateVolumeCapacity() }
+        updateChangeMetrics()
+        persistChangeHistory()
+        if !isCalibrating && !isPresentingPreviousIndex {
+            publishIfChanged(Self.monitoringStatusMessage(for: status), at: \.statusMessage)
+        }
+        publishIfChanged(status.lastCalibrationDate, at: \.lastCalibrationDate)
+        publishCoverageStatus(status)
+        publishIfChanged(Self.monitoringErrorText(for: status), at: \.errorText)
+        let now = Date()
+        let fullIsDue = calibrationJournal.nextFullCalibrationDate.map { now >= $0 }
+            ?? calibrationJournal.lastFullCalibrationDate.map { now.timeIntervalSince($0) >= calibrationInterval }
+            ?? true
+        if calibrationInterval.isFinite,
+           status.isCaughtUp,
+           !status.isSaving,
+           !status.isSavePending,
+           !isCalibrating,
+           contentTask == nil {
+            if fullIsDue {
+                calibrate()
+            } else {
+                scheduleAutomaticLocalCalibration(now: now, controller: controller)
+            }
+        }
+    }
+
+    private func scheduleAutomaticLocalCalibration(now: Date, controller: IndexController) {
+        guard calibrationJournal.lastFullCalibrationDate != nil,
+              now.timeIntervalSince(lastAutomaticLocalCalibration) >= 900 else { return }
+        lastAutomaticLocalCalibration = now
+        let candidates = controller.calibrationCandidates().filter { $0.metadata.path != rootPath }
+        var best: (metadata: FileMetadata, allocatedSize: Int64)?
+        var bestScore = -Double.infinity
+        for candidate in candidates {
+            let effectiveDate = calibrationJournal.effectiveDate(for: candidate.metadata)
+            let age = now.timeIntervalSince(effectiveDate)
+            let risky = calibrationJournal.isRisky(candidate.metadata)
+            guard age >= 86_400 || risky && age >= 3_600 else { continue }
+            let sizeScore = min(3_600, log10(Double(max(1, candidate.allocatedSize))) * 60)
+            let score = age + (risky ? 86_400 : 0) + sizeScore
+            if score > bestScore {
+                best = candidate
+                bestScore = score
+            }
+        }
+        if let best {
+            calibrate(scope: .directory(best.metadata.path))
+        }
+    }
+
+    private func scheduleRefresh() {
+        refreshTimer?.invalidate()
+        let hidden = !windowVisible
+        let interval: TimeInterval
+        if hidden {
+            interval = 5
+        } else {
+            interval = query.isEmpty ? 1 : 0.2
+        }
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.poll()
+            }
+        }
+        if hidden { timer.tolerance = 0.5 }
+        refreshTimer = timer
+    }
+
+    static func snapshotURL(for root: String) -> URL {
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SpaceHelper", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let name = Data(root.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+        return directory.appendingPathComponent("\(name).shidx")
+    }
+
+    static func historyURL(for root: String) -> URL {
+        snapshotURL(for: root).deletingPathExtension().appendingPathExtension("history.json")
+    }
+}
+
+extension SearchResult {
+
+    var displayLogicalSize: Int64 {
+        metadata.kind == .directory ? totals?.logicalSize ?? 0 : Int64(clamping: metadata.logicalSize)
+    }
+
+    var displayAllocatedSize: Int64 {
+        metadata.kind == .directory ? totals?.allocatedSize ?? 0 : Int64(clamping: metadata.allocatedSize)
+    }
+
+    var displayFileCount: Int64 {
+        metadata.kind == .directory ? totals?.fileCount ?? 0 : metadata.kind == .file ? 1 : 0
+    }
+
+    var displayUniqueAllocatedSize: Int64 {
+        if metadata.kind == .directory { return totals?.uniqueAllocatedSize ?? 0 }
+        return DirectoryTotals.file(metadata).uniqueAllocatedSize
+    }
+
+    var displayFreeableSize: Int64 {
+        if metadata.kind == .directory { return totals?.freeableSize ?? 0 }
+        return DirectoryTotals.file(metadata).freeableSize
+    }
+}
+
+@MainActor
+enum SelfTest {
+    struct Failure: Error, CustomStringConvertible {
+        let description: String
+        init(_ description: String) { self.description = description }
+    }
+
+    private static func verifyDirectoryOrdering(directory: FileMetadata) throws {
+        func row(_ i: Int, size: Int64) -> SearchResult {
+            let name = "item-\(i)"
+            let record = directory.replacing(path: PathRules.join(directory.path, name), name: name)
+            return SearchResult(metadata: record, totals: DirectoryTotals(logicalSize: size, allocatedSize: size,
+                                                                          fileCount: size, directoryCount: 0))
+        }
+        let source = (0..<300).map { row($0, size: Int64($0)) }
+        for field in [DirectorySort.name, .allocated, .logical, .files] {
+            for ascending in [false, true] {
+                let comparators = [field.comparator(ascending: ascending), KeyPathComparator<SearchResult>(\.metadata.path)]
+                let order = DirectoryRowOrder(comparators: comparators)
+                var previous = source
+                let token = order.sort(&previous, previous: [], priorOrder: nil)
+                guard token == order else { throw Failure("Expected a strict directory order") }
+                var edited = Array(source.dropFirst(4).reversed())
+                edited[0] = row(299, size: 4)
+                edited.append(row(301, size: 5))
+                let expected = edited.sorted(using: comparators)
+                let replacements = [row(299, size: 4), row(301, size: 5)]
+                let paths = Set(source.prefix(4).map(\.id) + replacements.map(\.id))
+                guard order.applying(paths: paths, replacements: replacements, to: previous) == expected else {
+                    throw Failure("Incremental directory rows differ for \(field)")
+                }
+                _ = order.sort(&edited, previous: previous, priorOrder: token)
+                guard edited == expected else { throw Failure("Sparse directory sort differs for \(field)") }
+            }
+        }
+        // Introduce equal keys, then reverse the source order. The next
+        // refresh must recover the stable input order within the tied group.
+        let order = DirectoryRowOrder(comparators: [DirectorySort.allocated.comparator(ascending: true)])
+        var previous = source
+        let token = order.sort(&previous, previous: [], priorOrder: nil)
+        let equalKey = row(301, size: 3)
+        guard order.applying(paths: [equalKey.id], replacements: [equalKey], to: previous) == nil else {
+            throw Failure("An incremental tie needs a full directory read")
+        }
+        var tied = source + [equalKey]
+        let expected = tied.sorted(using: order.comparators)
+        let tiedToken = order.sort(&tied, previous: previous, priorOrder: token)
+        guard tiedToken == nil, tied == expected else { throw Failure("Directory sort tie insertion failed") }
+        var reversed = Array(tied.reversed())
+        let reversedExpected = reversed.sorted(using: order.comparators)
+        _ = order.sort(&reversed, previous: tied, priorOrder: tiedToken)
+        guard reversed == reversedExpected else { throw Failure("Directory sort lost stable ties") }
+    }
+
+    static func run() async throws {
+        let probeCases: [([Int32], DiskAccessStatus)] = [
+            ([0, ENOENT], .granted), ([ENOENT, ENOENT], .inconclusive),
+            ([0, EIO], .inconclusive), ([EIO, 0], .inconclusive),
+            ([0, EPERM], .denied), ([EACCES], .denied)
+        ]
+        for (codes, expected) in probeCases {
+            var iterator = codes.makeIterator()
+            let actual = DiskAccessSettings.probe(paths: codes.map { _ in "/fixture" }) { _ in iterator.next()! }
+            guard actual == expected else { throw Failure("Unexpected protected-file probe result") }
+        }
+        guard DiskAccessSettings.openProtectedFile("/") != 0 else { throw Failure("A directory cannot verify protected-file access") }
+
+        var sparseTracker = ChangeTracker(minimumSampleInterval: 60, maximumSamples: 10_080, maximumAge: 604_800, sparseDirectories: true)
+        let start = Date()
+        sparseTracker.record(ChangeSample(date: start, allocatedSize: 300, directories: ["a": 100, "b": 200]))
+        sparseTracker.record(ChangeSample(date: start.addingTimeInterval(61), allocatedSize: 150, directories: ["a": 150]))
+        guard sparseTracker.storedSamples.last?.directories == ["a": 150, "b": -1],
+              sparseTracker.netChange(for: .session, now: start.addingTimeInterval(61)) == -150,
+              sparseTracker.directoryChanges(for: .session, now: start.addingTimeInterval(61)) == ["a": 50] else {
+            throw Failure("SpaceHelperApp sparse history self-test failed")
+        }
+        var prunedTracker = ChangeTracker(minimumSampleInterval: 0, maximumSamples: 2, sparseDirectories: true)
+        prunedTracker.record(ChangeSample(date: start, allocatedSize: 300, directories: ["a": 100, "b": 200]))
+        prunedTracker.record(ChangeSample(date: start.addingTimeInterval(1), allocatedSize: 350, directories: ["a": 150, "b": 200]))
+        prunedTracker.record(ChangeSample(date: start.addingTimeInterval(2), allocatedSize: 350, directories: ["a": 150, "b": 200]))
+        guard prunedTracker.storedSamples.first?.directories == ["a": 150, "b": 200],
+              prunedTracker.directoryChanges(for: .session, now: start.addingTimeInterval(2)) == ["a": 50, "b": 0] else {
+            throw Failure("SpaceHelperApp sparse history pruning self-test failed: samples=\(prunedTracker.storedSamples) changes=\(prunedTracker.directoryChanges(for: .session, now: start.addingTimeInterval(2)))")
+        }
+        var steady = ChangeTracker()
+        for second in 0...120 {
+            steady.record(ChangeSample(date: start.addingTimeInterval(Double(second)), allocatedSize: Int64(second * 4096), directories: [:]))
+        }
+        guard steady.netChange(for: .minute, now: start.addingTimeInterval(120)) == 245_760,
+              steady.ratePerSecond(now: start.addingTimeInterval(120)) == 4096,
+              steady.ratePerSecond(now: start.addingTimeInterval(180)) == 0 else {
+            throw Failure("SpaceHelperApp rolling minute self-test failed")
+        }
+        var journal = CalibrationJournal()
+        journal.recordFull(previousAllocated: 100, currentAllocated: 100, baseDays: 3, date: start)
+        guard journal.nextFullCalibrationDate == start.addingTimeInterval(3 * 86_400) else {
+            throw Failure("SpaceHelperApp initial calibration schedule self-test failed")
+        }
+        journal.recordFull(previousAllocated: 100, currentAllocated: 100, baseDays: 3, date: start)
+        guard journal.nextFullCalibrationDate == start.addingTimeInterval(6 * 86_400) else {
+            throw Failure("SpaceHelperApp calibration extension self-test failed")
+        }
+        journal.recordFull(previousAllocated: 100, currentAllocated: 200_000_000, baseDays: 6, date: start)
+        guard journal.nextFullCalibrationDate == start.addingTimeInterval(3 * 86_400) else {
+            throw Failure("SpaceHelperApp calibration shortening self-test failed")
+        }
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("space-helper-app-selftest-\(UUID().uuidString)")
+        let root = workspace.appendingPathComponent("fixture")
+        let snapshotURL = workspace.appendingPathComponent("index.shidx")
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("folder"), withIntermediateDirectories: true)
+        try Data("alpha".utf8).write(to: root.appendingPathComponent("alpha.txt"))
+        try Data("beta".utf8).write(to: root.appendingPathComponent("folder/beta.bin"))
+        let model = IndexViewModel(snapshotURL: snapshotURL, calibrationInterval: .infinity)
+        defer { model.prepareForTermination() }
+        model.rootPath = root.path
+        model.startMonitoring()
+        model.query = "alpha"
+        model.refresh()
+        await model.waitForContent()
+        guard model.recordsCount == 4,
+              model.results.count == 1,
+              model.results.first?.metadata.name == "alpha.txt",
+              model.isMonitoring,
+              model.lastQueryDurationMilliseconds > 0,
+              model.lastQueryEndToEndMilliseconds >= model.lastQueryDurationMilliseconds,
+              model.lastCalibrationDate != nil,
+              model.errorMessage == nil else {
+            throw Failure("SpaceHelperApp search self-test failed")
+        }
+        let searchResultCount = model.results.count
+
+        model.query = ""
+        model.refresh()
+        guard await wait(until: { !model.isLoading && model.results.count == 2 }),
+              let folder = model.results.first(where: { $0.metadata.name == "folder" }) else {
+            throw Failure("SpaceHelperApp directory listing self-test failed")
+        }
+        try verifyDirectoryOrdering(directory: folder.metadata)
+        model.open(folder)
+        guard await wait(until: { !model.isLoading && model.currentDirectoryPath == folder.metadata.path }),
+              model.results.map(\.metadata.name) == ["beta.bin"] else {
+            throw Failure("SpaceHelperApp directory navigation self-test failed")
+        }
+        let browseResultCount = model.results.count
+        model.goToParent()
+        guard await wait(until: { !model.isLoading && model.currentDirectoryPath == root.path && model.results.count == 2 }) else {
+            throw Failure("SpaceHelperApp parent navigation self-test failed")
+        }
+        try Data("gamma".utf8).write(to: root.appendingPathComponent("gamma.txt"))
+        guard await wait(until: { model.recordsCount == 5 && model.sessionChangeBytes > 0 && model.directoryChanges[root.appendingPathComponent("gamma.txt").path] != nil && model.directoryTrend != nil }),
+              model.availableCapacity > 0 else {
+            throw Failure("SpaceHelperApp change tracking self-test failed: records=\(model.recordsCount) session=\(model.sessionChangeBytes) changes=\(model.directoryChanges) trend=\(model.directoryTrend?.points.count ?? 0) capacity=\(model.availableCapacity)")
+        }
+
+        for query in ["missing", "beta", "alpha"] {
+            model.query = query
+            model.refresh()
+        }
+        guard await wait(until: { !model.isLoading && model.results.map(\.metadata.name) == ["alpha.txt"] }) else {
+            throw Failure("SpaceHelperApp stale query self-test failed")
+        }
+        try? await Task.sleep(for: .milliseconds(200))
+        guard model.results.map(\.metadata.name) == ["alpha.txt"] else {
+            throw Failure("SpaceHelperApp applied a stale query result")
+        }
+        model.calibrate()
+        guard await wait(until: { !model.isCalibrating && model.statusText == "校准完成" }),
+              model.lastCalibrationDurationMilliseconds > 0,
+              model.lastCalibrationDate != nil,
+              model.results.map(\.metadata.name) == ["alpha.txt"] else {
+            throw Failure("SpaceHelperApp calibration self-test failed")
+        }
+        model.query = ""
+        model.refresh()
+        guard await wait(until: { !model.isLoading && model.results.count == 3 }),
+              let folder = model.results.first(where: { $0.metadata.name == "folder" }) else {
+            throw Failure("SpaceHelperApp local calibration listing self-test failed")
+        }
+        model.open(folder)
+        guard await wait(until: { !model.isLoading && model.currentDirectoryPath == folder.metadata.path }) else {
+            throw Failure("SpaceHelperApp local calibration navigation self-test failed")
+        }
+        model.calibrateCurrentDirectory()
+        guard await wait(until: { !model.isCalibrating && model.statusText == "校准完成" }),
+              model.lastLocalCalibrationDate != nil,
+              model.lastCalibrationDirectoryCount > 0 else {
+            throw Failure("SpaceHelperApp local calibration self-test failed")
+        }
+        var presentationStatus = MonitoringStatus()
+        guard InterfaceLanguage.simplifiedChinese.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "正在补齐变化" else {
+            throw Failure("SpaceHelperApp queue status presentation self-test failed")
+        }
+        presentationStatus.eventQueueCaughtUp = true
+        guard InterfaceLanguage.simplifiedChinese.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "监控中" else {
+            throw Failure("SpaceHelperApp caught-up presentation self-test failed")
+        }
+        presentationStatus.totalIssueCount = 12
+        presentationStatus.hasIncompleteSubtrees = true
+        guard InterfaceLanguage.simplifiedChinese.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "监控中 · 12 个路径未覆盖",
+              IndexViewModel.indexedSpaceDetail(issueCount: 12, hasIncompleteSubtrees: true) == "按路径 · 12 个路径未覆盖" else {
+            throw Failure("SpaceHelperApp incomplete coverage presentation self-test failed")
+        }
+        presentationStatus.eventQueueCaughtUp = false
+        guard InterfaceLanguage.simplifiedChinese.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "补扫中 · 12 个路径未覆盖" else {
+            throw Failure("SpaceHelperApp rescan status presentation self-test failed")
+        }
+        let summary = "SELFTEST records=\(model.recordsCount) results=\(searchResultCount) monitoring=\(model.isMonitoring) browse=\(browseResultCount)"
+
+        model.stopMonitoring()
+        guard await wait(until: { !model.isStopping }), model.results.isEmpty else {
+            throw Failure("SpaceHelperApp stop self-test failed")
+        }
+        model.startMonitoring()
+        guard await wait(until: { !model.isLoading && model.recordsCount == 5 && model.results.count == 3 }),
+              model.lastCalibrationDate != nil,
+              model.lastLocalCalibrationDate != nil else {
+            throw Failure("SpaceHelperApp snapshot restart self-test failed: records=\(model.recordsCount) results=\(model.results.map(\.metadata.name)) loading=\(model.isLoading) calibration=\(String(describing: model.lastCalibrationDate)) error=\(String(describing: model.errorMessage))")
+        }
+        model.changeInterval = .day
+        model.updateChangeMetrics()
+        guard model.directoryTrend != nil else {
+            throw Failure("SpaceHelperApp persistent history self-test failed")
+        }
+        model.changeInterval = .minute
+        model.stopMonitoring()
+        guard await wait(until: { !model.isStopping }) else {
+            throw Failure("SpaceHelperApp final stop self-test failed")
+        }
+        try Data("broken".utf8).write(to: snapshotURL)
+        let historyURL = ChangeHistoryStore.activityURL(for: snapshotURL)
+        try Data("broken".utf8).write(to: historyURL)
+        model.startMonitoring()
+        guard await wait(until: { !model.isLoading && model.recordsCount == 5 && model.results.count == 3 }) else {
+            throw Failure("SpaceHelperApp corrupt snapshot recovery self-test failed")
+        }
+        model.stopMonitoring()
+        guard await wait(until: { !model.isStopping }) else {
+            throw Failure("SpaceHelperApp corrupt snapshot stop self-test failed")
+        }
+        try await runCatalogTest(firstRoot: root)
+        print(summary)
+    }
+
+    private static func checkCatalogPresentation(_ catalog: MonitoringCatalog) async throws {
+        catalog.setWindowSection(nil)
+        var publications = 0
+        let subscription = catalog.objectWillChange.sink { publications += 1 }
+        defer { subscription.cancel() }
+        catalog.selectedModel.reportConfigurationError("hidden")
+        try await Task.sleep(for: .milliseconds(100))
+        guard publications == 0 else { throw Failure("Hidden window received a model update") }
+
+        catalog.setWindowSection(.settings)
+        publications = 0
+        catalog.selectedModel.reportConfigurationError("first")
+        catalog.selectedModel.reportConfigurationError("second")
+        guard await wait(until: { publications > 0 }), publications == 1 else {
+            throw Failure("Settings did not receive the completed model update")
+        }
+        guard !catalog.selectedModel.windowVisible else { throw Failure("Settings requested the monitoring presentation") }
+        catalog.setWindowSection(.monitoring)
+        publications = 0
+        catalog.selectedModel.reportConfigurationError("reopened")
+        guard catalog.selectedModel.windowVisible, await wait(until: { publications > 0 }) else {
+            throw Failure("Reopened monitoring window missed a model update")
+        }
+    }
+
+    private static func runCatalogTest(firstRoot: URL) async throws {
+        let secondRoot = firstRoot.deletingLastPathComponent().appendingPathComponent("space-helper-catalog-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: secondRoot) }
+        try FileManager.default.createDirectory(at: secondRoot, withIntermediateDirectories: true)
+        try Data("second".utf8).write(to: secondRoot.appendingPathComponent("second.txt"))
+        let settingsURL = firstRoot.deletingLastPathComponent().appendingPathComponent("space-helper-settings-\(UUID().uuidString)/settings.json")
+        defer { try? FileManager.default.removeItem(at: settingsURL.deletingLastPathComponent()) }
+        // 注入固定探测结果，避免自检依赖宿主是否已授予完全磁盘访问。
+        var hostDiskAccess = DiskAccessStatus.denied
+        let catalog = MonitoringCatalog(
+            settingsURL: settingsURL,
+            migrateLegacyDefaults: false,
+            diskAccessProbe: { hostDiskAccess }
+        )
+        defer { catalog.prepareForTermination() }
+        guard catalog.locations.count == 1, catalog.locations[0].path == "/" else {
+            throw Failure("SpaceHelperApp startup location self-test failed")
+        }
+        let one = 1, many = 2
+        guard catalog.interfaceLanguage == .simplifiedChinese, catalog.appearance == .system,
+              catalog.selectedLocation.displayName(in: .english) == "Internal Startup Disk",
+              InterfaceLanguage.english.text("\(one) 项") == "1 item",
+              InterfaceLanguage.english.text("\(many) 项") == "2 items",
+              InterfaceLanguage.simplifiedChinese.text("\(one) 项") == "1 项" else {
+            throw Failure("SpaceHelperApp interface language resources self-test failed")
+        }
+        try await checkCatalogPresentation(catalog)
+        do {
+            do { try catalog.addLocation(path: firstRoot.path); throw Failure("Overlapping root accepted without confirmation") }
+            catch MonitorLocationError.alreadyCovered {}
+            try catalog.addLocation(path: firstRoot.path, switchOverlaps: true)
+            let selected = catalog.selectedID
+            try catalog.addLocation(path: secondRoot.path, selectAfterAdding: false)
+            guard catalog.selectedID == selected else { throw Failure("Adding from settings switched the dashboard location") }
+        } catch {
+            throw Failure("SpaceHelperApp add location self-test failed: \(error)")
+        }
+        guard let firstID = catalog.locations.first(where: { $0.path == firstRoot.path })?.id,
+              let secondID = catalog.locations.first(where: { $0.path == secondRoot.path })?.id,
+              let disabledStartupID = catalog.locations.first(where: { !$0.isEnabled })?.id,
+              let firstModel = catalog.model(for: firstID),
+              let disabledModel = catalog.model(for: disabledStartupID) else {
+            throw Failure("SpaceHelperApp location identity self-test failed")
+        }
+        // Clearing history from settings must also work before this location has started in the current run.
+        let inactiveSnapshot = catalog.snapshotURL(for: disabledStartupID)
+        let inactiveHistory = ChangeHistoryStore.activityURL(for: inactiveSnapshot)
+        let legacyHistory = ChangeHistoryStore.legacyURL(for: inactiveSnapshot)
+        let selectedHistory = ChangeHistoryStore.activityURL(for: catalog.snapshotURL(for: firstID))
+        for url in [inactiveHistory, legacyHistory, selectedHistory] {
+            try ChangeHistoryStore.saveSync(StoredChangeHistory(), to: url)
+        }
+        disabledModel.clearChangeHistory()
+        guard catalog.selectedID == firstID,
+              !FileManager.default.fileExists(atPath: inactiveHistory.path),
+              !FileManager.default.fileExists(atPath: legacyHistory.path),
+              FileManager.default.fileExists(atPath: selectedHistory.path) else {
+            throw Failure("Clearing inactive location history affected the wrong location")
+        }
+        ChangeHistoryStore.delete(at: selectedHistory)
+        catalog.setLocationEnabled(true, id: disabledStartupID)
+        catalog.select(disabledStartupID)
+        guard !catalog.selectedLocation.isEnabled else { throw Failure("Enabled an overlapping location without confirmation") }
+        catalog.toggleSelectedMonitoring()
+        guard !catalog.selectedModel.isMonitoring else {
+            throw Failure("SpaceHelperApp disabled location start self-test failed")
+        }
+        catalog.select(firstID)
+        catalog.toggleSelectedMonitoring()
+        guard !catalog.selectedModel.isMonitoring,
+              !catalog.fullDiskAccessAcknowledged,
+              catalog.diskAccessStatus == .denied else {
+            throw Failure("SpaceHelperApp missing full disk access start self-test failed")
+        }
+        hostDiskAccess = .inconclusive
+        catalog.toggleSelectedMonitoring()
+        guard !catalog.selectedModel.isMonitoring, catalog.diskAccessStatus == .inconclusive else {
+            throw Failure("SpaceHelperApp inconclusive disk access start self-test failed")
+        }
+        hostDiskAccess = .granted
+        catalog.toggleSelectedMonitoring()
+        guard catalog.fullDiskAccessAcknowledged, catalog.diskAccessStatus == .granted else {
+            throw Failure("SpaceHelperApp verified full disk access self-test failed")
+        }
+        catalog.select(secondID)
+        catalog.toggleSelectedMonitoring()
+        catalog.select(firstID)
+        guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 5 }) else {
+            throw Failure("SpaceHelperApp first location self-test failed: records=\(catalog.selectedModel.recordsCount) loading=\(catalog.selectedModel.isLoading) monitoring=\(catalog.selectedModel.isMonitoring) status=\(catalog.selectedModel.statusText) error=\(String(describing: catalog.selectedModel.errorMessage))")
+        }
+        catalog.select(secondID)
+        guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 2 }) else {
+            throw Failure("SpaceHelperApp second location self-test failed")
+        }
+        guard catalog.fileEventLatency == .standard else { throw Failure("File event latency did not default to 200 ms") }
+        let secondModel = catalog.selectedModel
+        catalog.fileEventLatency = .responsive
+        guard firstModel.fseventsLatency == 0.12, secondModel.fseventsLatency == 0.12,
+              !firstModel.isMonitoring, !secondModel.isMonitoring, !disabledModel.isMonitoring else {
+            throw Failure("File event latency did not restart both active locations")
+        }
+        guard await wait(until: {
+            firstModel.canCalibrate && secondModel.canCalibrate && firstModel.recordsCount == 5 && secondModel.recordsCount == 2
+        }), !disabledModel.isMonitoring else {
+            throw Failure("Changing file event latency did not restore the active locations")
+        }
+        firstModel.calibrate()
+        guard firstModel.isCalibrating, !catalog.selectedModel.isCalibrating, catalog.selectedID == secondID,
+              await wait(until: { !firstModel.isCalibrating && firstModel.statusText == "校准完成" }) else {
+            throw Failure("Calibrating a settings target affected the dashboard location")
+        }
+        catalog.setExcludedPaths([firstRoot.appendingPathComponent("folder").path], id: firstID)
+        catalog.select(firstID)
+        guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 3 && !catalog.selectedModel.isStopping }) else {
+            throw Failure("SpaceHelperApp location exclusion self-test failed: records=\(catalog.selectedModel.recordsCount)")
+        }
+        catalog.setExcludedPaths([], id: firstID)
+        guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 5 }) else {
+            throw Failure("Removed exclusion did not restore existing files")
+        }
+        let settingsBefore = try? FileManager.default.attributesOfItem(atPath: settingsURL.path)
+        for index in 0..<8 {
+            catalog.selectedModel.query = "no-match-\(index)"
+            catalog.selectedModel.refresh()
+            guard await wait(until: { !catalog.selectedModel.isLoading }) else { throw Failure("Query timeout") }
+        }
+        let settingsAfter = try? FileManager.default.attributesOfItem(atPath: settingsURL.path)
+        guard let before = settingsBefore?[.systemFileNumber] as? NSNumber,
+              before == settingsAfter?[.systemFileNumber] as? NSNumber,
+              settingsBefore?[.modificationDate] as? Date == settingsAfter?[.modificationDate] as? Date else {
+            throw Failure("Searching rewrote settings")
+        }
+        catalog.setExcludedPaths([firstRoot.appendingPathComponent("folder").path], id: firstID)
+        catalog.setLocationEnabled(false, id: firstID)
+        guard await wait(until: { !catalog.selectedModel.isStopping }), !catalog.selectedModel.isMonitoring else {
+            throw Failure("Queued rule change restarted a disabled location")
+        }
+        catalog.setLocationEnabled(true, id: firstID)
+        catalog.toggleSelectedMonitoring()
+        guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 3 }) else {
+            throw Failure("Could not restart the first location")
+        }
+        let selectedModel = catalog.selectedModel
+        catalog.interfaceLanguage = .english
+        catalog.appearance = .dark
+        guard catalog.selectedModel === selectedModel, selectedModel.isMonitoring else {
+            throw Failure("Changing language or appearance restarted monitoring")
+        }
+        catalog.prepareForTermination()
+        try? await Task.sleep(for: .milliseconds(100))
+        // 这里验证设置与快照恢复，不验证宿主权限，因此同样注入固定结果
+        let restored = MonitoringCatalog(
+            settingsURL: settingsURL,
+            migrateLegacyDefaults: false,
+            diskAccessProbe: { hostDiskAccess }
+        )
+        defer { restored.prepareForTermination() }
+        guard restored.locations.count == 3, restored.fullDiskAccessAcknowledged,
+              restored.interfaceLanguage == .english, restored.appearance == .dark,
+              restored.fileEventLatency == .responsive, restored.selectedModel.fseventsLatency == 0.12 else {
+            throw Failure("SpaceHelperApp settings restore self-test failed")
+        }
+        restored.restoreMonitoring()
+        restored.select(firstID)
+        guard await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 3 }) else {
+            throw Failure("SpaceHelperApp restored first location self-test failed")
+        }
+        restored.select(secondID)
+        guard await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 2 }) else {
+            throw Failure("SpaceHelperApp restored second location self-test failed")
+        }
+        restored.setExcludedPaths([secondRoot.appendingPathComponent("second.txt").path], id: secondID)
+        hostDiskAccess = .denied
+        guard await wait(until: { restored.diskAccessStatus == .denied && !restored.selectedModel.isStopping }),
+              !restored.selectedModel.isMonitoring else { throw Failure("Rule restart skipped the permission check") }
+    }
+
+    static func benchmark(root rootPath: String) async throws {
+        let root = URL(fileURLWithPath: rootPath).standardizedFileURL
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw Failure("UI benchmark root is not a directory")
+        }
+        let snapshotURL = root.deletingLastPathComponent().appendingPathComponent(".space-helper-ui-benchmark-\(UUID().uuidString).shidx")
+        let historyURL = snapshotURL.deletingPathExtension().appendingPathExtension("history.json")
+        defer {
+            try? FileManager.default.removeItem(at: snapshotURL)
+            try? FileManager.default.removeItem(at: historyURL)
+            try? FileManager.default.removeItem(at: ChangeHistoryStore.activityURL(for: snapshotURL))
+        }
+        let model = IndexViewModel(snapshotURL: snapshotURL)
+        defer { model.prepareForTermination() }
+        model.rootPath = root.path
+
+        let started = ContinuousClock.now
+        model.startMonitoring()
+        guard await wait(until: { !model.isLoading }, timeoutSeconds: 180),
+              model.recordsCount > 0,
+              model.errorMessage == nil,
+              model.results.contains(where: { $0.metadata.kind == .directory }) else {
+            throw Failure("UI benchmark initialization failed")
+        }
+        let readyMilliseconds = milliseconds(since: started)
+
+        for query in ["missing-1", "missing-2", "file-0002", "file-0001"] {
+            model.query = query
+            model.refresh()
+        }
+        let searchStarted = ContinuousClock.now
+        guard await wait(until: { !model.isLoading && model.results.count == 100 }, timeoutSeconds: 30),
+              model.results.allSatisfy({ $0.metadata.name.contains("file-0001") }) else {
+            throw Failure("UI benchmark search failed")
+        }
+        let searchMilliseconds = milliseconds(since: searchStarted)
+        let searchResultCount = model.results.count
+        try? await Task.sleep(for: .milliseconds(200))
+        guard model.results.allSatisfy({ $0.metadata.name.contains("file-0001") }) else {
+            throw Failure("UI benchmark applied a stale result")
+        }
+
+        model.query = ""
+        model.refresh()
+        guard await wait(until: { !model.isLoading }, timeoutSeconds: 30),
+              let directory = model.results.first(where: { $0.metadata.kind == .directory }) else {
+            throw Failure("UI benchmark root listing failed")
+        }
+        let browseStarted = ContinuousClock.now
+        model.open(directory)
+        guard await wait(until: { !model.isLoading && model.currentDirectoryPath == directory.metadata.path && !model.results.isEmpty }, timeoutSeconds: 30) else {
+            throw Failure("UI benchmark directory navigation failed")
+        }
+        let browseMilliseconds = milliseconds(since: browseStarted)
+        let recordCount = model.recordsCount
+
+        let stopStarted = ContinuousClock.now
+        model.stopMonitoring()
+        guard await wait(until: { !model.isStopping }, timeoutSeconds: 180), model.errorMessage == nil else {
+            throw Failure("UI benchmark stop failed")
+        }
+        print("UIBENCH records=\(recordCount) ready_ms=\(readyMilliseconds) search_ms=\(searchMilliseconds) browse_ms=\(browseMilliseconds) stop_ms=\(milliseconds(since: stopStarted)) search_results=\(searchResultCount)")
+    }
+
+    private static func wait(until condition: () -> Bool, timeoutSeconds: Int = 10) async -> Bool {
+        for _ in 0..<(timeoutSeconds * 1000) {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        return condition()
+    }
+
+    private static func milliseconds(since start: ContinuousClock.Instant) -> Double {
+        let components = start.duration(to: .now).components
+        return (Double(components.seconds) + Double(components.attoseconds) / 1_000_000_000_000_000_000) * 1000
+    }
+}

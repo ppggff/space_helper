@@ -1,0 +1,683 @@
+import SwiftUI
+import SpaceHelperCore
+
+struct MetricView: View {
+    let title: String
+    let value: String
+    let detail: String
+    var tint: Color = .primary
+
+    static func changeTint(_ bytes: Int64) -> Color {
+        if bytes == 0 { return .secondary }
+        return bytes > 0 ? .orange : .green
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+            Text(value).font(.headline).foregroundStyle(tint).lineLimit(1)
+            Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(7)
+        .nativeGroupBackground()
+    }
+}
+
+extension View {
+    func dashboardCard() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6)
+        return background(.background, in: shape)
+            .clipShape(shape)
+            .overlay { shape.strokeBorder(.quaternary).allowsHitTesting(false) }
+    }
+
+    func nativeGroupBackground() -> some View {
+        // Keep the content insets and drop zones while taking the surface from the system.
+        background {
+            GroupBox { Color.clear }
+                .groupBoxStyle(.automatic)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    func dashboardSegments() -> some View {
+        pickerStyle(.segmented).labelsHidden().controlSize(.small).font(.caption)
+    }
+}
+
+struct PanelLinkStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.caption.weight(.medium))
+            .foregroundStyle(Color.accentColor)
+            .opacity(configuration.isPressed ? 0.65 : 1)
+    }
+}
+
+struct IntervalPicker: View {
+    @Environment(\.interfaceLanguage) private var language
+    @Binding var interval: ChangeInterval
+    var compact = false
+
+    @ViewBuilder var body: some View {
+        if compact {
+            picker.pickerStyle(.menu)
+                .labelsHidden()
+                .controlSize(.small)
+        } else {
+            picker.dashboardSegments()
+        }
+    }
+
+    private var picker: some View {
+        Picker(language.text("时间范围"), selection: $interval) {
+            ForEach(ChangeInterval.allCases, id: \.self) { interval in
+                Text(language.text(interval.label)).tag(interval)
+            }
+        }
+    }
+}
+
+enum DashboardPanelMetrics {
+    static let inset: CGFloat = 8
+    static let headerHeight: CGFloat = 29
+}
+
+struct PanelView<Trailing: View, Content: View>: View {
+    @Environment(\.interfaceLanguage) private var language
+    @Environment(\.dashboardDragHandle) private var dashboardDragHandle
+    let title: String
+    @ViewBuilder var trailing: Trailing
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                if let dashboardDragHandle {
+                    Label(title, systemImage: "line.3.horizontal")
+                        .labelStyle(.titleAndIcon)
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onDrag(dashboardDragHandle.begin)
+                        .help(language.text("拖到另一张卡的标题交换位置，拖到内容区边缘把两张卡排在一起。"))
+                        .accessibilityHint(language.text("拖动可重新排列面板"))
+                } else {
+                    Text(title).font(.callout.weight(.semibold))
+                    Spacer()
+                }
+                trailing.lineLimit(1)
+            }
+            .padding(.horizontal, DashboardPanelMetrics.inset)
+            .frame(height: DashboardPanelMetrics.headerHeight)
+            .overlay(alignment: .bottom) {
+                Divider()
+                    .padding(.horizontal, DashboardPanelMetrics.inset)
+                    .allowsHitTesting(false)
+            }
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(DashboardPanelMetrics.inset)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .nativeGroupBackground()
+    }
+}
+
+extension PanelView where Trailing == Text {
+    init(title: String, trailing: String, @ViewBuilder content: () -> Content) {
+        self.init(title: title, trailing: { Text(trailing).font(.caption2).foregroundColor(.secondary) }, content: content)
+    }
+}
+
+enum SpaceMapStyle: String {
+    case bars, treemap
+}
+
+private struct MapItem: Identifiable {
+    let id: String
+    let name: String
+    let result: SearchResult?
+    let allocated: Int64
+    let colorIndex: Int
+}
+
+struct SpaceMapView: View {
+    @Environment(\.interfaceLanguage) private var language
+    @ObservedObject var model: IndexViewModel
+    @Binding var style: SpaceMapStyle
+    @State private var details: Details?
+
+    private enum Details: Identifiable {
+        case small([String]), others, all
+
+        var id: String {
+            switch self {
+            case .small: return "small"
+            case .others: return "others"
+            case .all: return "all"
+            }
+        }
+    }
+
+    private func items(from summary: SpaceMapSummary) -> [MapItem] {
+        var result = summary.leading.enumerated().map { index, result in
+            MapItem(id: result.id, name: result.metadata.name, result: result, allocated: result.displayAllocatedSize, colorIndex: index)
+        }
+        if summary.otherCount > 0 {
+            result.append(MapItem(
+                id: "__other__",
+                name: language.text("其他"),
+                result: nil,
+                allocated: summary.otherAllocated,
+                colorIndex: result.count
+            ))
+        }
+        return result
+    }
+
+    private var colors: [Color] {
+        [.blue, .teal, .indigo, .brown, .gray, .mint, .purple, .secondary]
+    }
+
+    var body: some View {
+        PanelView(title: language.text("空间分布"), trailing: {
+            Picker(language.text("空间分布显示方式"), selection: $style) {
+                Text(language.text("横条")).tag(SpaceMapStyle.bars)
+                Text(language.text("矩形树图")).tag(SpaceMapStyle.treemap)
+            }
+            .dashboardSegments()
+            .fixedSize()
+            .help(language.text("按当前目录的分配量显示空间占比"))
+        }) {
+            Group {
+                if let details {
+                    detailsView(details)
+                } else if model.results.isEmpty {
+                    Text(language.text("当前目录为空")).font(.caption2).foregroundStyle(.secondary)
+                } else {
+                    let summary = SpaceMapSummary(rows: model.results)
+                    let items = items(from: summary)
+                    if style == .bars {
+                        ScrollView { bars(items) }
+                    } else {
+                        treemap(items, otherCount: summary.otherCount)
+                    }
+                }
+            }
+
+        }
+        .onChange(of: model.currentDirectoryPath) { details = nil }
+        .onChange(of: style) { details = nil }
+    }
+
+    private func bars(_ items: [MapItem]) -> some View {
+        VStack(spacing: 4) {
+            ForEach(items) { item in
+                Button {
+                    if let result = item.result {
+                        if startsBrowseClick() { model.select(result.metadata) }
+                    } else { details = .others }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(item.name).lineLimit(1).truncationMode(.middle)
+                            .frame(width: 78, alignment: .leading)
+                        GeometryReader { geometry in
+                            Capsule().fill(.quaternary.opacity(0.3))
+                            Capsule().fill(colors[item.colorIndex % colors.count])
+                                .frame(width: geometry.size.width * min(1, share(of: item)))
+                        }
+                        .frame(height: 7)
+                        Text(UIFormat.percent(share(of: item))).monospacedDigit().frame(width: 40, alignment: .trailing)
+                    }
+                }
+                .font(.caption2)
+                .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == item.id))
+                .help(item.name + " · " + language.bytes(item.allocated))
+                .pathContextMenu(for: item.result?.metadata, model: model)
+            }
+        }
+    }
+
+    @ViewBuilder private func treemap(_ items: [MapItem], otherCount: Int) -> some View {
+        let visible = items.filter { $0.allocated > 0 }
+        if visible.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                Text(language.text("当前目录没有已分配空间")).foregroundStyle(.secondary)
+                Button(language.text("查看项目明细")) { details = .all }.buttonStyle(PanelLinkStyle())
+            }
+            .font(.caption2)
+        } else {
+            GeometryReader { geometry in
+                let footerHeight: CGFloat = 16
+                let footerGap: CGFloat = 9
+                let bounds = CGRect(x: 0, y: 0, width: geometry.size.width,
+                                    height: max(0, geometry.size.height - footerHeight - footerGap))
+                let rectangles = SpaceTreemapLayout.rectangles(for: visible.map { Double($0.allocated) }, in: bounds)
+                let tiles = Array(zip(visible, rectangles))
+                let small = tiles.compactMap { item, rectangle in
+                    rectangle.width < 72 || rectangle.height < 36 ? item.result?.id : nil
+                } + items.filter { $0.allocated == 0 }.compactMap { $0.result?.id }
+                VStack(alignment: .leading, spacing: footerGap) {
+                    ZStack(alignment: .topLeading) {
+                        ForEach(tiles, id: \.0.id) { item, rectangle in
+                            if rectangle.width > 1 && rectangle.height > 1 {
+                                tile(item, size: rectangle.size)
+                                    .frame(width: rectangle.width - 1, height: rectangle.height - 1)
+                                    .position(x: rectangle.midX, y: rectangle.midY)
+                            }
+                        }
+                    }
+                    .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)
+                    HStack(spacing: 12) {
+                        if !small.isEmpty { Button(language.text("小块明细（\(small.count)）")) { details = .small(small) } }
+                        if otherCount > 0 { Button(language.text("其他（\(otherCount) 项）")) { details = .others } }
+                        if let item = items.first(where: { $0.id == model.locatedPath }) {
+                            Spacer(minLength: 2)
+                            Text(item.name + " · " + language.bytes(item.allocated))
+                                .font(.caption2).lineLimit(1).help(item.name)
+                                .pathContextMenu(for: item.result?.metadata, model: model)
+                        }
+                    }
+                    .buttonStyle(PanelLinkStyle())
+                    .frame(height: footerHeight)
+                }
+            }
+        }
+    }
+
+    private func tile(_ item: MapItem, size: CGSize) -> some View {
+        let delta = model.directoryChanges[item.id] ?? 0
+        let tint: Color = delta > 0 ? .orange : .green
+        let shape = RoundedRectangle(cornerRadius: 3)
+        let allocated = language.bytes(item.allocated)
+        let values = [allocated, UIFormat.percent(share(of: item))] + (delta == 0 ? [] : [language.signedBytes(delta)])
+        let selected = model.locatedPath == item.id
+        return Button {
+            guard startsBrowseClick() else { return }
+            if let result = item.result { model.select(result.metadata) }
+            else { details = .others }
+        } label: {
+            shape.fill(colors[item.colorIndex % colors.count].opacity(0.24))
+            .overlay {
+                if selected { shape.strokeBorder(Color.accentColor, lineWidth: 3) }
+                else if delta != 0 { shape.strokeBorder(tint, lineWidth: 2) }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if size.width >= 36 && size.height >= 21 {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.name).font(.caption.weight(.semibold)).truncationMode(.middle)
+                        if size.height >= 39 {
+                            Text(allocated).font(.caption2)
+                        }
+                        if delta != 0 && size.height >= 54 {
+                            Text(language.signedBytes(delta)).font(.caption2.weight(.semibold)).foregroundStyle(tint)
+                        }
+                    }
+                    .lineLimit(1)
+                    .padding(5)
+                }
+            }
+            .clipped()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(BrowseButtonStyle(selected: selected))
+        .help(([item.name] + values).joined(separator: " · "))
+        .accessibilityLabel(item.name)
+        .accessibilityValue(values.joined(separator: "，"))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .pathContextMenu(for: item.result?.metadata, model: model)
+    }
+
+    private func detailsView(_ choice: Details) -> some View {
+        let title: String
+        let rows: ArraySlice<SearchResult>
+        switch choice {
+        case .others:
+            title = language.text("其他项目")
+            rows = model.results.sorted { $0.displayAllocatedSize > $1.displayAllocatedSize }
+                .dropFirst(SpaceMapSummary.leadingCount)
+        case .small(let paths):
+            title = language.text("小块明细")
+            let names = Set(paths)
+            rows = model.results.filter { names.contains($0.id) }
+                .sorted { $0.displayAllocatedSize > $1.displayAllocatedSize }[...]
+        case .all:
+            title = language.text("项目明细")
+            rows = model.results.sorted { $0.displayAllocatedSize > $1.displayAllocatedSize }[...]
+        }
+        return SpaceMapDetailsView(title: title, rows: rows, model: model, close: { details = nil }).id(choice.id)
+    }
+
+    private func share(of item: MapItem) -> Double {
+        Double(item.allocated) / Double(max(1, model.currentDirectoryTotals?.allocatedSize ?? 0))
+    }
+}
+
+struct ChangeView: View {
+    @Environment(\.interfaceLanguage) private var language
+    @ObservedObject var model: IndexViewModel
+    @State private var showsHistory = false
+    @State private var statuses: [String: ActivityPathStatus] = [:]
+
+    private var changes: [(path: String, delta: Int64)] {
+        let sorted = model.directoryChanges.sorted {
+            $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+        }
+        return (Array(sorted.prefix(while: { $0.value > 0 }).prefix(2)) +
+                Array(sorted.reversed().prefix(while: { $0.value < 0 }).prefix(2))).map { ($0.key, $0.value) }
+    }
+
+    var body: some View {
+        let changes = changes
+        GeometryReader { geometry in
+            panel(changes: changes, compactIntervals: geometry.size.width < 400)
+        }
+        .task(id: Dictionary(uniqueKeysWithValues: changes)) {
+            let resolved = await model.activityPaths(changes.map(\.path), includeHistory: false)
+            if !Task.isCancelled { statuses = resolved }
+        }
+    }
+
+    private func panel(changes: [(path: String, delta: Int64)], compactIntervals: Bool) -> some View {
+        PanelView(title: language.text("实时变化"), trailing: {
+            IntervalPicker(interval: $model.changeInterval, compact: compactIntervals)
+                .fixedSize()
+                .accessibilityIdentifier("change-interval")
+        }) {
+            GeometryReader { geometry in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack {
+                            Text(language.text("净变化")).font(.caption2).foregroundStyle(.secondary)
+                            Text(language.signedBytes(model.intervalChangeBytes))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(MetricView.changeTint(model.intervalChangeBytes))
+                            if !model.hasFullChangeHistory {
+                                Spacer(minLength: 4)
+                                Text(language.text("历史积累中"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        if model.activityCorrection != 0 {
+                            Text(language.text("其中对账补齐 \(language.signedBytes(model.activityCorrection))")).font(.caption2)
+                        }
+                        if model.activityLimited || model.activityGap || model.pastCoverageIncomplete || !model.uncoveredPaths.isEmpty {
+                            Text([model.activityLimited ? language.text("部分明细已汇总") : nil,
+                                  model.activityGap ? language.text("区间含监控中断") : nil,
+                                  model.pastCoverageIncomplete ? language.text("区间覆盖不完整") : (model.uncoveredPaths.isEmpty ? nil : language.text("当前目录含未覆盖路径"))].compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .help(model.uncoveredPaths.prefix(20).joined(separator: "\n"))
+                        }
+                        TrendView(trend: model.directoryTrend)
+                            .frame(height: min(260, max(62, geometry.size.height * 0.44)))
+                        Divider().padding(.vertical, 4)
+                        HStack {
+                            Text(language.text("增长与缩小")).font(.caption2).foregroundStyle(.secondary)
+                            Spacer()
+                            Button(language.text("查看全部变化")) { showsHistory = true }
+                                .buttonStyle(PanelLinkStyle())
+                        }
+                        if changes.isEmpty {
+                            Text(language.text("此区间暂无空间变化")).font(.caption2).foregroundStyle(.secondary)
+                        } else {
+                            ForEach(changes, id: \.path) { path, delta in
+                                ActivityPathRow(path: path, delta: delta, status: statuses[path], model: model,
+                                                openDirectory: { model.openDirectory($0) }, locate: model.locate,
+                                                selected: model.locatedPath == path)
+                            }
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: $showsHistory) { ActivityBrowser(model: model, directory: model.currentDirectoryPath)
+                    .environment(\.dashboardDragHandle, nil) }
+        }
+    }
+}
+
+struct DirectoryTableView: View {
+    @Environment(\.interfaceLanguage) private var language
+    @ObservedObject var model: IndexViewModel
+
+    private func sortButton(_ field: DirectorySort) -> some View {
+        Button(language.text(field.label) + (model.tableSortField == field ? (model.tableAscending ? " ↑" : " ↓") : "")) {
+            model.sort(by: field)
+        }
+        .buttonStyle(BrowseButtonStyle())
+        .help(language.text("按\(language.text(field.label))排序"))
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let compact = geometry.size.width < 480
+            let isSearching = !model.query.isEmpty
+            let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
+            PanelView(title: isSearching ? language.text("搜索结果") : language.text("当前目录与变化"),
+                      trailing: isSearching ? language.text("\(language.text(model.searchScope.label)) · 最多 100 项") : language.text(model.changeInterval.label)) {
+                VStack(spacing: 0) {
+                    HStack {
+                        sortButton(.name).frame(maxWidth: .infinity, alignment: .leading)
+                        sortButton(.allocated).frame(width: 72, alignment: .trailing)
+                        if !compact {
+                            Text(model.query.isEmpty ? language.text("占比") : language.text("占根目录")).frame(width: 46, alignment: .trailing)
+                            sortButton(.logical).frame(width: 65, alignment: .trailing)
+                            sortButton(.files).frame(width: 58, alignment: .trailing)
+                        }
+                        if model.query.isEmpty {
+                            sortButton(.change).frame(width: 68, alignment: .trailing)
+                        } else {
+                            Text(language.text("位置")).frame(width: 68, alignment: .trailing)
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(height: 24)
+                    .background(.quaternary.opacity(0.12))
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 0) {
+                                ForEach(model.tableResults) { result in
+                                    DirectoryRowView(
+                                        result: result, model: model, compact: compact,
+                                        share: min(1, Double(result.displayAllocatedSize) / Double(total)),
+                                        delta: isSearching ? 0 : model.directoryChanges[result.id] ?? 0,
+                                        isSelected: model.locatedPath == result.id,
+                                        searchLocation: isSearching ? model.relativePath(result.id) : nil,
+                                        searchHighlight: isSearching ? model.searchHighlights[result.id] : nil
+                                    ).equatable()
+                                }
+                            }
+                        }
+                        .onChange(of: model.isLoading) { _, loading in
+                            if !loading, let path = model.locatedPath { proxy.scrollTo(path, anchor: .center) }
+                        }
+                        .overlay(alignment: .topLeading) {
+                            if model.tableResults.isEmpty && !model.isLoading {
+                                Text(model.query.isEmpty ? language.text("当前目录为空") : language.text("没有匹配的文件"))
+                                    .font(.caption).foregroundStyle(.secondary).padding(.top, 5)
+                            }
+                        }
+                    }
+                    .frame(minHeight: 80, maxHeight: .infinity)
+                }
+            }
+        }
+    }
+}
+
+private struct DirectoryRowView: View, Equatable {
+    @Environment(\.interfaceLanguage) private var language
+    let result: SearchResult
+    let model: IndexViewModel
+    let compact: Bool
+    let share: Double
+    let delta: Int64
+    let isSelected: Bool
+    let searchLocation: String?
+    let searchHighlight: FileSearchHighlight?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var hovering = false
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.result == rhs.result && lhs.model === rhs.model && lhs.compact == rhs.compact
+            && lhs.share == rhs.share && lhs.delta == rhs.delta && lhs.isSelected == rhs.isSelected
+            && lhs.searchLocation == rhs.searchLocation && lhs.searchHighlight == rhs.searchHighlight
+    }
+
+    private func dedupTooltip(allocated: String) -> String {
+        let unique = language.bytes(result.displayUniqueAllocatedSize)
+        let freeable = language.bytes(result.displayFreeableSize)
+        return result.metadata.path + "\n" + language.text("按路径 \(allocated) · 去重后 \(unique) · 预计可释放 \(freeable)")
+    }
+
+    @ViewBuilder private var rowName: some View {
+        if searchLocation == nil {
+            Text(result.metadata.name).lineLimit(1).truncationMode(.middle)
+        } else {
+            let hit = searchHighlight
+            VStack(alignment: .leading, spacing: 1) {
+                highlighted(result.metadata.name, segments: hit?.nameSegments ?? [])
+                    .font(.caption.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                if let path = hit?.parentPath, !path.isEmpty {
+                    highlighted(path, segments: hit?.parentSegments ?? [])
+                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private static let lightSearchColors = searchColors([0x005CBD, 0x7C3999, 0xA04900, 0x00746A, 0xA62558, 0x526808])
+    private static let darkSearchColors = searchColors([0x75B8FF, 0xD9A6FF, 0xFFB76A, 0x55DAC8, 0xFF91B6, 0xB7D775])
+
+    private static func searchColors(_ rgbValues: [UInt32]) -> [Color] {
+        rgbValues.map { rgb in
+            Color(red: Double((rgb >> 16) & 255) / 255, green: Double((rgb >> 8) & 255) / 255,
+                  blue: Double(rgb & 255) / 255)
+        }
+    }
+
+    private func highlighted(_ text: String, segments: [FileSearchHighlight.Segment]) -> Text {
+        var value = AttributedString(text)
+        let dark = colorScheme == .dark
+        let colors = dark ? Self.darkSearchColors : Self.lightSearchColors
+        for segment in segments {
+            let range = segment.range
+            guard let match = Range(NSRange(location: range.lowerBound, length: range.count), in: text),
+                  let start = AttributedString.Index(match.lowerBound, within: value),
+                  let end = AttributedString.Index(match.upperBound, within: value) else { continue }
+            let color = colors[segment.termIndex % colors.count]
+            value[start..<end].foregroundColor = color
+            value[start..<end].backgroundColor = color.opacity(dark ? 0.20 : 0.13)
+            value[start..<end].inlinePresentationIntent = .stronglyEmphasized
+        }
+        return Text(value)
+    }
+
+    var body: some View {
+        let allocated = language.bytes(result.displayAllocatedSize)
+        VStack(spacing: 2) {
+            HStack {
+                Image(systemName: result.metadata.kind == .directory ? "folder.fill" : "doc")
+                    .foregroundStyle(result.metadata.kind == .directory ? .yellow : .secondary)
+                    .frame(width: 14)
+                rowName.frame(maxWidth: .infinity, alignment: .leading)
+                Text(allocated).frame(width: 72, alignment: .trailing)
+                if !compact {
+                    Text(UIFormat.percent(share)).frame(width: 46, alignment: .trailing)
+                    Text(language.bytes(result.displayLogicalSize)).frame(width: 65, alignment: .trailing)
+                    Text(result.displayFileCount.formatted()).frame(width: 58, alignment: .trailing)
+                }
+                if let searchLocation {
+                    Button(language.text("定位")) { model.open(result) }
+                        .frame(width: 68, alignment: .trailing)
+                        .accessibilityLabel(language.text("定位 \(searchLocation)"))
+                } else {
+                    Text(language.signedBytes(delta))
+                        .foregroundStyle(MetricView.changeTint(delta))
+                        .frame(width: 68, alignment: .trailing)
+                }
+            }
+            .font(.caption2)
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2).fill(.quaternary.opacity(0.2))
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(.blue.opacity(0.65))
+                        .frame(width: geometry.size.width * share)
+                    if delta != 0 {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(delta > 0 ? .orange : .green)
+                            .frame(width: geometry.size.width * min(0.2, abs(Double(delta)) / Double(max(1, result.displayAllocatedSize))))
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                }
+            }
+            .frame(height: 3)
+        }
+        .padding(.vertical, 4)
+        .background(Color.accentColor.opacity(isSelected ? 0.19 : hovering ? 0.10 : 0))
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .help(dedupTooltip(allocated: allocated))
+        .onTapGesture { if startsBrowseClick() { model.select(result.metadata) } }
+        .accessibilityAction { model.select(result.metadata) }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .pathContextMenu(for: result.metadata, model: model)
+    }
+}
+
+struct FileSpaceDetailView: View {
+    @Environment(\.interfaceLanguage) private var language
+    let record: FileMetadata
+    @State private var detail: FileSpaceDetail?
+    @State private var error: String?
+    @State private var refresh = 0
+    @State private var isReading = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(record.name).font(.headline)
+            if let detail {
+                Text(language.text("按路径分配 \(language.bytes(Int64(clamping: detail.allocated)))"))
+                Text(language.text("文件独占 \(language.bytes(Int64(clamping: detail.privateBytes)))"))
+                Text(language.text("删除此路径预计可释放 \(language.bytes(Int64(clamping: detail.freeable)))"))
+                if detail.links > 1 { Text(language.text("硬链接数 \(detail.links)")) }
+            } else if let error {
+                Text(language.text("无法复核：\(error)")).font(.caption)
+            } else { readingIndicator }
+            HStack {
+                Button(language.text("重新读取")) {
+                    isReading = true
+                    refresh += 1
+                }
+                .disabled(isReading)
+                if isReading && (detail != nil || error != nil) { readingIndicator }
+            }
+            .controlSize(.small)
+        }
+        .padding().frame(minWidth: 235, alignment: .leading)
+        .task(id: refresh) {
+            isReading = true
+            let measured = await Task.detached { Result { try FileSpaceDetail.read(record) } }.value
+            guard !Task.isCancelled else { return }
+            switch measured {
+            case .success(let value): detail = value; error = nil
+            case .failure(let failure): detail = nil; error = failure.localizedDescription
+            }
+            isReading = false
+        }
+    }
+
+    private var readingIndicator: some View {
+        ProgressView().controlSize(.small)
+            .accessibilityLabel(language.text("正在读取文件空间详情"))
+    }
+}

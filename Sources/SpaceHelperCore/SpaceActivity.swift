@@ -1,0 +1,407 @@
+import Foundation
+
+public enum ActivitySource: String, Codable, Sendable {
+    case live, replay, calibration, coverage, recovery
+}
+
+/// Deltas are inclusive at each path. Parent totals remain usable when fine detail is compacted.
+public struct ActivityBucket: Codable, Sendable {
+    var paths: [String: Int64] = [:]
+    var sources: [String: [String: Int64]] = [:]
+    var limited = false
+
+    private var childrenByParent: [String: [String]] = [:]
+    private enum CodingKeys: CodingKey { case paths, sources, limited }
+
+    init() {}
+    public init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        paths = try data.decode([String: Int64].self, forKey: .paths)
+        sources = try data.decode([String: [String: Int64]].self, forKey: .sources)
+        limited = try data.decode(Bool.self, forKey: .limited)
+        rebuildChildIndex()
+    }
+
+    private mutating func rebuildChildIndex() {
+        childrenByParent.removeAll(keepingCapacity: true)
+        for path in paths.keys {
+            if let parent = PathRules.parent(of: path) { childrenByParent[parent, default: []].append(path) }
+        }
+    }
+
+    func children(of path: String) -> [String] { childrenByParent[path] ?? [] }
+
+    func correction(_ path: String) -> Int64 { sources.values.reduce(0) { $0 + ($1[path] ?? 0) } }
+
+    mutating func add(_ path: String, bytes: Int64, source: ActivitySource) {
+        if paths[path] == nil, let parent = PathRules.parent(of: path) {
+            childrenByParent[parent, default: []].append(path)
+        }
+        paths[path, default: 0] += bytes
+        if source != .live { sources[source.rawValue, default: [:]][path, default: 0] += bytes }
+    }
+
+    mutating func compact(root: String, limit: Int) {
+        guard paths.count > limit * 2 else { return }
+        let top = paths.keys.sorted {
+            let lhs = $0 == root || PathRules.parent(of: $0) == root
+            let rhs = $1 == root || PathRules.parent(of: $1) == root
+            if lhs != rhs { return lhs }
+            let l = paths[$0]!.magnitude, r = paths[$1]!.magnitude
+            return l == r ? $0 < $1 : l > r
+        }
+        var kept: Set<String> = [root]
+        for path in top where kept.count < limit {
+            var parents: [String] = []
+            var item = path
+            while !kept.contains(item) {
+                parents.append(item)
+                guard item != root, let parent = PathRules.parent(of: item) else { break }
+                item = parent
+            }
+            if kept.count + parents.count <= limit { kept.formUnion(parents) }
+        }
+        paths = paths.filter { kept.contains($0.key) }
+        sources = sources.mapValues { values in values.filter { kept.contains($0.key) } }
+        rebuildChildIndex()
+        limited = true
+    }
+}
+
+struct MonitoringGap: Codable, Sendable {
+    var start: Date
+    var end: Date
+}
+
+public struct ActivityArchive: Codable, Sendable {
+    var root: String
+    var scope: [String]
+    var began: Date
+    var saved: Date
+    var hours: [Int: ActivityBucket]
+    var minutes: [Int: ActivityBucket]
+    var gaps: [MonitoringGap]
+    var unavailable: [Int: Set<String>]
+    var eventID: UInt64
+    var records: Int
+    var allocated: Int64
+}
+
+public struct ActivityTrendPoint: Equatable, Sendable {
+    public let date: Date
+    public let deltaBytes: Int64
+    public let netBytes: Int64
+}
+
+public struct ActivityTrend: Equatable, Sendable {
+    public let from: Date
+    public let through: Date
+    public let resolution: Int
+    public let points: [ActivityTrendPoint]
+    public let gaps: [Range<Date>]
+}
+
+public struct ActivityReport: Sendable {
+    public var net: Int64 = 0
+    public var sources: [String: Int64] = [:]
+    public var correction: Int64 = 0
+    public var rootSession: Int64 = 0
+    public var rootRate: Double = 0
+    public var directoryRate: Double = 0
+    public var children: [String: Int64] = [:]
+    public var trend: ActivityTrend?
+    public var complete = true
+    public var limited = false
+    public var resolution = 1
+    public var from = Date.distantPast
+    public var gap = false
+    public var incompleteCoverage = false
+}
+
+public final class SpaceActivity: @unchecked Sendable {
+    private let lock = NSLock()
+    private let root: String
+    private var started: Date
+    private var session = ActivityBucket()
+    private var seconds: [Int: ActivityBucket] = [:]
+    private var minutes: [Int: ActivityBucket] = [:]
+    private var archivedStartMinute: ActivityBucket?
+    private var lastSecond = Int.min
+    private var hours: [Int: ActivityBucket] = [:]
+    private var gaps: [MonitoringGap] = []
+    private var unavailable: [Int: Set<String>] = [:]
+    private var currentIssues: Set<String> = []
+    private var issuesSince: Int?
+    private var began: Date
+    private var retentionDays = 7
+    private var skipStartupCorrections = false
+
+    func establishBaseline(now: Date = Date()) {
+        lock.withLock {
+            if began == started { began = now }
+            started = now
+            archivedStartMinute = minutes[Int(now.timeIntervalSince1970) / 60]
+        }
+    }
+
+    public func setRetention(days: Int) {
+        lock.withLock {
+            retentionDays = min(365, max(1, days))
+            prune(at: Int(Date().timeIntervalSince1970))
+        }
+    }
+
+    private func prune(at second: Int) {
+        let cutoff = second / 3600 - retentionDays * 24
+        hours = hours.filter { $0.key >= cutoff }
+        unavailable = unavailable.filter { $0.key >= cutoff }
+        gaps.removeAll { Int($0.end.timeIntervalSince1970) / 3600 < cutoff }
+        minutes = minutes.filter { $0.key >= second / 60 - 60 }
+    }
+
+    func setIssues(_ paths: Set<String>, now: Date = Date()) {
+        lock.withLock {
+            let hour = Int(now.timeIntervalSince1970) / 3600
+            retainIssues(through: hour)
+            currentIssues = paths
+            issuesSince = hour
+        }
+    }
+
+    private func retainIssues(through hour: Int) {
+        guard let since = issuesSince, since <= hour, !currentIssues.isEmpty else { return }
+        let paths = currentIssues.count > 128 ? Set([root]) : currentIssues
+        for key in max(since, hour - retentionDays * 24)...hour {
+            unavailable[key, default: []].formUnion(paths)
+            if unavailable[key]!.count > 128 { unavailable[key] = [root] }
+        }
+        issuesSince = hour
+    }
+
+    public func archive(scope: [String], eventID: UInt64, records: Int, allocated: Int64, now: Date = Date()) -> ActivityArchive {
+        lock.withLock {
+            let second = Int(now.timeIntervalSince1970)
+            retainIssues(through: second / 3600)
+            prune(at: second)
+            return ActivityArchive(root: root, scope: scope, began: began, saved: now,
+                                   hours: hours, minutes: minutes, gaps: gaps, unavailable: unavailable,
+                                   eventID: eventID, records: records, allocated: allocated)
+        }
+    }
+
+    public func restore(_ archive: ActivityArchive, scope: [String], eventID: UInt64, records: Int, allocated: Int64) {
+        lock.withLock {
+            guard archive.root == root, archive.scope == scope, archive.began <= archive.saved else { return }
+            began = archive.began
+            hours = archive.hours
+            minutes = archive.minutes
+            archivedStartMinute = minutes[Int(started.timeIntervalSince1970) / 60]
+            gaps = archive.gaps
+            unavailable = archive.unavailable
+            if archive.saved < started {
+                gaps.append(MonitoringGap(start: archive.saved, end: started))
+                if gaps.count > 1024 {
+                    let combined = MonitoringGap(start: gaps[0].start, end: gaps[1].end)
+                    gaps.replaceSubrange(0..<2, with: [combined])
+                }
+            }
+            skipStartupCorrections = archive.eventID != eventID || archive.records != records || archive.allocated != allocated
+            prune(at: Int(started.timeIntervalSince1970))
+        }
+    }
+
+    func caughtUp() { lock.withLock { skipStartupCorrections = false } }
+
+    public func clear(now: Date = Date()) {
+        lock.withLock {
+            began = now
+            started = now
+            session = ActivityBucket()
+            archivedStartMinute = nil
+            minutes = [:]; seconds = [:]; hours = [:]; gaps = []; unavailable = [:]
+            issuesSince = Int(now.timeIntervalSince1970) / 3600
+        }
+    }
+
+    /// Legacy samples only described visited directories. Keep their measured differences at
+    /// their original paths without propagating them again through separately sampled ancestors.
+    public func importLegacy(path: String, delta: Int64, date: Date) {
+        lock.withLock {
+            guard date <= started, started.timeIntervalSince(date) <= Double(retentionDays * 86400),
+                  PathRules.contains(path, under: root) else { return }
+            let hour = Int(date.timeIntervalSince1970) / 3600
+            began = min(began, date)
+            hours[hour, default: ActivityBucket()].add(path, bytes: delta, source: .live)
+            hours[hour]?.compact(root: root, limit: 1024)
+            hours[hour]?.limited = true
+        }
+    }
+
+    public init(root: String, now: Date = Date()) {
+        self.root = root
+        started = now
+        began = now
+    }
+
+    func modificationPredatesSession(_ record: FileMetadata) -> Bool {
+        let modifiedAt = Date(timeIntervalSince1970: Double(record.modificationSeconds)
+                              + Double(record.modificationNanoseconds) / 1_000_000_000)
+        return lock.withLock { modifiedAt < started }
+    }
+
+    /// Called once per committed batch. A move's two sides share one observation time.
+    func record(_ changes: [String: Int64], source: ActivitySource, limited: Bool = false, now: Date = Date()) {
+        guard !changes.isEmpty else { return }
+        var totals: [String: Int64] = [:]
+        for (path, bytes) in changes where bytes != 0 && PathRules.contains(path, under: root) {
+            var current = path
+            while true {
+                totals[current, default: 0] += bytes
+                guard current != root, let parent = PathRules.parent(of: current) else { break }
+                current = parent
+            }
+        }
+        // No changed bytes, including an unchanged full calibration, means no observation.
+        guard totals.values.contains(where: { $0 != 0 }) else { return }
+        let second = Int(now.timeIntervalSince1970)
+        lock.lock()
+        defer { lock.unlock() }
+        if skipStartupCorrections && (source == .replay || source == .recovery) { return }
+        if lastSecond / 3600 != second / 3600 { prune(at: second) }
+        if lastSecond != second {
+            seconds = seconds.filter { $0.key > second - 60 }
+            if lastSecond / 60 != second / 60 {
+                minutes = minutes.filter { $0.key >= second / 60 - 60 }
+            }
+            lastSecond = second
+        }
+        // Coalesce both sides of a move before updating the rolling windows.
+        for (path, bytes) in totals {
+            guard bytes != 0 else { continue }
+            hours[second / 3600, default: ActivityBucket()].add(path, bytes: bytes, source: source)
+            session.add(path, bytes: bytes, source: source)
+            seconds[second, default: ActivityBucket()].add(path, bytes: bytes, source: source)
+            minutes[second / 60, default: ActivityBucket()].add(path, bytes: bytes, source: source)
+        }
+        if limited {
+            hours[second / 3600]?.limited = true
+            minutes[second / 60]?.limited = true
+            seconds[second]?.limited = true
+            session.limited = true
+        }
+        hours[second / 3600]?.compact(root: root, limit: 1024)
+        minutes[second / 60]?.compact(root: root, limit: 1024)
+        seconds[second]?.compact(root: root, limit: 1024)
+        session.compact(root: root, limit: 8192)
+
+    }
+
+    public func report(directory: String, interval: TimeInterval?, summaryOnly: Bool = false, now: Date = Date()) -> ActivityReport {
+        let (seconds, minutes, hours, session, gaps, unavailable, currentIssues, started, began, retentionDays, archivedStartMinute) =
+            lock.withLock { (self.seconds, self.minutes, self.hours, self.session, self.gaps, self.unavailable,
+                             self.currentIssues, self.started, self.began, self.retentionDays, self.archivedStartMinute) }
+        var result = ActivityReport()
+        let second = Int(now.timeIntervalSince1970)
+        var recent: Int64 = 0, directoryRecent: Int64 = 0
+        for (key, b) in seconds where key > second - 60 && key <= second {
+            recent += (b.paths[root] ?? 0) - b.correction(root)
+            directoryRecent += (b.paths[directory] ?? 0) - b.correction(directory)
+        }
+        let observedSeconds = max(1, min(60, now.timeIntervalSince(started)))
+        result.rootRate = Double(recent) / observedSeconds
+        result.directoryRate = Double(directoryRecent) / observedSeconds
+        result.rootSession = session.paths[root] ?? 0
+        if summaryOnly { return result }
+        result.complete = interval.map { now.timeIntervalSince(started) >= $0 } ?? true
+        func include(_ bucket: ActivityBucket) {
+            result.net += bucket.paths[directory] ?? 0
+            result.correction += bucket.correction(directory)
+            for (source, paths) in bucket.sources { result.sources[source, default: 0] += paths[directory] ?? 0 }
+            result.limited = result.limited || bucket.limited
+            for path in bucket.children(of: directory) {
+                result.children[path, default: 0] += bucket.paths[path] ?? 0
+            }
+        }
+        var points: [ActivityTrendPoint] = []
+        var level: Int64 = 0
+        func addPoint(at time: Int, delta: Int64) {
+            guard delta != 0 else { return }
+            level += delta
+            points.append(ActivityTrendPoint(date: Date(timeIntervalSince1970: Double(time)), deltaBytes: delta, netBytes: level))
+        }
+        let hour = second / 3600
+        let sessionStart = Int(started.timeIntervalSince1970)
+        let cutoff = interval.map { second - Int($0) } ?? sessionStart
+        let firstHour = cutoff / 3600
+        var chartStart: Date?
+        var chartResolution = 1
+        result.from = Date(timeIntervalSince1970: Double(cutoff))
+        result.incompleteCoverage = currentIssues.contains { PathRules.contains($0, under: directory) || PathRules.contains(directory, under: $0) }
+        if interval != nil {
+            result.gap = gaps.contains { $0.end.timeIntervalSince1970 > Double(cutoff) && $0.start <= now }
+            if !result.incompleteCoverage {
+                result.incompleteCoverage = unavailable.contains { key, paths in key >= firstHour && key <= hour &&
+                    paths.contains { PathRules.contains($0, under: directory) || PathRules.contains(directory, under: $0) }
+                }
+            }
+        }
+        switch interval {
+        case nil:
+            include(session)
+            if second - sessionStart < 60 {
+                for key in seconds.keys.sorted() where key >= sessionStart && key <= second {
+                    addPoint(at: key, delta: seconds[key]?.paths[directory] ?? 0)
+                }
+            } else {
+                let startMinute = sessionStart / 60
+                let firstMinute = max(startMinute, second / 60 - 59)
+                chartStart = max(started, Date(timeIntervalSince1970: Double(firstMinute * 60)))
+                chartResolution = 60
+                for key in minutes.keys.sorted() where key >= firstMinute && key <= second / 60 {
+                    // The minute shared by a stop and restart can also contain data from the prior session.
+                    let previous = key == startMinute ? archivedStartMinute?.paths[directory] ?? 0 : 0
+                    addPoint(at: key * 60, delta: (minutes[key]?.paths[directory] ?? 0) - previous)
+                }
+            }
+        case .some(let span) where span <= 60:
+            for key in seconds.keys.sorted() where key > cutoff && key <= second {
+                let bucket = seconds[key]!
+                include(bucket)
+                addPoint(at: key, delta: bucket.paths[directory] ?? 0)
+            }
+        case .some(let span) where span <= 3600:
+            result.resolution = 60
+            chartResolution = 60
+            result.from = Date(timeIntervalSince1970: Double(cutoff / 60 * 60))
+            for key in minutes.keys.sorted() where key >= cutoff / 60 && key * 60 <= second {
+                let bucket = minutes[key]!
+                include(bucket)
+                addPoint(at: key * 60, delta: bucket.paths[directory] ?? 0)
+            }
+        default:
+            result.resolution = 3600
+            chartResolution = 3600
+            result.from = Date(timeIntervalSince1970: Double(firstHour * 3600))
+            result.complete = Int(began.timeIntervalSince1970) <= cutoff && (interval ?? 0) <= Double(retentionDays * 86400)
+            for key in hours.keys.sorted() where key >= firstHour && key <= hour {
+                let bucket = hours[key]!
+                include(bucket)
+                addPoint(at: key * 3600, delta: bucket.paths[directory] ?? 0)
+            }
+        }
+        result.from = max(result.from, interval == nil ? started : began)
+        if !points.isEmpty {
+            let from = chartStart ?? result.from
+            // Longer ranges advance with the displayed minute, avoiding app-wide updates every second at rest.
+            let through = max(from, Date(timeIntervalSince1970: Double(chartResolution == 1 ? second : second / 60 * 60)))
+            let chartGaps = gaps.compactMap { gap -> Range<Date>? in
+                let lower = max(from, gap.start), upper = min(through, gap.end)
+                return lower < upper ? lower..<upper : nil
+            }
+            result.trend = ActivityTrend(from: from, through: through, resolution: chartResolution, points: points, gaps: chartGaps)
+        }
+        result.complete = result.complete && !result.gap && !result.incompleteCoverage && !result.limited
+        result.children = result.children.filter { $0.value != 0 }
+        return result
+    }
+}

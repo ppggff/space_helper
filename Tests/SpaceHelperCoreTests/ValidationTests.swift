@@ -1,0 +1,698 @@
+import CoreServices
+import XCTest
+@testable import SpaceHelperCore
+
+final class ValidationTests: XCTestCase {
+    private var temporaryDirectory: URL!
+    private let scanner = DirectoryScanner()
+
+    override func setUpWithError() throws {
+        temporaryDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("space-helper-validation-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let temporaryDirectory {
+            try? FileManager.default.removeItem(at: temporaryDirectory)
+        }
+    }
+
+    func testDirectoryMovePreservesWholeSubtreeAndTotals() throws {
+        let oldDirectory = temporaryDirectory.appendingPathComponent("old")
+        try FileManager.default.createDirectory(at: oldDirectory, withIntermediateDirectories: true)
+        try Data(repeating: 4, count: 4096).write(to: oldDirectory.appendingPathComponent("file.bin"))
+        let controller = IndexController(
+            rootPath: temporaryDirectory.path,
+            store: IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        )
+        let newDirectory = temporaryDirectory.appendingPathComponent("new")
+        try FileManager.default.moveItem(at: oldDirectory, to: newDirectory)
+        let recordCount = controller.withStore { $0.recordCount }
+
+        controller.process([
+            FileSystemEvent(path: oldDirectory.path, flags: 0x800, eventID: 20),
+            FileSystemEvent(path: newDirectory.path, flags: 0x800, eventID: 21),
+        ])
+        controller.withStore { store in
+            XCTAssertNil(store.records[oldDirectory.path])
+            XCTAssertNotNil(store.records[newDirectory.path])
+            XCTAssertNotNil(store.records[newDirectory.appendingPathComponent("file.bin").path])
+            XCTAssertEqual(store.totals[newDirectory.path]?.logicalSize, 4096)
+            XCTAssertEqual(store.totals[temporaryDirectory.path]?.logicalSize, 4096)
+            XCTAssertEqual(store.recordCount, recordCount)
+        }
+    }
+
+    func testRenamedAndResizedFileBalancesBothParentsAndRoot() throws {
+        let left = temporaryDirectory.appendingPathComponent("left")
+        let right = temporaryDirectory.appendingPathComponent("right")
+        for dir in [left, right] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let original = left.appendingPathComponent("small")
+        try Data(repeating: 2, count: 4096).write(to: original)
+        let controller = IndexController(rootPath: temporaryDirectory.path,
+            store: IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records))
+        var previous = original
+        for (index, destination) in [left.appendingPathComponent("larger"), right.appendingPathComponent("largest")].enumerated() {
+            try FileManager.default.moveItem(at: previous, to: destination)
+            try Data(repeating: 5, count: 65_536 * (index + 1)).write(to: destination)
+            controller.process([FileSystemEvent(path: destination.path, flags: UInt32(kFSEventStreamEventFlagItemRenamed), eventID: UInt64(index + 1))])
+            try assertFreshAndPersisted(controller)
+            previous = destination
+        }
+    }
+
+    func testPartialFileRenameBatchReconcilesUnreportedSiblingRemoval() throws {
+        let old = temporaryDirectory.appendingPathComponent("old")
+        let new = temporaryDirectory.appendingPathComponent("new")
+        let sibling = temporaryDirectory.appendingPathComponent("unreported")
+        try Data([1]).write(to: old)
+        try Data([2, 3]).write(to: sibling)
+        let controller = IndexController(rootPath: temporaryDirectory.path,
+            store: IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records))
+
+        try FileManager.default.moveItem(at: old, to: new)
+        try FileManager.default.removeItem(at: sibling)
+        let flags = UInt32(kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemIsFile)
+        controller.process([FileSystemEvent(path: old.path, flags: flags, eventID: 41),
+                            FileSystemEvent(path: new.path, flags: flags, eventID: 42)])
+        try assertFreshAndPersisted(controller)
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 42)
+    }
+
+    func testSameDirectoryPathWithNewIdentityReplacesNestedChildren() throws {
+        let subtree = temporaryDirectory.appendingPathComponent("target")
+        let nested = subtree.appendingPathComponent("sub")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data([1]).write(to: nested.appendingPathComponent("old"))
+        let controller = IndexController(rootPath: temporaryDirectory.path,
+            store: IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records))
+        let moved = temporaryDirectory.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.moveItem(at: subtree, to: moved)
+        defer { try? FileManager.default.removeItem(at: moved) }
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data(repeating: 4, count: 65536).write(to: nested.appendingPathComponent("new"))
+        controller.process([FileSystemEvent(path: subtree.path, flags: UInt32(kFSEventStreamEventFlagItemRenamed), eventID: 9)])
+        try assertFreshAndPersisted(controller)
+    }
+
+    private func assertFreshAndPersisted(_ controller: IndexController, file: StaticString = #filePath, line: UInt = #line) throws {
+        let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        let url = temporaryDirectory.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".shidx")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try controller.saveSnapshot(to: url)
+        let snapshots = SnapshotStore()
+        let restored = try snapshots.store(from: snapshots.load(from: url))
+        for store in [controller.withStore { $0 }, restored] {
+            XCTAssertEqual(Set(store.records.keys), Set(fresh.records.keys), file: file, line: line)
+            XCTAssertEqual(store.totals, fresh.totals, file: file, line: line)
+        }
+    }
+
+    func testSubtreeInstallComparesSiblingsAcrossMovesAndTypeReplacements() throws {
+        let root = temporaryDirectory!
+        let scope = root.appendingPathComponent("scope")
+        let untouched = root.appendingPathComponent("outside")
+        let nested = scope.appendingPathComponent("removed/deep")
+        let parent = scope.appendingPathComponent("kept")
+        for dir in [nested, parent, untouched] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let moved = scope.appendingPathComponent("move.dat")
+        let replaced = scope.appendingPathComponent("change")
+        for file in [moved, replaced, nested.appendingPathComponent("old.dat"), untouched.appendingPathComponent("outside.dat")] {
+            try Data([1]).write(to: file)
+        }
+        let store = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+        let controller = IndexController(rootPath: root.path, store: store)
+        _ = store.activeNameSearch(".dat")
+        try FileManager.default.removeItem(at: scope.appendingPathComponent("removed"))
+        try Data([3]).write(to: scope.appendingPathComponent("removed"))
+        try FileManager.default.moveItem(at: moved, to: parent.appendingPathComponent("moved.dat"))
+        try FileManager.default.removeItem(at: replaced)
+        try FileManager.default.createDirectory(at: replaced, withIntermediateDirectories: false)
+        try Data([5, 6]).write(to: replaced.appendingPathComponent("new.dat"))
+
+        let replacement = IndexStore(rootPath: scope.path, records: try scanner.scan(root: scope.path).records)
+        XCTAssertTrue(store.reconcileSubtree(from: replacement, at: scope.path))
+        let revision = store.revision
+        XCTAssertTrue(store.reconcileSubtree(from: replacement, at: scope.path))
+        XCTAssertEqual(store.revision, revision)
+        XCTAssertEqual(store.activeNameSearch(".dat").results, store.search(".dat", limit: 100))
+        try assertFreshAndPersisted(controller)
+    }
+
+    func testPreparedSubtreeIncludesConcurrentChangesAcrossSnapshotRemap() throws {
+        let root = temporaryDirectory!
+        let scope = root.appendingPathComponent("scope")
+        let branch = scope.appendingPathComponent("renamed")
+        try FileManager.default.createDirectory(at: branch, withIntermediateDirectories: true)
+        let file = branch.appendingPathComponent("file.dat")
+        try Data([1]).write(to: file)
+        let stable = scope.appendingPathComponent("stable.dat")
+        try Data([2]).write(to: stable)
+        let store = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+        let (baseline, concurrent) = store.beginSubtreeComparison()
+        let differences = baseline.beginSaveChanges()
+
+        let moved = scope.appendingPathComponent("moved")
+        try FileManager.default.moveItem(at: branch, to: moved)
+        try Data([3, 4, 5]).write(to: stable)
+        let replacement = IndexStore(rootPath: scope.path, records: try scanner.scan(root: scope.path).records)
+        XCTAssertTrue(baseline.reconcileSubtree(from: replacement, at: scope.path))
+
+        // Only the live copy sees these changes while the comparison is in flight.
+        let ghost = scope.appendingPathComponent("ghost")
+        XCTAssertTrue(store.move(from: branch.path, to: ghost.path, metadata: try XCTUnwrap(store.record(at: branch.path))))
+        XCTAssertTrue(store.remove(at: stable.path))
+        let outside = root.appendingPathComponent("outside.dat")
+        try Data([6]).write(to: outside)
+        XCTAssertTrue(store.apply(try XCTUnwrap(scanner.metadata(at: outside.path))))
+        _ = store.activeNameSearch(".dat")
+        let saved = root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: saved) }
+        let snapshots = SnapshotStore()
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: nil), to: saved)
+
+        XCTAssertTrue(store.installComparedSubtree(from: replacement, at: scope.path, differences: differences, concurrent: concurrent))
+        XCTAssertNil(store.record(at: ghost.path))
+        XCTAssertEqual(store.activeNameSearch(".dat").results, store.search(".dat", limit: 100))
+        try assertFreshAndPersisted(IndexController(rootPath: root.path, store: store))
+    }
+
+    func testPreparedSubtreeFallsBackAfterJournalOverflow() throws {
+        let folder = temporaryDirectory!
+        let file = folder.appendingPathComponent("stable")
+        try Data([1]).write(to: file)
+        let store = IndexStore(rootPath: folder.path, records: try scanner.scan(root: folder.path).records)
+        let (baseline, concurrent) = store.beginSubtreeComparison()
+        let differences = baseline.beginSaveChanges()
+        let record = try XCTUnwrap(store.record(at: file.path))
+        let transient = folder.appendingPathComponent("transient").path
+        let extra = record.replacing(path: transient, name: "transient")
+        for _ in 0..<8_193 {
+            XCTAssertTrue(store.insert(extra))
+            XCTAssertTrue(store.remove(at: transient))
+        }
+        XCTAssertTrue(store.remove(at: file.path))
+        let replacement = IndexStore(rootPath: folder.path, records: try scanner.scan(root: folder.path).records)
+        XCTAssertTrue(baseline.reconcileSubtree(from: replacement, at: folder.path))
+        XCTAssertTrue(store.installComparedSubtree(from: replacement, at: folder.path, differences: differences, concurrent: concurrent))
+        XCTAssertEqual(store.record(at: file.path), record)
+        try assertFreshAndPersisted(IndexController(rootPath: folder.path, store: store))
+    }
+
+    func testPreparedSubtreeCannotAttachBelowMovedAncestor() throws {
+        let root = temporaryDirectory!
+        let parent = root.appendingPathComponent("parent")
+        let scope = parent.appendingPathComponent("child")
+        try FileManager.default.createDirectory(at: scope, withIntermediateDirectories: true)
+        let store = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+        let (baseline, concurrent) = store.beginSubtreeComparison()
+        let differences = baseline.beginSaveChanges()
+        let replacement = IndexStore(rootPath: scope.path, records: try scanner.scan(root: scope.path).records)
+        XCTAssertTrue(baseline.reconcileSubtree(from: replacement, at: scope.path))
+        let moved = root.appendingPathComponent("moved")
+        try FileManager.default.moveItem(at: parent, to: moved)
+        XCTAssertTrue(store.move(from: parent.path, to: moved.path, metadata: try XCTUnwrap(scanner.metadata(at: moved.path))))
+        XCTAssertFalse(store.installComparedSubtree(from: replacement, at: scope.path, differences: differences, concurrent: concurrent))
+        try assertFreshAndPersisted(IndexController(rootPath: root.path, store: store))
+    }
+
+    func testInPlaceDirectoryMoveAdvancesRevisionOnce() throws {
+        let oldDirectory = temporaryDirectory.appendingPathComponent("old")
+        try FileManager.default.createDirectory(at: oldDirectory, withIntermediateDirectories: true)
+        try Data(repeating: 4, count: 4096).write(to: oldDirectory.appendingPathComponent("file.bin"))
+        let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        let newDirectory = temporaryDirectory.appendingPathComponent("new")
+        try FileManager.default.moveItem(at: oldDirectory, to: newDirectory)
+        let revision = store.revision
+        let recordCount = store.recordCount
+        let metadata = try XCTUnwrap(scanner.metadata(at: newDirectory.path))
+
+        XCTAssertTrue(store.move(from: oldDirectory.path, to: newDirectory.path, metadata: metadata))
+        XCTAssertEqual(store.revision, revision + 1)
+        XCTAssertEqual(store.recordCount, recordCount)
+        XCTAssertNotNil(store.record(at: newDirectory.appendingPathComponent("file.bin").path))
+    }
+
+    func testChildLookupCacheTracksInsertDeleteAndMove() throws {
+        let first = temporaryDirectory.appendingPathComponent("first.txt")
+        try Data("first".utf8).write(to: first)
+        let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        XCTAssertNotNil(store.record(at: first.path))
+        let second = temporaryDirectory.appendingPathComponent("second.txt")
+        try Data("second".utf8).write(to: second)
+        XCTAssertTrue(store.apply(try XCTUnwrap(scanner.metadata(at: second.path))))
+        XCTAssertNotNil(store.record(at: second.path))
+        store.remove(at: first.path)
+        XCTAssertNil(store.record(at: first.path))
+        let moved = temporaryDirectory.appendingPathComponent("moved.txt")
+        try FileManager.default.moveItem(at: second, to: moved)
+        XCTAssertTrue(store.move(from: second.path, to: moved.path, metadata: try XCTUnwrap(scanner.metadata(at: moved.path))))
+        XCTAssertNil(store.record(at: second.path))
+        XCTAssertNotNil(store.record(at: moved.path))
+        XCTAssertEqual(store.recordCount, 2)
+    }
+
+    func testWarmChildLookupDiffCountsAdditionsRemovalsAndReplacements() throws {
+        let first = temporaryDirectory.appendingPathComponent("first")
+        let second = temporaryDirectory.appendingPathComponent("second")
+        try Data().write(to: first)
+        try Data().write(to: second)
+        let path = temporaryDirectory.path
+        let records = try scanner.scan(root: path).records
+        let store = IndexStore(rootPath: path, records: records)
+        let inode = try XCTUnwrap(store.record(at: first.path)).identity.fileID
+        let listing: [String: UInt64] = ["first": inode + 1, "new": inode]
+        XCTAssertNil(store.changedChildNames(at: path, listing: listing, limit: 2))
+        let changes = try XCTUnwrap(store.changedChildNames(at: path, listing: listing, limit: 3))
+        XCTAssertEqual(Set(changes), ["first", "second", "new"])
+        XCTAssertEqual(changes.count, 3)
+        var additions = ["first": inode, "second": try XCTUnwrap(store.record(at: second.path)).identity.fileID]
+        for i in 0..<128 { additions["new-\(i)"] = inode }
+        let cold = IndexStore(rootPath: path, records: records)
+        for index in [store, cold] {
+            let bounded = try XCTUnwrap(index.changedChildNames(at: path, listing: additions, limit: 128))
+            XCTAssertEqual(Set(bounded), Set((0..<128).map { "new-\($0)" }))
+        }
+        additions["one-more"] = inode
+        XCTAssertNil(store.changedChildNames(at: path, listing: additions, limit: 128))
+        XCTAssertNil(cold.changedChildNames(at: path, listing: additions, limit: 128))
+    }
+
+    func testRemovingShadowingNameFromWarmLookupRevealsOlderRow() throws {
+        let first = temporaryDirectory.appendingPathComponent("first")
+        let second = temporaryDirectory.appendingPathComponent("second")
+        try Data().write(to: first)
+        try Data().write(to: second)
+        let path = temporaryDirectory.path
+        let store = IndexStore(rootPath: path, records: try scanner.scan(root: path).records)
+        let original = try XCTUnwrap(store.record(at: first.path))
+        let other = try XCTUnwrap(store.record(at: second.path))
+        let shadow = other.replacing(path: first.path, name: "first")
+        XCTAssertTrue(store.move(from: second.path, to: first.path, metadata: shadow))
+        XCTAssertEqual(store.record(at: first.path)?.identity, other.identity)
+        let listing = ["first": other.identity.fileID]
+        XCTAssertEqual(store.changedChildNames(at: path, listing: listing, limit: 1), ["first"])
+        XCTAssertTrue(store.remove(at: first.path))
+        XCTAssertEqual(store.record(at: first.path)?.identity, original.identity)
+        XCTAssertEqual(store.changedChildNames(at: path, listing: ["first": original.identity.fileID], limit: 0), [])
+    }
+
+    func testApplyingUnchangedRecordDoesNotAdvanceRevision() throws {
+        let file = temporaryDirectory.appendingPathComponent("unchanged.txt")
+        try Data("same".utf8).write(to: file)
+        let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        let metadata = try XCTUnwrap(store.record(at: file.path))
+        let revision = store.revision
+        let totals = store.totals
+
+        XCTAssertTrue(store.apply(metadata))
+        XCTAssertEqual(store.revision, revision)
+        XCTAssertEqual(store.totals, totals)
+    }
+
+    func testRepeatedDeepReconciliationWithoutChangesDoesNotAdvanceRevision() throws {
+        for index in 0..<200 {
+            try Data("same".utf8).write(to: temporaryDirectory.appendingPathComponent("file-\(index).txt"))
+        }
+        let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        let controller = IndexController(rootPath: temporaryDirectory.path, store: store)
+        let revision = store.revision
+        let totals = store.totals
+        let event = FileSystemEvent(
+            path: temporaryDirectory.path,
+            flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs),
+            eventID: 1
+        )
+
+        controller.process([event, event])
+        controller.process([event])
+        XCTAssertEqual(store.revision, revision)
+        XCTAssertEqual(store.totals, totals)
+    }
+
+    func testSamePathReplacementClearsPreviousIdentityMapping() throws {
+        let file = temporaryDirectory.appendingPathComponent("replacement.txt")
+        try Data("old".utf8).write(to: file)
+        let old = try XCTUnwrap(scanner.metadata(at: file.path))
+        let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        try FileManager.default.removeItem(at: file)
+        try Data("new".utf8).write(to: file)
+        let replacement = try XCTUnwrap(scanner.metadata(at: file.path))
+
+        XCTAssertNotEqual(old.identity, replacement.identity)
+        XCTAssertTrue(store.apply(replacement))
+        XCTAssertNil(store.identityToPath[old.identity])
+        XCTAssertEqual(store.identityToPath[replacement.identity], file.path)
+    }
+
+    func testBatchCreateModifyRenameAndDeleteConvergesToFreshScan() throws {
+        let controller = IndexController(rootPath: temporaryDirectory.path)
+        var events: [FileSystemEvent] = []
+        for index in 0..<120 {
+            let file = temporaryDirectory.appendingPathComponent("file-\(index).txt")
+            try Data("initial-\(index)".utf8).write(to: file)
+            events.append(FileSystemEvent(path: file.path, flags: 0x100, eventID: UInt64(index + 1)))
+        }
+        controller.process(events.reversed())
+
+        var finalEvents: [FileSystemEvent] = []
+        for index in 0..<120 {
+            let original = temporaryDirectory.appendingPathComponent("file-\(index).txt")
+            if index.isMultiple(of: 12) {
+                try FileManager.default.removeItem(at: original)
+                finalEvents.append(FileSystemEvent(path: original.path, flags: 0x200, eventID: UInt64(100 + index)))
+            } else if index.isMultiple(of: 8) {
+                let moved = temporaryDirectory.appendingPathComponent("renamed-\(index).txt")
+                try FileManager.default.moveItem(at: original, to: moved)
+                finalEvents.append(FileSystemEvent(path: original.path, flags: 0x800, eventID: UInt64(200 + index)))
+                finalEvents.append(FileSystemEvent(path: moved.path, flags: 0x800, eventID: UInt64(300 + index)))
+            } else {
+                try Data(repeating: UInt8(index % 251), count: index * 16).write(to: original)
+                finalEvents.append(FileSystemEvent(path: original.path, flags: 0x1000, eventID: UInt64(400 + index)))
+            }
+        }
+        controller.process(finalEvents.reversed())
+        let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        controller.withStore { store in
+            XCTAssertEqual(store.records, fresh.records)
+            XCTAssertEqual(store.totals, fresh.totals)
+        }
+    }
+
+    func testRepeatedWritesUseLatestOnDiskState() throws {
+        let file = temporaryDirectory.appendingPathComponent("log.txt")
+        let controller = IndexController(rootPath: temporaryDirectory.path)
+        for index in 1...100 {
+            try Data(repeating: UInt8(index % 251), count: index * 32).write(to: file)
+        }
+        controller.process([FileSystemEvent(path: file.path, flags: 0x1000, eventID: 1)])
+        XCTAssertEqual(controller.withStore { $0.records[file.path]?.logicalSize }, 3200)
+        XCTAssertEqual(controller.withStore { $0.totals[temporaryDirectory.path]?.logicalSize }, 3200)
+    }
+
+    func testMismatchedFSEventsUUIDForcesRecoveryScan() throws {
+        try Data("current".utf8).write(to: temporaryDirectory.appendingPathComponent("current.txt"))
+        let stale = IndexStore(rootPath: temporaryDirectory.path)
+        let controller = IndexController(
+            rootPath: temporaryDirectory.path,
+            store: stale,
+            savedFSEventsUUID: "different-volume-history"
+        )
+        try controller.start()
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
+        XCTAssertNotNil(controller.withStore { $0.records[temporaryDirectory.appendingPathComponent("current.txt").path] })
+        controller.stop()
+    }
+
+    func testSearchSupportsNameKindSizeAndDeterministicLimit() throws {
+        try Data(repeating: 1, count: 1024).write(to: temporaryDirectory.appendingPathComponent("small.txt"))
+        try Data(repeating: 1, count: 1024 * 1024).write(to: temporaryDirectory.appendingPathComponent("large.bin"))
+        let folder = temporaryDirectory.appendingPathComponent("large-folder")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+
+        XCTAssertEqual(store.search("large").map(\.metadata.name), ["large-folder", "large.bin"])
+        XCTAssertEqual(store.search("", kind: .directory).map(\.metadata.name), [temporaryDirectory.lastPathComponent, "large-folder"])
+        XCTAssertEqual(store.search("", minimumAllocatedSize: 1024 * 1024).map(\.metadata.name), ["large.bin"])
+        XCTAssertEqual(store.search("", limit: 2).count, 2)
+    }
+
+    func testDirectoryContentsOnlyReturnsDirectChildrenWithAggregateTotals() throws {
+        let folder = temporaryDirectory.appendingPathComponent("folder")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 2048).write(to: folder.appendingPathComponent("nested.bin"))
+        try Data("root".utf8).write(to: temporaryDirectory.appendingPathComponent("root.txt"))
+        let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+
+        let rootContents = store.directoryContents(at: temporaryDirectory.path)
+        XCTAssertEqual(Set(rootContents.map(\.metadata.name)), ["folder", "root.txt"])
+        XCTAssertEqual(rootContents.first { $0.metadata.name == "folder" }?.totals?.logicalSize, 2048)
+        XCTAssertNil(rootContents.first { $0.metadata.name == "root.txt" }?.totals)
+        XCTAssertEqual(store.directoryContents(at: folder.path).map(\.metadata.name), ["nested.bin"])
+        XCTAssertTrue(store.directoryContents(at: temporaryDirectory.appendingPathComponent("root.txt").path).isEmpty)
+
+        store.remove(at: folder.appendingPathComponent("nested.bin").path)
+        XCTAssertTrue(store.directoryContents(at: folder.path).isEmpty)
+    }
+
+    func testRootChangedEventRebuildsFromCurrentFilesystem() throws {
+        let controller = IndexController(
+            rootPath: temporaryDirectory.path,
+            store: IndexStore(rootPath: temporaryDirectory.path)
+        )
+        try Data("root-change".utf8).write(to: temporaryDirectory.appendingPathComponent("root-change.txt"))
+        controller.process([FileSystemEvent(path: temporaryDirectory.path, flags: 0x20, eventID: 50)])
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
+        XCTAssertNotNil(controller.withStore { $0.records[temporaryDirectory.appendingPathComponent("root-change.txt").path] })
+    }
+
+    func testPartialRebuildUpdatesOnlyTargetSubtreeAndParentTotals() throws {
+        let target = temporaryDirectory.appendingPathComponent("target")
+        let other = temporaryDirectory.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let targetFile = target.appendingPathComponent("target.txt")
+        let otherFile = other.appendingPathComponent("other.txt")
+        try Data("a".utf8).write(to: targetFile)
+        try Data("b".utf8).write(to: otherFile)
+        let controller = IndexController(
+            rootPath: temporaryDirectory.path,
+            store: IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        )
+        try Data("target-change".utf8).write(to: targetFile)
+        try Data("other-change".utf8).write(to: otherFile)
+
+        try controller.rebuild(at: target.path)
+        XCTAssertEqual(controller.withStore { $0.record(at: targetFile.path)?.logicalSize }, 13)
+        XCTAssertEqual(controller.withStore { $0.record(at: otherFile.path)?.logicalSize }, 1)
+        XCTAssertEqual(controller.withStore { $0.totals(at: target.path)?.logicalSize }, 13)
+        XCTAssertEqual(controller.withStore { $0.totals(at: temporaryDirectory.path)?.logicalSize }, 14)
+
+        try controller.rebuild()
+        let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        controller.withStore { store in
+            XCTAssertEqual(store.records, fresh.records)
+            XCTAssertEqual(store.totals, fresh.totals)
+        }
+    }
+
+    func testCanonicalEventPathMapsDataVolumeToVisibleRoot() {
+        XCTAssertEqual(PathRules.canonicalEventPath("/System/Volumes/Data/Users/test/file", under: "/"), "/Users/test/file")
+        XCTAssertEqual(PathRules.canonicalEventPath("/System/Volumes/Data", under: "/"), "/")
+        XCTAssertEqual(PathRules.canonicalEventPath("/System/Volumes/Data/file", under: "/tmp/root"), "/System/Volumes/Data/file")
+    }
+
+    func testPrivatePathsKeepTheirScanKeysAcrossAliasesAndDeletion() throws {
+        let scanner = DirectoryScanner()
+        let paths = ["/", "/private", "/private/var", "/private/var/folders", "/var"]
+        let store = IndexStore(rootPath: "/", records: try paths.map { try XCTUnwrap(scanner.metadata(at: $0)) })
+        XCTAssertEqual(store.record(at: "/private/var/folders")?.path, "/private/var/folders")
+        XCTAssertEqual(store.record(at: "/var")?.kind, .symlink)
+        XCTAssertNotNil(store.totals(at: "/private/var"))
+        for name in ["/var/folders/file", "/private/var/folders/file", "/System/Volumes/Data/private/var/folders/file"] {
+            XCTAssertEqual(PathRules.canonicalEventPath(name, under: "/"), "/private/var/folders/file")
+            XCTAssertEqual(PathRules.canonicalEventPath(name, under: "/var/folders"), "/var/folders/file")
+        }
+        XCTAssertEqual(PathRules.canonicalEventPath("/tmp", under: "/"), "/tmp")
+        let file = "/private/tmp/space-helper-path-\(UUID().uuidString)"
+        try Data().write(to: URL(fileURLWithPath: file))
+        XCTAssertEqual(PathRules.normalize(file), file)
+        try FileManager.default.removeItem(atPath: file)
+        XCTAssertEqual(PathRules.normalize(file), file)
+    }
+
+    func testEventJournalCoalescesSamePathOnArrival() {
+        var journal = EventJournal(rootPath: "/")
+        for eventID in 1...5_000 {
+            XCTAssertFalse(journal.append(contentsOf: [
+                FileSystemEvent(path: "/Users/log.txt", flags: 0x1000, eventID: UInt64(eventID))
+            ]))
+        }
+        XCTAssertEqual(journal.count, 1)
+        XCTAssertFalse(journal.didPrune)
+        XCTAssertEqual(journal.events[0].eventID, 5_000)
+    }
+
+    func testEventJournalTracksAndResetsOldestEventAge() {
+        var journal = EventJournal(rootPath: "/")
+        XCTAssertEqual(journal.oldestEventAgeMilliseconds, 0)
+        journal.append(contentsOf: [FileSystemEvent(path: "/Users/log.txt", flags: 0, eventID: 1)])
+        Thread.sleep(forTimeInterval: 0.02)
+        XCTAssertGreaterThanOrEqual(journal.oldestEventAgeMilliseconds, 15)
+        _ = journal.drain()
+        XCTAssertEqual(journal.oldestEventAgeMilliseconds, 0)
+        XCTAssertTrue(journal.isEmpty)
+    }
+
+    func testEventJournalPrunesKnownPathsToImmediateParent() {
+        var journal = EventJournal(rootPath: "/")
+        let incoming = (1...5_000).map {
+            FileSystemEvent(path: "/Users/file-\($0)", flags: 0, eventID: UInt64($0))
+        }
+        XCTAssertTrue(journal.append(contentsOf: incoming))
+        XCTAssertEqual(journal.count, 1)
+        XCTAssertEqual(journal.events[0].path, "/Users")
+        XCTAssertEqual(journal.events[0].eventID, 5_000)
+        XCTAssertNotEqual(journal.events[0].flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs), 0)
+    }
+
+    func testEventJournalPromotesOneLevelInsteadOfJumpingToVolumeRoot() {
+        var journal = EventJournal(rootPath: "/", limit: 2)
+        journal.append(contentsOf: [
+            FileSystemEvent(path: "/Users/alice/a/one", flags: 0, eventID: 1),
+            FileSystemEvent(path: "/Users/alice/a/two", flags: 0, eventID: 2),
+            FileSystemEvent(path: "/Users/alice/b/three", flags: 0, eventID: 3),
+        ])
+        XCTAssertEqual(Set(journal.events.map(\.path)), ["/Users/alice/a", "/Users/alice/b/three"])
+        XCTAssertEqual(journal.latestEventID, 3)
+    }
+
+    func testEventJournalExcessiveScopesFallBackToRootDeepScan() {
+        var journal = EventJournal(rootPath: "/")
+        journal.append(contentsOf: (1...5_000).map {
+            FileSystemEvent(path: "/file-\($0)", flags: 0, eventID: UInt64($0))
+        })
+        XCTAssertEqual(journal.count, 1)
+        XCTAssertEqual(journal.events[0].path, "/")
+        XCTAssertEqual(journal.events[0].eventID, 5_000)
+        XCTAssertEqual(journal.events[0].flags, UInt32(kFSEventStreamEventFlagMustScanSubDirs))
+    }
+
+    func testRepeatedOverflowDoesNotPromoteUnrelatedScopesToVolumeRoot() {
+        var journal = EventJournal(rootPath: "/", limit: 4)
+        journal.append(contentsOf: [FileSystemEvent(path: "/unrelated", flags: 0, eventID: 1)])
+        for i in 1...12 {
+            journal.append(contentsOf: [FileSystemEvent(path: "/Users/example/build/file-\(i)", flags: 0, eventID: UInt64(i + 1))])
+        }
+        XCTAssertTrue(journal.events.contains { $0.path == "/unrelated" && $0.flags == 0 })
+        XCTAssertTrue(journal.events.contains { $0.path == "/Users/example/build" })
+        XCTAssertFalse(journal.events.contains { $0.path == "/" })
+        XCTAssertEqual(journal.events.map(\.eventID).max(), 13)
+    }
+
+    func testFileOnlyOverflowNeedsOnlyAListingOfTheBusyDirectory() {
+        var journal = EventJournal(rootPath: "/", limit: 8)
+        let flags = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile)
+        let paths = ["/Users/alice/a", "/Users/alice/b"] + (0..<8).map { "/Users/alice/project/build/f\($0)" }
+        journal.append(contentsOf: paths.enumerated().map { FileSystemEvent(path: $0.element, flags: flags, eventID: UInt64($0.offset + 1)) })
+        XCTAssertEqual(Set(journal.events.map(\.path)), ["/Users/alice/a", "/Users/alice/b", "/Users/alice/project/build"])
+        XCTAssertEqual(journal.events.first { $0.path.hasSuffix("/build") }?.flags, 0)
+    }
+
+    func testStartupDirectoryIdentitiesMatchPathBasedLookups() throws {
+        let scanner = DirectoryScanner()
+        for directory in try scanner.readDirectory(at: "/") where directory.kind == .directory {
+            if let direct = try scanner.metadata(at: directory.path) {
+                XCTAssertEqual(directory.identity, direct.identity, directory.path)
+            }
+        }
+    }
+
+    func testStartupDeviceCursorUsesUnixEpoch() throws {
+        var root = stat()
+        XCTAssertEqual(stat("/", &root), 0)
+        let earlier = FSEventsGetLastEventIdForDeviceBeforeTime(root.st_dev, Date().timeIntervalSince1970 - 1)
+        guard earlier > 0 else { throw XCTSkip("No startup volume event history available") }
+        XCTAssertGreaterThanOrEqual(FSEventsWatcher.currentEventID(for: "/"), earlier)
+    }
+
+    func testEventJournalOverflowPreservesUnknownLossAsFullRecovery() {
+        var journal = EventJournal(rootPath: "/")
+        journal.append(contentsOf: (1...5_000).map {
+            FileSystemEvent(path: "/Users/file-\($0)", flags: 0, eventID: UInt64($0))
+        })
+        journal.append(contentsOf: [
+            FileSystemEvent(path: "/", flags: UInt32(kFSEventStreamEventFlagKernelDropped), eventID: 5_001)
+        ])
+        journal.append(contentsOf: [])
+        XCTAssertTrue(journal.containsUncertainty)
+        let event = journal.events[0]
+        XCTAssertEqual(event.path, "/")
+        XCTAssertEqual(event.eventID, 5_001)
+        XCTAssertEqual(event.uncertaintyFlags, UInt32(kFSEventStreamEventFlagKernelDropped))
+    }
+
+    func testReconciliationPlannerCountsDirectAndDeepWork() {
+        XCTAssertFalse(ReconciliationPlanner.shouldRebuildAll(
+            recordCount: 5_000_000,
+            directPathCount: 1_000,
+            deepRootCount: 4,
+            estimatedDeepRecords: 10_000
+        ))
+        XCTAssertTrue(ReconciliationPlanner.shouldRebuildAll(
+            recordCount: 5_000_000,
+            directPathCount: 100_000,
+            deepRootCount: 0,
+            estimatedDeepRecords: 0
+        ))
+        XCTAssertFalse(ReconciliationPlanner.shouldRebuildAll(
+            recordCount: 5_163_550, directPathCount: 191, deepRootCount: 107, estimatedDeepRecords: 0
+        ))
+        XCTAssertTrue(ReconciliationPlanner.shouldRebuildAll(
+            recordCount: 64, directPathCount: 0, deepRootCount: 32, estimatedDeepRecords: 0
+        ))
+        XCTAssertTrue(ReconciliationPlanner.shouldRebuildAll(
+            recordCount: 5_000_000, directPathCount: 191, deepRootCount: 107, estimatedDeepRecords: 3_000_000
+        ))
+    }
+
+    func testManyIndependentDeepRootsEscalateToOneFullRebuild() throws {
+        let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        let controller = IndexController(rootPath: temporaryDirectory.path, store: store)
+        var events: [FileSystemEvent] = []
+        for index in 0..<32 {
+            let directory = temporaryDirectory.appendingPathComponent("directory-\(index)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data("current".utf8).write(to: directory.appendingPathComponent("file.txt"))
+            events.append(FileSystemEvent(
+                path: directory.path,
+                flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs),
+                eventID: UInt64(index + 1)
+            ))
+        }
+
+        controller.process(events)
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
+        let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        XCTAssertEqual(store.records, fresh.records)
+        XCTAssertEqual(store.totals, fresh.totals)
+    }
+
+    func testScanHonorsCancellationAfterCurrentDirectory() throws {
+        var didRead = false
+        XCTAssertThrowsError(try scanner.scan(
+            root: temporaryDirectory.path,
+            shouldStop: { didRead },
+            onRoot: { _ in },
+            onBatch: { _, _ in didRead = true }
+        )) { error in
+            guard case ScanError.cancelled = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+        XCTAssertTrue(didRead)
+    }
+
+    func testScanDirectoryDelayPacesDirectories() throws {
+        for index in 0..<3 {
+            try FileManager.default.createDirectory(
+                at: temporaryDirectory.appendingPathComponent("folder-\(index)"),
+                withIntermediateDirectories: true
+            )
+        }
+        let started = ContinuousClock.now
+        _ = try scanner.scan(root: temporaryDirectory.path, directoryDelay: 0.02, onRoot: { _ in }, onBatch: { _, _ in })
+        XCTAssertGreaterThanOrEqual(started.duration(to: .now).timeInterval, 0.06)
+    }
+
+    func testVolumeBoundaryUsesFilesystemDevice() throws {
+        XCTAssertTrue(scanner.isSameVolume(temporaryDirectory.path, as: temporaryDirectory.path))
+        guard !scanner.isSameVolume("/dev", as: temporaryDirectory.path) else {
+            throw XCTSkip("This environment does not expose a separate device at /dev")
+        }
+        XCTAssertFalse(scanner.isSameVolume("/dev", as: temporaryDirectory.path))
+    }
+}

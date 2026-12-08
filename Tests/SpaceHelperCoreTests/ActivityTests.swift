@@ -1,0 +1,204 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import SpaceHelperCore
+
+final class ActivityTests: XCTestCase {
+    func testTrendPreservesRealBucketSpacingAndOneChange() throws {
+        let start = Date(timeIntervalSince1970: 3_600)
+        let activity = SpaceActivity(root: "/r", now: start)
+        activity.record(["/r/project/log": 4096], source: .live, now: start + 3)
+        let single = try XCTUnwrap(activity.report(directory: "/r/project", interval: 60, now: start + 8).trend)
+        XCTAssertEqual(single.from, start)
+        XCTAssertEqual(single.through, start + 8)
+        XCTAssertEqual(single.points, [ActivityTrendPoint(date: start + 3, deltaBytes: 4096, netBytes: 4096)])
+        XCTAssertNil(activity.report(directory: "/r/other", interval: 60, now: start + 8).trend)
+
+        activity.record(["/r/project/log": -1024], source: .live, now: start + 35)
+        activity.record(["/r/project/log": 512], source: .live, now: start + 36)
+        let spaced = try XCTUnwrap(activity.report(directory: "/r/project", interval: 60, now: start + 40).trend)
+        XCTAssertEqual(spaced.points.map(\.date), [start + 3, start + 35, start + 36])
+        XCTAssertEqual(spaced.points.map(\.netBytes), [4096, 3072, 3584])
+    }
+
+    func testSessionTrendExcludesPreviousRecordsFromSharedMinute() throws {
+        let start = Date(timeIntervalSince1970: 3_600)
+        let first = SpaceActivity(root: "/r", now: start)
+        first.record(["/r/file": 4096], source: .live, now: start + 5)
+        let archive = first.archive(scope: ["volume"], eventID: 3, records: 2, allocated: 4096, now: start + 8)
+        let resumed = SpaceActivity(root: "/r", now: start + 15)
+        resumed.restore(archive, scope: ["volume"], eventID: 3, records: 2, allocated: 4096)
+        resumed.record(["/r/file": 512], source: .live, now: start + 22)
+        let report = resumed.report(directory: "/r", interval: nil, now: start + 90)
+        let chart = try XCTUnwrap(report.trend)
+        XCTAssertEqual(report.net, 512)
+        XCTAssertEqual(chart.from, start + 15)
+        XCTAssertEqual(chart.resolution, 60)
+        XCTAssertEqual(chart.points.map(\.netBytes), [512])
+        let week = try XCTUnwrap(resumed.report(directory: "/r", interval: 7 * 86400, now: start + 90).trend)
+        XCTAssertEqual(week.points.map(\.netBytes), [4608])
+        XCTAssertEqual(week.gaps, [(start + 8)..<(start + 15)])
+    }
+
+    func testMoveRatesAndCorrectionSourcesUseCommittedDeltas() {
+        let start = Date(timeIntervalSince1970: 3600)
+        let h = SpaceActivity(root: "/r", now: start)
+        h.record(["/r/A/x": -600, "/r/B/x": 600, "/r/B/y": 300], source: .live, now: start + 30)
+        h.record(["/r/A/recovered": 1200], source: .coverage, now: start + 31)
+        let r = h.report(directory: "/r", interval: 60, now: start + 60)
+        XCTAssertEqual(r.net, 1500)
+        XCTAssertEqual(r.children, ["/r/A": 600, "/r/B": 900])
+        XCTAssertEqual(r.sources, ["coverage": 1200])
+        XCTAssertEqual(r.rootRate, 5)
+        XCTAssertEqual(h.report(directory: "/r/A", interval: 60, now: start + 60).directoryRate, -10)
+        XCTAssertEqual(h.report(directory: "/r/A", interval: nil, now: start + 100).children["/r/A/x"], -600)
+        XCTAssertEqual(h.report(directory: "/r", interval: 60, now: start + 100).rootRate, 0)
+    }
+
+    func testLongHistoryRestoresUnvisitedDirectoriesAndMarksCoverage() throws {
+        let start = Date(timeIntervalSince1970: 3600 * 100)
+        let h = SpaceActivity(root: "/r", now: start)
+        h.record(["/r/new/deep/file": 4096], source: .live, now: start + 300)
+        h.setIssues(["/r/private"], now: start + 310)
+        let snap = h.archive(scope: ["volume"], eventID: 10, records: 4, allocated: 4096, now: start + 320)
+        let loaded = try JSONDecoder().decode(ActivityArchive.self, from: JSONEncoder().encode(snap))
+        let resumed = SpaceActivity(root: "/r", now: start + 5400)
+        resumed.restore(loaded, scope: ["volume"], eventID: 10, records: 4, allocated: 4096)
+        for days in [1, 7] {
+            let result = resumed.report(directory: "/r/new", interval: Double(days * 86400), now: start + 5500)
+            XCTAssertEqual(result.children, ["/r/new/deep": 4096])
+            XCTAssertEqual(result.rootRate, 0)
+            XCTAssertTrue(result.gap)
+            XCTAssertFalse(result.incompleteCoverage)
+            XCTAssertTrue(resumed.report(directory: "/r", interval: Double(days * 86400), now: start + 5500).incompleteCoverage)
+        }
+        resumed.clear(now: start + 5600)
+        XCTAssertTrue(resumed.report(directory: "/r", interval: 86400, now: start + 5600).children.isEmpty)
+    }
+
+    func testDelayedOfflineWriteDoesNotRaiseLiveRate() {
+        let start = Int64(Date().timeIntervalSince1970) - 10
+        let history = SpaceActivity(root: "/r", now: Date(timeIntervalSince1970: Double(start)))
+        func record(_ path: String, inode: UInt64, kind: ItemKind = .file, bytes: UInt64, modified: Int64) -> FileMetadata {
+            FileMetadata(path: path, name: "", identity: FileIdentity(deviceID: 1, fileID: inode),
+                         physicalDeviceID: 1, kind: kind, logicalSize: bytes, allocatedSize: bytes, dataAllocatedSize: bytes,
+                         linkCount: 1, cloneID: nil, cloneReferenceCount: 1, flags: 0, extendedFlags: 0,
+                         modificationSeconds: modified, modificationNanoseconds: 0)
+        }
+        let store = IndexStore(rootPath: "/r", records: [
+            record("/r", inode: 1, kind: .directory, bytes: 0, modified: start - 4),
+            record("/r/offline", inode: 2, bytes: 4096, modified: start - 4),
+            record("/r/live", inode: 3, bytes: 4096, modified: start - 4)
+        ])
+        store.activity = history
+        let batch = store.beginActivityBatch(source: .live)
+        XCTAssertTrue(store.apply(record("/r/offline", inode: 2, bytes: 8192, modified: start - 1)))
+        XCTAssertTrue(store.apply(record("/r/live", inode: 3, bytes: 12_288, modified: start + 1)))
+        store.finishActivityBatch(batch)
+        let now = Date(timeIntervalSince1970: Double(start) + 20)
+        let report = history.report(directory: "/r", interval: 60, now: now)
+        XCTAssertEqual(report.children, ["/r/offline": 4096, "/r/live": 8192])
+        XCTAssertEqual(report.sources, ["replay": 4096])
+        XCTAssertEqual(report.rootRate, 8192 / 20)
+    }
+
+    func testDayAndWeekUseDistinctHistoricalWindows() {
+        let start = Date(timeIntervalSince1970: 120 * 86400)
+        let activity = SpaceActivity(root: "/r", now: start)
+        activity.record(["/r/A/older": 20], source: .live, now: start + 60)
+        activity.record(["/r/B/later": 30], source: .live, now: start + 2 * 86400 + 3600)
+        let now = start + 3 * 86400
+        XCTAssertEqual(activity.report(directory: "/r", interval: 86400, now: now).children, ["/r/B": 30])
+        XCTAssertEqual(activity.report(directory: "/r", interval: 7 * 86400, now: now).children, ["/r/A": 20, "/r/B": 30])
+        XCTAssertEqual(activity.report(directory: "/r", interval: 60, now: now).rootRate, 0)
+    }
+
+    func testSparseOverflowKeepsRootAndLargeBranchesWithoutInventingDeletions() {
+        let now = Date()
+        let activity = SpaceActivity(root: "/r", now: now)
+        var updates: [String: Int64] = [:]
+        for i in 0..<3000 { updates["/r/noise/item-\(i)"] = 1 }
+        updates["/r/large/nested/file"] = 1_000_000
+        activity.record(updates, source: .live, now: now)
+        let root = activity.report(directory: "/r", interval: 86400, now: now)
+        XCTAssertEqual(root.net, 1_003_000)
+        XCTAssertEqual(root.children, ["/r/noise": 3000, "/r/large": 1_000_000])
+        XCTAssertTrue(root.limited)
+        XCTAssertEqual(activity.report(directory: "/r/large", interval: 86400, now: now).children,
+                       ["/r/large/nested": 1_000_000])
+        XCTAssertTrue(activity.report(directory: "/r/noise", interval: 86400, now: now).children.values.allSatisfy { $0 > 0 })
+    }
+
+    func testWideDirectoryStreamsBoundedBatchesAndMatchesSerialScan() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("scan-chunks-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for i in 0..<1040 { try Data().write(to: root.appendingPathComponent("entry-\(i)")) }
+        for i in 0..<24 {
+            let child = root.appendingPathComponent("child-\(i)")
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+            try Data("nested".utf8).write(to: child.appendingPathComponent("file"))
+        }
+        var scanner = DirectoryScanner()
+        var reference: [String: FileMetadata]?
+        for workers in [1, 2, 4] {
+            scanner.workers = workers
+            let store = IndexStore(rootPath: root.path)
+            var chunks = [Int]()
+            var completed = Set<String>()
+            store.beginReplaceAll()
+            let result = try scanner.scan(root: root.path, onRoot: { _ = store.appendInitial($0) },
+                                          onDirectoryFinished: { path in
+                XCTAssertTrue(completed.insert(path).inserted)
+                store.finishScanningDirectory(path)
+            }) { batch, path in
+                XCTAssertFalse(completed.contains(path))
+                if path == root.path { chunks.append(batch.count) }
+                store.appendInitialBatch(batch, parentPath: path)
+            }
+            XCTAssertTrue(result.issues.isEmpty)
+            XCTAssertGreaterThan(chunks.count, 1)
+            XCTAssertLessThanOrEqual(chunks.max() ?? 0, 1024)
+            XCTAssertEqual(chunks.reduce(0, +), 1064)
+            XCTAssertEqual(completed.count, 25)
+            XCTAssertEqual(store.pendingScanDirectoryPaths, 0)
+            XCTAssertEqual(store.recordCount, 1089)
+            if let reference { XCTAssertEqual(store.records, reference) } else { reference = store.records }
+        }
+    }
+
+    func testAPFSPrivateBytesAfterCloneWriteAndExternalHardLink() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("activity-apfs-" + UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let original = dir.appendingPathComponent("original"), copy = dir.appendingPathComponent("copy")
+        let content = Data(repeating: 0x37, count: 8 << 20)
+        try content.write(to: original)
+        func sync(_ url: URL) throws {
+            let file = try FileHandle(forWritingTo: url)
+            try file.synchronize()
+            try file.close()
+        }
+        try sync(original)
+        let scanner = DirectoryScanner()
+        let a = try XCTUnwrap(scanner.metadata(at: original.path))
+        guard clonefile(original.path, copy.path, 0) == 0 else { throw XCTSkip("clonefile unavailable on test volume") }
+        let b = try XCTUnwrap(scanner.metadata(at: copy.path))
+        XCTAssertEqual(try FileSpaceDetail.read(a).privateBytes, 0)
+        XCTAssertEqual(try FileSpaceDetail.read(b).privateBytes, 0)
+        let writer = try FileHandle(forWritingTo: copy)
+        try writer.write(contentsOf: Data(repeating: 0x41, count: 1 << 20))
+        try writer.synchronize()
+        try writer.close()
+        let part = try FileSpaceDetail.read(a)
+        XCTAssertGreaterThanOrEqual(part.freeable, 1 << 20)
+        XCTAssertLessThan(part.freeable, part.allocated)
+        XCTAssertGreaterThan(try FileSpaceDetail.read(b).freeable, 0)
+        try fm.linkItem(at: copy, to: dir.appendingPathComponent("other-link"))
+        XCTAssertEqual(try FileSpaceDetail.read(b).freeable, 0)
+        try fm.removeItem(at: copy)
+        try Data("replacement".utf8).write(to: copy)
+        XCTAssertThrowsError(try FileSpaceDetail.read(b))
+    }
+}

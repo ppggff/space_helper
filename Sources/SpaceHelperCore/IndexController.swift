@@ -1,0 +1,2199 @@
+import CoreServices
+import Darwin
+import Foundation
+import os
+
+public struct MonitoringStatus: Sendable, Equatable {
+    public var isWatching = false
+    public var isCaughtUp = false
+    public var eventQueueCaughtUp = false
+    public var hasIncompleteSubtrees = false
+    public var isSaving = false
+    public var isSavePending = false
+    public var isRebuilding = false
+    public var recoveryCount = 0
+    public var pendingEventCount = 0
+    public var recoveryEventCount = 0
+    public var deferredEventCount = 0
+    public var queuedDeepScanCount = 0
+    public var activeDeepScanElapsedMilliseconds: Double = 0
+    public var activeDeepScanKnownRecordCount = 0
+    public var oldestEventAgeMilliseconds: Double = 0
+    public var processedEventID: UInt64 = 0
+    public var overlayMutationCount = 0
+    public var mappedByteCount = 0
+    public var issues: [ScanIssue] = []
+    public var totalIssueCount = 0
+    public var issueCounts: [Int32: Int] = [:]
+    public var coverageRevision: UInt64 = 0
+    public var lastError: String?
+    public var lastScanIssue: ScanIssue?
+    public var lastCalibrationDate: Date?
+    public var lastReadQueueWaitMilliseconds: Double = 0
+    public var lastReadDurationMilliseconds: Double = 0
+    public var lastSaveWriteMilliseconds: Double = 0
+    public var lastSaveMapMilliseconds: Double = 0
+    public var lastSavePublishQueueWaitMilliseconds: Double = 0
+    public var lastSavePublishDurationMilliseconds: Double = 0
+    public var lastRebuildDurationMilliseconds: Double = 0
+    public var lastRebuildInstallDurationMilliseconds: Double = 0
+    public var lastRebuildDirectoryCount = 0
+    public var completedSaveCount = 0
+
+    public init() {}
+}
+
+public enum MonitoringError: Error, LocalizedError {
+    case watcherStartFailed(String)
+    case initialScanFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .initialScanFailed(message): message
+        case let .watcherStartFailed(path): "Unable to start FSEvents for \(path)"
+        }
+    }
+}
+
+public struct PersistenceOptions: Sendable {
+    public let interval: TimeInterval
+    public let overlayLimit: Int
+    public let initialSaveDelay: TimeInterval
+
+    public init(interval: TimeInterval = 300, overlayLimit: Int = 100_000, initialSaveDelay: TimeInterval = 0) {
+        self.interval = max(0.1, interval)
+        self.overlayLimit = max(1, overlayLimit)
+        self.initialSaveDelay = max(0, initialSaveDelay)
+    }
+
+    public static let `default` = PersistenceOptions()
+}
+
+struct UncheckedTransfer<Value>: @unchecked Sendable {
+    let value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+}
+
+enum ReconciliationPlanner {
+    static func shouldRebuildAll(recordCount: Int, directPathCount: Int, deepRootCount: Int, estimatedDeepRecords: Int) -> Bool {
+        // Many new directories can be cheap compared with the rest of a startup
+        // volume. Count their known minimum cost against the size of the index.
+        (deepRootCount >= 32 && deepRootCount >= recordCount / 2)
+            || directPathCount + deepRootCount >= 100_000
+            || estimatedDeepRecords >= max(100_000, recordCount / 2)
+    }
+}
+
+typealias WatcherFactory = (String, UInt64, CFTimeInterval, @escaping ([FileSystemEvent]) -> Void) -> FileSystemWatching
+
+public final class IndexController: @unchecked Sendable {
+    /// Maximum number of direct children compared for a visible directory.
+    public static let maximumBrowsedDirectoryEntries = 32_768
+    private static let largeSubtreeRecordCount = 50_000
+
+    private let queue = DispatchQueue(label: "space-helper.index", qos: .utility)
+    private let store: IndexStore
+    private let scanner: DirectoryScanner
+    private let snapshotStore: SnapshotStore
+    private let latency: CFTimeInterval
+    private let diagnostics: DiagnosticsRecorder?
+    private let eventClock: () -> UInt64
+    private let archivedEventClock: (() -> UInt64)?
+    private var historyTailCursor: UInt64?
+    private var historyFence: UInt64?
+    private var primaryHistoryDone = false
+    private var tailWatcher: FileSystemWatching?
+    private var recoveryStartCursor: UInt64 = 0
+    private var activityResumeFence: UInt64 = 0
+    private var activityDeepSources: [String: ActivitySource] = [:]
+    private var awaitingHistory = false
+    private let makeWatcher: WatcherFactory
+    private var browsedDirectory: BrowsedDirectoryWatcher?
+    private var watcher: FileSystemWatching?
+    private var status = MonitoringStatus()
+    private let savedFSEventsUUID: String?
+    private var snapshotURL: URL?
+    private var persistenceOptions = PersistenceOptions.default
+    private var lastSavedEventID: UInt64
+    private var lastSavedRevision: UInt64
+    private var lastSaveTime = Date.distantPast
+    private var nextSaveDate = Date.distantPast
+    private var compactionRetryDate = Date.distantPast
+    private var pendingEvents: EventJournal
+    private var processingScheduled = false
+    private var hasEscalatedCatchupWork = false
+    private var deepWorkQueue: [String] = []
+    private var deepWorkInProgress = false
+    private var deepWorkStarted: Date?
+    private var deepWorkKnownRecords = 0
+    private var deepWorkCancellation: ScanCancellation?
+    private var deepWorkJournal: EventJournal?
+    private var deepWorkReadyAt = Date.distantPast
+    private var deepWorkStartScheduled = false
+    private var workGeneration: UInt64 = 0
+    private var streamGeneration: UInt64 = 0
+    private let recoveryFinished = DispatchGroup()
+    private var activeRecoveryGeneration: UInt64? {
+        didSet {
+            if oldValue == nil, activeRecoveryGeneration != nil { recoveryFinished.enter() }
+            if oldValue != nil, activeRecoveryGeneration == nil { recoveryFinished.leave() }
+        }
+    }
+    private final class InitialPreview {
+        let store: IndexStore
+        let lock = NSLock()
+        let focus = ScanFocus()
+        var nextNotification = 0.0
+        init(root: String) { store = IndexStore(rootPath: root) }
+    }
+    private var initialPreview: InitialPreview?
+    private var scanCoverageFailure: (issue: ScanIssue, message: String)?
+    private var latestCoverageFailure: (issue: ScanIssue, message: String, scanIssue: ScanIssue?)?
+
+    private var progressHandler: (@Sendable () -> Void)?
+
+    public var hasInitialPreview: Bool { queue.sync { initialPreview != nil } }
+    public func prioritizeInitialDirectory(_ path: String) {
+        queue.async { self.initialPreview?.focus.select(path == self.store.rootPath ? nil : path) }
+    }
+    public func withPresentationStore<T>(_ body: (IndexStore) -> T) -> T {
+        queue.sync {
+            if let preview = initialPreview { return preview.lock.withLock { body(preview.store) } }
+            return body(store)
+        }
+    }
+
+    public func releaseNameSearchResources() {
+        queue.async { self.store.releaseNameSearchResources() }
+    }
+
+    private var recoveryCancellation: ScanCancellation?
+    private var recoveryEvents: EventJournal
+    private var recoveryNeedsRestart = false
+    private var recoveryRequested = false
+    private var recoveryReason = "unspecified"
+    private var latestReceivedEventID: UInt64 = 0
+    private var recentDirectoryWork: [String: Date] = [:]
+    private var lastDirectoryWorkPrune = Date.distantPast
+    private var deferredEvents: [String: FileSystemEvent] = [:]
+    private var deferredEventDates: [String: Date] = [:]
+    private let deferredReadQueue = DispatchQueue(label: "space-helper.deferred-listings", qos: .utility)
+    private var deferredWork: ScanCancellation?
+
+    private struct PreparedListing {
+        let directory: FileMetadata
+        let records: [FileMetadata]
+    }
+
+    private var pendingSave = false {
+        didSet { status.isSavePending = pendingSave }
+    }
+    private var saveInProgress = false {
+        didSet { status.isSaving = saveInProgress }
+    }
+    private var saveGeneration: UInt64 = 0
+    private var saveTimerScheduled = false
+    private let saveGroup = DispatchGroup()
+    private var inFlightCheckpoint: InFlightCheckpoint?
+    private var isTerminating = false
+
+    private final class InFlightCheckpoint: @unchecked Sendable {
+        enum Commit {
+            case delta(started: Date)
+            case full(SnapshotWriteResult)
+        }
+
+        let url: URL
+        let generation: UInt64
+        let revision: UInt64
+        let eventID: UInt64
+        let changes: IndexStore.SaveChanges
+        let written = DispatchGroup()
+        let commit = OSAllocatedUnfairLock<Commit?>(initialState: nil)
+        let skipPreparation = ScanCancellation()
+
+        init(url: URL, generation: UInt64, revision: UInt64, eventID: UInt64, changes: IndexStore.SaveChanges) {
+            self.url = url
+            self.generation = generation
+            self.revision = revision
+            self.eventID = eventID
+            self.changes = changes
+            written.enter()
+        }
+    }
+    private var rebuildInProgress = false {
+        didSet { status.isRebuilding = rebuildInProgress }
+    }
+
+    public convenience init(
+        rootPath: String,
+        store: IndexStore? = nil,
+        savedFSEventsUUID: String? = nil,
+        scanner: DirectoryScanner = DirectoryScanner(),
+        snapshotStore: SnapshotStore = SnapshotStore(),
+        excludedPaths: Set<String> = [],
+        latency: CFTimeInterval? = nil,
+        diagnostics: DiagnosticsRecorder? = nil
+    ) {
+        let startupVolume = PathRules.normalize(rootPath) == "/"
+        self.init(
+            rootPath: rootPath,
+            store: store,
+            savedFSEventsUUID: savedFSEventsUUID,
+            scanner: scanner,
+            snapshotStore: snapshotStore,
+            excludedPaths: excludedPaths,
+            latency: latency ?? FSEventsWatcher.defaultLatency,
+            diagnostics: diagnostics,
+            eventClock: { FSEventsWatcher.currentEventID(for: rootPath) },
+            archivedEventClock: startupVolume ? { FSEventsWatcher.currentEventID(for: "/") } : nil,
+            watcherFactory: { rootPath, sinceWhen, latency, handler in
+                FSEventsWatcher(paths: [rootPath], sinceWhen: sinceWhen, latency: latency, handler: handler)
+            }
+        )
+    }
+
+    init(
+        rootPath: String,
+        store: IndexStore?,
+        savedFSEventsUUID: String?,
+        scanner: DirectoryScanner,
+        snapshotStore: SnapshotStore,
+        excludedPaths: Set<String>,
+        latency: CFTimeInterval,
+        diagnostics: DiagnosticsRecorder?,
+        eventClock: @escaping () -> UInt64 = FSEventsWatcher.currentEventID,
+        archivedEventClock: (() -> UInt64)? = nil,
+        watcherFactory: @escaping WatcherFactory
+    ) {
+        let normalized = PathRules.normalize(rootPath)
+        let store = store ?? IndexStore(rootPath: normalized)
+        self.store = store
+        pendingEvents = EventJournal(rootPath: normalized)
+        recoveryEvents = EventJournal(rootPath: normalized)
+        self.lastSavedEventID = store.lastEventID
+        self.lastSavedRevision = store.revision
+        status.lastCalibrationDate = store.lastCalibrationDate
+        self.savedFSEventsUUID = savedFSEventsUUID
+        var exclusions = Set(scanner.excludedPaths.union(excludedPaths).map {
+            PathRules.canonicalEventPath(PathRules.normalize($0), under: normalized)
+        })
+        if normalized == "/" { exclusions.insert("/System/Volumes/Data") }
+        self.scanner = DirectoryScanner(
+            excludedPaths: exclusions,
+            scanStartedObserver: scanner.scanStartedObserver,
+            scanFinishedObserver: scanner.scanFinishedObserver,
+            deferredReadFinishedObserver: scanner.deferredReadFinishedObserver
+        )
+        self.snapshotStore = snapshotStore
+        self.latency = latency
+        self.diagnostics = diagnostics
+        self.eventClock = eventClock
+        self.archivedEventClock = archivedEventClock
+        makeWatcher = watcherFactory
+    }
+
+    public func observeActivity(_ activity: SpaceActivity) {
+        queue.sync { store.activity = activity; activity.setIssues(Set(store.coverage.retryPaths.keys)) }
+    }
+
+    public func start(onSnapshotRescan: (@Sendable () -> Void)? = nil) throws {
+        try start(onInitialProgress: nil, onSnapshotRescan: onSnapshotRescan)
+    }
+
+    public func start(onInitialProgress: (@Sendable () -> Void)?, onSnapshotRescan: (@Sendable () -> Void)?) throws {
+        var recoveryCountBeforeStart: Int?
+        var hasPreviousIndex = false
+        var didRegister = false
+        try queue.sync {
+            guard !isTerminating, watcher == nil, activeRecoveryGeneration == nil else { return }
+            didRegister = true
+            progressHandler = onInitialProgress
+            workGeneration &+= 1
+            for excludedPath in scanner.excludedPaths {
+                store.remove(at: excludedPath)
+            }
+            let currentUUID = FSEventsWatcher.volumeUUID(for: store.rootPath)
+            let needsInitialScan = store.recordCount == 0 || store.lastEventID == 0
+                || currentUUID == nil || savedFSEventsUUID != currentUUID
+            var event = DiagnosticsEvent(category: "start")
+            event.records = store.recordCount
+            event.eventID = store.lastEventID
+            event.allocatedBytes = store.totals(at: store.rootPath)?.allocatedSize
+            event.details = ["initialScan": String(needsInitialScan), "fseventsLatencyMS": String(latency * 1_000)]
+            diagnostics?.record(event)
+            if needsInitialScan {
+                try beginRecoveryLocked(reason: "initial")
+                recoveryCountBeforeStart = status.recoveryCount
+                hasPreviousIndex = store.recordCount > 0
+            } else {
+                activityResumeFence = store.activity == nil ? 0 : eventClock()
+                let ownsBatch = store.beginActivityBatch(source: .replay)
+                defer { finishObservedBatch(ownsBatch) }
+                try startWatcherLocked(sinceWhen: store.lastEventID)
+                let unexcluded = store.coverage.excludedPaths.subtracting(scanner.excludedPaths)
+                var retry = store.coverage.retryPaths.filter { path, code in
+                    guard !scanner.isExcluded(path) else { return false }
+                    guard scanner.hasVanished(ScanIssue(path: path, code: code), under: store.rootPath) else { return true }
+                    store.remove(at: path)
+                    return false
+                }
+                for path in unexcluded where PathRules.contains(path, under: store.rootPath) && !scanner.isExcluded(path) {
+                    retry[path] = EAGAIN
+                }
+                store.coverage = SnapshotCoverage(excludedPaths: scanner.excludedPaths, retryPaths: retry)
+                publishCoverage()
+                if store.rootPath != "/", !scanner.isExcluded(store.rootPath),
+                   let saved = store.record(at: store.rootPath) {
+                    // A new child can predate registration but still be absent
+                    // from the archived history when HistoryDone arrives.
+                    do {
+                        if let current = try scanner.metadata(at: store.rootPath),
+                           current.identity != saved.identity || current.modificationSeconds != saved.modificationSeconds
+                            || current.modificationNanoseconds != saved.modificationNanoseconds {
+                            try reconcileLocked(path: store.rootPath, deep: false)
+                            scheduleDeepWork()
+                        }
+                    } catch {
+                        recordFailure(error, under: store.rootPath)
+                    }
+                }
+                store.finishActivityBatch(ownsBatch)
+                let events = retry.keys.map {
+                    FileSystemEvent(path: $0, flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs), eventID: 0)
+                }
+                processLocked(events, allowDeferral: false, allowFullRebuild: false)
+            }
+        }
+        if let recoveryCountBeforeStart {
+            // The watcher is live and exclusions have been applied. Readers can
+            // use the previous index while the scanner builds its replacement.
+            if hasPreviousIndex { onSnapshotRescan?() }
+            waitForRecovery()
+            try queue.sync {
+                if status.recoveryCount == recoveryCountBeforeStart || store.recordCount == 0 {
+                    throw MonitoringError.initialScanFailed(status.lastError ?? store.rootPath)
+                }
+            }
+        }
+        if didRegister { queue.sync { verifyNewRootAfterRegistration() } }
+    }
+
+    /// A just-created root can still be in the system's coalescing window when a watch starts.
+    /// Verify the short registration boundary for small trees without polling in steady state.
+    private func verifyNewRootAfterRegistration() {
+        let root = store.rootPath
+        guard watcher is FSEventsWatcher, store.recordCount <= 256, root != "/" else { return }
+        var info = stat()
+        guard lstat(root, &info) == 0,
+              Date().timeIntervalSince1970 - Double(info.st_birthtimespec.tv_sec) < 30 else { return }
+        let generation = streamGeneration
+        for delay in [1.0, 5.0] {
+            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.streamGeneration == generation, self.status.isWatching,
+                      !self.rebuildInProgress, self.store.recordCount <= 256 else { return }
+                let records = Array(self.store.records.values)
+                let scanner = self.scanner
+                self.watcher?.flushPendingEvents()
+                DispatchQueue.global(qos: .utility).async {
+                    let hints = records.compactMap { old -> FileSystemEvent? in
+                        do {
+                            if let current = try scanner.metadata(at: old.path), current.isSemanticallyEqual(to: old) { return nil }
+                            return FileSystemEvent(path: old.path, flags: 0, eventID: 0)
+                        } catch { return nil }
+                    }
+                    guard !hints.isEmpty else { return }
+                    self.enqueue(hints, generation: generation)
+                }
+            }
+        }
+    }
+
+    public func setBrowsedDirectory(_ path: String?, onChange: @escaping @Sendable (UInt64) -> Void) {
+        queue.async { [weak self] in
+            guard let self, path != browsedDirectory?.path else { return }
+            browsedDirectory?.cancel()
+            browsedDirectory = nil
+            guard let path, status.isWatching, PathRules.contains(path, under: store.rootPath),
+                  !scanner.isExcluded(path), !rebuildInProgress else { return }
+            guard hasBrowsableAncestors(path) else { return }
+            let directory: FileMetadata?
+            do { directory = try scanner.metadata(at: path) } catch { return }
+            let indexed = store.record(at: path)
+            if indexed?.identity != directory?.identity {
+                // The observed vnode may have been moved and replaced at the same path.
+                // A monitored root has its own recovery protocol on the primary stream.
+                guard path != store.rootPath else { return }
+                reconcileBrowsedNames([path])
+            }
+            guard let directory, directory.kind == .directory,
+                  scanner.canDescend(into: directory, from: store.rootPath) else { return }
+            browsedDirectory = BrowsedDirectoryWatcher(path: path, diagnostics: diagnostics, changed: { [weak self] observation, listing in
+                guard let self else { return (false, 0, 0) }
+                // Back-pressure the observation until its diff is consumed. All metadata
+                // is reread from the current path on the index queue, as with FSEvents.
+                let queued = diagnostics.map { _ in ProcessInfo.processInfo.systemUptime }
+                let (revision, work, cpu): (UInt64?, TimeInterval, TimeInterval) = queue.sync { [self] in
+                    if let queued { self.diagnostics?.recordStage("browse_index_queue", since: queued) }
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                    let compared = self.compareBrowsedDirectory(observation, listing: listing)
+                    let cpu = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpuStart) / 1e9
+                    return (compared ? self.store.revision : nil, ProcessInfo.processInfo.systemUptime - start, cpu)
+                }
+                if let diagnostics {
+                    var event = DiagnosticsEvent(category: "browse_compared")
+                    event.revision = revision
+                    event.details["uptime"] = String(ProcessInfo.processInfo.systemUptime)
+                    diagnostics.record(event)
+                }
+                if let revision { onChange(revision) }
+                return (revision != nil, work, cpu)
+            }, detached: { [weak self] observation in
+                guard let self else { return }
+                queue.async { [weak self] in
+                    guard let self, self.browsedDirectory === observation else { return }
+                    self.browsedDirectory = nil
+                }
+            })
+        }
+    }
+
+    // A browsed location can outlive its ancestors after an external move.
+    // Avoid following a new symlink or mount when looking up changed names.
+    private func hasBrowsableAncestors(_ path: String) -> Bool {
+        var child = path
+        while child != store.rootPath {
+            guard let parent = PathRules.parent(of: child),
+                  let current = try? scanner.metadata(at: parent), current.kind == .directory,
+                  current.identity == store.record(at: parent)?.identity,
+                  scanner.canDescend(into: current, from: store.rootPath) else { return false }
+            child = parent
+        }
+        return true
+    }
+
+    private func compareBrowsedDirectory(_ observation: BrowsedDirectoryWatcher, listing: [String: UInt64]) -> Bool {
+        let path = observation.path
+        guard browsedDirectory === observation, !rebuildInProgress,
+              let current = try? scanner.metadata(at: path), current.kind == .directory,
+              current.identity == observation.identity, current.identity == store.record(at: path)?.identity,
+              let names = store.changedChildNames(at: path, listing: listing, limit: 128) else { return false }
+        guard names.isEmpty || hasBrowsableAncestors(path) else { return false }
+        let paths = names.compactMap { name -> String? in
+            let child = PathRules.join(path, name)
+            guard !scanner.isExcluded(child) else { return nil }
+            // At mount points and firmlinks readdir may report the parent
+            // filesystem inode while the index stores the target identity.
+            if let known = store.record(at: child),
+               let current = try? scanner.metadata(at: child),
+               current.identity == known.identity { return nil }
+            return child
+        }
+        reconcileBrowsedNames(paths)
+        return true
+    }
+
+    private func reconcileBrowsedNames(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        let hints = paths.map {
+            FileSystemEvent(path: $0, flags: UInt32(kFSEventStreamEventFlagItemRenamed), eventID: 0)
+        }
+        processLocked(hints, allowDeferral: false, allowFullRebuild: false, comparedDirectoryListing: true)
+        scheduleSaveLocked()
+    }
+
+    public func stop() {
+        try? stop(installBase: true)
+    }
+
+    /// The caller is discarding this controller. Commit a restartable checkpoint
+    /// without preparing another live index for this process.
+    public func stopForTermination() throws {
+        try stop(installBase: false)
+    }
+
+    private func stop(installBase: Bool) throws {
+        let requested = ProcessInfo.processInfo.systemUptime
+        try queue.sync {
+            let started = ProcessInfo.processInfo.systemUptime
+            if !installBase { isTerminating = true }
+            var began = DiagnosticsEvent(category: "stop_begin")
+            began.queueWaitMilliseconds = (started - requested) * 1000
+            diagnostics?.record(began)
+            browsedDirectory?.cancel()
+            browsedDirectory = nil
+            streamGeneration &+= 1
+            resetHistoryTail()
+            watcher?.stop()
+            watcher = nil
+            status.isWatching = false
+            workGeneration &+= 1
+            initialPreview = nil
+            progressHandler = nil
+            recoveryCancellation?.cancel()
+            recoveryCancellation = nil
+            activeRecoveryGeneration = nil
+            recoveryEvents.removeAll()
+            recoveryNeedsRestart = false
+            recoveryRequested = false
+            rebuildInProgress = false
+            pendingEvents.removeAll()
+            processingScheduled = false
+            activityDeepSources.removeAll()
+            deepWorkQueue.removeAll()
+            deepWorkCancellation?.cancel()
+            deepWorkInProgress = false
+            deepWorkStarted = nil
+            deepWorkKnownRecords = 0
+            deepWorkCancellation = nil
+            deepWorkJournal = nil
+            deepWorkReadyAt = .distantPast
+            deepWorkStartScheduled = false
+            deferredEvents.removeAll()
+            deferredEventDates.removeAll()
+            cancelDeferredWork()
+            recentDirectoryWork.removeAll()
+            let checkpoint = installBase ? nil : inFlightCheckpoint
+            if let checkpoint {
+                checkpoint.skipPreparation.cancel()
+                checkpoint.written.wait()
+            } else {
+                saveGroup.wait()
+            }
+            let committedBase = checkpoint.flatMap(adoptCheckpointForTermination)
+            saveInProgress = false
+            saveGeneration &+= 1
+            inFlightCheckpoint = nil
+            defer {
+                pendingSave = false
+                var event = DiagnosticsEvent(category: "stop")
+                event.records = store.recordCount
+                event.eventID = store.lastEventID
+                event.issueCount = status.totalIssueCount
+                event.durationMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
+                event.queueWaitMilliseconds = (started - requested) * 1000
+                diagnostics?.record(event)
+            }
+            do { try flushCheckpointLocked(installBase: installBase, committedBase: committedBase) }
+            catch {
+                status.lastError = String(describing: error)
+                throw error
+            }
+        }
+    }
+
+    private func adoptCheckpointForTermination(_ checkpoint: InFlightCheckpoint)
+        -> (MappedBinaryBase, IndexStore.SaveChanges)? {
+        guard checkpoint.url == snapshotURL, checkpoint.generation == saveGeneration,
+              let commit = checkpoint.commit.withLock({ $0 }) else { return nil }
+        switch commit {
+        case .delta(let started):
+            completeDeltaSave(revision: checkpoint.revision, eventID: checkpoint.eventID, started: started)
+            return nil
+        case .full(let result):
+            lastSavedRevision = checkpoint.revision
+            lastSavedEventID = checkpoint.eventID
+            lastSaveTime = Date()
+            status.completedSaveCount += 1
+            recordSaveDiagnostics(writeMilliseconds: result.writeMilliseconds, mapMilliseconds: result.mapMilliseconds,
+                                  revision: checkpoint.revision, installed: false)
+            return (result.base, checkpoint.changes)
+        }
+    }
+
+    public func rebuild(at path: String? = nil, directoryDelay: TimeInterval = 0) throws {
+        let rebuildStarted = Date()
+        let targetPath = path.map(PathRules.normalize) ?? store.rootPath
+        guard PathRules.contains(targetPath, under: store.rootPath), !scanner.isExcluded(targetPath) else { return }
+        var revisionAtStart: UInt64 = 0
+        let didStart = queue.sync { () -> Bool in
+            guard !isTerminating, !rebuildInProgress else { return false }
+            revisionAtStart = store.revision
+            rebuildInProgress = true
+            saveGeneration &+= 1
+            saveGroup.wait()
+            saveInProgress = false
+            return true
+        }
+        guard didStart else { return }
+        do {
+            let (replacement, progress) = try scanner.buildReplacementIndex(root: targetPath, directoryDelay: directoryDelay)
+            let issues = progress.issues
+            let installStarted = Date()
+            try queue.sync {
+                guard !isTerminating else { return }
+                let activityBatch = store.beginActivityBatch(source: .calibration)
+                defer { store.finishActivityBatch(activityBatch) }
+                for issue in issues where issue.code != ENOENT && issue.code != ENOTDIR {
+                    replacement.preserveSubtree(from: store, at: issue.path)
+                }
+                var didReconcile = false
+                if targetPath == store.rootPath {
+                    let previousCalibrationDate = store.lastCalibrationDate
+                    store.takeContents(from: replacement, discardingSource: true)
+                    if !issues.isEmpty {
+                        store.setLastCalibrationDate(previousCalibrationDate)
+                    }
+                } else {
+                    let needsReconcile = store.revision != revisionAtStart
+                    store.replaceSubtree(from: replacement, at: targetPath)
+                    if needsReconcile {
+                        try reconcileLocked(path: targetPath, deep: true)
+                        didReconcile = true
+                    }
+                }
+                // The watcher's received cursor can include callbacks still queued for processing.
+                if targetPath == store.rootPath {
+                    store.coverage.excludedPaths = scanner.excludedPaths
+                }
+                replaceIssues(under: targetPath, with: issues)
+                status.lastCalibrationDate = store.lastCalibrationDate
+                status.lastRebuildDurationMilliseconds = Date().timeIntervalSince(rebuildStarted) * 1000
+                status.lastRebuildInstallDurationMilliseconds = Date().timeIntervalSince(installStarted) * 1000
+                status.lastRebuildDirectoryCount = progress.directoriesVisited
+                status.recoveryCount += 1
+                status.lastError = nil
+                status.isCaughtUp = !status.hasIncompleteSubtrees && !awaitingHistory
+                rebuildInProgress = false
+                store.finishActivityBatch(activityBatch)
+                if !recoveryRequested, !pendingEvents.isEmpty {
+                    let pruned = pendingEvents.didPrune
+                    let events = pendingEvents.drain()
+                    processLocked(events, allowFullRebuild: !pruned)
+                    didReconcile = true
+                }
+                var event = DiagnosticsEvent(category: "calibration")
+                event.records = store.recordCount
+                event.directories = progress.directoriesVisited
+                event.durationMilliseconds = status.lastRebuildDurationMilliseconds
+                event.queueWaitMilliseconds = status.lastRebuildInstallDurationMilliseconds
+                event.issueCount = progress.issues.count
+                event.allocatedBytes = store.totals(at: store.rootPath)?.allocatedSize
+                event.details = [
+                    "scope": targetPath == store.rootPath ? "full" : "partial",
+                    "reconciled": String(didReconcile),
+                    "directoryDelayMilliseconds": String(directoryDelay * 1000)
+                ]
+                diagnostics?.record(event)
+                scheduleSaveLocked()
+                if recoveryRequested {
+                    recoveryRequested = false
+                    do {
+                        try beginRecoveryLocked(reason: recoveryReason)
+                    } catch {
+                        status.lastError = String(describing: error)
+                    }
+                } else if !pendingEvents.isEmpty, !processingScheduled {
+                    processingScheduled = true
+                    queue.async { self.processPendingLocked() }
+                }
+            }
+        } catch {
+            queue.sync { rebuildInProgress = false }
+            throw error
+        }
+    }
+
+    private func enqueue(_ incoming: [FileSystemEvent], generation: UInt64, historyTail: Bool = false) {
+        let received = diagnostics.map { _ in ProcessInfo.processInfo.systemUptime }
+        queue.async {
+            guard generation == self.streamGeneration else {
+                var event = DiagnosticsEvent(category: "stale_events")
+                event.events = incoming.count
+                event.details = ["generation": String(generation)]
+                self.diagnostics?.record(event)
+                return
+            }
+            if let received, let observed = self.browsedDirectory, incoming.contains(where: { event in
+                let path = PathRules.canonicalEventPath(event.path, under: self.store.rootPath)
+                return (path == observed.path || PathRules.parent(of: path) == observed.path)
+                    && !self.scanner.isExcluded(path)
+            }) {
+                self.diagnostics?.recordStage("fsevents_index_queue", since: received)
+            }
+            var events = incoming
+            if historyTail {
+                guard self.tailWatcher != nil else { return }
+                if events.contains(where: { $0.flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 }) {
+                    self.resetHistoryTail()
+                    self.diagnostics?.record(DiagnosticsEvent(category: "history_verified"))
+                }
+            } else if self.historyTailCursor != nil {
+                events = incoming.filter { event in
+                    if event.flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0, event.uncertaintyFlags == 0 {
+                        if !self.primaryHistoryDone {
+                            self.primaryHistoryDone = true
+                            self.scheduleHistoryTail(generation: generation, delay: 1)
+                        }
+                        return false
+                    }
+                    if self.primaryHistoryDone, self.historyFence == nil, event.eventID > 0 {
+                        self.historyFence = event.eventID
+                    }
+                    return true
+                }
+            }
+            guard !events.isEmpty else { return }
+            if self.activeRecoveryGeneration == generation {
+                self.bufferRecoveryEventsLocked(events)
+                return
+            }
+            guard !self.rebuildInProgress else {
+                self.pendingEvents.append(contentsOf: events)
+                return
+            }
+            if self.pendingEvents.append(contentsOf: events) {
+                var event = DiagnosticsEvent(category: "event_overflow")
+                event.events = self.pendingEvents.count
+                event.eventID = self.pendingEvents.latestEventID
+                event.details = ["limit": String(EventJournal.defaultLimit), "incoming": String(events.count), "scope": "live"]
+                self.diagnostics?.record(event)
+            }
+            guard !self.processingScheduled else { return }
+            self.processingScheduled = true
+            self.queue.async {
+                self.processPendingLocked()
+            }
+        }
+    }
+
+    private func processPendingLocked() {
+        startDueSaveIfPossible()
+        guard activeRecoveryGeneration == nil, !rebuildInProgress else {
+            processingScheduled = false
+            return
+        }
+        let pruned = pendingEvents.didPrune
+        let events = pendingEvents.drain()
+        if !events.isEmpty {
+            processLocked(events, allowFullRebuild: !pruned)
+        }
+        processingScheduled = false
+        if !pendingEvents.isEmpty, activeRecoveryGeneration == nil, !rebuildInProgress {
+            processingScheduled = true
+            queue.async {
+                self.processPendingLocked()
+            }
+        }
+        scheduleSaveLocked()
+    }
+
+    public func process(_ events: [FileSystemEvent]) {
+        queue.sync {
+            if activeRecoveryGeneration != nil {
+                bufferRecoveryEventsLocked(events)
+            } else if rebuildInProgress {
+                pendingEvents.append(contentsOf: events)
+            } else {
+                processLocked(events)
+            }
+        }
+        waitForRecovery()
+        queue.sync {
+            guard activeRecoveryGeneration == nil, !deferredEvents.isEmpty else { return }
+            cancelDeferredWork()
+            drainDeferredEvents()
+        }
+        while queue.sync(execute: { activeRecoveryGeneration != nil || deepWorkInProgress || !deepWorkQueue.isEmpty }) {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+    }
+
+    public func withStore<T>(_ body: (IndexStore) -> T) -> T {
+        let queuedAt = Date()
+        return queue.sync {
+            let startedAt = Date()
+            status.lastReadQueueWaitMilliseconds = startedAt.timeIntervalSince(queuedAt) * 1000
+            let result = body(store)
+            status.lastReadDurationMilliseconds = Date().timeIntervalSince(startedAt) * 1000
+            return result
+        }
+    }
+
+    public func calibrationCandidates() -> [(metadata: FileMetadata, allocatedSize: Int64)] {
+        withStore { $0.calibrationCandidates() }
+    }
+
+    private func updateQueueMetricsLocked() {
+        status.pendingEventCount = pendingEvents.count
+        status.recoveryEventCount = recoveryEvents.count
+        status.deferredEventCount = deferredEvents.count
+        status.queuedDeepScanCount = deepWorkQueue.count
+        status.activeDeepScanElapsedMilliseconds = deepWorkStarted.map { Date().timeIntervalSince($0) * 1000 } ?? 0
+        status.activeDeepScanKnownRecordCount = deepWorkKnownRecords
+        status.oldestEventAgeMilliseconds = [
+            pendingEvents.oldestEventAgeMilliseconds,
+            recoveryEvents.oldestEventAgeMilliseconds,
+            deepWorkJournal?.oldestEventAgeMilliseconds ?? 0,
+            deferredEventDates.values.map { max(0, Date().timeIntervalSince($0) * 1000) }.max() ?? 0
+        ].max() ?? 0
+        status.processedEventID = store.lastEventID
+        status.overlayMutationCount = store.overlayMutationCount
+        status.mappedByteCount = store.mappedByteCount
+    }
+
+    public func currentStatus() -> MonitoringStatus {
+        queue.sync { statusLocked() }
+    }
+
+    public func presentationState(includeStatus: Bool) -> (revision: UInt64, status: MonitoringStatus?) {
+        queue.sync { (store.revision, includeStatus ? statusLocked() : nil) }
+    }
+
+    private func statusLocked() -> MonitoringStatus {
+        updateQueueMetricsLocked()
+        var snapshot = status
+        if snapshot.lastError == nil {
+            if let failure = latestCoverageFailure {
+                snapshot.lastError = failure.message
+                snapshot.lastScanIssue = failure.scanIssue
+            } else if let failure = scanCoverageFailure {
+                snapshot.lastError = failure.message
+                snapshot.lastScanIssue = failure.issue
+            }
+        }
+        return snapshot
+    }
+
+    public func coverageIssues() -> [ScanIssue] {
+        queue.sync {
+            store.coverage.retryPaths.map { ScanIssue(path: $0.key, code: $0.value) }
+                .sorted { $0.path < $1.path }
+        }
+    }
+
+    public func configurePersistence(at url: URL, options: PersistenceOptions = .default) {
+        queue.sync {
+            guard !isTerminating else { return }
+            snapshotURL = url
+            persistenceOptions = options
+            if lastSaveTime == .distantPast,
+               let modificationDate = try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date {
+                let deltaDate = try? FileManager.default.attributesOfItem(atPath: SnapshotStore.deltaURL(for: url).path)[.modificationDate] as? Date
+                lastSaveTime = max(modificationDate, deltaDate ?? modificationDate)
+            }
+            scheduleSaveLocked()
+        }
+    }
+
+    public func saveSnapshot(to url: URL) throws {
+        try queue.sync {
+            snapshotURL = url
+            try saveSnapshotLocked()
+        }
+    }
+
+    public func flushCheckpoint() throws {
+        try queue.sync { try flushCheckpointLocked() }
+    }
+
+    private func flushCheckpointLocked(installBase: Bool = true,
+                                       committedBase: (MappedBinaryBase, IndexStore.SaveChanges)? = nil) throws {
+        guard let snapshotURL, store.revision != lastSavedRevision || store.lastEventID != lastSavedEventID
+                || !FileManager.default.fileExists(atPath: snapshotURL.path) else { return }
+        try saveSnapshotLocked(allowDelta: true, installBase: installBase, committedBase: committedBase)
+    }
+
+    private func saveSnapshotLocked(allowDelta: Bool = false, installBase: Bool = true,
+                                    committedBase: (MappedBinaryBase, IndexStore.SaveChanges)? = nil) throws {
+        guard let snapshotURL else { return }
+        if installBase { saveGroup.wait() }
+        saveInProgress = false
+        saveGeneration &+= 1
+        let uuid = FSEventsWatcher.volumeUUID(for: store.rootPath)
+        let started = Date()
+        let delta: SnapshotDelta?
+        if let (base, changes) = committedBase {
+            delta = store.checkpointDelta(after: base, changes: changes, volumeUUID: uuid)
+        } else {
+            delta = allowDelta ? deltaForSave(volumeUUID: uuid) : nil
+        }
+        if let delta, try delta.write(beside: snapshotURL) {
+            completeDeltaSave(revision: store.revision, eventID: delta.eventID, started: started)
+            return
+        }
+        let result = try snapshotStore.write(snapshotStore.makeSnapshot(from: store, fsEventsUUID: uuid), to: snapshotURL)
+        let publishStarted = Date()
+        if installBase { store.installSavedBase(IndexStore(mappedBase: result.base)) }
+        lastSavedRevision = store.revision
+        lastSavedEventID = store.lastEventID
+        lastSaveTime = Date()
+        status.lastCalibrationDate = store.lastCalibrationDate
+        pendingSave = false
+        status.lastSaveWriteMilliseconds = result.writeMilliseconds
+        status.lastSaveMapMilliseconds = result.mapMilliseconds
+        status.lastSavePublishQueueWaitMilliseconds = 0
+        status.lastSavePublishDurationMilliseconds = Date().timeIntervalSince(publishStarted) * 1000
+        status.completedSaveCount += 1
+        recordSaveDiagnostics(writeMilliseconds: result.writeMilliseconds, mapMilliseconds: result.mapMilliseconds,
+                              revision: store.revision, installed: installBase)
+    }
+
+    private func deltaForSave(volumeUUID: String?) -> SnapshotDelta? {
+        guard store.overlayMutationCount < persistenceOptions.overlayLimit else { return nil }
+        return store.checkpointDelta(volumeUUID: volumeUUID)
+    }
+
+    private func completeDeltaSave(revision: UInt64, eventID: UInt64, started: Date) {
+        lastSavedRevision = revision
+        lastSavedEventID = eventID
+        lastSaveTime = Date()
+        pendingSave = false
+        status.lastSaveWriteMilliseconds = Date().timeIntervalSince(started) * 1000
+        status.lastSaveMapMilliseconds = 0
+        status.lastSavePublishQueueWaitMilliseconds = 0
+        status.lastSavePublishDurationMilliseconds = 0
+        status.completedSaveCount += 1
+        recordSaveDiagnostics(writeMilliseconds: status.lastSaveWriteMilliseconds, mapMilliseconds: 0,
+                              revision: revision, installed: false, format: "delta")
+    }
+
+    private var hasUnsettledEventWork: Bool {
+        activeRecoveryGeneration != nil
+            || rebuildInProgress
+            || deepWorkInProgress
+            || !deepWorkQueue.isEmpty
+            || !deferredEvents.isEmpty
+            || processingScheduled
+            || !pendingEvents.isEmpty
+    }
+
+    private func scheduleSaveLocked() {
+        guard !isTerminating, let snapshotURL, !saveInProgress, !rebuildInProgress else { return }
+        let fileMissing = !FileManager.default.fileExists(atPath: snapshotURL.path)
+        let overlayExceeded = store.overlayMutationCount >= persistenceOptions.overlayLimit
+        guard fileMissing || overlayExceeded || store.revision != lastSavedRevision else {
+            pendingSave = false
+            return
+        }
+        guard !hasUnsettledEventWork || overlayExceeded else {
+            pendingSave = true
+            return
+        }
+        let requestedDelay = fileMissing
+            ? persistenceOptions.initialSaveDelay
+            : overlayExceeded
+                ? 0
+                : max(0, lastSaveTime.addingTimeInterval(persistenceOptions.interval).timeIntervalSinceNow)
+        let delay = max(requestedDelay, compactionRetryDate.timeIntervalSinceNow)
+        pendingSave = true
+        guard !saveTimerScheduled else { return }
+        nextSaveDate = Date().addingTimeInterval(delay)
+        saveTimerScheduled = true
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.saveTimerScheduled = false
+            self.startDueSaveIfPossible()
+        }
+    }
+
+    private func startDueSaveIfPossible() {
+        guard !isTerminating, pendingSave, let snapshotURL, !saveInProgress, !rebuildInProgress,
+              Date() >= nextSaveDate else { return }
+        let overlayExceeded = store.overlayMutationCount >= persistenceOptions.overlayLimit
+        guard !hasUnsettledEventWork || overlayExceeded else { return }
+        let fileMissing = !FileManager.default.fileExists(atPath: snapshotURL.path)
+        guard fileMissing || overlayExceeded || store.revision != lastSavedRevision else {
+            pendingSave = false
+            return
+        }
+        pendingSave = false
+        startAsyncSaveLocked(snapshotURL: snapshotURL)
+    }
+
+    private func startAsyncSaveLocked(snapshotURL: URL) {
+        let revision = store.revision
+        let uuid = FSEventsWatcher.volumeUUID(for: store.rootPath)
+        let delta = deltaForSave(volumeUUID: uuid)
+        let snapshot = snapshotStore.makeFrozenSnapshot(from: store, fsEventsUUID: uuid)
+        let savedEventID = snapshot.lastEventID
+        let changes = store.beginSaveChanges()
+        saveGeneration &+= 1
+        let saveGeneration = saveGeneration
+        let checkpoint = InFlightCheckpoint(url: snapshotURL, generation: saveGeneration, revision: revision,
+                                            eventID: savedEventID, changes: changes)
+        inFlightCheckpoint = checkpoint
+        saveInProgress = true
+        if let diagnostics {
+            var event = DiagnosticsEvent(category: "save_start")
+            event.revision = revision
+            diagnostics.record(event)
+        }
+        saveGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            do {
+                let started = Date()
+                if let delta, try delta.write(beside: snapshotURL) {
+                    checkpoint.commit.withLock { $0 = .delta(started: started) }
+                    checkpoint.written.leave()
+                    self.saveGroup.leave()
+                    self.queue.async {
+                        guard saveGeneration == self.saveGeneration else { return }
+                        self.inFlightCheckpoint = nil
+                        self.saveInProgress = false
+                        if self.snapshotURL == snapshotURL {
+                            self.completeDeltaSave(revision: revision, eventID: delta.eventID, started: started)
+                        }
+                        self.scheduleSaveLocked()
+                    }
+                    return
+                }
+                let result = try self.snapshotStore.write(snapshot, to: snapshotURL)
+                checkpoint.commit.withLock { $0 = .full(result) }
+                checkpoint.written.leave()
+                if checkpoint.skipPreparation.isCancelled {
+                    self.saveGroup.leave()
+                    return
+                }
+                let prepareStarted = Date()
+                let prepared = IndexStore(mappedBase: result.base)
+                let prepareMilliseconds = Date().timeIntervalSince(prepareStarted) * 1000
+                self.saveGroup.leave()
+                let publishQueuedAt = Date()
+                self.queue.async {
+                    let publishStarted = Date()
+                    guard saveGeneration == self.saveGeneration else { return }
+                    self.inFlightCheckpoint = nil
+                    self.saveInProgress = false
+                    var installed = false
+                    if self.snapshotURL == snapshotURL {
+                        let unchanged = self.store.revision == revision
+                        installed = self.store.installSavedBase(prepared, changes: changes)
+                        self.compactionRetryDate = installed ? .distantPast : Date().addingTimeInterval(30)
+                        self.lastSavedEventID = savedEventID
+                        self.lastSavedRevision = unchanged && installed ? self.store.revision : revision
+                        self.lastSaveTime = Date()
+                        self.status.lastCalibrationDate = self.store.lastCalibrationDate
+                    }
+                    self.status.lastSaveWriteMilliseconds = result.writeMilliseconds
+                    self.status.lastSaveMapMilliseconds = result.mapMilliseconds
+                    self.status.lastSavePublishQueueWaitMilliseconds = publishStarted.timeIntervalSince(publishQueuedAt) * 1000
+                    self.status.completedSaveCount += 1
+                    self.status.lastSavePublishDurationMilliseconds = Date().timeIntervalSince(publishStarted) * 1000
+                    self.recordSaveDiagnostics(writeMilliseconds: result.writeMilliseconds, mapMilliseconds: result.mapMilliseconds, revision: revision, prepareMilliseconds: prepareMilliseconds, installed: installed)
+                    self.scheduleSaveLocked()
+                }
+            } catch {
+                checkpoint.written.leave()
+                self.saveGroup.leave()
+                self.queue.async {
+                    guard saveGeneration == self.saveGeneration else { return }
+                    self.inFlightCheckpoint = nil
+                    self.saveInProgress = false
+                    self.status.lastError = String(describing: error)
+                }
+            }
+        }
+    }
+
+    private func recordSaveDiagnostics(writeMilliseconds: Double, mapMilliseconds: Double, revision: UInt64, prepareMilliseconds: Double = 0, installed: Bool = true, format: String = "full") {
+        var event = DiagnosticsEvent(category: "save")
+        event.records = store.recordCount
+        event.revision = revision
+        event.durationMilliseconds = writeMilliseconds
+        event.queueWaitMilliseconds = mapMilliseconds
+        event.details = ["format": format, "completedSaves": String(status.completedSaveCount), "installed": String(installed),
+                         "prepareMilliseconds": String(prepareMilliseconds),
+                         "publishWaitMilliseconds": String(status.lastSavePublishQueueWaitMilliseconds),
+                         "publishMilliseconds": String(status.lastSavePublishDurationMilliseconds)]
+        diagnostics?.record(event)
+    }
+
+    private func resetHistoryTail() {
+        tailWatcher?.stop()
+        tailWatcher = nil
+        historyTailCursor = nil
+        historyFence = nil
+        primaryHistoryDone = false
+    }
+
+    private func scheduleHistoryTail(generation: UInt64, delay: TimeInterval) {
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, generation == self.streamGeneration, let since = self.historyTailCursor,
+                  let clock = self.archivedEventClock, self.tailWatcher == nil else { return }
+            // A stream can report HistoryDone before changes just before launch
+            // reach the device journal. Keep the live stream open and reread its
+            // boundary once the journal covers an event seen after registration.
+            let archived = clock()
+            if archived > since && archived >= (self.historyFence ?? since) {
+                let tail = self.makeWatcher(self.store.rootPath, since, self.latency) { [weak self] events in
+                    self?.enqueue(events, generation: generation, historyTail: true)
+                }
+                if tail.start() {
+                    self.tailWatcher = tail
+                    var event = DiagnosticsEvent(category: "history_verification_start")
+                    event.eventID = since
+                    event.details = ["archiveCursor": String(archived)]
+                    self.diagnostics?.record(event)
+                    return
+                }
+            }
+            self.scheduleHistoryTail(generation: generation, delay: min(15, delay * 2))
+        }
+    }
+
+    private func startWatcherLocked(sinceWhen: UInt64) throws {
+        streamGeneration &+= 1
+        let generation = streamGeneration
+        resetHistoryTail()
+        if sinceWhen != UInt64(kFSEventStreamEventIdSinceNow), let archivedEventClock {
+            historyTailCursor = max(sinceWhen, archivedEventClock())
+        }
+        watcher?.stop()
+        watcher = nil
+        let nextWatcher = makeWatcher(store.rootPath, sinceWhen, latency) { [weak self] events in
+            self?.enqueue(events, generation: generation)
+        }
+        guard nextWatcher.start() else {
+            status.isWatching = false
+            throw MonitoringError.watcherStartFailed(store.rootPath)
+        }
+        watcher = nextWatcher
+        awaitingHistory = sinceWhen != UInt64(kFSEventStreamEventIdSinceNow)
+        status.eventQueueCaughtUp = false
+        status.isCaughtUp = false
+        latestReceivedEventID = 0
+        status.isWatching = true
+    }
+
+    private func bufferRecoveryEventsLocked(_ events: [FileSystemEvent]) {
+        guard !events.isEmpty else { return }
+        if recoveryEvents.append(contentsOf: events) {
+            recoveryNeedsRestart = recoveryNeedsRestart || recoveryEvents.containsUncertainty
+            var event = DiagnosticsEvent(category: "event_overflow")
+            event.events = recoveryEvents.count
+            event.eventID = recoveryEvents.latestEventID
+            event.details = [
+                "limit": String(EventJournal.defaultLimit),
+                "incoming": String(events.count),
+                "scope": "recovery",
+                "generation": String(activeRecoveryGeneration ?? 0)
+            ]
+            diagnostics?.record(event)
+        }
+    }
+
+    private func requestRecoveryLocked(
+        reason: String,
+        buffering events: [FileSystemEvent] = [],
+        context: [String: String] = [:]
+    ) {
+        recoveryReason = reason
+        if activeRecoveryGeneration != nil {
+            bufferRecoveryEventsLocked(events)
+            recoveryRequested = true
+            return
+        }
+        if rebuildInProgress {
+            pendingEvents.append(contentsOf: events)
+            recoveryRequested = true
+            return
+        }
+        pendingEvents.append(contentsOf: events)
+        do {
+            try beginRecoveryLocked(reason: reason, context: context)
+        } catch {
+            status.lastError = String(describing: error)
+            status.isCaughtUp = false
+            status.eventQueueCaughtUp = false
+        }
+    }
+
+    private func beginRecoveryLocked(reason: String, context: [String: String] = [:]) throws {
+        let scanCursor = eventClock()
+        try startWatcherLocked(sinceWhen: UInt64(kFSEventStreamEventIdSinceNow))
+        recoveryStartCursor = scanCursor
+        let generation = streamGeneration
+        activeRecoveryGeneration = generation
+        let cancellation = ScanCancellation()
+        recoveryCancellation = cancellation
+        rebuildInProgress = true
+        recoveryRequested = false
+        recoveryNeedsRestart = false
+        recoveryReason = reason
+        recoveryEvents.removeAll()
+        let buffered = (pendingEvents.drain() + Array(deferredEvents.values)).filter {
+            $0.uncertaintyFlags == 0 && $0.flags & UInt32(kFSEventStreamEventFlagHistoryDone) == 0
+        }
+        deferredEvents.removeAll()
+        deferredEventDates.removeAll()
+        cancelDeferredWork()
+        bufferRecoveryEventsLocked(buffered)
+        workGeneration &+= 1
+        deepWorkQueue.removeAll()
+        deepWorkCancellation?.cancel()
+        deepWorkInProgress = false
+        deepWorkStarted = nil
+        deepWorkKnownRecords = 0
+        deepWorkCancellation = nil
+        deepWorkJournal = nil
+        deepWorkReadyAt = .distantPast
+        deepWorkStartScheduled = false
+        saveGeneration &+= 1
+        saveGroup.wait()
+        saveInProgress = false
+        status.isCaughtUp = false
+        status.eventQueueCaughtUp = false
+        let started = Date()
+        let rootPath = store.rootPath
+        let controller = UncheckedTransfer(self)
+        var event = DiagnosticsEvent(category: "recovery_start")
+        event.eventID = store.lastEventID
+        event.details = ["generation": String(generation), "reason": reason].merging(context) { _, new in new }
+        diagnostics?.record(event)
+        let progressHandler = self.progressHandler
+        let preview = store.recordCount == 0 && progressHandler != nil ? InitialPreview(root: rootPath) : nil
+        initialPreview = preview
+        preview?.store.beginReplaceAll()
+        var recoveryScanner = scanner
+        recoveryScanner.scanFocus = preview?.focus
+        recoveryScanner.cancellation = cancellation
+        Task.detached(priority: .utility) {
+            let controller = controller.value
+            do {
+                let replacement: IndexStore
+                let progress: ScanProgress
+                if let preview {
+                    replacement = preview.store
+                    progress = try recoveryScanner.scanIndexed(root: rootPath, onRoot: { metadata, estimatedRows in
+                        preview.lock.withLock { replacement.appendInitialScanRoot(metadata, estimatedRows: estimatedRows) }
+                    }) { batch, parent in
+                        let (firstRow, notify) = preview.lock.withLock {
+                            let firstRow = replacement.appendInitialIndexedBatch(batch, parent: parent)
+                            let now = ProcessInfo.processInfo.systemUptime
+                            guard now >= preview.nextNotification else { return (firstRow, false) }
+                            preview.nextNotification = now + 0.3
+                            return (firstRow, true)
+                        }
+                        if notify { progressHandler?() }
+                        return firstRow
+                    }
+                    preview.lock.withLock { replacement.finishReplaceAll() }
+                } else {
+                    (replacement, progress) = try recoveryScanner.buildReplacementIndex(root: rootPath)
+                }
+                let replacementTransfer = UncheckedTransfer(replacement)
+                controller.queue.async {
+                    controller.finishRecovery(
+                        replacement: replacementTransfer.value,
+                        progress: progress,
+                        generation: generation,
+                        started: started
+                    )
+                }
+            } catch {
+                controller.queue.async {
+                    controller.failRecovery(error: error, generation: generation)
+                }
+            }
+        }
+    }
+
+    private func finishRecovery(replacement: IndexStore, progress: ScanProgress, generation: UInt64, started: Date) {
+        guard activeRecoveryGeneration == generation, streamGeneration == generation else { return }
+        initialPreview = nil
+        progressHandler = nil
+        let issues = scanner.retainingScanIssues(progress.issues, in: replacement)
+        for issue in issues where issue.code != ENOENT && issue.code != ENOTDIR {
+            replacement.preserveSubtree(from: store, at: issue.path)
+        }
+        if store.recordCount == 0 { store.activity?.establishBaseline() }
+        let previousCalibrationDate = store.lastCalibrationDate
+        let peakScanDirectoryPaths = replacement.peakScanDirectoryPaths
+        store.takeContents(from: replacement, discardingSource: true)
+        if !issues.isEmpty {
+            store.setLastCalibrationDate(previousCalibrationDate)
+        }
+        status.lastCalibrationDate = store.lastCalibrationDate
+        status.lastRebuildDurationMilliseconds = Date().timeIntervalSince(started) * 1000
+        status.lastRebuildDirectoryCount = progress.directoriesVisited
+        status.recoveryCount += 1
+        store.recordScanCoverage(excludedPaths: scanner.excludedPaths, issues: issues, since: recoveryStartCursor)
+        publishCoverage()
+        status.lastError = nil
+
+        let buffered = recoveryEvents.drain()
+        status.eventQueueCaughtUp = !awaitingHistory
+        processLocked(buffered, allowDeferral: false, allowFullRebuild: false, isRecoveryReplay: true)
+        let restart = recoveryNeedsRestart || recoveryRequested
+        recoveryNeedsRestart = false
+        recoveryRequested = false
+        activeRecoveryGeneration = nil
+        recoveryCancellation = nil
+        rebuildInProgress = false
+        if !restart {
+            status.eventQueueCaughtUp = status.eventQueueCaughtUp && pendingEvents.isEmpty && deferredEvents.isEmpty && deepWorkQueue.isEmpty && !deepWorkInProgress
+            status.isCaughtUp = !status.hasIncompleteSubtrees && status.eventQueueCaughtUp
+        }
+        if status.eventQueueCaughtUp && !restart { store.activity?.caughtUp() }
+        var event = DiagnosticsEvent(category: "initial_scan")
+        event.records = store.recordCount
+        event.directories = progress.directoriesVisited
+        event.eventID = store.lastEventID
+        event.durationMilliseconds = status.lastRebuildDurationMilliseconds
+        event.issueCount = progress.issues.count
+        event.allocatedBytes = store.totals(at: store.rootPath)?.allocatedSize
+        event.details = [
+            "generation": String(generation),
+            "reason": recoveryReason,
+            "bufferedEvents": String(buffered.count),
+            "peakScanDirectoryPaths": String(peakScanDirectoryPaths),
+            "restartRequired": String(restart)
+        ]
+        diagnostics?.record(event)
+        scheduleSaveLocked()
+        if restart {
+            do {
+                try beginRecoveryLocked(reason: "recovery-buffer-uncertainty")
+            } catch {
+                status.lastError = String(describing: error)
+            }
+        } else if !pendingEvents.isEmpty, !processingScheduled {
+            processingScheduled = true
+            queue.async { self.processPendingLocked() }
+        }
+    }
+
+    private func failRecovery(error: Error, generation: UInt64) {
+        guard activeRecoveryGeneration == generation, streamGeneration == generation else { return }
+        initialPreview = nil
+        progressHandler = nil
+        activeRecoveryGeneration = nil
+        recoveryCancellation = nil
+        recordFailure(error, under: store.rootPath)
+        rebuildInProgress = false
+        recoveryNeedsRestart = false
+        recoveryRequested = false
+        pendingEvents.append(contentsOf: recoveryEvents.drain())
+        status.lastError = error.localizedDescription
+        status.isCaughtUp = false
+        status.eventQueueCaughtUp = false
+        if !pendingEvents.isEmpty, !processingScheduled {
+            processingScheduled = true
+            queue.async { self.processPendingLocked() }
+        }
+    }
+
+    private func waitForRecovery() {
+        while queue.sync(execute: { activeRecoveryGeneration != nil }) {
+            recoveryFinished.wait()
+        }
+    }
+
+    private func publishCoverage() {
+        status.coverageRevision &+= 1
+        let retry = store.coverage.retryPaths
+        status.issues = retry.prefix(32).map { ScanIssue(path: $0.key, code: $0.value) }
+        status.hasIncompleteSubtrees = !retry.isEmpty
+        status.totalIssueCount = retry.count
+        status.issueCounts = retry.values.reduce(into: [:]) { $0[$1, default: 0] += 1 }
+        if let issue = latestCoverageFailure?.issue, retry[issue.path] != issue.code {
+            latestCoverageFailure = nil
+        }
+        scanCoverageFailure = retry.lazy.compactMap { path, code -> (ScanIssue, String)? in
+            let issue = ScanIssue(path: path, code: code)
+            return self.scanErrorMessage(for: issue).map { (issue, $0) }
+        }.first
+    }
+
+    private func replaceIssues(under path: String, with issues: [ScanIssue] = []) {
+        guard !store.coverage.retryPaths.isEmpty || !issues.isEmpty else { return }
+        var remaining = store.coverage.retryPaths.filter { !PathRules.contains($0.key, under: path) }
+        for issue in issues { remaining[issue.path] = issue.code }
+        if remaining != store.coverage.retryPaths {
+            store.coverage.retryPaths = remaining
+            publishCoverage()
+        }
+    }
+
+    private func scanErrorMessage(for issue: ScanIssue) -> String? {
+        if issue.code == EACCES || issue.code == EPERM {
+            guard issue.path == store.rootPath else { return nil }
+            return "无权读取监控位置 \(issue.path)（\(issue.code)）"
+        }
+        return "扫描失败 \(issue.path)（\(String(cString: strerror(issue.code)))，\(issue.code)）"
+    }
+
+    private func recordFailure(_ error: Error, under path: String) {
+        if case let ScanError.posix(_, failedPath, code) = error {
+            let issue = ScanIssue(path: path, code: code)
+            recordIssue(issue)
+            let scanIssue = ScanIssue(path: failedPath, code: code)
+            if let message = scanErrorMessage(for: scanIssue) {
+                latestCoverageFailure = (issue, message, scanIssue)
+            }
+        } else {
+            let issue = ScanIssue(path: path, code: EIO)
+            recordIssue(issue)
+            latestCoverageFailure = (issue, error.localizedDescription, nil)
+        }
+    }
+
+    private func recordIssue(_ issue: ScanIssue) {
+        guard store.coverage.retryPaths[issue.path] != issue.code else { return }
+        store.coverage.retryPaths[issue.path] = issue.code
+        publishCoverage()
+    }
+
+    private func finishObservedBatch(_ owner: Bool) {
+        store.finishActivityBatch(owner)
+        if owner, status.eventQueueCaughtUp, !awaitingHistory, !deepWorkInProgress, deepWorkQueue.isEmpty,
+           deferredEvents.isEmpty, pendingEvents.isEmpty {
+            store.activity?.caughtUp()
+        }
+    }
+
+    private func processLocked(
+        _ events: [FileSystemEvent],
+        allowDeferral: Bool = true,
+        allowFullRebuild: Bool = true,
+        isRecoveryReplay: Bool = false,
+        comparedDirectoryListing: Bool = false,
+        preparedListings: [String: PreparedListing] = [:]
+    ) {
+        guard !events.isEmpty else { return }
+        let repairingCoverage = events.contains { event in
+            store.coverage.retryPaths[PathRules.canonicalEventPath(event.path, under: store.rootPath)] != nil
+        }
+        let replay = awaitingHistory || events.contains { $0.eventID != 0 && $0.eventID <= activityResumeFence }
+        let source: ActivitySource = repairingCoverage ? .coverage : (isRecoveryReplay ? .recovery : (replay ? .replay : .live))
+        let ownsBatch = store.beginActivityBatch(source: source)
+        defer { finishObservedBatch(ownsBatch) }
+        if deepWorkInProgress {
+            deepWorkJournal?.append(contentsOf: events)
+            if let activePath = deepWorkQueue.first {
+                let invalidating = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed)
+                for event in events where event.flags & invalidating != 0 {
+                    let eventPath = PathRules.normalize(PathRules.canonicalEventPath(event.path, under: store.rootPath))
+                    if PathRules.contains(activePath, under: eventPath) {
+                        deepWorkCancellation?.cancel()
+                        break
+                    }
+                }
+            }
+        }
+        let started = Date()
+        if started.timeIntervalSince(lastDirectoryWorkPrune) >= 1 {
+            recentDirectoryWork = recentDirectoryWork.filter { started.timeIntervalSince($0.value) < 1 }
+            lastDirectoryWorkPrune = started
+        }
+        var maximumEventID: UInt64 = 0
+        var deepPaths = Set<String>()
+        var delayableDeepPaths = Set<String>()
+        var shallowPaths = Set<String>()
+        var directMetadata: [String: FileMetadata?] = [:]
+        var processingFailed = false
+        var uncertaintyFlags: UInt32 = 0
+        var plannedDeepRootCount = 0
+        var estimatedDeepRecordCount = 0
+        var plannedDirectPathCount = 0
+
+        eventLoop: for event in events {
+            maximumEventID = max(maximumEventID, event.eventID)
+            latestReceivedEventID = max(latestReceivedEventID, event.eventID)
+            if event.uncertaintyFlags != 0 {
+                uncertaintyFlags |= event.uncertaintyFlags
+                continue
+            }
+            if event.flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 {
+                awaitingHistory = false
+                status.isCaughtUp = !status.hasIncompleteSubtrees
+                status.eventQueueCaughtUp = true
+                hasEscalatedCatchupWork = false
+                continue
+            }
+            let reported = PathRules.canonicalEventPath(PathRules.normalize(event.path), under: store.rootPath)
+            guard PathRules.contains(reported, under: store.rootPath), !scanner.isExcluded(reported) else { continue }
+            if !store.cleanDeferredDirectories.isEmpty {
+                // A repeated hint can cover a silent sibling even when it
+                // produces no store mutation. A replaced ancestor covers its subtree.
+                let subtreeFlags = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed
+                    | kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagMustScanSubDirs)
+                store.noteDeferredDirectoryChange(at: reported, includingDescendants: event.flags & subtreeFlags != 0)
+            }
+            // A descendant may be the only event for a newly moved directory tree.
+            // Start at the first missing component so that the replacement can attach.
+            let path = reported
+            var missingAncestors: [String] = []
+            var child = path
+            while child != store.rootPath, let parent = PathRules.parent(of: child), parent != store.rootPath,
+                  PathRules.contains(parent, under: store.rootPath), store.kind(at: parent) != .directory {
+                missingAncestors.append(parent)
+                child = parent
+            }
+            if let highest = missingAncestors.last {
+                do {
+                    for ancestor in missingAncestors.reversed() {
+                        let metadata = try scanner.metadata(at: ancestor)
+                        directMetadata[ancestor] = .some(metadata)
+                        guard let metadata, metadata.kind == .directory,
+                              scanner.canDescend(into: metadata, from: store.rootPath) else { continue eventLoop }
+                        deepPaths.insert(highest)
+                    }
+                } catch {
+                    processingFailed = true
+                    recordFailure(error, under: highest)
+                    continue
+                }
+            }
+            if event.flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
+                do {
+                    let metadata = try scanner.metadata(at: path)
+                    directMetadata[path] = .some(metadata)
+                    if metadata?.kind == .directory {
+                        deepPaths.insert(path)
+                    }
+                } catch {
+                    processingFailed = true
+                    recordFailure(error, under: path)
+                }
+                continue
+            }
+            let structural = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed)
+            if allowDeferral, event.flags & structural == 0,
+               let parent = PathRules.parent(of: path),
+               let last = recentDirectoryWork[parent],
+               Date().timeIntervalSince(last) < 1 {
+                deferEventLocked(event, at: path)
+                scheduleDeferredEvents()
+                continue
+            }
+            do {
+                let metadata = try scanner.metadata(at: path)
+                directMetadata[path] = .some(metadata)
+                // A file-event batch can report only some of the children changed by
+                // a rename/delete burst. Re-read the affected custom directory once
+                // after the burst so unreported siblings cannot stay in its results.
+                if !comparedDirectoryListing, store.rootPath != "/", path != store.rootPath, event.flags & structural != 0,
+                   event.flags & UInt32(kFSEventStreamEventFlagItemIsDir) == 0,
+                   (metadata?.kind ?? store.kind(at: path)) != .directory,
+                   let parent = PathRules.parent(of: path) {
+                    if allowDeferral {
+                        if deferredEvents[parent] == nil {
+                            deferEventLocked(FileSystemEvent(path: parent, flags: 0, eventID: event.eventID), at: parent)
+                        }
+                        scheduleDeferredEvents()
+                    } else {
+                        shallowPaths.insert(parent)
+                    }
+                }
+                if let metadata, metadata.kind == .directory {
+                    let isNew = store.record(at: path)?.identity != metadata.identity
+                    if store.coverage.retryPaths[path] != nil {
+                        deepPaths.insert(path)
+                    } else if isNew {
+                        deepPaths.insert(path)
+                        delayableDeepPaths.insert(path)
+                    } else if allowDeferral, let last = recentDirectoryWork[path], Date().timeIntervalSince(last) < 1 {
+                        directMetadata.removeValue(forKey: path)
+                        deferEventLocked(event, at: path)
+                        scheduleDeferredEvents()
+                    } else {
+                        shallowPaths.insert(path)
+                    }
+                }
+            } catch {
+                processingFailed = true
+                recordFailure(error, under: path)
+            }
+        }
+
+        if uncertaintyFlags != 0 {
+            if isRecoveryReplay {
+                recoveryNeedsRestart = true
+            } else {
+                requestRecoveryLocked(reason: "event-uncertainty", buffering: events,
+                                      context: ["uncertaintyFlags": String(uncertaintyFlags)])
+            }
+            return
+        }
+        plannedDirectPathCount = directMetadata.count
+        if !deepPaths.isEmpty {
+            var uniqueRoots: [String] = []
+            for path in deepPaths.sorted(by: { $0.count < $1.count }) {
+                if !uniqueRoots.contains(where: { PathRules.contains(path, under: $0) }) {
+                    uniqueRoots.append(path)
+                }
+            }
+            deepPaths = Set(uniqueRoots)
+            plannedDeepRootCount = uniqueRoots.count
+            estimatedDeepRecordCount = uniqueRoots.reduce(0) { result, path in
+                let totals = store.totals(at: path)
+                return result + Int(totals?.fileCount ?? 0) + Int(totals?.directoryCount ?? 0)
+            }
+        }
+        if allowFullRebuild, !deepWorkInProgress, deepWorkQueue.isEmpty, ReconciliationPlanner.shouldRebuildAll(
+            recordCount: store.recordCount,
+            directPathCount: hasEscalatedCatchupWork ? 0 : plannedDirectPathCount,
+            deepRootCount: plannedDeepRootCount,
+            estimatedDeepRecords: estimatedDeepRecordCount
+        ) {
+            hasEscalatedCatchupWork = true
+            requestRecoveryLocked(
+                reason: "reconciliation-escalation",
+                buffering: events,
+                context: [
+                    "plannedDirectPaths": String(plannedDirectPathCount),
+                    "plannedDeepRoots": String(plannedDeepRootCount),
+                    "estimatedDeepRecords": String(estimatedDeepRecordCount),
+                    "recordCount": String(store.recordCount)
+                ]
+            )
+            return
+        }
+        var parentPaths = Set<String>()
+        var removedPaths: [String] = []
+        // Install reported descendants even when their larger background scope
+        // is waiting or has inaccessible siblings. Parents must attach first.
+        for (path, metadata) in directMetadata.sorted(by: { $0.key.count < $1.key.count }) {
+            if let parent = PathRules.parent(of: path) {
+                parentPaths.insert(parent)
+                recentDirectoryWork[parent] = Date()
+            }
+            if let metadata {
+                if !store.apply(metadata) {
+                    deepPaths.insert(PathRules.parent(of: path) ?? store.rootPath)
+                } else if metadata.kind != .directory, store.coverage.retryPaths[path] != nil {
+                    replaceIssues(under: path)
+                }
+            } else {
+                removedPaths.append(path)
+            }
+        }
+        if recentDirectoryWork.count > 4_096 {
+            let oldest = recentDirectoryWork.sorted { $0.value < $1.value }.prefix(recentDirectoryWork.count - 4_096)
+            for (path, _) in oldest {
+                recentDirectoryWork.removeValue(forKey: path)
+            }
+        }
+        for path in removedPaths {
+            store.remove(at: path)
+            replaceIssues(under: path)
+        }
+        for path in parentPaths where !deepPaths.contains(where: { PathRules.contains(path, under: $0) }) {
+            if let metadata = try? scanner.metadata(at: path) {
+                _ = store.apply(metadata)
+            }
+        }
+
+        for path in deepPaths.sorted(by: { $0.count < $1.count }) {
+            if store.activity != nil, source != .live { activityDeepSources[path] = source }
+            enqueueDeepWorkLocked(path, allowInitialDelay: delayableDeepPaths.contains(path))
+        }
+        scheduleDeepWork()
+        for path in shallowPaths where !deepPaths.contains(where: { PathRules.contains(path, under: $0) }) {
+            do {
+                try reconcileLocked(path: path, deep: false, prepared: preparedListings[path])
+                recentDirectoryWork[path] = Date()
+            } catch {
+                processingFailed = true
+                recordFailure(error, under: path)
+            }
+        }
+        scheduleDeepWork()
+        if maximumEventID > 0, !awaitingHistory, !processingFailed, deepWorkQueue.isEmpty, !deepWorkInProgress, deferredEvents.isEmpty {
+            store.setLastEventID(latestReceivedEventID)
+            status.eventQueueCaughtUp = !awaitingHistory
+            status.isCaughtUp = status.eventQueueCaughtUp && !status.hasIncompleteSubtrees
+        } else if processingFailed || !deepWorkQueue.isEmpty || deepWorkInProgress || !deferredEvents.isEmpty {
+            status.isCaughtUp = false
+            status.eventQueueCaughtUp = false
+        }
+        if diagnostics != nil {
+            updateQueueMetricsLocked()
+            var event = DiagnosticsEvent(category: "events")
+            event.events = events.count
+            event.eventID = store.lastEventID
+            event.revision = store.revision
+            event.records = store.recordCount
+            event.durationMilliseconds = Date().timeIntervalSince(started) * 1000
+            event.issueCount = status.totalIssueCount
+            event.details = [
+                "deepPaths": String(deepPaths.count),
+                "shallowPaths": String(shallowPaths.count),
+                "caughtUp": String(status.isCaughtUp),
+                "failed": String(processingFailed),
+                "fullRebuild": "false",
+                "plannedDeepRoots": String(plannedDeepRootCount),
+                "estimatedDeepRecords": String(estimatedDeepRecordCount),
+                "plannedDirectPaths": String(plannedDirectPathCount),
+                "catchupEscalated": String(hasEscalatedCatchupWork),
+                "eventQueueCaughtUp": String(status.eventQueueCaughtUp),
+                "hasIncompleteSubtrees": String(status.hasIncompleteSubtrees),
+                "recoveryReplay": String(isRecoveryReplay),
+                "pendingEvents": String(status.pendingEventCount),
+                "recoveryEvents": String(status.recoveryEventCount),
+                "deferredEvents": String(status.deferredEventCount),
+                "deepQueue": String(status.queuedDeepScanCount),
+                "oldestEventMilliseconds": String(status.oldestEventAgeMilliseconds)
+            ]
+            diagnostics?.record(event)
+        }
+        scheduleSaveLocked()
+    }
+
+    private func deferEventLocked(_ event: FileSystemEvent, at path: String) {
+        if let previous = deferredEvents[path] {
+            deferredEvents[path] = FileSystemEvent(path: path, flags: previous.flags | event.flags,
+                                                   eventID: max(previous.eventID, event.eventID))
+        } else {
+            deferredEventDates[path] = Date()
+            deferredEvents[path] = event
+        }
+    }
+
+    private func cancelDeferredWork() {
+        deferredWork?.cancel()
+        deferredWork = nil
+        store.trackDeferredDirectories([])
+    }
+
+    private func scheduleDeferredEvents() {
+        guard deferredWork == nil, !deferredEvents.isEmpty else { return }
+        let ticket = ScanCancellation()
+        deferredWork = ticket
+        queue.asyncAfter(deadline: .now() + 1) {
+            guard self.deferredWork === ticket else { return }
+            self.prepareDeferredListings(ticket)
+        }
+    }
+
+    private func hasNestedDeferredInput(at path: String) -> Bool {
+        deferredEvents.keys.contains {
+            $0 != path && (PathRules.contains($0, under: path) || PathRules.contains(path, under: $0))
+        }
+    }
+
+    private func prepareDeferredListings(_ ticket: ScanCancellation, keeping: [String: PreparedListing] = [:],
+                                         mayRetry: Bool = true) {
+        if rebuildInProgress {
+            cancelDeferredWork()
+            scheduleDeferredEvents()
+            return
+        }
+        guard deferredEvents.count <= 64 else { drainDeferredEvents(); return }
+        // Limit the number of retained records. The subtree total is a cheap
+        // upper bound on direct children. Small directories keep the inline path.
+        let limit = 2 * Self.maximumBrowsedDirectoryEntries
+        var remaining = limit
+        var directories: [FileMetadata] = []
+        for (path, event) in deferredEvents {
+            guard event.path == path, let totals = store.totals(at: path) else { continue }
+            let estimate = totals.fileCount + totals.directoryCount
+            guard estimate >= 4096, estimate <= remaining,
+                  !scanner.isExcluded(path), hasBrowsableAncestors(path),
+                  let info = try? scanner.metadata(at: path), info.kind == .directory,
+                  info.identity == store.record(at: path)?.identity,
+                  scanner.canDescend(into: info, from: store.rootPath) else { continue }
+            // Nested inputs can update a listed child inside this same batch.
+            guard !hasNestedDeferredInput(at: path) else { continue }
+            // An active rename burst can invalidate both speculative reads.
+            // Reconcile that directory once at drain, still preparing quiet siblings.
+            if keeping[path] == nil, let watcher = browsedDirectory,
+               watcher.path == path, watcher.isReceivingBurst {
+                diagnostics?.record(DiagnosticsEvent(category: "deferred_listing_busy"))
+                continue
+            }
+            directories.append(info)
+            remaining -= Int(estimate)
+        }
+        guard !directories.isEmpty else { drainDeferredEvents(); return }
+        let paths = Set(directories.map(\.path))
+        let retained = keeping.filter { paths.contains($0.key) }
+        let targets = directories.filter { retained[$0.path] == nil }
+        store.trackDeferredDirectories(paths)
+        let scanner = scanner, diagnostics = diagnostics
+        deferredReadQueue.async { [weak self] in
+            var listings = retained
+            var capacity = limit - retained.values.reduce(0) { $0 + $1.records.count }
+            for directory in targets {
+                guard !ticket.isCancelled else { return }
+                let started = diagnostics.map { _ in ProcessInfo.processInfo.systemUptime }
+                guard let records = try? scanner.prefetchDirectory(directory, limit: capacity, cancellation: ticket) else { continue }
+                listings[directory.path] = PreparedListing(directory: directory, records: records)
+                capacity -= records.count
+                if let started { diagnostics?.recordStage("deferred_listing_read", since: started) }
+            }
+            let ready = listings
+            self?.queue.async { [weak self] in
+                guard let self, self.deferredWork === ticket else { return }
+                // Deferred entries stay pending (including the cursor fence)
+                // until the original batch can be applied on the index queue.
+                if self.rebuildInProgress {
+                    self.cancelDeferredWork()
+                    self.scheduleDeferredEvents()
+                    return
+                }
+                guard self.deferredEvents.count <= 64 else { self.drainDeferredEvents(); return }
+                let valid = ready.filter { path, listing in
+                    guard self.store.cleanDeferredDirectories.contains(path), !self.hasNestedDeferredInput(at: path),
+                          let current = try? scanner.metadata(at: path) else { return false }
+                    return current.isSemanticallyEqual(to: listing.directory)
+                }
+                if valid.count < ready.count, mayRetry {
+                    // Keep unaffected siblings. Bound retries so continuous
+                    // changes cannot postpone the event cursor indefinitely.
+                    self.diagnostics?.record(DiagnosticsEvent(category: "deferred_listing_retry"))
+                    self.prepareDeferredListings(ticket, keeping: valid, mayRetry: false)
+                } else {
+                    self.drainDeferredEvents(prepared: valid)
+                }
+            }
+        }
+    }
+
+    private func drainDeferredEvents(prepared: [String: PreparedListing] = [:]) {
+        let events = Array(deferredEvents.values)
+        store.trackDeferredDirectories([])
+        deferredWork = nil
+        deferredEvents.removeAll()
+        deferredEventDates.removeAll()
+        let started = diagnostics.map { _ in ProcessInfo.processInfo.systemUptime }
+        processLocked(events, allowDeferral: false, preparedListings: prepared)
+        if let started { diagnostics?.recordStage("deferred_batch", since: started) }
+    }
+
+    private func enqueueDeepWorkLocked(_ path: String, allowInitialDelay: Bool = false) {
+        guard !deepWorkQueue.contains(where: { PathRules.contains(path, under: $0) }) else { return }
+        if let directory = try? scanner.metadata(at: path), directory.kind == .directory,
+           !scanner.canDescend(into: directory, from: store.rootPath) { return }
+        if allowInitialDelay {
+            if !deepWorkInProgress, deepWorkReadyAt == .distantPast {
+                deepWorkReadyAt = Date().addingTimeInterval(0.2)
+            }
+        } else {
+            deepWorkReadyAt = .distantPast
+        }
+        let activeCount = deepWorkInProgress ? 1 : 0
+        if activeCount == 1, let activePath = deepWorkQueue.first,
+           PathRules.contains(activePath, under: path) {
+            deepWorkCancellation?.cancel()
+        }
+        let active = deepWorkQueue.prefix(activeCount)
+        let waiting = deepWorkQueue.dropFirst(activeCount).filter { !PathRules.contains($0, under: path) }
+        deepWorkQueue = Array(active) + waiting
+        deepWorkQueue.append(path)
+    }
+
+    private func scheduleDeepWork() {
+        guard !deepWorkInProgress, let path = deepWorkQueue.first else { return }
+        let delay = deepWorkReadyAt.timeIntervalSinceNow
+        if delay > 0 {
+            guard !deepWorkStartScheduled else { return }
+            deepWorkStartScheduled = true
+            let generation = workGeneration
+            queue.asyncAfter(deadline: .now() + delay) {
+                guard generation == self.workGeneration else { return }
+                self.deepWorkStartScheduled = false
+                self.scheduleDeepWork()
+            }
+            return
+        }
+        deepWorkReadyAt = .distantPast
+        deepWorkStartScheduled = false
+        deepWorkInProgress = true
+        deepWorkJournal = EventJournal(rootPath: path)
+        status.isCaughtUp = false
+        status.eventQueueCaughtUp = false
+        let generation = workGeneration
+        let started = Date()
+        let knownTotals = store.totals(at: path)
+        let knownRecords = Int(knownTotals?.fileCount ?? 0) + Int(knownTotals?.directoryCount ?? 0)
+        deepWorkStarted = started
+        deepWorkKnownRecords = knownRecords
+        let cancellation = ScanCancellation()
+        deepWorkCancellation = cancellation
+        if diagnostics != nil {
+            var event = DiagnosticsEvent(category: "deep_start")
+            event.records = knownRecords
+            event.eventID = store.lastEventID
+            event.details = ["queue": String(deepWorkQueue.count)]
+            diagnostics?.record(event)
+        }
+        let controller = UncheckedTransfer(self)
+        Task.detached(priority: .utility) {
+            let controller = controller.value
+            do {
+                var scanner = controller.scanner
+                scanner.cancellation = cancellation
+                let (replacement, progress) = try scanner.buildReplacementIndex(root: path)
+                var unreadable: [ScanIssue] = []
+                for issue in progress.issues {
+                    if controller.scanner.hasVanished(issue, under: path) {
+                        replacement.remove(at: issue.path)
+                    } else if issue.path != path, issue.code == EACCES || issue.code == EPERM {
+                        unreadable.append(issue)
+                    } else {
+                        throw ScanError.posix(operation: "deep reconcile", path: issue.path, code: issue.code)
+                    }
+                }
+                var comparison: (IndexStore.SaveChanges, IndexStore.SaveChanges)?
+                let compareStart = ProcessInfo.processInfo.systemUptime
+                if replacement.recordCount >= Self.largeSubtreeRecordCount, unreadable.isEmpty,
+                   let (baseline, concurrent) = controller.queue.sync(execute: { () -> (IndexStore, IndexStore.SaveChanges)? in
+                       guard generation == controller.workGeneration, !cancellation.isCancelled else { return nil }
+                       return controller.store.beginSubtreeComparison()
+                   }) {
+                    let differences = baseline.beginSaveChanges()
+                    if baseline.reconcileSubtree(from: replacement, at: path) {
+                        comparison = (differences, concurrent)
+                    }
+                }
+                let compared = UncheckedTransfer(comparison)
+                let compareMilliseconds = (ProcessInfo.processInfo.systemUptime - compareStart) * 1000
+                let replacementTransfer = UncheckedTransfer(replacement)
+                let issues = unreadable
+                let queuedAt = ProcessInfo.processInfo.systemUptime
+                controller.queue.async {
+                    controller.installDeepWork(
+                        path: path,
+                        replacement: replacementTransfer.value,
+                        progress: progress,
+                        unreadable: issues,
+                        comparison: compared.value,
+                        compareMilliseconds: compareMilliseconds,
+                        generation: generation,
+                        knownRecords: knownRecords,
+                        started: started,
+                        queuedAt: queuedAt
+                    )
+                }
+            } catch {
+                controller.queue.async {
+                    controller.failDeepWork(error: error, path: path, generation: generation)
+                }
+            }
+        }
+    }
+
+    private func installDeepWork(
+        path: String,
+        replacement: IndexStore,
+        progress: ScanProgress,
+        unreadable: [ScanIssue],
+        comparison: (IndexStore.SaveChanges, IndexStore.SaveChanges)?,
+        compareMilliseconds: Double,
+        generation: UInt64,
+        knownRecords: Int,
+        started: Date,
+        queuedAt: TimeInterval
+    ) {
+        guard generation == workGeneration else { return }
+        if deepWorkCancellation?.isCancelled == true {
+            failDeepWork(error: ScanError.cancelled, path: path, generation: generation)
+            return
+        }
+        let installStarted = ProcessInfo.processInfo.systemUptime
+        let repairing = store.coverage.retryPaths.keys.contains {
+            PathRules.contains($0, under: path) || PathRules.contains(path, under: $0)
+        }
+        let matched = activityDeepSources.filter { PathRules.contains($0.key, under: path) }
+        for key in matched.keys { activityDeepSources.removeValue(forKey: key) }
+        let reason: ActivitySource = repairing ? .coverage : (matched.values.first ?? (awaitingHistory ? .replay : .live))
+        let ownsBatch = store.beginActivityBatch(source: reason)
+        defer { finishObservedBatch(ownsBatch) }
+        let revisionBefore = store.revision
+        for issue in unreadable {
+            replacement.preserveSubtree(from: store, at: issue.path)
+        }
+        let installed: Bool
+        if let (differences, concurrent) = comparison {
+            installed = store.installComparedSubtree(from: replacement, at: path, differences: differences, concurrent: concurrent)
+        } else {
+            installed = store.reconcileSubtree(from: replacement, at: path)
+        }
+        guard installed else {
+            failDeepWork(error: ScanError.posix(operation: "install subtree", path: path, code: EAGAIN),
+                         path: path, generation: generation)
+            return
+        }
+        deepWorkInProgress = false
+        deepWorkStarted = nil
+        deepWorkKnownRecords = 0
+        deepWorkCancellation = nil
+        if !deepWorkQueue.isEmpty {
+            deepWorkQueue.removeFirst()
+        }
+        let journal = deepWorkJournal?.drain() ?? []
+        deepWorkJournal = nil
+        replaceIssues(under: path, with: unreadable)
+        store.finishActivityBatch(ownsBatch)
+        let relevantEvents = journal.filter {
+            let eventPath = PathRules.normalize(PathRules.canonicalEventPath($0.path, under: store.rootPath))
+            return PathRules.contains(eventPath, under: path)
+        }
+        if !relevantEvents.isEmpty {
+            processLocked(relevantEvents, allowDeferral: false, allowFullRebuild: false)
+        }
+        // The journal only covers callbacks already delivered. Ask the stream
+        // for events still pending after a large scan, without advancing its cursor.
+        if replacement.recordCount >= Self.largeSubtreeRecordCount {
+            watcher?.flushPendingEvents()
+        }
+        status.lastRebuildDurationMilliseconds = Date().timeIntervalSince(started) * 1000
+        status.lastRebuildInstallDurationMilliseconds = (ProcessInfo.processInfo.systemUptime - installStarted) * 1000
+        status.lastRebuildDirectoryCount = progress.directoriesVisited
+        if diagnostics != nil {
+            var event = DiagnosticsEvent(category: "deep_reconcile")
+            event.records = replacement.recordCount
+            event.directories = progress.directoriesVisited
+            event.revision = store.revision - revisionBefore
+            event.durationMilliseconds = status.lastRebuildDurationMilliseconds
+            event.details = [
+                "knownRecords": String(knownRecords),
+                "backgroundRead": "true",
+                "scanMilliseconds": String(progress.elapsed * 1000),
+                "comparisonMilliseconds": String(compareMilliseconds),
+                "installStartUptime": String(installStarted),
+                "installWaitMilliseconds": String((installStarted - queuedAt) * 1000),
+                "installMilliseconds": String(status.lastRebuildInstallDurationMilliseconds),
+                "replayedEvents": String(relevantEvents.count)
+            ]
+            diagnostics?.record(event)
+        }
+        if !awaitingHistory, deepWorkQueue.isEmpty, pendingEvents.isEmpty, deferredEvents.isEmpty, !processingScheduled, latestReceivedEventID > 0 {
+            store.setLastEventID(latestReceivedEventID)
+            status.eventQueueCaughtUp = !awaitingHistory
+            status.isCaughtUp = status.eventQueueCaughtUp && !status.hasIncompleteSubtrees
+        }
+        scheduleSaveLocked()
+        scheduleDeepWork()
+    }
+
+    private func failDeepWork(error: Error, path: String, generation: UInt64) {
+        guard generation == workGeneration else { return }
+        deepWorkInProgress = false
+        deepWorkStarted = nil
+        deepWorkKnownRecords = 0
+        deepWorkCancellation = nil
+        if !deepWorkQueue.isEmpty {
+            deepWorkQueue.removeFirst()
+        }
+        deepWorkJournal = nil
+        if case ScanError.cancelled = error {
+            if diagnostics != nil {
+                var event = DiagnosticsEvent(category: "deep_cancelled")
+                event.eventID = store.lastEventID
+                event.details = ["queue": String(deepWorkQueue.count)]
+                diagnostics?.record(event)
+            }
+        } else if reconcileVanishedDeepRoot(error, at: path) {
+            replaceIssues(under: path)
+        } else {
+            recordFailure(error, under: path)
+            status.isCaughtUp = false
+            status.eventQueueCaughtUp = false
+            scheduleSaveLocked()
+            scheduleDeepWork()
+            return
+        }
+        if !awaitingHistory, deepWorkQueue.isEmpty, pendingEvents.isEmpty, deferredEvents.isEmpty, !processingScheduled, latestReceivedEventID > 0 {
+            store.setLastEventID(latestReceivedEventID)
+            status.eventQueueCaughtUp = !awaitingHistory
+            status.isCaughtUp = status.eventQueueCaughtUp && !status.hasIncompleteSubtrees
+        }
+        scheduleSaveLocked()
+        scheduleDeepWork()
+    }
+
+    private func reconcileVanishedDeepRoot(_ error: Error, at path: String) -> Bool {
+        guard case let ScanError.posix(_, failedPath, code) = error, failedPath == path,
+              code == ENOENT || code == ENOTDIR else { return false }
+        do {
+            if let current = try scanner.metadata(at: path) {
+                return current.kind != .directory && store.apply(current)
+            }
+            store.remove(at: path)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func reconcileLocked(path: String, deep: Bool, prepared: PreparedListing? = nil) throws {
+        guard PathRules.contains(path, under: store.rootPath) else { return }
+        guard let directory = try scanner.metadata(at: path) else {
+            store.remove(at: path)
+            if path != store.rootPath { replaceIssues(under: path) }
+            return
+        }
+        guard directory.kind == .directory else {
+            if !store.apply(directory), let parent = PathRules.parent(of: path) {
+                try reconcileLocked(path: parent, deep: false)
+            }
+            return
+        }
+        guard scanner.canDescend(into: directory, from: store.rootPath) else {
+            _ = store.apply(directory)
+            return
+        }
+        if !deep, let previous = store.record(at: path), previous.identity != directory.identity {
+            enqueueDeepWorkLocked(path)
+            return
+        }
+        if store.record(at: path) == nil, path != store.rootPath {
+            if let parent = PathRules.parent(of: path), store.record(at: parent) == nil {
+                try reconcileLocked(path: parent, deep: false)
+            }
+        }
+        if deep {
+            let started = Date()
+            let revisionBefore = store.revision
+            let knownTotals = store.totals(at: path)
+            let knownRecords = Int(knownTotals?.fileCount ?? 0) + Int(knownTotals?.directoryCount ?? 0)
+            let replacement = IndexStore(rootPath: path)
+            replacement.beginReplaceAll(publishingPartialTotals: false)
+            let progress = try scanner.scan(into: replacement)
+            replacement.finishReplaceAll()
+            if let issue = scanner.retainingScanIssues(progress.issues, in: replacement).first {
+                throw ScanError.posix(operation: "deep reconcile", path: issue.path, code: issue.code)
+            }
+            guard store.reconcileSubtree(from: replacement, at: path) else {
+                throw ScanError.posix(operation: "install subtree", path: path, code: EAGAIN)
+            }
+            var event = DiagnosticsEvent(category: "deep_reconcile")
+            event.records = replacement.recordCount
+            event.directories = progress.directoriesVisited
+            event.revision = store.revision - revisionBefore
+            event.durationMilliseconds = Date().timeIntervalSince(started) * 1000
+            event.details = ["knownRecords": String(knownRecords)]
+            diagnostics?.record(event)
+            return
+        }
+
+        guard store.apply(directory) || store.record(at: path) != nil else {
+            throw ScanError.posix(operation: "insert directory", path: path, code: ENOENT)
+        }
+        let readStart = diagnostics.map { _ in ProcessInfo.processInfo.systemUptime }
+        let reuse = prepared.map { directory.isSemanticallyEqual(to: $0.directory) && hasBrowsableAncestors(path) } ?? false
+        let current: [FileMetadata]
+        if reuse, let prepared {
+            current = prepared.records
+        } else {
+            do {
+                current = try scanner.readDirectory(at: path)
+            } catch {
+                guard path != store.rootPath, reconcileVanishedDeepRoot(error, at: path) else { throw error }
+                replaceIssues(under: path)
+                return
+            }
+        }
+        let diffStart = diagnostics.map { _ in ProcessInfo.processInfo.systemUptime }
+        try store.reconcileChildren(of: path, with: current,
+                                    didRemove: { replaceIssues(under: $0) },
+                                    needsDeepScan: { enqueueDeepWorkLocked($0) })
+        if let diagnostics, let readStart, let diffStart {
+            let end = ProcessInfo.processInfo.systemUptime
+            var event = DiagnosticsEvent(category: "shallow_reconcile")
+            event.records = current.count
+            event.durationMilliseconds = (end - readStart) * 1000
+            event.details = ["uptime": String(end), "prepared": String(reuse), "readMilliseconds": String((diffStart - readStart) * 1000),
+                             "diffMilliseconds": String((end - diffStart) * 1000)]
+            diagnostics.record(event)
+        }
+    }
+}
