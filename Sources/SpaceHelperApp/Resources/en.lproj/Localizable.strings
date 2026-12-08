@@ -209,6 +209,7 @@
 "选择其他文件夹…" = "Choose Another Folder…";
 "名称（可选）" = "Name (Optional)";
 "此位置已存在，保存时会保留已有索引和历史。" = "This location already exists. Saving keeps its index and history.";
+"无法保存监控位置" = "Could Not Save Monitoring Location";
 "添加" = "Add";
 "保存" = "Save";
 "移除位置" = "Remove Location";

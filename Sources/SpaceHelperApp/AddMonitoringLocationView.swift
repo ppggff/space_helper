@@ -15,6 +15,28 @@ struct AddMonitoringLocationButton: View {
                     .environment(\.interfaceLanguage, language)
             }
     }
+
+    static func checkSheetSizing() throws {
+        let settings = FileManager.default.temporaryDirectory
+            .appendingPathComponent("space-helper-location-layout-\(UUID().uuidString)/settings.json")
+        let catalog = MonitoringCatalog(settingsURL: settings, migrateLegacyDefaults: false, diskAccessProbe: { .denied })
+        let paths: [String?] = [
+            nil, "/", FileManager.default.homeDirectoryForCurrentUser.path,
+            "/Users/example/Projects/" + String(repeating: "Long folder name ", count: 12)
+        ]
+        for language in InterfaceLanguage.allCases {
+            let sizes = paths.map { path in
+                NSHostingView(rootView: AddMonitoringLocationView(catalog: catalog, selectAfterAdding: true, path: path)
+                    .environment(\.interfaceLanguage, language)).fittingSize
+            }
+            let initial = sizes[0]
+            guard (459...461).contains(initial.width),
+                  sizes.allSatisfy({ abs($0.width - initial.width) < 0.5 && abs($0.height - initial.height) < 0.5 }) else {
+                throw SelfTest.Failure("Adding a monitoring location changes sheet size (\(language.rawValue): \(sizes))")
+            }
+        }
+        print("LOCATION_SHEET_LAYOUT PASS (empty, startup disk, home folder and long path)")
+    }
 }
 
 private struct AddMonitoringLocationView: View {
@@ -26,6 +48,12 @@ private struct AddMonitoringLocationView: View {
     @State private var name = ""
     @State private var confirmOverlap = false
     @State private var errorMessage: String.LocalizationValue?
+
+    init(catalog: MonitoringCatalog, selectAfterAdding: Bool, path: String? = nil) {
+        self.catalog = catalog
+        self.selectAfterAdding = selectAfterAdding
+        _path = State(initialValue: path)
+    }
 
     private struct Preset {
         let path: String
@@ -50,17 +78,18 @@ private struct AddMonitoringLocationView: View {
         }
     }
 
-    private var existingLocation: MonitorLocation? {
-        guard let path else { return nil }
-        return catalog.locations.first { PathRules.normalize($0.path) == path }
-    }
-
     private var defaultName: String {
         guard let path else { return "" }
         return path == "/" ? language.text("内置启动磁盘") : PathRules.name(of: path)
     }
 
+    private var existingLocation: MonitorLocation? {
+        guard let path else { return nil }
+        return catalog.locations.first { PathRules.normalize($0.path) == path }
+    }
+
     var body: some View {
+        let isExisting = existingLocation != nil
         VStack(alignment: .leading, spacing: 16) {
             Text(language.text("添加监控位置")).font(.headline)
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
@@ -68,14 +97,16 @@ private struct AddMonitoringLocationView: View {
                     Text(language.text("监控位置")).padding(.top, 4)
                     VStack(alignment: .leading, spacing: 4) {
                         locationMenu
-                        if let path {
-                            Text(path)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .help(path)
-                        }
+                            .frame(height: 24)
+                        Text(verbatim: path ?? "/")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .help(path ?? "")
+                            .opacity(path == nil ? 0 : 1)
+                            .accessibilityHidden(path == nil)
                     }
                 }
                 GridRow {
@@ -85,23 +116,28 @@ private struct AddMonitoringLocationView: View {
                         .disabled(path == nil)
                 }
             }
-            if let errorMessage {
-                Text(language.text(errorMessage)).foregroundStyle(.red)
-            } else if existingLocation != nil {
+            HStack(spacing: 12) {
                 Text(language.text("此位置已存在，保存时会保留已有索引和历史。"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            }
-            HStack {
-                Spacer()
-                Button(language.text("取消")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button(language.text(existingLocation == nil ? "添加" : "保存")) {
-                    addLocation()
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .opacity(isExisting ? 1 : 0)
+                    .accessibilityHidden(!isExisting)
+                HStack(spacing: 8) {
+                    Button(language.text("取消")) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                    Button {
+                        addLocation()
+                    } label: {
+                        Text(language.text(isExisting ? "保存" : "添加")).frame(minWidth: 44)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(path == nil)
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(path == nil)
+                .fixedSize()
             }
+            .frame(height: 34)
         }
         .padding(20)
         .frame(width: 460)
@@ -115,11 +151,20 @@ private struct AddMonitoringLocationView: View {
             let names = catalog.overlaps(for: path).map { $0.displayName(in: language) }.joined(separator: ", ")
             Text(language.text("选择“\(path)”将停用以下位置，并保留已有索引：\(names)"))
         }
+        .alert(language.text("无法保存监控位置"), isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button(language.text("好"), role: .cancel) {}
+        } message: {
+            if let errorMessage { Text(language.text(errorMessage)) }
+        }
     }
 
     private var locationMenu: some View {
         let choices = presets
         let preset = choices.first { $0.path == path }
+        let title = preset.map { language.text($0.title) } ?? (path == nil ? language.text("选择位置") : defaultName)
         return Menu {
             ForEach(choices, id: \.path) { preset in
                 Button { selectPath(preset.path) } label: {
@@ -129,16 +174,17 @@ private struct AddMonitoringLocationView: View {
             Divider()
             Button(language.text("选择其他文件夹…"), action: chooseFolder)
         } label: {
-            if let preset {
-                Label(language.text(preset.title), systemImage: preset.symbol)
-            } else if path != nil {
-                Label(defaultName, systemImage: "folder")
-            } else {
-                Text(language.text("选择位置"))
+            Label {
+                Text(title)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } icon: {
+                Image(systemName: preset?.symbol ?? "folder")
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .accessibilityLabel(language.text("监控位置"))
-        .accessibilityValue(preset.map { language.text($0.title) } ?? defaultName)
+        .accessibilityValue(title)
     }
 
     private func chooseFolder() {

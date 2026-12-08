@@ -22,7 +22,10 @@ enum AppEntry {
             }
             print("DISK_ACCESS \(label)")
         } else if CommandLine.arguments.contains("--check-settings-layout") {
-            await runDiagnostic { try SettingsView.checkGeneralPickerWidths() }
+            await runDiagnostic {
+                try SettingsView.checkGeneralPickerWidths()
+                try AddMonitoringLocationButton.checkSheetSizing()
+            }
         } else if CommandLine.arguments.contains("--self-test") {
             await runDiagnostic { try await SelfTest.run() }
         } else if let index = CommandLine.arguments.firstIndex(of: "--benchmark-ui"),
