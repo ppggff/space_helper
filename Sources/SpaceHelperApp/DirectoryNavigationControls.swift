@@ -30,7 +30,13 @@ struct DirectoryNavigationButtons: View {
 }
 
 struct DirectorySwipeGesture {
-    enum Direction { case back, forward }
+    enum Direction: Equatable {
+        case back, forward
+
+        init(displacement: CGFloat) { self = displacement > 0 ? .back : .forward }
+        var sign: CGFloat { self == .back ? 1 : -1 }
+        var symbol: String { self == .back ? "chevron.left" : "chevron.right" }
+    }
 
     private var horizontalTravel: CGFloat = 0
     private var verticalTravel: CGFloat = 0
@@ -40,27 +46,43 @@ struct DirectorySwipeGesture {
         verticalTravel += abs(vertical)
     }
 
-    var direction: Direction? {
+    var displacement: CGFloat {
         let distance = abs(horizontalTravel)
-        guard distance >= 28, distance >= verticalTravel * 1.2 else { return nil }
-        return horizontalTravel > 0 ? .back : .forward
+        return distance >= 6 && distance >= verticalTravel * 1.2 ? horizontalTravel : 0
     }
+
+    var direction: Direction? {
+        abs(displacement) >= 28 ? Direction(displacement: displacement) : nil
+    }
+}
+
+enum DirectorySwipeUpdate {
+    case moved(CGFloat)
+    case ended(DirectorySwipeGesture.Direction?)
 }
 
 /// Observe a trackpad gesture over this panel without intercepting its normal scrolling.
 struct DirectorySwipeRegion: NSViewRepresentable {
     let model: IndexViewModel
+    let report: (DirectorySwipeUpdate) -> Void
 
     func makeNSView(context: Context) -> Region { Region() }
 
-    func updateNSView(_ view: Region, context: Context) { view.model = model }
+    func updateNSView(_ view: Region, context: Context) {
+        view.model = model
+        view.report = report
+    }
 
-    static func dismantleNSView(_ view: Region, coordinator: ()) { view.stopObserving() }
+    static func dismantleNSView(_ view: Region, coordinator: ()) {
+        view.stopObserving()
+        view.report = nil
+    }
 
     final class Region: NSView {
         weak var model: IndexViewModel? {
             didSet { if oldValue !== model { gesture = nil } }
         }
+        var report: ((DirectorySwipeUpdate) -> Void)?
         private var monitor: Any?
         private var gesture: (directory: String, movement: DirectorySwipeGesture)?
 
@@ -89,39 +111,178 @@ struct DirectorySwipeRegion: NSViewRepresentable {
         private func observe(_ event: NSEvent) {
             guard let window, event.window === window, event.momentumPhase.isEmpty else { return }
             guard window.isKeyWindow, window.attachedSheet == nil, let model else {
-                gesture = nil
+                finishGesture(nil)
                 return
             }
 
             switch event.phase {
             case .began:
-                gesture = nil
+                finishGesture(nil)
                 guard NSEvent.isSwipeTrackingFromScrollEventsEnabled, event.hasPreciseScrollingDeltas,
                       model.canGoBack || model.canGoForward, !isHiddenOrHasHiddenAncestor,
                       visibleRect.contains(convert(event.locationInWindow, from: nil)) else { return }
                 gesture = (model.currentDirectoryPath, DirectorySwipeGesture())
             case .changed, .ended: break
             case .cancelled:
-                gesture = nil
+                finishGesture(nil)
                 return
             default: return
             }
 
             guard gesture?.directory == model.currentDirectoryPath else {
-                gesture = nil
+                finishGesture(nil)
                 return
             }
             gesture?.movement.add(horizontal: event.scrollingDeltaX, vertical: event.scrollingDeltaY,
                                   naturalScrolling: event.isDirectionInvertedFromDevice)
             if event.phase == .ended {
-                let direction = gesture?.movement.direction
-                gesture = nil
-                switch direction {
-                case .back: model.goBack()
-                case .forward: model.goForward()
-                case nil: break
-                }
+                finishGesture(gesture?.movement.direction)
+            } else if let gesture {
+                report?(.moved(gesture.movement.displacement))
             }
         }
+
+        private func finishGesture(_ direction: DirectorySwipeGesture.Direction?) {
+            guard gesture != nil else { return }
+            gesture = nil
+            report?(.ended(direction))
+        }
+    }
+}
+
+struct DirectorySwipePanel<Trailing: View, Content: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var model: IndexViewModel
+    let title: String
+    @ViewBuilder var trailing: Trailing
+    @ViewBuilder var content: Content
+    @State private var motion = Motion.idle
+
+    private struct Navigation: Equatable {
+        let direction: DirectorySwipeGesture.Direction
+        let source: String
+        let destination: String
+    }
+
+    private enum Motion: Equatable {
+        case idle
+        case following(CGFloat)
+        case leaving(Navigation)
+        case entering(Navigation)
+
+        func offset(width: CGFloat) -> CGFloat {
+            switch self {
+            case .idle: 0
+            case let .following(distance): min(width, max(-width, distance))
+            case let .leaving(navigation): navigation.direction.sign * width
+            case let .entering(navigation): -navigation.direction.sign * width
+            }
+        }
+
+        var direction: DirectorySwipeGesture.Direction? {
+            switch self {
+            case .idle: nil
+            case let .following(distance): DirectorySwipeGesture.Direction(displacement: distance)
+            case let .leaving(navigation), let .entering(navigation): navigation.direction
+            }
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let width = max(0, geometry.size.width - 2 * DashboardPanelMetrics.inset)
+            let offset = motion.offset(width: width)
+            PanelView(title: title, trailing: { trailing }) {
+                ZStack {
+                    if abs(offset) >= 24, let direction = motion.direction {
+                        Image(systemName: direction.symbol)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: abs(offset))
+                            .frame(maxWidth: .infinity, alignment: offset > 0 ? .leading : .trailing)
+                            .accessibilityHidden(true)
+                            .allowsHitTesting(false)
+                    }
+                    content
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .offset(x: offset)
+                }
+                .clipped()
+            }
+            .background { DirectorySwipeRegion(model: model, report: receive) }
+        }
+        .onChange(of: model.currentDirectoryPath) {
+            switch motion {
+            case let .entering(navigation) where navigation.destination == model.currentDirectoryPath: break
+            default: motion = .idle
+            }
+        }
+        .onChange(of: model.isNavigating ? nil : model.currentDirectoryPath) { _, presented in
+            if case let .entering(navigation) = motion, presented == navigation.destination {
+                withAnimation(.easeOut(duration: 0.18)) { motion = .idle }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            if case .following = motion { settle() }
+        }
+        .onChange(of: reduceMotion) { motion = .idle }
+        .onDisappear { motion = .idle }
+    }
+
+    private func receive(_ update: DirectorySwipeUpdate) {
+        if case .leaving = motion { return }
+        if case .entering = motion { return }
+        switch update {
+        case let .moved(distance):
+            let direction = DirectorySwipeGesture.Direction(displacement: distance)
+            let next: Motion = !reduceMotion && distance != 0 && destination(for: direction) != nil
+                ? .following(distance)
+                : .idle
+            if motion != next { motion = next }
+        case let .ended(direction):
+            guard let direction, let destination = destination(for: direction) else {
+                settle()
+                return
+            }
+            if reduceMotion {
+                navigate(direction)
+                return
+            }
+            let navigation = Navigation(direction: direction, source: model.currentDirectoryPath, destination: destination)
+            withAnimation(.easeOut(duration: 0.12), completionCriteria: .logicallyComplete) {
+                motion = .leaving(navigation)
+            } completion: {
+                guard motion == .leaving(navigation) else { return }
+                guard model.currentDirectoryPath == navigation.source,
+                      self.destination(for: direction) == destination else {
+                    motion = .idle
+                    return
+                }
+                // Both positions are outside the crop. Switch edges before loading the incoming directory.
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { motion = .entering(navigation) }
+                navigate(direction)
+            }
+        }
+    }
+
+    private func destination(for direction: DirectorySwipeGesture.Direction) -> String? {
+        switch direction {
+        case .back: model.canGoBack ? model.previousDirectoryPath : nil
+        case .forward: model.canGoForward ? model.nextDirectoryPath : nil
+        }
+    }
+
+    private func navigate(_ direction: DirectorySwipeGesture.Direction) {
+        switch direction {
+        case .back: model.goBack()
+        case .forward: model.goForward()
+        }
+    }
+
+    private func settle() {
+        guard motion != .idle else { return }
+        withAnimation(.easeOut(duration: 0.16)) { motion = .idle }
     }
 }

@@ -184,7 +184,7 @@ struct SpaceMapView: View {
     }
 
     var body: some View {
-        PanelView(title: language.text("空间分布"), trailing: {
+        DirectorySwipePanel(model: model, title: language.text("空间分布"), trailing: {
             DirectoryNavigationButtons(model: model)
             Picker(language.text("空间分布显示方式"), selection: $style) {
                 Text(language.text("横条")).tag(SpaceMapStyle.bars)
@@ -211,7 +211,6 @@ struct SpaceMapView: View {
             }
 
         }
-        .background { DirectorySwipeRegion(model: model) }
         .onChange(of: model.currentDirectoryPath) { details = nil }
         .onChange(of: style) { details = nil }
     }
@@ -381,7 +380,6 @@ struct ChangeView: View {
         GeometryReader { geometry in
             panel(changes: changes, compactIntervals: geometry.size.width < 444)
         }
-        .background { DirectorySwipeRegion(model: model) }
         .task(id: Dictionary(uniqueKeysWithValues: changes)) {
             let resolved = await model.activityPaths(changes.map(\.path), includeHistory: false)
             if !Task.isCancelled { statuses = resolved }
@@ -389,7 +387,7 @@ struct ChangeView: View {
     }
 
     private func panel(changes: [(path: String, delta: Int64)], compactIntervals: Bool) -> some View {
-        PanelView(title: language.text("实时变化"), trailing: {
+        DirectorySwipePanel(model: model, title: language.text("实时变化"), trailing: {
             DirectoryNavigationButtons(model: model)
             IntervalPicker(interval: $model.changeInterval, compact: compactIntervals)
                 .fixedSize()
