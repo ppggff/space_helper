@@ -1418,6 +1418,21 @@ enum SelfTest {
     }
 
     static func run() async throws {
+        var swipe = DirectorySwipeGesture()
+        swipe.add(horizontal: 2, vertical: 5, naturalScrolling: true)
+        swipe.add(horizontal: 13, vertical: 3, naturalScrolling: true)
+        guard swipe.direction == nil else { throw Failure("A short movement triggered directory navigation") }
+        swipe.add(horizontal: 14, vertical: 2, naturalScrolling: true)
+        guard swipe.direction == .back else { throw Failure("A horizontal swipe with a diagonal start was missed") }
+        swipe.add(horizontal: -21, vertical: 0, naturalScrolling: true)
+        guard swipe.direction == nil else { throw Failure("Reversing a swipe did not cancel navigation") }
+        var forward = DirectorySwipeGesture()
+        forward.add(horizontal: 32, vertical: 4, naturalScrolling: false)
+        guard forward.direction == .forward else { throw Failure("Swipe direction depended on natural scrolling") }
+        var vertical = DirectorySwipeGesture()
+        vertical.add(horizontal: 28, vertical: 35, naturalScrolling: true)
+        vertical.add(horizontal: 9, vertical: -12, naturalScrolling: true)
+        guard vertical.direction == nil else { throw Failure("Vertical scrolling triggered directory navigation") }
         let probeCases: [([Int32], DiskAccessStatus)] = [
             ([0, ENOENT], .granted), ([ENOENT, ENOENT], .inconclusive),
             ([0, EIO], .inconclusive), ([EIO, 0], .inconclusive),

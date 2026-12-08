@@ -29,7 +29,25 @@ struct DirectoryNavigationButtons: View {
     }
 }
 
-/// A background view scopes native horizontal swipe tracking to one dashboard panel.
+struct DirectorySwipeGesture {
+    enum Direction { case back, forward }
+
+    private var horizontalTravel: CGFloat = 0
+    private var verticalTravel: CGFloat = 0
+
+    mutating func add(horizontal: CGFloat, vertical: CGFloat, naturalScrolling: Bool) {
+        horizontalTravel += naturalScrolling ? horizontal : -horizontal
+        verticalTravel += abs(vertical)
+    }
+
+    var direction: Direction? {
+        let distance = abs(horizontalTravel)
+        guard distance >= 28, distance >= verticalTravel * 1.2 else { return nil }
+        return horizontalTravel > 0 ? .back : .forward
+    }
+}
+
+/// Observe a trackpad gesture over this panel without intercepting its normal scrolling.
 struct DirectorySwipeRegion: NSViewRepresentable {
     let model: IndexViewModel
 
@@ -37,50 +55,73 @@ struct DirectorySwipeRegion: NSViewRepresentable {
 
     func updateNSView(_ view: Region, context: Context) { view.model = model }
 
+    static func dismantleNSView(_ view: Region, coordinator: ()) { view.stopObserving() }
+
     final class Region: NSView {
-        weak var model: IndexViewModel?
+        weak var model: IndexViewModel? {
+            didSet { if oldValue !== model { gesture = nil } }
+        }
         private var monitor: Any?
-        private var tracking = false
+        private var gesture: (directory: String, movement: DirectorySwipeGesture)?
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
+            stopObserving()
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        fileprivate func stopObserving() {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
-            tracking = false
-            super.viewWillMove(toWindow: newWindow)
+            gesture = nil
         }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard window != nil else { return }
+            guard window != nil, monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                guard let self else { return event }
-                return self.track(event)
+                self?.observe(event)
+                return event
             }
         }
 
-        private func track(_ event: NSEvent) -> NSEvent? {
-            guard let window, event.window === window, window.isKeyWindow, window.attachedSheet == nil else { return event }
-            guard !tracking, let model, NSEvent.isSwipeTrackingFromScrollEventsEnabled,
-                  event.hasPreciseScrollingDeltas, event.phase == .began, event.momentumPhase.isEmpty,
-                  !isHiddenOrHasHiddenAncestor, visibleRect.contains(convert(event.locationInWindow, from: nil)),
-                  abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) * 1.5 else { return event }
-
-            // Keep rightward finger motion as Back regardless of the scrolling direction preference.
-            let back = (event.isDirectionInvertedFromDevice ? event.scrollingDeltaX : -event.scrollingDeltaX) > 0
-            guard back ? model.canGoBack : model.canGoForward else { return event }
-            let path = model.currentDirectoryPath
-            tracking = true
-            event.trackSwipeEvent(options: [.lockDirection, .clampGestureAmount], dampenAmountThresholdMin: -1, max: 1) {
-                [weak self, weak model] amount, _, complete, _ in
-                guard complete, let self else { return }
-                self.tracking = false
-                guard abs(amount) >= 0.99, let model, self.model === model, self.window != nil,
-                      model.currentDirectoryPath == path else { return }
-                if back { model.goBack() } else { model.goForward() }
+        private func observe(_ event: NSEvent) {
+            guard let window, event.window === window, event.momentumPhase.isEmpty else { return }
+            guard window.isKeyWindow, window.attachedSheet == nil, let model else {
+                gesture = nil
+                return
             }
-            return nil
+
+            switch event.phase {
+            case .began:
+                gesture = nil
+                guard NSEvent.isSwipeTrackingFromScrollEventsEnabled, event.hasPreciseScrollingDeltas,
+                      model.canGoBack || model.canGoForward, !isHiddenOrHasHiddenAncestor,
+                      visibleRect.contains(convert(event.locationInWindow, from: nil)) else { return }
+                gesture = (model.currentDirectoryPath, DirectorySwipeGesture())
+            case .changed, .ended: break
+            case .cancelled:
+                gesture = nil
+                return
+            default: return
+            }
+
+            guard gesture?.directory == model.currentDirectoryPath else {
+                gesture = nil
+                return
+            }
+            gesture?.movement.add(horizontal: event.scrollingDeltaX, vertical: event.scrollingDeltaY,
+                                  naturalScrolling: event.isDirectionInvertedFromDevice)
+            if event.phase == .ended {
+                let direction = gesture?.movement.direction
+                gesture = nil
+                switch direction {
+                case .back: model.goBack()
+                case .forward: model.goForward()
+                case nil: break
+                }
+            }
         }
     }
 }
