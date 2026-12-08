@@ -264,3 +264,6 @@
 "硬链接数 %u" = "Hard Links: %u";
 "%@（%d）" = "%@ (%d)";
 "检查更新…" = "Check for Updates…";
+"有可用更新" = "Update Available";
+"版本 %@ 可用，点击检查更新" = "Version %@ is available. Click to check for updates.";
+"自动检查更新" = "Automatically check for updates";

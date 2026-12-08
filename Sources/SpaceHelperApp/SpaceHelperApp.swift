@@ -1,12 +1,10 @@
 import AppKit
 import Combine
-import Sparkle
 import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let updater = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") == nil ? nil :
-        SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    let updates = AppUpdates()
     private var statusItemController: StatusItemController?
     private var appearanceSubscription: AnyCancellable?
     private var terminationPanel: NSPanel?
@@ -119,7 +117,7 @@ struct SpaceHelperApp: App {
 
     var body: some Scene {
         Window("Space Helper", id: "main") {
-            MainWindowView(catalog: catalog, selectedSection: $selectedSection)
+            MainWindowView(catalog: catalog, updates: appDelegate.updates, selectedSection: $selectedSection)
             .environment(\.interfaceLanguage, catalog.interfaceLanguage)
             .environment(\.locale, catalog.interfaceLanguage.locale)
             .onAppear {
@@ -133,8 +131,8 @@ struct SpaceHelperApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(after: .appInfo) {
-                if let updater = appDelegate.updater {
-                    CheckForUpdatesCommand(updater: updater.updater, language: catalog.interfaceLanguage)
+                if appDelegate.updates.isConfigured {
+                    CheckForUpdatesCommand(updates: appDelegate.updates, language: catalog.interfaceLanguage)
                 }
             }
             CommandGroup(after: .sidebar) {
@@ -147,13 +145,11 @@ struct SpaceHelperApp: App {
 }
 
 private struct CheckForUpdatesCommand: View {
-    let updater: SPUUpdater
+    @ObservedObject var updates: AppUpdates
     let language: InterfaceLanguage
-    @State private var canCheckForUpdates = false
 
     var body: some View {
-        Button(language.text("检查更新…"), action: updater.checkForUpdates)
-            .disabled(!canCheckForUpdates)
-            .onReceive(updater.publisher(for: \.canCheckForUpdates)) { canCheckForUpdates = $0 }
+        Button(language.text("检查更新…"), action: updates.checkForUpdates)
+            .disabled(!updates.canCheckForUpdates)
     }
 }

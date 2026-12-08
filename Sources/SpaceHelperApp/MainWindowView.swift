@@ -5,6 +5,7 @@ import SwiftUI
 struct MainWindowView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
+    @ObservedObject var updates: AppUpdates
     @Binding var selectedSection: Section
 
     enum Section {
@@ -27,12 +28,25 @@ struct MainWindowView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.top, 10)
-                    SettingsView(catalog: catalog)
+                    SettingsView(catalog: catalog, updates: updates)
                 }
             }
         }
         .frame(minWidth: 740, minHeight: 560)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .toolbar {
+            if selectedSection == .monitoring, let version = updates.availableVersion {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: updates.checkForUpdates) {
+                        Label(language.text("有可用更新"), systemImage: "arrow.down.circle")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .help(language.text("版本 \(version) 可用，点击检查更新"))
+                    .accessibilityIdentifier("available-app-update")
+                    .disabled(!updates.canCheckForUpdates || catalog.isTerminating)
+                }
+            }
+        }
         .disabled(catalog.isTerminating)
         .background(MainWindowConfiguration(goToParent: selectedSection == .monitoring ? {
             catalog.selectedModel.goToParent()
