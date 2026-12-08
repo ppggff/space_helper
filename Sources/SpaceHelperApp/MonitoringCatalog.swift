@@ -15,9 +15,10 @@ struct MonitorLocation: Codable, Identifiable, Equatable {
     var kind: Kind
     var isEnabled: Bool
     var excludedPaths: [String]
+    var name: String? = nil
 
     func displayName(in language: InterfaceLanguage) -> String {
-        kind == .startupVolume ? language.text("内置启动磁盘") : PathRules.name(of: path)
+        name ?? (kind == .startupVolume ? language.text("内置启动磁盘") : PathRules.name(of: path))
     }
 }
 
@@ -236,10 +237,10 @@ final class MonitoringCatalog: ObservableObject {
             return
         }
         guard selectedLocation.isEnabled else {
-            if selectedLocation.kind == .startupVolume {
+            if selectedLocation.kind == .startupVolume, selectedLocation.name == nil {
                 selectedModel.reportConfigurationError("请先在设置中启用内置启动磁盘")
             } else {
-                selectedModel.reportConfigurationError("请先在设置中启用“\(PathRules.name(of: selectedLocation.path))”")
+                selectedModel.reportConfigurationError("请先在设置中启用“\(selectedLocation.displayName(in: interfaceLanguage))”")
             }
             return
         }
@@ -302,7 +303,7 @@ final class MonitoringCatalog: ObservableObject {
         }
     }
 
-    func addLocation(path: String, switchOverlaps: Bool = false, selectAfterAdding: Bool = true) throws {
+    func addLocation(path: String, name: String? = nil, switchOverlaps: Bool = false, selectAfterAdding: Bool = true) throws {
         let normalized = PathRules.normalize(path)
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: normalized, isDirectory: &isDirectory), isDirectory.boolValue else {
@@ -320,15 +321,27 @@ final class MonitoringCatalog: ObservableObject {
         let overlaps = overlaps(for: normalized)
         guard overlaps.isEmpty || switchOverlaps else { throw MonitorLocationError.alreadyCovered }
         for location in overlaps { setLocationEnabled(false, id: location.id) }
-        if let existing = locations.first(where: { PathRules.normalize($0.path) == normalized }) {
-            setLocationEnabled(true, id: existing.id)
-            if selectAfterAdding { select(existing.id) }
-            return
+        let kind: MonitorLocation.Kind = normalized == "/" ? .startupVolume : .customDirectory
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customName = trimmedName.flatMap { $0.isEmpty ? nil : $0 }
+        let id: UUID
+        if let index = locations.firstIndex(where: { PathRules.normalize($0.path) == normalized }) {
+            var location = locations[index]
+            location.kind = kind
+            location.isEnabled = true
+            if name != nil { location.name = customName }
+            if location != locations[index] { locations[index] = location }
+            id = location.id
+        } else {
+            let location = MonitorLocation(
+                id: UUID(), path: normalized, kind: kind, isEnabled: true, excludedPaths: [],
+                name: customName
+            )
+            locations.append(location)
+            installModel(for: location)
+            id = location.id
         }
-        let location = MonitorLocation(id: UUID(), path: normalized, kind: .customDirectory, isEnabled: true, excludedPaths: [])
-        locations.append(location)
-        installModel(for: location)
-        if selectAfterAdding { selectedID = location.id }
+        if selectAfterAdding, selectedID != id { selectedID = id }
         saveSettings()
     }
 

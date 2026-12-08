@@ -55,7 +55,6 @@
 "当前目录净变化" = "Current Folder Net Change";
 "当前目录净速率" = "Current Folder Net Rate";
 "最近 60 秒 · 实时变化" = "Last 60 seconds · Live changes";
-"选择文件夹" = "Choose Folder";
 "选择" = "Choose";
 "切换监控位置？" = "Switch Monitoring Location?";
 "停用重叠位置并切换" = "Disable Overlapping Locations and Switch";
@@ -63,7 +62,6 @@
 "停用重叠位置并添加" = "Disable Overlapping Locations and Add";
 "取消" = "Cancel";
 "选择“%@”将停用以下位置，并保留已有索引：%@" = "Selecting “%@” disables these locations and keeps their indexes: %@";
-"无法添加目录" = "Could Not Add Folder";
 "好" = "OK";
 "时间范围" = "Time Range";
 "拖到另一张卡的标题交换位置，拖到内容区边缘把两张卡排在一起。" = "Drag onto another panel’s title to swap them. Drop near an edge to place the panels side by side.";
@@ -201,7 +199,18 @@
 "%lld 个路径访问受限" = "%lld paths with restricted access";
 "受保护文件读取检查通过" = "Protected file access verified";
 "重新验证完全磁盘访问" = "Verify Full Disk Access Again";
-"添加目录" = "Add Folder";
+"添加监控位置…" = "Add Monitoring Location…";
+"添加监控位置" = "Add Monitoring Location";
+"选择位置" = "Choose a Location";
+"个人文件夹" = "Home Folder";
+"桌面" = "Desktop";
+"文稿" = "Documents";
+"下载" = "Downloads";
+"选择其他文件夹…" = "Choose Another Folder…";
+"名称（可选）" = "Name (Optional)";
+"此位置已存在，保存时会保留已有索引和历史。" = "This location already exists. Saving keeps its index and history.";
+"添加" = "Add";
+"保存" = "Save";
 "移除位置" = "Remove Location";
 "移除 %@" = "Remove %@";
 "启动磁盘和自定义位置都不会进入其他挂载卷；外置盘、网络卷和 DMG 不会被索引。" = "Scans stay on the startup volume. External drives, network volumes and mounted disk images are excluded.";

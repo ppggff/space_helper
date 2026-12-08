@@ -1514,10 +1514,13 @@ enum SelfTest {
         do {
             do { try catalog.addLocation(path: firstRoot.path); throw Failure("Overlapping root accepted without confirmation") }
             catch MonitorLocationError.alreadyCovered {}
-            try catalog.addLocation(path: firstRoot.path, switchOverlaps: true)
+            try catalog.addLocation(path: firstRoot.path, name: "  工作目录  ", switchOverlaps: true)
             let selected = catalog.selectedID
             try catalog.addLocation(path: secondRoot.path, selectAfterAdding: false)
-            guard catalog.selectedID == selected else { throw Failure("Adding from settings switched the dashboard location") }
+            guard catalog.selectedID == selected,
+                  catalog.selectedLocation.displayName(in: .simplifiedChinese) == "工作目录" else {
+                throw Failure("Adding a named location did not preserve the dashboard selection or trim the name")
+            }
         } catch {
             throw Failure("SpaceHelperApp add location self-test failed: \(error)")
         }
@@ -1577,6 +1580,11 @@ enum SelfTest {
         catalog.select(secondID)
         guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 2 }) else {
             throw Failure("SpaceHelperApp second location self-test failed")
+        }
+        try catalog.addLocation(path: firstRoot.path, name: "项目目录", selectAfterAdding: false)
+        guard catalog.locations.count == 3, catalog.model(for: firstID) === firstModel,
+              firstModel.isMonitoring, catalog.selectedID == secondID else {
+            throw Failure("Naming an existing location replaced or restarted its monitor")
         }
         guard catalog.fileEventLatency == .standard else { throw Failure("File event latency did not default to 200 ms") }
         let secondModel = catalog.selectedModel
@@ -1648,7 +1656,8 @@ enum SelfTest {
         }
         restored.restoreMonitoring()
         restored.select(firstID)
-        guard await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 3 }) else {
+        guard restored.selectedLocation.displayName(in: .english) == "项目目录",
+              await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 3 }) else {
             throw Failure("SpaceHelperApp restored first location self-test failed")
         }
         restored.select(secondID)
@@ -1659,6 +1668,20 @@ enum SelfTest {
         hostDiskAccess = .denied
         guard await wait(until: { restored.diskAccessStatus == .denied && !restored.selectedModel.isStopping }),
               !restored.selectedModel.isMonitoring else { throw Failure("Rule restart skipped the permission check") }
+
+        try restored.removeLocation(disabledStartupID)
+        try restored.addLocation(path: "/", name: "本机磁盘", switchOverlaps: true)
+        let startupID = restored.selectedID
+        guard restored.selectedLocation.kind == .startupVolume,
+              restored.selectedLocation.displayName(in: .english) == "本机磁盘",
+              !restored.selectedModel.isMonitoring else {
+            throw Failure("The removed startup disk could not be added as a named startup location")
+        }
+        try restored.addLocation(path: "/", name: "  ")
+        guard restored.locations.count == 3, restored.selectedID == startupID,
+              restored.selectedLocation.displayName(in: .english) == "Internal Startup Disk" else {
+            throw Failure("Clearing the startup disk name did not restore its default on the same location")
+        }
     }
 
     static func benchmark(root rootPath: String) async throws {

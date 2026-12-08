@@ -1,4 +1,3 @@
-import AppKit
 import Combine
 import SwiftUI
 import SpaceHelperCore
@@ -32,7 +31,7 @@ struct ContentView: View {
                     .lineLimit(1).truncationMode(.middle).help(model.rootPath)
                     .pathContextMenu(model.rootPath, detail: .folder(model))
                 Spacer()
-                if model.isMonitoring { LocationPickerButton(catalog: catalog, title: "添加目录") }
+                if model.isMonitoring { AddMonitoringLocationButton(catalog: catalog) }
                 Button(language.text("设置"), action: openSettings)
                 if model.isMonitoring {
                     Button(language.text("停止"), action: catalog.toggleSelectedMonitoring)
@@ -112,7 +111,7 @@ struct ContentView: View {
                                action: catalog.toggleSelectedMonitoring)
                             .disabled(model.isStopping || !catalog.selectedLocation.isEnabled)
                             .keyboardShortcut(.defaultAction)
-                        LocationPickerButton(catalog: catalog)
+                        AddMonitoringLocationButton(catalog: catalog)
                     }
                 }
                 .frame(maxWidth: .infinity, minHeight: 280, maxHeight: .infinity)
@@ -251,46 +250,5 @@ struct ContentView: View {
                 tint: MetricView.changeTint(Int64(model.directoryRatePerSecond.rounded()))
             )
         }
-    }
-}
-
-struct LocationPickerButton: View {
-    @Environment(\.interfaceLanguage) private var language
-    @ObservedObject var catalog: MonitoringCatalog
-    var title: String.LocalizationValue = "选择文件夹"
-    var selectAfterAdding = true
-    @State private var pendingPath: String?
-    @State private var errorMessage: String.LocalizationValue?
-
-    var body: some View {
-        Button(language.text(title)) {
-            let panel = NSOpenPanel()
-            panel.canChooseFiles = false
-            panel.canChooseDirectories = true
-            panel.allowsMultipleSelection = false
-            panel.prompt = language.text("选择")
-            panel.directoryURL = URL(fileURLWithPath: catalog.selectedLocation.path)
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            do {
-                try catalog.addLocation(path: url.path, selectAfterAdding: selectAfterAdding)
-            } catch MonitorLocationError.alreadyCovered {
-                pendingPath = url.path
-            } catch { errorMessage = InterfaceLanguage.message(for: error) }
-        }
-        .confirmationDialog(language.text(selectAfterAdding ? "切换监控位置？" : "添加重叠的监控位置？"),
-                            isPresented: Binding(get: { pendingPath != nil },
-                            set: { if !$0 { pendingPath = nil } }), presenting: pendingPath) { path in
-            Button(language.text(selectAfterAdding ? "停用重叠位置并切换" : "停用重叠位置并添加")) {
-                do { try catalog.addLocation(path: path, switchOverlaps: true, selectAfterAdding: selectAfterAdding) }
-                catch { errorMessage = InterfaceLanguage.message(for: error) }
-            }
-            Button(language.text("取消"), role: .cancel) {}
-        } message: { path in
-            let names = catalog.overlaps(for: path).map { $0.displayName(in: language) }.joined(separator: ", ")
-            Text(language.text("选择“\(path)”将停用以下位置，并保留已有索引：\(names)"))
-        }
-        .alert(language.text("无法添加目录"), isPresented: Binding(get: { errorMessage != nil },
-               set: { if !$0 { errorMessage = nil } })) { Button(language.text("好")) {} }
-               message: { Text(language.text(errorMessage ?? "")) }
     }
 }

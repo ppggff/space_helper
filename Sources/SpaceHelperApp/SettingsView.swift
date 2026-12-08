@@ -120,7 +120,7 @@ struct SettingsView: View {
                 }
                 if location.id != catalog.locations.last?.id { Divider() }
             }
-            LocationPickerButton(catalog: catalog, title: "添加目录", selectAfterAdding: false)
+            AddMonitoringLocationButton(catalog: catalog, selectAfterAdding: false)
                 .help(language.text("启动磁盘和自定义位置都不会进入其他挂载卷；外置盘、网络卷和 DMG 不会被索引。"))
             Text(language.text("在主窗口切换当前查看的位置。"))
                 .font(.caption)
@@ -171,7 +171,9 @@ struct SettingsView: View {
     }
 
     private func locationLabel(_ location: MonitorLocation) -> String {
-        location.kind == .startupVolume ? location.displayName(in: language) : location.path
+        if location.kind == .startupVolume { return location.displayName(in: language) }
+        if let name = location.name { return "\(name) · \(location.path)" }
+        return location.path
     }
 
     private func exclusionsSettings(for location: MonitorLocation) -> some View {
