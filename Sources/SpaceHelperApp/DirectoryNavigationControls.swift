@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 struct DirectoryNavigationButtons: View {
@@ -57,8 +58,14 @@ struct DirectorySwipeGesture {
 }
 
 enum DirectorySwipeUpdate {
+    case began
     case moved(CGFloat)
     case ended(DirectorySwipeGesture.Direction?)
+}
+
+struct DashboardSwipeEvent {
+    let pane: DashboardPane
+    let update: DirectorySwipeUpdate
 }
 
 enum DashboardSwipePage: Equatable {
@@ -66,35 +73,35 @@ enum DashboardSwipePage: Equatable {
     case interval(directory: String, value: ChangeInterval)
 }
 
-/// Observe a trackpad gesture over this panel without intercepting its normal scrolling.
-struct DirectorySwipeRegion: NSViewRepresentable {
-    let model: IndexViewModel
-    let visiblePage: () -> DashboardSwipePage?
-    let report: (DirectorySwipeUpdate) -> Void
+/// Observe the dashboard once and keep one owner for each complete gesture.
+struct DashboardSwipeInput: NSViewRepresentable {
+    let frames: [DashboardPane: CGRect]
+    let report: (DashboardSwipeEvent) -> Void
 
     func makeNSView(context: Context) -> Region { Region() }
 
     func updateNSView(_ view: Region, context: Context) {
-        view.model = model
-        view.visiblePage = visiblePage
+        view.frames = frames
         view.report = report
     }
 
     static func dismantleNSView(_ view: Region, coordinator: ()) {
         view.stopObserving()
-        view.visiblePage = nil
         view.report = nil
     }
 
-    final class Region: NSView {
-        weak var model: IndexViewModel? {
-            didSet { if oldValue !== model { gesture = nil } }
-        }
-        var visiblePage: (() -> DashboardSwipePage?)?
-        var report: ((DirectorySwipeUpdate) -> Void)?
-        private var monitor: Any?
-        private var gesture: (page: DashboardSwipePage, movement: DirectorySwipeGesture)?
+    static func pane(at point: CGPoint, frames: [DashboardPane: CGRect]) -> DashboardPane? {
+        let matches = frames.filter { $0.value.contains(point) }
+        return matches.count == 1 ? matches.keys.first : nil
+    }
 
+    final class Region: NSView {
+        var frames: [DashboardPane: CGRect] = [:]
+        var report: ((DashboardSwipeEvent) -> Void)?
+        private var monitor: Any?
+        private var gesture: (pane: DashboardPane, movement: DirectorySwipeGesture)?
+
+        override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -119,18 +126,31 @@ struct DirectorySwipeRegion: NSViewRepresentable {
 
         private func observe(_ event: NSEvent) {
             guard let window, event.window === window, event.momentumPhase.isEmpty else { return }
-            guard window.isKeyWindow, window.attachedSheet == nil, let page = visiblePage?() else {
+            guard window.isKeyWindow, window.attachedSheet == nil else {
                 finishGesture(nil)
                 return
             }
 
-            switch event.phase {
+            let pane: DashboardPane?
+            if event.phase == .began, NSEvent.isSwipeTrackingFromScrollEventsEnabled,
+               event.hasPreciseScrollingDeltas, !isHiddenOrHasHiddenAncestor {
+                let point = convert(event.locationInWindow, from: nil)
+                pane = visibleRect.contains(point) ? DashboardSwipeInput.pane(at: point, frames: frames) : nil
+            } else {
+                pane = nil
+            }
+            route(phase: event.phase, startingIn: pane, horizontal: event.scrollingDeltaX,
+                  vertical: event.scrollingDeltaY, naturalScrolling: event.isDirectionInvertedFromDevice)
+        }
+
+        func route(phase: NSEvent.Phase, startingIn pane: DashboardPane?, horizontal: CGFloat,
+                   vertical: CGFloat, naturalScrolling: Bool) {
+            switch phase {
             case .began:
                 finishGesture(nil)
-                guard NSEvent.isSwipeTrackingFromScrollEventsEnabled, event.hasPreciseScrollingDeltas,
-                      !isHiddenOrHasHiddenAncestor,
-                      visibleRect.contains(convert(event.locationInWindow, from: nil)) else { return }
-                gesture = (page, DirectorySwipeGesture())
+                guard let pane else { return }
+                gesture = (pane, DirectorySwipeGesture())
+                report?(DashboardSwipeEvent(pane: pane, update: .began))
             case .changed, .ended: break
             case .cancelled:
                 finishGesture(nil)
@@ -138,23 +158,18 @@ struct DirectorySwipeRegion: NSViewRepresentable {
             default: return
             }
 
-            guard gesture?.page == page else {
-                finishGesture(nil)
-                return
-            }
-            gesture?.movement.add(horizontal: event.scrollingDeltaX, vertical: event.scrollingDeltaY,
-                                  naturalScrolling: event.isDirectionInvertedFromDevice)
-            if event.phase == .ended {
+            gesture?.movement.add(horizontal: horizontal, vertical: vertical, naturalScrolling: naturalScrolling)
+            if phase == .ended {
                 finishGesture(gesture?.movement.direction)
             } else if let gesture {
-                report?(.moved(gesture.movement.displacement))
+                report?(DashboardSwipeEvent(pane: gesture.pane, update: .moved(gesture.movement.displacement)))
             }
         }
 
         private func finishGesture(_ direction: DirectorySwipeGesture.Direction?) {
-            guard gesture != nil else { return }
+            guard let active = gesture else { return }
             gesture = nil
-            report?(.ended(direction))
+            report?(DashboardSwipeEvent(pane: active.pane, update: .ended(direction)))
         }
     }
 }
@@ -167,10 +182,12 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: IndexViewModel
     var mode: Mode = .directories
+    let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     let title: String
     @ViewBuilder var trailing: Trailing
     @ViewBuilder var content: Content
     @State private var motion = Motion.idle
+    @State private var gestureSource: DashboardSwipePage?
 
     private struct Navigation: Equatable {
         let direction: DirectorySwipeGesture.Direction
@@ -223,9 +240,10 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
                 }
                 .clipped()
             }
-            .background { DirectorySwipeRegion(model: model, visiblePage: { visiblePage }, report: receive) }
         }
+        .onReceive(swipeUpdates, perform: receive)
         .onChange(of: currentPage) {
+            gestureSource = nil
             switch motion {
             case let .entering(navigation) where navigation.destination == currentPage: break
             default: motion = .idle
@@ -237,25 +255,37 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            gestureSource = nil
             if case .following = motion { settle() }
         }
-        .onChange(of: ObjectIdentifier(model)) { motion = .idle }
+        .onChange(of: ObjectIdentifier(model)) {
+            gestureSource = nil
+            motion = .idle
+        }
         .onChange(of: reduceMotion) { motion = .idle }
-        .onDisappear { motion = .idle }
+        .onDisappear {
+            gestureSource = nil
+            motion = .idle
+        }
     }
 
     private func receive(_ update: DirectorySwipeUpdate) {
         if case .leaving = motion { return }
         if case .entering = motion { return }
         switch update {
+        case .began:
+            gestureSource = visiblePage
         case let .moved(distance):
+            guard let gestureSource, gestureSource == visiblePage else { return }
             let direction = DirectorySwipeGesture.Direction(displacement: distance)
             let next: Motion = !reduceMotion && distance != 0 && destination(for: direction) != nil
                 ? .following(distance)
                 : .idle
             if motion != next { motion = next }
         case let .ended(direction):
-            guard let direction, let destination = destination(for: direction) else {
+            let source = gestureSource
+            gestureSource = nil
+            guard let source, source == visiblePage, let direction, let destination = destination(for: direction) else {
                 settle()
                 return
             }

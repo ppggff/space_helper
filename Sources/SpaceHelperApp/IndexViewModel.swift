@@ -1445,6 +1445,33 @@ enum SelfTest {
               ChangeInterval.minute.adjacent(-1) == nil, ChangeInterval.session.adjacent(1) == nil else {
             throw Failure("Swipe intervals did not follow picker order")
         }
+        let frames: [DashboardPane: CGRect] = [
+            .map: CGRect(x: 0, y: 0, width: 300, height: 420),
+            .changes: CGRect(x: 308, y: 0, width: 240, height: 230),
+            .directory: CGRect(x: 308, y: 238, width: 240, height: 182)
+        ]
+        for (pane, frame) in frames {
+            guard DashboardSwipeInput.pane(at: CGPoint(x: frame.midX, y: frame.midY), frames: frames) == pane else {
+                throw Failure("Swipe did not route to its starting panel")
+            }
+        }
+        let divider = CGPoint(x: 304, y: 110)
+        let overlap: [DashboardPane: CGRect] = [.map: frames[.map]!, .changes: frames[.map]!]
+        guard DashboardSwipeInput.pane(at: divider, frames: frames) == nil,
+              DashboardSwipeInput.pane(at: CGPoint(x: 150, y: 100), frames: overlap) == nil else {
+            throw Failure("A gesture in a divider or an ambiguous panel range was accepted")
+        }
+        let router = DashboardSwipeInput.Region()
+        var routed: [DashboardSwipeEvent] = []
+        router.report = { routed.append($0) }
+        router.route(phase: .began, startingIn: .changes, horizontal: 2, vertical: 0, naturalScrolling: true)
+        router.route(phase: .changed, startingIn: .map, horizontal: 40, vertical: 0, naturalScrolling: true)
+        router.route(phase: .ended, startingIn: .directory, horizontal: 0, vertical: 0, naturalScrolling: true)
+        guard routed.allSatisfy({ $0.pane == .changes }),
+              routed.contains(where: { if case .moved(42) = $0.update { true } else { false } }),
+              case .ended(.back)? = routed.last?.update else {
+            throw Failure("A swipe stopped belonging to the panel where it began")
+        }
         let probeCases: [([Int32], DiskAccessStatus)] = [
             ([0, ENOENT], .granted), ([ENOENT, ENOENT], .inconclusive),
             ([0, EIO], .inconclusive), ([EIO, 0], .inconclusive),

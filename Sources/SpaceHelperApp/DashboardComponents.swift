@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import SpaceHelperCore
 
@@ -149,6 +150,7 @@ struct SpaceMapView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
     @Binding var style: SpaceMapStyle
+    let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     @State private var details: Details?
 
     private enum Details: Identifiable {
@@ -184,7 +186,7 @@ struct SpaceMapView: View {
     }
 
     var body: some View {
-        DashboardSwipePanel(model: model, title: language.text("空间分布"), trailing: {
+        DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates, title: language.text("空间分布"), trailing: {
             DirectoryNavigationButtons(model: model)
             Picker(language.text("空间分布显示方式"), selection: $style) {
                 Text(language.text("横条")).tag(SpaceMapStyle.bars)
@@ -364,6 +366,7 @@ struct SpaceMapView: View {
 struct ChangeView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
+    let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     @State private var showsHistory = false
     @State private var statuses: [String: ActivityPathStatus] = [:]
 
@@ -387,7 +390,7 @@ struct ChangeView: View {
     }
 
     private func panel(changes: [(path: String, delta: Int64)], compactIntervals: Bool) -> some View {
-        DashboardSwipePanel(model: model, mode: .intervals, title: language.text("实时变化"), trailing: {
+        DashboardSwipePanel(model: model, mode: .intervals, swipeUpdates: swipeUpdates, title: language.text("实时变化"), trailing: {
             IntervalPicker(interval: $model.changeInterval, compact: compactIntervals)
                 .fixedSize()
                 .accessibilityIdentifier("change-interval")
@@ -448,6 +451,7 @@ struct ChangeView: View {
 struct DirectoryTableView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
+    var swipeUpdates = Empty<DirectorySwipeUpdate, Never>().eraseToAnyPublisher()
 
     private func sortButton(_ field: DirectorySort) -> some View {
         Button(language.text(field.label) + (model.tableSortField == field ? (model.tableAscending ? " ↑" : " ↓") : "")) {
@@ -462,7 +466,8 @@ struct DirectoryTableView: View {
             let compact = geometry.size.width < 480
             let isSearching = !model.query.isEmpty
             let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
-            DashboardSwipePanel(model: model, title: isSearching ? language.text("搜索结果") : language.text("当前目录与变化"), trailing: {
+            DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates,
+                                title: isSearching ? language.text("搜索结果") : language.text("当前目录与变化"), trailing: {
                 if !isSearching { DirectoryNavigationButtons(model: model) }
                 Text(isSearching ? language.text("\(language.text(model.searchScope.label)) · 最多 100 项") : language.text(model.changeInterval.label))
                     .font(.caption2).foregroundStyle(.secondary)

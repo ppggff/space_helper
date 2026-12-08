@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreTransferable
 import SwiftUI
 import SpaceHelperCore
@@ -126,8 +127,9 @@ extension EnvironmentValues {
 
 struct DashboardWorkspace<Pane: View>: View {
     @Binding var arrangement: DashboardArrangement
-    @ViewBuilder var pane: (DashboardPane) -> Pane
+    @ViewBuilder var pane: (DashboardPane, AnyPublisher<DirectorySwipeUpdate, Never>) -> Pane
     @State private var dragSource: DashboardPane?
+    @State private var swipeEvents = PassthroughSubject<DashboardSwipeEvent, Never>()
 
     var body: some View {
         let sides = arrangement.secondary
@@ -154,6 +156,12 @@ struct DashboardWorkspace<Pane: View>: View {
         .overlay(alignment: .bottom) { edge(.bottom).frame(height: 8) }
         .overlay(alignment: .leading) { edge(.left).frame(width: 8).padding(.vertical, 8) }
         .overlay(alignment: .trailing) { edge(.right).frame(width: 8).padding(.vertical, 8) }
+        .backgroundPreferenceValue(DashboardSwipeFrames.self) { anchors in
+            GeometryReader { geometry in
+                DashboardSwipeInput(frames: anchors.mapValues { geometry[$0] }, report: swipeEvents.send)
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+            }
+        }
     }
 
     private func target(_ type: DashboardPane) -> some View {
@@ -174,8 +182,10 @@ struct DashboardWorkspace<Pane: View>: View {
             },
             perform: apply
         ) {
-            pane(type).environment(\.dashboardDragHandle, handle)
+            pane(type, swipeEvents.filter { $0.pane == type }.map(\.update).eraseToAnyPublisher())
+                .environment(\.dashboardDragHandle, handle)
         }
+        .anchorPreference(key: DashboardSwipeFrames.self, value: .bounds) { [type: $0] }
     }
 
     private func edge(_ side: DashboardSide) -> some View {
@@ -198,6 +208,15 @@ struct DashboardWorkspace<Pane: View>: View {
         guard let updated else { return false }
         withAnimation(.easeInOut(duration: 0.18)) { arrangement = updated }
         return true
+    }
+}
+
+private struct DashboardSwipeFrames: PreferenceKey {
+    static let defaultValue: [DashboardPane: Anchor<CGRect>] = [:]
+
+    static func reduce(value: inout [DashboardPane: Anchor<CGRect>],
+                       nextValue: () -> [DashboardPane: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
     }
 }
 

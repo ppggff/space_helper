@@ -87,11 +87,11 @@ struct ContentView: View {
             if model.isMonitoring {
                 if model.query.isEmpty {
                     directoryMetrics.opacity(model.isNavigating ? 0.62 : 1)
-                    DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane in
+                    DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
                         switch pane {
-                        case .directory: DirectoryTableView(model: model)
-                        case .map: SpaceMapView(model: model, style: $catalog.spaceMapStyle)
-                        case .changes: ChangeView(model: model)
+                        case .directory: DirectoryTableView(model: model, swipeUpdates: swipes)
+                        case .map: SpaceMapView(model: model, style: $catalog.spaceMapStyle, swipeUpdates: swipes)
+                        case .changes: ChangeView(model: model, swipeUpdates: swipes)
                         }
                     }
                     .opacity(model.isNavigating ? 0.62 : 1)
