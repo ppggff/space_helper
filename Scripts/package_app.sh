@@ -61,7 +61,8 @@ if [ -n "${SPACE_HELPER_UPDATE_FEED:-}${SPACE_HELPER_UPDATE_KEY:-}" ]; then
     : "${SPACE_HELPER_UPDATE_KEY:?Missing Sparkle public key}"
     plutil -insert SUFeedURL -string "$SPACE_HELPER_UPDATE_FEED" "$CONTENTS/Info.plist"
     plutil -insert SUPublicEDKey -string "$SPACE_HELPER_UPDATE_KEY" "$CONTENTS/Info.plist"
-    plutil -insert SUEnableAutomaticChecks -bool false "$CONTENTS/Info.plist"
+    plutil -insert SUEnableAutomaticChecks -bool true "$CONTENTS/Info.plist"
+    plutil -insert SUAllowsAutomaticUpdates -bool false "$CONTENTS/Info.plist"
 fi
 plutil -lint "$CONTENTS/Info.plist"
 

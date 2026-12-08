@@ -5,6 +5,7 @@ import SwiftUI
 struct MainWindowView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
+    @ObservedObject var updates: AppUpdates
     @Binding var selectedSection: Section
 
     enum Section {
@@ -27,16 +28,17 @@ struct MainWindowView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.top, 10)
-                    SettingsView(catalog: catalog)
+                    SettingsView(catalog: catalog, updates: updates)
                 }
             }
         }
         .frame(minWidth: 740, minHeight: 560)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .disabled(catalog.isTerminating)
-        .background(MainWindowConfiguration(goToParent: selectedSection == .monitoring ? {
-            catalog.selectedModel.goToParent()
-        } : nil))
+        .background(MainWindowConfiguration(
+            goToParent: selectedSection == .monitoring ? { catalog.selectedModel.goToParent() } : nil,
+            updateBadge: updateBadge
+        ))
         .onAppear { catalog.setWindowSection(selectedSection) }
         .onDisappear { catalog.setWindowSection(nil) }
         .onChange(of: selectedSection) { _, section in
@@ -51,22 +53,70 @@ struct MainWindowView: View {
             if (note.object as? NSWindow)?.identifier?.rawValue == "main" { catalog.setWindowSection(selectedSection) }
         }
     }
+
+    private var updateBadge: UpdateBadge? {
+        guard selectedSection == .monitoring, let version = updates.availableVersion else { return nil }
+        return UpdateBadge(
+            title: language.text("有可用更新"),
+            detail: language.text("版本 \(version) 可用，点击检查更新"),
+            enabled: updates.canCheckForUpdates && !catalog.isTerminating,
+            action: updates.checkForUpdates
+        )
+    }
+}
+
+private struct UpdateBadge: View {
+    let title: String
+    let detail: String
+    let enabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: "arrow.down.circle")
+                .font(.system(size: 11, weight: .medium))
+                .padding(.horizontal, 7)
+                .frame(height: 18)
+                .foregroundStyle(Color.accentColor)
+                .background(Color.accentColor.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(detail)
+        .accessibilityIdentifier("available-app-update")
+        .disabled(!enabled)
+        .fixedSize()
+        .padding(.trailing, 8)
+    }
 }
 
 private struct MainWindowConfiguration: NSViewRepresentable {
     var goToParent: (() -> Void)?
+    var updateBadge: UpdateBadge?
 
     func makeNSView(context: Context) -> WindowAttachment { WindowAttachment() }
-    func updateNSView(_ view: WindowAttachment, context: Context) { view.goToParent = goToParent }
+
+    func updateNSView(_ view: WindowAttachment, context: Context) {
+        view.goToParent = goToParent
+        view.updateBadge = updateBadge
+    }
+
+    static func dismantleNSView(_ view: WindowAttachment, coordinator: ()) {
+        view.removeBadge()
+    }
 
     final class WindowAttachment: NSView {
         var goToParent: (() -> Void)?
+        var updateBadge: UpdateBadge? { didSet { refreshBadge() } }
+
         private var navigationKeys: Any?
+        private var badgeAccessory: NSTitlebarAccessoryViewController?
+        private weak var badgeWindow: NSWindow?
 
         override var acceptsFirstResponder: Bool { true }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            refreshBadge()
             if let navigationKeys { NSEvent.removeMonitor(navigationKeys) }
             guard let window else { navigationKeys = nil; return }
             window.collectionBehavior.insert(.fullScreenPrimary)
@@ -78,6 +128,39 @@ private struct MainWindowConfiguration: NSViewRepresentable {
                 goToParent()
                 return nil
             }
+        }
+
+        private func refreshBadge() {
+            if badgeWindow !== window { removeBadge() }
+            guard let window, let updateBadge else {
+                removeBadge()
+                return
+            }
+            if let host = badgeAccessory?.view as? NSHostingView<UpdateBadge> {
+                let current = host.rootView
+                guard current.title != updateBadge.title || current.detail != updateBadge.detail ||
+                    current.enabled != updateBadge.enabled else { return }
+                host.rootView = updateBadge
+                host.setFrameSize(host.fittingSize)
+                return
+            }
+            let host = NSHostingView(rootView: updateBadge)
+            host.setFrameSize(host.fittingSize)
+            let accessory = NSTitlebarAccessoryViewController()
+            accessory.layoutAttribute = .right
+            accessory.view = host
+            window.addTitlebarAccessoryViewController(accessory)
+            badgeAccessory = accessory
+            badgeWindow = window
+        }
+
+        func removeBadge() {
+            if let badgeWindow, let badgeAccessory,
+                let index = badgeWindow.titlebarAccessoryViewControllers.firstIndex(where: { $0 === badgeAccessory }) {
+                badgeWindow.removeTitlebarAccessoryViewController(at: index)
+            }
+            badgeAccessory = nil
+            badgeWindow = nil
         }
 
         deinit { if let navigationKeys { NSEvent.removeMonitor(navigationKeys) } }

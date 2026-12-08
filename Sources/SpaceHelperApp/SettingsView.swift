@@ -5,6 +5,7 @@ import SpaceHelperCore
 struct SettingsView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
+    @ObservedObject var updates: AppUpdates
     @State private var errorMessage: String.LocalizationValue?
     @State private var targetID: UUID?
     @State private var selectedExclusion: String?
@@ -225,6 +226,17 @@ struct SettingsView: View {
                 set: { catalog.setLaunchAtLogin($0) }
             ))
             switchRow("启动时显示主窗口", isOn: $catalog.showWindowAtLaunch)
+            if updates.isConfigured {
+                settingRow("自动检查更新") {
+                    Toggle(language.text("自动检查更新"), isOn: Binding(
+                        get: { updates.automaticallyChecksForUpdates },
+                        set: updates.setAutomaticallyChecksForUpdates
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .accessibilityIdentifier("automatic-app-update-checks")
+                }
+            }
         }
     }
 
