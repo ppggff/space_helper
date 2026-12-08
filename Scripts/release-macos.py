@@ -70,8 +70,10 @@ def release_url(version, name):
 
 def verify_bundle(app, version, build):
     run("codesign", "--verify", "--deep", "--strict", app)
-    requirement = subprocess.run(["codesign", "-d", "-r-", app], check=True, text=True, stderr=subprocess.PIPE).stderr
-    if f'identifier "{BUNDLE_ID}" and certificate leaf = H"{CERTIFICATE}"' not in requirement:
+    requirement = subprocess.run(["codesign", "-d", "-r-", app], check=True, text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+    expected_requirement = f'designated => identifier "{BUNDLE_ID}" and certificate leaf = H"{CERTIFICATE}"'
+    if expected_requirement not in requirement.splitlines():
         raise ValueError("The release must preserve the existing Space Helper signing identity.")
     run("lipo", "-verify_arch", "arm64", app / "Contents/MacOS/space-helper-app")
     with (app / "Contents/Info.plist").open("rb") as source:
