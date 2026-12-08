@@ -99,7 +99,10 @@ public final class IndexController: @unchecked Sendable {
     private let scanner: DirectoryScanner
     private let snapshotStore: SnapshotStore
     private let latency: CFTimeInterval
-    private let diagnostics: DiagnosticsRecorder?
+    private let diagnosticRecorder: DiagnosticsRecorder?
+    private var diagnostics: DiagnosticsRecorder? {
+        diagnosticRecorder?.isEnabled == true ? diagnosticRecorder : nil
+    }
     private let eventClock: () -> UInt64
     private let archivedEventClock: (() -> UInt64)?
     private var historyTailCursor: UInt64?
@@ -290,7 +293,7 @@ public final class IndexController: @unchecked Sendable {
         )
         self.snapshotStore = snapshotStore
         self.latency = latency
-        self.diagnostics = diagnostics
+        diagnosticRecorder = diagnostics
         self.eventClock = eventClock
         self.archivedEventClock = archivedEventClock
         makeWatcher = watcherFactory
@@ -431,7 +434,7 @@ public final class IndexController: @unchecked Sendable {
             }
             guard let directory, directory.kind == .directory,
                   scanner.canDescend(into: directory, from: store.rootPath) else { return }
-            browsedDirectory = BrowsedDirectoryWatcher(path: path, diagnostics: diagnostics, changed: { [weak self] observation, listing in
+            browsedDirectory = BrowsedDirectoryWatcher(path: path, diagnostics: diagnosticRecorder, changed: { [weak self] observation, listing in
                 guard let self else { return (false, 0, 0) }
                 // Back-pressure the observation until its diff is consumed. All metadata
                 // is reread from the current path on the index queue, as with FSEvents.
@@ -1461,6 +1464,8 @@ public final class IndexController: @unchecked Sendable {
         }
         let replay = awaitingHistory || events.contains { $0.eventID != 0 && $0.eventID <= activityResumeFence }
         let source: ActivitySource = repairingCoverage ? .coverage : (isRecoveryReplay ? .recovery : (replay ? .replay : .live))
+        let recorder = diagnostics
+        let allocatedBefore = recorder.flatMap { _ in store.totals(at: store.rootPath)?.allocatedSize }
         let ownsBatch = store.beginActivityBatch(source: source)
         defer { finishObservedBatch(ownsBatch) }
         if deepWorkInProgress {
@@ -1703,7 +1708,7 @@ public final class IndexController: @unchecked Sendable {
             status.isCaughtUp = false
             status.eventQueueCaughtUp = false
         }
-        if diagnostics != nil {
+        if let recorder {
             updateQueueMetricsLocked()
             var event = DiagnosticsEvent(category: "events")
             event.events = events.count
@@ -1712,7 +1717,10 @@ public final class IndexController: @unchecked Sendable {
             event.records = store.recordCount
             event.durationMilliseconds = Date().timeIntervalSince(started) * 1000
             event.issueCount = status.totalIssueCount
+            event.allocatedBytes = store.totals(at: store.rootPath)?.allocatedSize
             event.details = [
+                "receivedThroughEventID": String(maximumEventID),
+                "source": source.rawValue,
                 "deepPaths": String(deepPaths.count),
                 "shallowPaths": String(shallowPaths.count),
                 "caughtUp": String(status.isCaughtUp),
@@ -1731,7 +1739,10 @@ public final class IndexController: @unchecked Sendable {
                 "deepQueue": String(status.queuedDeepScanCount),
                 "oldestEventMilliseconds": String(status.oldestEventAgeMilliseconds)
             ]
-            diagnostics?.record(event)
+            if let before = allocatedBefore, let after = event.allocatedBytes {
+                event.details["allocatedDeltaBytes"] = String(after - before)
+            }
+            recorder.record(event)
         }
         scheduleSaveLocked()
     }

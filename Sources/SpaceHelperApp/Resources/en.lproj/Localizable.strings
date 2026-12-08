@@ -68,6 +68,17 @@
 "拖动可重新排列面板" = "Drag to rearrange panels";
 "其他" = "Other";
 "空间分布" = "Space Distribution";
+"后退" = "Back";
+"前进" = "Forward";
+"诊断" = "Diagnostics";
+"记录诊断信息" = "Record Diagnostics";
+"在后台记录文件事件处理和启动盘各卷容量。日志保存在本机，按大小轮换。" = "Records file-event processing and startup disk volume usage in the background. Logs stay on this Mac and rotate by size.";
+"打开日志文件夹" = "Open Log Folder";
+"清理诊断记录" = "Clear Diagnostic Logs";
+"清理所有本地诊断记录？" = "Clear All Local Diagnostic Logs?";
+"已清理诊断记录" = "Diagnostic logs cleared";
+"打开日志文件夹失败：%@" = "Could not open log folder: %@";
+"清理诊断记录失败：%@" = "Could not clear diagnostic logs: %@";
 "空间分布显示方式" = "Space Distribution View";
 "横条" = "Bars";
 "矩形树图" = "Treemap";

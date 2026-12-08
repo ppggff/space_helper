@@ -21,22 +21,93 @@ public struct DiagnosticsEvent: Codable, Sendable {
 
 public final class DiagnosticsRecorder: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.spacehelper.diagnostics")
-    private let handle: FileHandle?
+    private let lock = NSLock()
+    public let url: URL
+    public var previousURL: URL { url.deletingPathExtension().appendingPathExtension("previous.jsonl") }
+    private let limitBytes: UInt64?
+    private var enabled: Bool
+    private var handle: FileHandle?
+    private var writeOffset: UInt64 = 0
+    private let encoder = JSONEncoder()
+
+    public var isEnabled: Bool { lock.withLock { enabled } }
 
     public init(url: URL) throws {
+        self.url = url
+        limitBytes = nil
+        enabled = true
+        encoder.dateEncodingStrategy = .iso8601
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: url.path, contents: nil)
         handle = FileHandle(forWritingAtPath: url.path)
     }
 
+    /// Opens the file on the writer queue only when the first event is recorded.
+    public init(rotatingAt url: URL, limitBytes: UInt64, enabled: Bool) {
+        self.url = url
+        self.limitBytes = limitBytes
+        self.enabled = enabled
+        encoder.dateEncodingStrategy = .iso8601
+    }
+
+    public func setEnabled(_ enabled: Bool) {
+        lock.withLock {
+            guard self.enabled != enabled else { return }
+            self.enabled = enabled
+            if !enabled { queue.async { self.close() } }
+        }
+    }
+
     public func record(_ event: DiagnosticsEvent) {
-        queue.async { [handle] in
-            guard let handle else { return }
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            guard var data = try? encoder.encode(event) else { return }
-            data.append(0x0A)
-            try? handle.write(contentsOf: data)
+        lock.withLock {
+            guard enabled else { return }
+            queue.async { self.append(event) }
+        }
+    }
+
+    private func append(_ event: DiagnosticsEvent) {
+        do {
+            var data = try encoder.encode(event)
+            data.append(0x0a)
+            if handle == nil { try openForAppend() }
+            if let limitBytes, writeOffset > 0, writeOffset + UInt64(data.count) > limitBytes {
+                close()
+                try removeIfPresent(previousURL)
+                try FileManager.default.moveItem(at: url, to: previousURL)
+                try openForAppend()
+            }
+            try handle?.write(contentsOf: data)
+            writeOffset += UInt64(data.count)
+        } catch {
+            close()
+        }
+    }
+
+    private func openForAppend() throws {
+        let files = FileManager.default
+        try files.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !files.fileExists(atPath: url.path) { files.createFile(atPath: url.path, contents: nil) }
+        let file = try FileHandle(forWritingTo: url)
+        writeOffset = try file.seekToEnd()
+        handle = file
+    }
+
+    private func close() {
+        try? handle?.close()
+        handle = nil
+        writeOffset = 0
+    }
+
+    private func removeIfPresent(_ url: URL) throws {
+        do { try FileManager.default.removeItem(at: url) }
+        catch let error as CocoaError where error.code == .fileNoSuchFile { }
+    }
+
+    public func clear() throws {
+        try queue.sync {
+            close()
+            try removeIfPresent(url)
+            try removeIfPresent(previousURL)
         }
     }
 

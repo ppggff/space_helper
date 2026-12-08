@@ -96,7 +96,9 @@ Scripts/run_startup_volume_test.sh 300
 
 脚本监控 `/`，排除 `benchmarks/results`，保存 JSONL、控制台输出、每秒 CPU/RSS/VSZ 采样和每 15 秒 `phys_footprint`，结束后从同一快照重启 2 秒，用于确认是否发生不必要重扫。挂载边界仍由 `stat.st_dev` 检查。原始产物保留在本机 `benchmarks/results`，不提交。
 
-对实际应用测量时，用 `open "/安装位置/Space Helper.app" --args --record-diagnostics` 启动一个已退出的签名包。每次启动监控会在该位置的快照目录内生成 `diagnostics-<UUID>.jsonl`。除核心事件外，`ui_content` 记录视图模型发布内容的时间、结果数和是否正在搜索，`ui_catchup` 记录轮询观察到的队列追平状态变化及未覆盖范围标志。诊断省略搜索词和文件名。界面实际绘制另行观察。静置窗口从最后一次事件或保存结束后计时，再核对整段诊断是否安静。
+在应用的「设置 → 诊断」开启记录，可立即为正在运行的监控收集诊断。开关保存在 `settings.json`。没有保存过开关的设置仍可用 `--record-diagnostics` 启动诊断。每个监控位置的 JSONL 日志保存在设置中的日志文件夹，按大小轮换。除核心事件外，`ui_content` 记录视图模型发布内容，`ui_catchup` 记录队列追平及覆盖状态。事件批次记录索引分配量和处理到的事件 ID，省略搜索词和文件名。
+
+容量日志每两秒采样启动盘共享可用空间和同一 APFS 容器下各已挂载卷的占用。两次采样间变化达到 256 MiB 时使用 `volume_capacity_jump`。采样独立于窗口和索引状态，按大小轮换。「清理诊断记录」清理容量日志、监控诊断日志和旧版诊断文件。
 
 ### 基准
 

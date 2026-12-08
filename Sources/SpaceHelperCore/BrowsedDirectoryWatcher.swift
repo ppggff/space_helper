@@ -80,7 +80,10 @@ final class BrowsedDirectoryWatcher {
     let path: String
     let identity: FileIdentity
     private let queue = DispatchQueue(label: "space-helper.browsed-directory", qos: .utility)
-    private let diagnostics: DiagnosticsRecorder?
+    private let diagnosticRecorder: DiagnosticsRecorder?
+    private var diagnostics: DiagnosticsRecorder? {
+        diagnosticRecorder?.isEnabled == true ? diagnosticRecorder : nil
+    }
     private let source: DispatchSourceFileSystemObject
     private var scheduled = false
     private var previousNameCount = 0
@@ -97,7 +100,7 @@ final class BrowsedDirectoryWatcher {
         var info = stat()
         guard fstat(fd, &info) == 0 else { close(fd); return nil }
         identity = FileIdentity(deviceID: info.st_dev, fileID: info.st_ino)
-        self.diagnostics = diagnostics
+        diagnosticRecorder = diagnostics
         self.path = path
         source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
             eventMask: [.write, .rename, .delete, .revoke], queue: queue)

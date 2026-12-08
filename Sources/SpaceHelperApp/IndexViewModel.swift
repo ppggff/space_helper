@@ -116,6 +116,10 @@ final class IndexViewModel: ObservableObject {
     }
     @Published private(set) var hasFullChangeHistory = false
     private(set) var directoryTrail = DirectoryTrail()
+    private var backDirectories: [String] = []
+    private var forwardDirectories: [String] = []
+    var canGoBack: Bool { isMonitoring && !isNavigating && !backDirectories.isEmpty }
+    var canGoForward: Bool { isMonitoring && !isNavigating && !forwardDirectories.isEmpty }
     @Published private(set) var currentDirectoryPath = NSHomeDirectory() {
         didSet { directoryTrail.visit(currentDirectoryPath) }
     }
@@ -155,7 +159,10 @@ final class IndexViewModel: ObservableObject {
     @Published private(set) var launchAtLogin = false
 
     private var controller: IndexController?
-    private var diagnostics: DiagnosticsRecorder?
+    private let diagnosticRecorder: DiagnosticsRecorder?
+    private var diagnostics: DiagnosticsRecorder? {
+        diagnosticRecorder?.isEnabled == true ? diagnosticRecorder : nil
+    }
     private var lastRecordedCatchUp: Bool?
     private(set) var windowVisible = true
     private var lastStatusPoll = Date.distantPast
@@ -258,9 +265,11 @@ final class IndexViewModel: ObservableObject {
         historyRetentionDays: Int = 7,
         lowIOCalibration: Bool = true,
         fseventsLatency: TimeInterval = FSEventsWatcher.defaultLatency,
-        excludedPaths: Set<String> = []
+        excludedPaths: Set<String> = [],
+        diagnosticRecorder: DiagnosticsRecorder? = nil
     ) {
         snapshotURLOverride = snapshotURL
+        self.diagnosticRecorder = diagnosticRecorder
         self.calibrationInterval = calibrationInterval
         historyRetentionInterval = TimeInterval(max(1, historyRetentionDays) * 86400)
         self.lowIOCalibration = lowIOCalibration
@@ -327,11 +336,18 @@ final class IndexViewModel: ObservableObject {
         let history = ChangeHistoryStore.activityURL(for: snapshotURL)
         let journal = snapshotURL.deletingPathExtension().appendingPathExtension("calibration.json")
         let retention = historyRetentionInterval
-        let diagnosticURL = CommandLine.arguments.contains("--record-diagnostics")
-            ? snapshotURL.deletingLastPathComponent().appendingPathComponent("diagnostics-\(UUID().uuidString).jsonl")
-            : nil
-        let exclusions = configuredExcludedPaths.union([snapshotURL, SnapshotStore.deltaURL(for: snapshotURL), history, legacyHistory, journal, diagnosticURL].compactMap { $0?.path })
-        diagnostics = nil
+        let recorder = diagnosticRecorder
+        let diagnosticDirectory = recorder?.url.deletingLastPathComponent()
+        var exclusions = configuredExcludedPaths.union([snapshotURL, SnapshotStore.deltaURL(for: snapshotURL), history, legacyHistory, journal].map(\.path))
+        if let diagnosticDirectory, PathRules.contains(diagnosticDirectory.path, under: normalized),
+           !configuredExcludedPaths.contains(where: { PathRules.contains(diagnosticDirectory.path, under: $0) }) {
+            if diagnosticDirectory.path == normalized {
+                exclusions.formUnion([recorder?.url.path, recorder?.previousURL.path].compactMap { $0 })
+            } else {
+                exclusions.insert(diagnosticDirectory.path)
+            }
+        }
+        let scannerExclusions = exclusions
         lastRecordedCatchUp = nil
         historyURL = history
         legacyHistoryURL = legacyHistory
@@ -342,6 +358,8 @@ final class IndexViewModel: ObservableObject {
         self.activity = activity
         activity.setRetention(days: Int(retention / 86400))
         rootPath = normalized
+        backDirectories.removeAll()
+        forwardDirectories.removeAll()
         currentDirectoryPath = normalized
         resetChangeTracking()
         updateVolumeCapacity()
@@ -370,11 +388,11 @@ final class IndexViewModel: ObservableObject {
         let latency = fseventsLatency
         let historyQueue = historyQueue
         let load = Task.detached(priority: windowVisible ? .userInitiated : .utility) {
-            let recorder = diagnosticURL.flatMap { try? DiagnosticsRecorder(url: $0) }
             let snapshots = SnapshotStore()
-            let saved = try? snapshots.load(from: snapshotURL, expectedRoot: normalized, diagnostics: recorder)
+            let saved = try? snapshots.load(from: snapshotURL, expectedRoot: normalized,
+                                            diagnostics: recorder?.isEnabled == true ? recorder : nil)
             let controller = IndexController(rootPath: normalized, store: saved.map { snapshots.store(from: $0) },
-                                             savedFSEventsUUID: saved?.fsEventsUUID, excludedPaths: exclusions,
+                                             savedFSEventsUUID: saved?.fsEventsUUID, excludedPaths: scannerExclusions,
                                              latency: latency, diagnostics: recorder)
             let scope = [FSEventsWatcher.volumeUUID(for: normalized) ?? "unknown"] + selfExclusions.sorted()
             let oldHistory = historyQueue.sync {
@@ -396,7 +414,6 @@ final class IndexViewModel: ObservableObject {
             let (controller, savedJournal, scope, recorder) = await load.value
             guard self.generation == generation, !Task.isCancelled else { return }
             self.controller = controller
-            diagnostics = recorder
             calibrationJournalURL = journal
             calibrationJournal = savedJournal
             lastLocalCalibrationDate = savedJournal.localRecords.values.map(\.date).max()
@@ -467,7 +484,7 @@ final class IndexViewModel: ObservableObject {
         historyQueue.sync { try? history?.save() }
         persistCalibrationJournal(sync: true)
         controller?.stop()
-        diagnostics?.flush()
+        diagnosticRecorder?.flush()
     }
 
     func terminationWork() -> @Sendable () async throws -> Void {
@@ -482,7 +499,7 @@ final class IndexViewModel: ObservableObject {
         let historyQueue = historyQueue
         let journalURL = calibrationJournalURL
         let journal = calibrationJournal
-        let recorder = diagnostics
+        let recorder = diagnosticRecorder
         return {
             _ = await stopping?.value
             try controller?.stopForTermination()
@@ -746,6 +763,27 @@ final class IndexViewModel: ObservableObject {
     func openDirectory(_ path: String, locating item: String? = nil) {
         guard isMonitoring, PathRules.contains(path, under: rootPath) else { return }
         guard !query.isEmpty || currentDirectoryPath != path || item != nil else { return }
+        if currentDirectoryPath != path {
+            backDirectories.append(currentDirectoryPath)
+            if backDirectories.count > 100 { backDirectories.removeFirst() }
+            forwardDirectories.removeAll()
+        }
+        showDirectory(path, locating: item)
+    }
+
+    func goBack() {
+        guard canGoBack, let path = backDirectories.popLast() else { return }
+        forwardDirectories.append(currentDirectoryPath)
+        showDirectory(path)
+    }
+
+    func goForward() {
+        guard canGoForward, let path = forwardDirectories.popLast() else { return }
+        backDirectories.append(currentDirectoryPath)
+        showDirectory(path)
+    }
+
+    private func showDirectory(_ path: String, locating item: String? = nil) {
         query = ""
         if currentDirectoryPath != path {
             resetDirectoryChangeTracking()
@@ -1470,6 +1508,21 @@ enum SelfTest {
             throw Failure("SpaceHelperApp directory navigation self-test failed")
         }
         let browseResultCount = model.results.count
+        guard model.canGoBack, !model.canGoForward else { throw Failure("Missing initial back history") }
+        model.goBack()
+        guard await wait(until: { model.canGoForward }), model.currentDirectoryPath == root.path, !model.canGoBack else {
+            throw Failure("Back navigation did not restore the root")
+        }
+        model.goForward()
+        guard await wait(until: { model.canGoBack }), model.currentDirectoryPath == folder.id, !model.canGoForward else {
+            throw Failure("Forward navigation did not restore the folder")
+        }
+        model.goBack()
+        guard await wait(until: { model.canGoForward }) else { throw Failure("Missing forward history") }
+        model.openDirectory(folder.id)
+        guard await wait(until: { model.canGoBack }), !model.canGoForward else {
+            throw Failure("Opening a directory did not discard the forward branch")
+        }
         model.goToParent()
         guard await wait(until: { !model.isLoading && model.currentDirectoryPath == root.path && model.results.count == 2 }) else {
             throw Failure("SpaceHelperApp parent navigation self-test failed")
@@ -1752,6 +1805,21 @@ enum SelfTest {
         guard catalog.selectedModel === selectedModel, selectedModel.isMonitoring else {
             throw Failure("Changing language or appearance restarted monitoring")
         }
+        catalog.diagnosticsEnabled = true
+        let volumeLog = catalog.diagnosticsDirectory.appendingPathComponent("volume-capacity.jsonl")
+        let eventLog = catalog.diagnosticsDirectory.appendingPathComponent("monitor-\(firstID.uuidString).jsonl")
+        let probe = firstRoot.appendingPathComponent("diagnostic-probe.txt")
+        try Data("diagnostic".utf8).write(to: probe)
+        guard await wait(until: {
+            (try? String(contentsOf: volumeLog, encoding: .utf8).contains("availableBytes")) == true
+                && (try? String(contentsOf: eventLog, encoding: .utf8).contains("receivedThroughEventID")) == true
+        }), catalog.selectedModel === selectedModel, selectedModel.isMonitoring else {
+            throw Failure("Enabling diagnostics in settings failed during live monitoring")
+        }
+        try FileManager.default.removeItem(at: probe)
+        guard await wait(until: { selectedModel.recordsCount == 3 }) else {
+            throw Failure("Diagnostic probe cleanup was not indexed")
+        }
         catalog.prepareForTermination()
         try? await Task.sleep(for: .milliseconds(100))
         // 这里验证设置与快照恢复，不验证宿主权限，因此同样注入固定结果
@@ -1763,8 +1831,16 @@ enum SelfTest {
         defer { restored.prepareForTermination() }
         guard restored.locations.count == 3, restored.fullDiskAccessAcknowledged,
               restored.interfaceLanguage == .english, restored.appearance == .dark,
+              restored.diagnosticsEnabled,
               restored.fileEventLatency == .responsive, restored.selectedModel.fseventsLatency == 0.12 else {
             throw Failure("SpaceHelperApp settings restore self-test failed")
+        }
+        restored.diagnosticsEnabled = false
+        try await restored.clearDiagnostics()
+        guard !FileManager.default.fileExists(atPath: volumeLog.path),
+              !FileManager.default.fileExists(atPath: eventLog.path),
+              FileManager.default.fileExists(atPath: selectedHistory.path) else {
+            throw Failure("Clearing diagnostic logs failed or removed change history")
         }
         restored.restoreMonitoring()
         restored.select(firstID)

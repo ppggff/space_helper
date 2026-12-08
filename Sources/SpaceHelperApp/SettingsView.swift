@@ -11,6 +11,9 @@ struct SettingsView: View {
     @State private var selectedExclusion: String?
     @State private var locationToRemove: MonitorLocation?
     @State private var historyToClear: MonitorLocation?
+    @State private var confirmsDiagnosticClear = false
+    @State private var clearingDiagnostics = false
+    @State private var diagnosticMessage: String.LocalizationValue?
 
     private var targetLocation: MonitorLocation {
         catalog.locations.first { $0.id == targetID } ?? catalog.selectedLocation
@@ -40,6 +43,7 @@ struct SettingsView: View {
                         automaticSettingsCard
                         diskAccessCard
                     }
+                    diagnosticsCard
                     if let errorMessage {
                         Text(language.text(errorMessage)).font(.caption).foregroundStyle(.red)
                     }
@@ -77,6 +81,53 @@ struct SettingsView: View {
             }
         } message: { location in
             Text(locationLabel(location))
+        }
+        .confirmationDialog(language.text("清理所有本地诊断记录？"), isPresented: $confirmsDiagnosticClear) {
+            Button(language.text("清理诊断记录"), role: .destructive, action: clearDiagnostics)
+        }
+    }
+
+    private var diagnosticsCard: some View {
+        settingsSection(language.text("诊断")) {
+            switchRow("记录诊断信息", isOn: $catalog.diagnosticsEnabled)
+            Text(language.text("在后台记录文件事件处理和启动盘各卷容量。日志保存在本机，按大小轮换。"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { diagnosticActions }
+                VStack(alignment: .leading, spacing: 6) { diagnosticActions }
+            }
+            if let diagnosticMessage {
+                Text(language.text(diagnosticMessage)).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var diagnosticActions: some View {
+        Button(language.text("打开日志文件夹")) {
+            do {
+                try FileManager.default.createDirectory(at: catalog.diagnosticsDirectory, withIntermediateDirectories: true)
+                NSWorkspace.shared.open(catalog.diagnosticsDirectory)
+            } catch {
+                diagnosticMessage = "打开日志文件夹失败：\(error.localizedDescription)"
+            }
+        }
+        Button(language.text("清理诊断记录"), role: .destructive) { confirmsDiagnosticClear = true }
+            .disabled(clearingDiagnostics)
+    }
+
+    private func clearDiagnostics() {
+        clearingDiagnostics = true
+        diagnosticMessage = nil
+        Task {
+            defer { clearingDiagnostics = false }
+            do {
+                try await catalog.clearDiagnostics()
+                diagnosticMessage = "已清理诊断记录"
+            } catch {
+                diagnosticMessage = "清理诊断记录失败：\(error.localizedDescription)"
+            }
         }
     }
 

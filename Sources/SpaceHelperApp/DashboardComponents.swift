@@ -185,6 +185,7 @@ struct SpaceMapView: View {
 
     var body: some View {
         PanelView(title: language.text("空间分布"), trailing: {
+            DirectoryNavigationButtons(model: model)
             Picker(language.text("空间分布显示方式"), selection: $style) {
                 Text(language.text("横条")).tag(SpaceMapStyle.bars)
                 Text(language.text("矩形树图")).tag(SpaceMapStyle.treemap)
@@ -210,6 +211,7 @@ struct SpaceMapView: View {
             }
 
         }
+        .background { DirectorySwipeRegion(model: model) }
         .onChange(of: model.currentDirectoryPath) { details = nil }
         .onChange(of: style) { details = nil }
     }
@@ -224,13 +226,16 @@ struct SpaceMapView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Text(item.name).lineLimit(1).truncationMode(.middle)
-                            .frame(width: 78, alignment: .leading)
+                            .frame(minWidth: 36, idealWidth: 78, maxWidth: 78, alignment: .leading)
                         GeometryReader { geometry in
                             Capsule().fill(.quaternary.opacity(0.3))
                             Capsule().fill(colors[item.colorIndex % colors.count])
                                 .frame(width: geometry.size.width * min(1, share(of: item)))
                         }
                         .frame(height: 7)
+                        Text(language.bytes(item.allocated)).monospacedDigit()
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                            .frame(width: 64, alignment: .trailing)
                         Text(UIFormat.percent(share(of: item))).monospacedDigit().frame(width: 40, alignment: .trailing)
                     }
                 }
@@ -374,8 +379,9 @@ struct ChangeView: View {
     var body: some View {
         let changes = changes
         GeometryReader { geometry in
-            panel(changes: changes, compactIntervals: geometry.size.width < 400)
+            panel(changes: changes, compactIntervals: geometry.size.width < 444)
         }
+        .background { DirectorySwipeRegion(model: model) }
         .task(id: Dictionary(uniqueKeysWithValues: changes)) {
             let resolved = await model.activityPaths(changes.map(\.path), includeHistory: false)
             if !Task.isCancelled { statuses = resolved }
@@ -384,6 +390,7 @@ struct ChangeView: View {
 
     private func panel(changes: [(path: String, delta: Int64)], compactIntervals: Bool) -> some View {
         PanelView(title: language.text("实时变化"), trailing: {
+            DirectoryNavigationButtons(model: model)
             IntervalPicker(interval: $model.changeInterval, compact: compactIntervals)
                 .fixedSize()
                 .accessibilityIdentifier("change-interval")

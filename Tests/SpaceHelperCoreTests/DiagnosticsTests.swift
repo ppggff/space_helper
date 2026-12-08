@@ -2,6 +2,34 @@ import XCTest
 @testable import SpaceHelperCore
 
 final class DiagnosticsTests: XCTestCase {
+    func testRotatingLogCanBeDisabledClearedAndResumed() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("diagnostics-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("events.jsonl")
+        let recorder = DiagnosticsRecorder(rotatingAt: url, limitBytes: 100, enabled: false)
+        recorder.record(DiagnosticsEvent(category: "disabled"))
+        recorder.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        recorder.setEnabled(true)
+        recorder.record(DiagnosticsEvent(category: "first"))
+        recorder.record(DiagnosticsEvent(category: "second"))
+        recorder.setEnabled(false)
+        recorder.record(DiagnosticsEvent(category: "ignored"))
+        recorder.flush()
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("second"))
+        XCTAssertTrue(try String(contentsOf: recorder.previousURL, encoding: .utf8).contains("first"))
+        XCTAssertFalse(try String(contentsOf: url, encoding: .utf8).contains("ignored"))
+
+        recorder.setEnabled(true)
+        try recorder.clear()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recorder.previousURL.path))
+        recorder.record(DiagnosticsEvent(category: "after-clear"))
+        recorder.flush()
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("after-clear"))
+    }
+
     func testControllerWritesStructuredDiagnosticsWithoutPaths() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("space-helper-diagnostics-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }

@@ -43,6 +43,7 @@ private struct StoredMonitoringSettings: Codable {
     var appearance: String?
     var interfaceLanguage: String?
     var fileEventLatencyMS: Int?
+    var diagnosticsEnabled: Bool?
 }
 
 enum MonitorLocationError: LocalizedError {
@@ -122,9 +123,20 @@ final class MonitoringCatalog: ObservableObject {
             saveSettings()
         }
     }
+    @Published var diagnosticsEnabled = false {
+        didSet {
+            guard oldValue != diagnosticsEnabled else { return }
+            for recorder in diagnosticRecorders.values { recorder.setEnabled(diagnosticsEnabled) }
+            volumeDiagnostics.setEnabled(diagnosticsEnabled)
+            saveSettings()
+        }
+    }
 
     private let settingsURL: URL
     private let dataDirectory: URL
+    private let volumeDiagnostics: VolumeDiagnostics
+    private var diagnosticRecorders: [UUID: DiagnosticsRecorder] = [:]
+    var diagnosticsDirectory: URL { dataDirectory.appendingPathComponent("Diagnostics", isDirectory: true) }
     /// 完全磁盘访问探测。生产使用真实探测，自检注入固定结果，避免测试依赖宿主 TCC 状态。
     private let diskAccessProbe: () -> DiskAccessStatus
     private var models: [UUID: IndexViewModel] = [:]
@@ -189,7 +201,9 @@ final class MonitoringCatalog: ObservableObject {
         self.settingsURL = settingsURL ?? Self.defaultSettingsURL
         self.diskAccessProbe = diskAccessProbe
         dataDirectory = self.settingsURL.deletingLastPathComponent()
+        volumeDiagnostics = VolumeDiagnostics(url: dataDirectory.appendingPathComponent("Diagnostics/volume-capacity.jsonl"))
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        let diagnosticArgument = CommandLine.arguments.contains("--record-diagnostics")
 
         if let stored = Self.loadSettings(from: self.settingsURL), !stored.locations.isEmpty {
             locations = stored.locations
@@ -205,10 +219,12 @@ final class MonitoringCatalog: ObservableObject {
             historyRetentionDays = stored.historyRetentionDays
             fileEventLatency = stored.fileEventLatencyMS.flatMap(FileEventLatency.init(rawValue:)) ?? .standard
             fullDiskAccessAcknowledged = stored.fullDiskAccessAcknowledged ?? false
+            diagnosticsEnabled = stored.diagnosticsEnabled ?? diagnosticArgument
         } else {
             let startup = MonitorLocation(id: UUID(), path: "/", kind: .startupVolume, isEnabled: true, excludedPaths: [])
             locations = [startup]
             selectedID = startup.id
+            diagnosticsEnabled = diagnosticArgument
             if migrateLegacyDefaults,
                let legacyRoot = UserDefaults.standard.string(forKey: "rootPath"), legacyRoot != "/" {
                 let custom = MonitorLocation(id: UUID(), path: legacyRoot, kind: .customDirectory, isEnabled: true, excludedPaths: [])
@@ -223,6 +239,7 @@ final class MonitoringCatalog: ObservableObject {
         for location in locations {
             installModel(for: location)
         }
+        volumeDiagnostics.setEnabled(diagnosticsEnabled)
     }
 
     func select(_ id: UUID) {
@@ -282,6 +299,7 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     func prepareForTermination() {
+        volumeDiagnostics.setEnabled(false)
         for task in ruleRestarts.values { task.cancel() }
         for model in models.values {
             model.prepareForTermination()
@@ -290,6 +308,7 @@ final class MonitoringCatalog: ObservableObject {
 
     func beginTermination() -> [@Sendable () async throws -> Void] {
         isTerminating = true
+        volumeDiagnostics.setEnabled(false)
         for task in ruleRestarts.values { task.cancel() }
         return models.values.map { $0.terminationWork() }
     }
@@ -457,13 +476,20 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     private func installModel(for location: MonitorLocation) {
+        let recorder = DiagnosticsRecorder(
+            rotatingAt: diagnosticsDirectory.appendingPathComponent("monitor-\(location.id.uuidString).jsonl"),
+            limitBytes: 8 * 1024 * 1024,
+            enabled: diagnosticsEnabled
+        )
+        diagnosticRecorders[location.id] = recorder
         let model = IndexViewModel(
             snapshotURL: snapshotURL(for: location.id),
             calibrationInterval: calibrationMinutes * 60,
             historyRetentionDays: historyRetentionDays,
             lowIOCalibration: lowIOCalibration,
             fseventsLatency: fileEventLatency.seconds,
-            excludedPaths: exclusions(for: location)
+            excludedPaths: exclusions(for: location),
+            diagnosticRecorder: recorder
         )
         model.rootPath = location.path
         models[location.id] = model
@@ -471,6 +497,30 @@ final class MonitoringCatalog: ObservableObject {
         subscriptions[location.id] = model.objectWillChange.sink { [weak self] _ in
             self?.scheduleModelUpdate()
         }
+    }
+
+    func clearDiagnostics() async throws {
+        let recorders = Array(diagnosticRecorders.values)
+        let volumes = volumeDiagnostics
+        let directory = diagnosticsDirectory
+        let locations = snapshotURL(for: selectedID).deletingLastPathComponent()
+        try await Task.detached(priority: .utility) {
+            let current = Set(recorders.flatMap { [$0.url, $0.previousURL] }.map(\.path) + volumes.logURLs.map(\.path))
+            let files = FileManager.default
+            for (folder, prefix) in [(directory, "monitor-"), (locations, "diagnostics-")] where files.fileExists(atPath: folder.path) {
+                for file in try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey]) {
+                    let name = file.deletingPathExtension().lastPathComponent
+                    guard file.pathExtension == "jsonl", name.hasPrefix(prefix), !current.contains(file.path) else { continue }
+                    var id = name.dropFirst(prefix.count)
+                    if id.hasSuffix(".previous") { id = id.dropLast(".previous".count) }
+                    guard UUID(uuidString: String(id)) != nil,
+                          try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
+                    try files.removeItem(at: file)
+                }
+            }
+            try volumes.clear()
+            for recorder in recorders { try recorder.clear() }
+        }.value
     }
 
     private func scheduleModelUpdate() {
@@ -517,7 +567,8 @@ final class MonitoringCatalog: ObservableObject {
             dashboardArrangement: dashboardArrangement,
             appearance: appearance == .system ? nil : appearance.rawValue,
             interfaceLanguage: interfaceLanguage.rawValue,
-            fileEventLatencyMS: fileEventLatency.rawValue
+            fileEventLatencyMS: fileEventLatency.rawValue,
+            diagnosticsEnabled: diagnosticsEnabled
         )
         do {
             try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
