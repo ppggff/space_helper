@@ -1,65 +1,58 @@
 # Space Helper
 
-Space Helper 是 macOS 的只读磁盘空间监控工具。它在启动磁盘或选定目录中建立文件名索引，使用 FSEvents 更新目录汇总，提供 SwiftUI 主窗口、菜单栏入口和命令行对账。
+English · [简体中文](README.zh-CN.md)
 
-## 安装与更新
+Space Helper is a read-only disk space monitor for macOS. It indexes file and folder names on the startup disk or in selected folders, then uses FSEvents to track what grows and shrinks. Browse space usage, search the index, and review changes from a native SwiftUI window.
 
-发行包支持 Apple Silicon Mac，要求 macOS 14 或更新版本。使用以下 Homebrew 命令安装。
+![Space Helper dashboard showing disk usage, a treemap, and recent changes in a sample workspace](docs/images/dashboard.png)
+
+## Install and update
+
+The release supports Apple Silicon Macs running macOS 14 or later.
 
 ```sh
 brew install --cask ppggff/tap/space-helper
 ```
 
-也可以从 [GitHub Releases](https://github.com/ppggff/space_helper/releases) 下载 ZIP，解压后将 `Space Helper.app` 拖进「应用程序」。
+For a manual install, download the ZIP from [GitHub Releases](https://github.com/ppggff/space_helper/releases), extract it, and drag `Space Helper.app` into Applications.
 
-1. **首次打开。** 发行包使用项目的自签名证书，尚无 Apple 公证。请从上述官方渠道获取。如果 macOS 提示无法验证开发者，尝试打开后进入「系统设置」→「隐私与安全性」，找到 Space Helper 并选「仍要打开」。该操作仅放行这个应用，无需安装或信任证书。 [Apple 的首次打开说明](https://support.apple.com/zh-cn/102445)
-2. **开启监控前。** 前往「系统设置」→「隐私与安全性」→「完全磁盘访问」，添加并启用 `Space Helper.app`。如系统提示退出并重新打开，请按提示操作。回到应用设置的「磁盘访问」，可重新验证访问权限。
-3. **升级。** 在屏幕顶部的「Space Helper」应用菜单选择「检查更新…」，按提示安装并重启。现有本地旧版首次切入时，退出旧版后将带更新功能的发行包安装到原位置。之后可在应用内检查更新。
+1. **Open the app for the first time.** Releases are signed with the project's self-signed certificate and are currently distributed without Apple notarization. Download only from the sources above. If macOS reports that it cannot verify the developer, try opening the app first, then choose **Open Anyway** for Space Helper in **System Settings → Privacy & Security**. This grants an exception for the app. You can leave your certificate trust settings as they are. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
+2. **Grant Full Disk Access before starting a monitor.** In **System Settings → Privacy & Security → Full Disk Access**, add and enable `Space Helper.app`. Quit and reopen the app if macOS asks. You can recheck access under **Disk Access** in the app's settings.
+3. **Check for updates.** Choose **Check for Updates…** from the **Space Helper** application menu, then follow the Sparkle prompts to install and relaunch. If you are upgrading from an older local build that predates the updater, quit it and install the current release at the same location once.
 
-## 本地运行
+## Explore the dashboard
 
-需要 macOS 14 或更新版本和 Swift 6 工具链。在仓库目录执行：
+- **Browse by size.** Open folders as the first scan discovers them. Switch the space distribution panel between bars and a treemap. Select a file to highlight it, or open a folder to drill down.
+- **Search by name or path.** Press `/` to focus search and `Esc` to leave it. Search the whole location or the current folder and its descendants. Separate words with spaces, use `/` for path components, and put a phrase in quotes to keep its spaces. Enable fuzzy search to match abbreviations such as `shl` for `SpaceHelper`. Prefix a word with `=` to require a contiguous match.
+- **Track what changed.** Open a file or folder from the growth and shrinkage lists. Use **View All Changes** to browse recent or historical changes, including paths that have been removed or moved. The trend shows cumulative net changes over the selected interval.
+- **Keep monitoring in the background.** Add or disable locations in Settings. Closing the main window leaves monitoring running. Click the menu bar item to reopen it, or press `⌘Q` to save and quit. Drag panel titles and dividers to rearrange the dashboard.
+
+![Space Helper search showing matching files and folders, highlighted names, and their containing folders](docs/images/search.png)
+
+**How space is counted.** Allocated size is counted for each path. Deduplicated and reclaimable sizes are estimates based on hard-link and APFS clone metadata. Partially shared blocks can affect the estimates. Free space comes directly from the filesystem. The dashboard reports inaccessible paths and errors separately.
+
+## Build from source
+
+Use macOS 14 or later and a Swift 6 toolchain. Run these commands from the repository root.
 
 ```sh
-swift build -c release
 swift test
 Scripts/package_app.sh
 open "build/Space Helper.app"
 ```
 
-在窗口中选择监控位置并开始。应用会在启动监控前检查完全磁盘访问。CLI 可在普通样例目录独立使用：
+The CLI can scan, search, and verify an index independently. Use a folder that your shell can access.
 
 ```sh
+swift build -c release --product space-helper
 .build/release/space-helper scan /path/to/folder --output /tmp/space-helper.shidx
-.build/release/space-helper search /tmp/space-helper.shidx 文件名
+.build/release/space-helper search /tmp/space-helper.shidx filename
 .build/release/space-helper verify /tmp/space-helper.shidx /path/to/folder
 ```
 
-首次建立索引时可以进入已经读到的目录。扫描期间目录大小会继续累加，界面会显示“首次扫描中”。已有索引的整卷重建继续提供上一次完整结果。Apple Silicon 的内置卷默认按性能核心数使用 4 至 6 个读取线程，其他扫描位置默认使用 4 个。CLI 的 `scan --workers N` 可指定 1 至 16 个读取线程。
+## Headless test API
 
-主窗口的「空间分布」可切换横条与矩形树图。矩形面积对应按路径分配量，橙色描边表示增长，绿色描边表示缩小。单击文件会高亮选中，单击目录会将其设为当前目录。树图下方的「小块明细」和「其他」可在图表内展开项目。路径栏可直接返回任一上级目录。返回上级时会保留最近访问的下级路径，进入另一条分支时再替换。
-
-主窗口支持全屏。拖到另一面板的标题或中央可交换位置。拖到另一面板内容区的上沿或下沿，可将这两块叠在同一侧；拖到左沿或右沿可让两块排在同一行。拖到整个工作区的左缘，可把该面板放在左侧，另外两块叠在右侧。拖动时只预览能改变当前布局的落点。拖动分隔线可调整面板大小。应用会记住面板布局。
-
-按 `/` 进入搜索，按 Esc 或点击外部离开输入框。搜索栏右侧的搜索范围菜单可切换「整个监控位置」和「此目录及子目录」。单个词匹配名称内的连续文字。多个词用空格分开，顺序不限。词可分别匹配名称和父目录，至少一个词要命中名称。用 `/` 表示路径层级，例如 `src/config` 可以找到 `App/src/internal/config.swift`，`src/` 列出匹配目录里的条目。双引号可以保留词中的空格。
-
-开启「模糊匹配」后，`shl` 可以找到 `SpaceHelper`。可在词前加 `=` 强制连续匹配，例如 `=config bak`，也可以写 `="final report"` 或 `src/=config`。名称和父目录高亮实际命中部分。同一个搜索词使用同一种颜色，多个词按输入顺序分色。索引按路径取前 100 项，窗口按当前列排序。
-
-主窗口顶部可切换当前查看的监控位置。设置页负责添加、启用和移除位置。「按位置管理」中的「操作目标」用于修改跳过路径、手动校准和清空变化历史，切换目标会保留主窗口当前查看的位置。「自动校准与保留」适用于所有位置。关闭主窗口后，后台监控继续运行。单击菜单栏的 Space Helper 图标或磁盘使用率可恢复主窗口。选择设置里的「退出 Space Helper」或按 `⌘Q` 会保存状态并退出应用。每个数据目录只允许一个运行实例。
-
-底部「访问受限」和「错误」可打开路径明细。目录在扫描期间消失时，复查确认路径已经不存在后会清除该项。
-
-点击增长与缩小列表中的目录可直接进入，点击文件可定位并在目录表高亮。点击表头的「变化」可在按增长和按缩小排序之间切换。「查看全部变化」支持按时间范围逐层浏览，也会标记已删除或移走的路径。主窗口和变化详情显示当前目录最近一分钟的净速率，菜单栏显示所选位置所在磁盘的使用百分比。速率只计入能归因于实时变化的分配字节净额。启动补放、权限补读和校准差额在历史中单列。
-
-趋势图按记录时间绘制累计净变化，只有一条时也标出时间和增减量。较长区间沿用已有的分钟或小时汇总，会话趋势最多显示最近一小时。
-
-**空间口径。** 按路径分配量分别计入每个路径。去重占用和可释放量根据 hard link、APFS clone 元数据估算，部分共享块会造成偏差。卷可用空间直接取自文件系统。界面会单独列出未覆盖的路径数。
-
-在目录列表、搜索结果、路径栏、空间分布和变化列表中，右键点击文件或文件夹可以在 Finder 中显示、复制完整路径或查看空间详情。文件详情可以复核 APFS 独占字节和当前硬链接数。文件夹详情显示已索引文件的按路径分配量、去重后占用和预计可释放量。
-
-## 无窗口测试 API
-
-在仓库根目录运行下面的示例。测试进程使用主窗口的模型和真实文件系统事件，独立创建临时索引和历史。每次启动都会扫描指定目录。脚本通过标准输入发送一行 JSON，在标准输出读取一行响应。
+The app can run its monitoring and search model against a real folder with temporary index and history files. It reads one JSON request per line and writes one JSON response per line.
 
 ```sh
 swift run -c release space-helper-app --test-api Sources <<'JSONL'
@@ -71,25 +64,10 @@ swift run -c release space-helper-app --test-api Sources <<'JSONL'
 JSONL
 ```
 
-| 操作 | 行为 |
-|---|---|
-| `status` | 读取根目录、索引条数、按路径分配字节、未覆盖和权限错误数。`caughtUp` 表示事件队列已追平，`incomplete` 单独反映不完整覆盖。 |
-| `rows`、`search` | 读取当前行，或用 `query` 执行窗口搜索。`scope` 可用 `location`（默认）或 `directory`（此目录及子目录），`fuzzy: true` 开启模糊匹配。搜索行的 `nameHighlights` 和 `parentHighlights` 是 UTF-16 起止偏移，结束位置不包含在内。空字符串返回目录浏览。 |
-| `open`、`parent`、`sort` | `open.path` 使用响应中的根相对路径，打开目录，或定位搜索结果的父目录。`parent` 返回上级。`sort.field` 可用 `name`、`allocated`、`logical`、`files`，目录浏览时还可用 `change`。重复选择同一项切换方向。 |
-| `waitForRow` | 等待当前结果出现指定的 `path`，或用 `present:false` 等待它消失。`timeoutMs` 默认 10,000，最长 300,000。适合外部脚本实际创建、改名、删除文件之后断言。 |
-| `changes` | 可传 `interval` 为 `minute`、`hour`、`day`、`week`、`session`。可传根相对 `path` 查询未浏览或已删除的路径。`fromUnixSeconds`、`resolutionSeconds`、`gap`、`limitedDetail`、`incompleteCoverage` 分别表示统计起点、时间粒度、监控间断、明细压缩与覆盖缺失。返回该目录的区间净变化、有变化的子项及 `directoryNetBytesPerSecond`，同时提供根目录的会话净变化和最近一分钟净字节速率。`fullHistory` 表示该目录的历史是否覆盖所选区间。 |
-| `detail` | 传当前文件行的 `path`，重新读取分配量、独占字节、硬链接数及删除该路径的预计可释放量。 |
-| `restart`、`waitReady` | `restart` 使用同一隔离状态停止并重新启动监控。用 `--test-api ROOT --progressive` 观察第一次发布的部分结果，`status.partialScan` 标明是否正在首次构建，`waitReady` 等待完整索引。 |
-| `window` | 传 `visible:false` 模拟关窗，两种状态均可读 `status` 和 `changes`。传 `visible:true` 恢复浏览。 |
+Use `waitReady` to wait for the full index and `waitForRow` to assert changes after creating, renaming, or removing files. `quit` or end of input stops monitoring and removes the temporary state. The [Chinese README](README.zh-CN.md#无窗口测试-api) has the full command reference. Run `python3 Scripts/test_api_smoke.py .build/release/space-helper-app` for the smoke test.
 
-行列表支持 `offset` 和 `limit`，默认返回前 100 行，单次最多 1,000 行。`count` 是分页前的结果数。操作成功返回 `{"ok":true,"result":…}`，命令错误或等待超时返回 `{"ok":false,"error":"…"}`，下一条命令仍可执行。`quit` 或输入结束会停止监听并清理临时状态。启动失败会写入标准错误并以非零状态退出。
+[Development and operation](docs/DEVELOPMENT.md) · [Validation](docs/VALIDATION.md) · [Snapshot format](docs/BINARY_FORMAT.md) · [Release process](docs/RELEASING.md)
 
-`changes.trend` 提供图表的时间起止、汇总粒度及各点的记录时间、增减量和累计净变化。所选期间没有净变化时返回 `null`。
+## License
 
-运行 `python3 Scripts/test_api_smoke.py .build/release/space-helper-app` 可在临时目录验证整套交互，需要本机进程能够启动 FSEvents。API 测量到模型发布为止，原生窗口的实际绘制、焦点和系统权限弹窗仍通过界面验收。
-
-[开发与运行](docs/DEVELOPMENT.md) · [验证记录](docs/VALIDATION.md) · [快照兼容性](docs/BINARY_FORMAT.md) · [项目审查](docs/PROJECT_REVIEW_2026-12-01.md)
-
-## 许可证
-
-项目采用 [MIT 许可证](LICENSE)。第三方许可见 [fzf](Resources/fzf-LICENSE.txt) 和 [Sparkle](Resources/Sparkle-LICENSE.txt)。发布维护见[发行流程](docs/RELEASING.md)。
+Space Helper is available under the [MIT License](LICENSE). See the notices for [fzf](Resources/fzf-LICENSE.txt) and [Sparkle](Resources/Sparkle-LICENSE.txt).
