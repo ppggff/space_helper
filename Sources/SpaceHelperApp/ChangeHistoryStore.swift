@@ -50,12 +50,6 @@ enum ChangeHistoryStore {
         return history
     }
 
-    static func saveAsync(_ history: StoredChangeHistory, to url: URL) {
-        writeQueue.async {
-            try? write(history, to: url)
-        }
-    }
-
     static func saveSync(_ history: StoredChangeHistory, to url: URL) throws {
         try writeQueue.sync {
             try write(history, to: url)

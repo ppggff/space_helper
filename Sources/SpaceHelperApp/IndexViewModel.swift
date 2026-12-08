@@ -24,9 +24,24 @@ private struct ContentSnapshot: Sendable {
     var readDurationMilliseconds: Double = 0
 }
 
-private enum CalibrationScope {
+private enum CalibrationScope: Sendable {
     case directory(String)
     case full
+}
+
+private struct HistoryCheckpoint: Sendable {
+    let controller: IndexController
+    let activity: SpaceActivity
+    let scope: [String]
+    let url: URL
+
+    func save() throws {
+        let archive = controller.withStore { store in
+            activity.archive(scope: scope, eventID: store.lastEventID, records: store.recordCount,
+                             allocated: store.totals(at: store.rootPath)?.allocatedSize ?? 0)
+        }
+        try ChangeHistoryStore.saveSync(StoredChangeHistory(activity: archive), to: url)
+    }
 }
 
 enum DirectorySort: String {
@@ -148,6 +163,7 @@ final class IndexViewModel: ObservableObject {
     private var pollingGeneration: UInt64?
     private var startupTask: Task<Void, Never>?
     private var isPresentingPreviousIndex = false
+    private var replacementStatusMessage: String.LocalizationValue?
     private var contentTask: Task<Void, Never>?
     private var stoppingTask: Task<MonitoringStatus, Never>?
     private var generation: UInt64 = 0
@@ -178,8 +194,12 @@ final class IndexViewModel: ObservableObject {
     @Published private(set) var uncoveredPaths: [String] = []
 
     private var activityScope: [String] = []
+    // Archive, write and delete in submission order for this location. The
+    // queue may wait for the index, so callers from the window only enqueue.
+    private let historyQueue = DispatchQueue(label: "com.spacehelper.location-history", qos: .utility)
     private var historyGeneration: UInt64 = 0
     private var historyIsDirty = false
+    private var historySaveInProgress = false
     private var lastHistorySave = Date.distantPast
 
     var volumeUsageRatio: Double {
@@ -330,6 +350,7 @@ final class IndexViewModel: ObservableObject {
         refreshTimer?.invalidate()
         refreshTimer = nil
         isPresentingPreviousIndex = false
+        replacementStatusMessage = nil
         results = []
         recordsCount = 0
         totals = .zero
@@ -347,6 +368,7 @@ final class IndexViewModel: ObservableObject {
         // Start validating the checkpoint while SwiftUI builds the first window.
         let selfExclusions = configuredExcludedPaths
         let latency = fseventsLatency
+        let historyQueue = historyQueue
         let load = Task.detached(priority: windowVisible ? .userInitiated : .utility) {
             let recorder = diagnosticURL.flatMap { try? DiagnosticsRecorder(url: $0) }
             let snapshots = SnapshotStore()
@@ -355,7 +377,10 @@ final class IndexViewModel: ObservableObject {
                                              savedFSEventsUUID: saved?.fsEventsUUID, excludedPaths: exclusions,
                                              latency: latency, diagnostics: recorder)
             let scope = [FSEventsWatcher.volumeUUID(for: normalized) ?? "unknown"] + selfExclusions.sorted()
-            if let old = ChangeHistoryStore.load(from: history) ?? ChangeHistoryStore.load(from: legacyHistory) {
+            let oldHistory = historyQueue.sync {
+                ChangeHistoryStore.load(from: history) ?? ChangeHistoryStore.load(from: legacyHistory)
+            }
+            if let old = oldHistory {
                 if let archive = old.activity {
                     controller.withStore { store in
                         activity.restore(archive, scope: scope, eventID: store.lastEventID, records: store.recordCount,
@@ -379,32 +404,45 @@ final class IndexViewModel: ObservableObject {
             activityScope = scope
             if historyGeneration != startingHistoryGeneration { activity.clear() }
             activity.setRetention(days: Int(historyRetentionInterval / 86400))
-            let result = await Task.detached(priority: windowVisible ? .userInitiated : .utility) {
+            let result = await Task.detached(priority: windowVisible ? .userInitiated : .utility) { () -> (MonitoringStatus, Int64?) in
                 let started = ProcessInfo.processInfo.systemUptime
-                defer {
-                    if let recorder {
-                        var event = DiagnosticsEvent(category: "monitor_start")
-                        event.durationMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
-                        recorder.record(event)
+                do {
+                    defer {
+                        if let recorder {
+                            var event = DiagnosticsEvent(category: "monitor_start")
+                            event.durationMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
+                            recorder.record(event)
+                        }
                     }
+                    try controller.start(onInitialProgress: {
+                        Task { @MainActor in
+                            guard self.generation == generation, self.controller === controller,
+                                  self.startupTask != nil else { return }
+                            self.isPresentingPreviousIndex = true
+                            self.statusMessage = "首次扫描中 · 显示已读取部分"
+                            if self.windowVisible && self.contentTask == nil { self.refreshContent(userInitiated: false) }
+                        }
+                    }) {
+                        Task { @MainActor in
+                            guard self.generation == generation, self.controller === controller,
+                                  self.startupTask != nil else { return }
+                            self.isPresentingPreviousIndex = true
+                            self.statusMessage = "正在重新扫描 · 显示上次索引"
+                            self.refresh()
+                        }
+                    }
+                } catch {
+                    controller.stop()
+                    throw error
                 }
-                try controller.start(onInitialProgress: {
-                    Task { @MainActor in
-                        guard self.generation == generation, self.controller === controller, self.startupTask != nil,
-                              controller.hasInitialPreview else { return }
-                        self.isPresentingPreviousIndex = true
-                        self.statusMessage = "首次扫描中 · 显示已读取部分"
-                        if self.windowVisible && self.contentTask == nil { self.refreshContent(userInitiated: false) }
-                    }
-                }) {
-                    Task { @MainActor in
-                        guard self.generation == generation, self.controller === controller,
-                              self.startupTask != nil else { return }
-                        self.isPresentingPreviousIndex = true
-                        self.statusMessage = "正在重新扫描 · 显示上次索引"
-                        self.refresh()
-                    }
-                }
+                // Offline replay can hold the index queue well past watcher registration.
+                controller.configurePersistence(at: snapshotURL, options: PersistenceOptions(initialSaveDelay: 1))
+                let status = controller.currentStatus()
+                let calibrationBaseline: Int64? = savedJournal.lastFullCalibrationDate == nil
+                    && status.isCaughtUp && status.lastCalibrationDate != nil
+                    ? controller.withStore { $0.totals(at: normalized)?.allocatedSize ?? 0 }
+                    : nil
+                return (status, calibrationBaseline)
             }.result
             guard self.generation == generation, !Task.isCancelled else {
                 await Task.detached(priority: .utility) { controller.stop() }.value
@@ -412,11 +450,9 @@ final class IndexViewModel: ObservableObject {
             }
             startupTask = nil
             switch result {
-            case .success:
-                controller.configurePersistence(at: snapshotURL, options: PersistenceOptions(initialSaveDelay: 1))
-                finishStart(controller: controller, generation: generation)
+            case let .success((status, calibrationBaseline)):
+                finishStart(status: status, calibrationBaseline: calibrationBaseline)
             case .failure(let error):
-                controller.stop()
                 failStart(controller: controller, generation: generation, error: error)
             }
         }
@@ -427,7 +463,8 @@ final class IndexViewModel: ObservableObject {
         startupTask?.cancel()
         contentTask?.cancel()
         refreshTimer?.invalidate()
-        persistChangeHistory(force: true)
+        let history = startupTask == nil ? historyCheckpoint(controller: controller) : nil
+        historyQueue.sync { try? history?.save() }
         persistCalibrationJournal(sync: true)
         controller?.stop()
         diagnostics?.flush()
@@ -441,22 +478,15 @@ final class IndexViewModel: ObservableObject {
 
         let stopping = stoppingTask
         let controller = controller
-        let activity = startupTask == nil ? activity : nil
-        let historyURL = historyURL
-        let scope = activityScope
+        let history = startupTask == nil ? historyCheckpoint(controller: controller) : nil
+        let historyQueue = historyQueue
         let journalURL = calibrationJournalURL
         let journal = calibrationJournal
         let recorder = diagnostics
         return {
             _ = await stopping?.value
             try controller?.stopForTermination()
-            if let activity, let controller, let historyURL {
-                let archive = controller.withStore { store in
-                    activity.archive(scope: scope, eventID: store.lastEventID, records: store.recordCount,
-                                     allocated: store.totals(at: store.rootPath)?.allocatedSize ?? 0)
-                }
-                try ChangeHistoryStore.saveSync(StoredChangeHistory(activity: archive), to: historyURL)
-            }
+            try historyQueue.sync { try history?.save() }
             if let journalURL { try CalibrationStore.saveSync(journal, to: journalURL) }
             recorder?.flush()
         }
@@ -468,8 +498,12 @@ final class IndexViewModel: ObservableObject {
         startupTask?.cancel()
         startupTask = nil
         isPresentingPreviousIndex = false
-        persistChangeHistory(force: true)
-        persistCalibrationJournal(sync: true)
+        replacementStatusMessage = nil
+        let history = historyCheckpoint(controller: controller)
+        let historyQueue = historyQueue
+        let journalURL = calibrationJournalURL
+        let journal = calibrationJournal
+        if history != nil { lastHistorySave = Date() }
         if persistsPreferences {
             UserDefaults.standard.set(false, forKey: "restoreMonitoring")
         }
@@ -502,8 +536,13 @@ final class IndexViewModel: ObservableObject {
         self.controller = nil
         isStopping = true
         statusMessage = "正在停止并保存"
-        let stopping = Task.detached(priority: .utility) {
+        historyQueue.async {
             controller.stop()
+            try? history?.save()
+            if let journalURL { try? CalibrationStore.saveSync(journal, to: journalURL) }
+        }
+        let stopping = Task.detached(priority: .utility) {
+            historyQueue.sync {}
             return controller.currentStatus()
         }
         stoppingTask = stopping
@@ -774,6 +813,7 @@ final class IndexViewModel: ObservableObject {
     private func calibrate(scope: CalibrationScope) {
         guard let controller, canCalibrate else { return }
         let generation = generation
+        let root = rootPath
         let previousAllocated: Int64
         switch scope {
         case .full:
@@ -786,6 +826,7 @@ final class IndexViewModel: ObservableObject {
         isCalibrating = true
         let delay = lowIOCalibration ? 0.005 : 0
         Task.detached(priority: .utility) {
+            let failure: Error?
             do {
                 switch scope {
                 case .full:
@@ -793,10 +834,25 @@ final class IndexViewModel: ObservableObject {
                 case let .directory(path):
                     try controller.rebuild(at: path, directoryDelay: delay)
                 }
-                await self.finishCalibrate(controller: controller, generation: generation, scope: scope, previousAllocated: previousAllocated, error: nil)
+                failure = nil
             } catch {
-                await self.finishCalibrate(controller: controller, generation: generation, scope: scope, previousAllocated: previousAllocated, error: error)
+                failure = error
             }
+            let status = controller.currentStatus()
+            let calibration: (allocated: Int64, metadata: FileMetadata?)? = failure == nil && status.issues.isEmpty
+                ? controller.withStore { store in
+                    switch scope {
+                    case .full:
+                        return (store.totals(at: root)?.allocatedSize ?? 0, nil)
+                    case let .directory(path):
+                        return (store.totals(at: path)?.allocatedSize ?? 0, store.record(at: path))
+                    }
+                }
+                : nil
+            await self.finishCalibrate(
+                controller: controller, generation: generation, scope: scope,
+                previousAllocated: previousAllocated, status: status, calibration: calibration, error: failure
+            )
         }
     }
 
@@ -805,32 +861,32 @@ final class IndexViewModel: ObservableObject {
         generation: UInt64,
         scope: CalibrationScope,
         previousAllocated: Int64,
+        status: MonitoringStatus,
+        calibration: (allocated: Int64, metadata: FileMetadata?)?,
         error: Error?
     ) {
         guard self.generation == generation, self.controller === controller else { return }
         isCalibrating = false
-        let status = controller.currentStatus()
         lastCalibrationDate = status.lastCalibrationDate
         lastCalibrationDurationMilliseconds = status.lastRebuildDurationMilliseconds
         lastCalibrationDirectoryCount = status.lastRebuildDirectoryCount
         lastCalibrationDirectoriesPerSecond = status.lastRebuildDurationMilliseconds > 0
             ? Double(status.lastRebuildDirectoryCount) * 1000 / status.lastRebuildDurationMilliseconds
             : 0
-        if error == nil && status.issues.isEmpty {
+        if let calibration {
             let date = Date()
             switch scope {
             case .full:
-                let current = controller.withStore { $0.totals(at: rootPath)?.allocatedSize ?? 0 }
                 calibrationJournal.recordFull(
                     previousAllocated: previousAllocated,
-                    currentAllocated: current,
+                    currentAllocated: calibration.allocated,
                     baseDays: calibrationBaseDays,
                     date: date
                 )
-            case let .directory(path):
-                if let result = controller.withStore({ $0.record(at: path) }) {
-                    let current = controller.withStore { $0.totals(at: path)?.allocatedSize ?? 0 }
-                    calibrationJournal.recordLocal(metadata: result, previousAllocated: previousAllocated, currentAllocated: current, date: date)
+            case .directory:
+                if let metadata = calibration.metadata {
+                    calibrationJournal.recordLocal(metadata: metadata, previousAllocated: previousAllocated,
+                                                   currentAllocated: calibration.allocated, date: date)
                 }
             }
             lastLocalCalibrationDate = calibrationJournal.localRecords.values.map(\.date).max()
@@ -842,20 +898,15 @@ final class IndexViewModel: ObservableObject {
         refresh()
     }
 
-    private func finishStart(controller: IndexController, generation: UInt64) {
-        guard self.generation == generation, self.controller === controller else {
-            Task.detached(priority: .utility) { controller.stop() }
-            return
-        }
-        let status = controller.currentStatus()
+    private func finishStart(status: MonitoringStatus, calibrationBaseline: Int64?) {
         publishCoverageStatus(status)
+        if isPresentingPreviousIndex { replacementStatusMessage = Self.monitoringStatusMessage(for: status) }
         if calibrationJournal.lastFullCalibrationDate == nil,
-           status.isCaughtUp,
+           let calibrationBaseline,
            let calibrationDate = status.lastCalibrationDate {
-            let current = controller.withStore { $0.totals(at: rootPath)?.allocatedSize ?? 0 }
             calibrationJournal.recordFull(
-                previousAllocated: current,
-                currentAllocated: current,
+                previousAllocated: calibrationBaseline,
+                currentAllocated: calibrationBaseline,
                 baseDays: calibrationBaseDays,
                 date: calibrationDate
             )
@@ -901,7 +952,8 @@ final class IndexViewModel: ObservableObject {
         if isPresentingPreviousIndex, startupTask == nil {
             // finishStart issued a new query generation against the replacement.
             isPresentingPreviousIndex = false
-            statusMessage = Self.monitoringStatusMessage(for: controller.currentStatus())
+            if let replacementStatusMessage { statusMessage = replacementStatusMessage }
+            replacementStatusMessage = nil
         }
         if !isPresentingPreviousIndex {
             historyIsDirty = true
@@ -1032,10 +1084,12 @@ final class IndexViewModel: ObservableObject {
         historyGeneration &+= 1
         let current = historyURL ?? snapshotURLOverride.map(ChangeHistoryStore.activityURL(for:))
         let legacy = legacyHistoryURL ?? snapshotURLOverride.map(ChangeHistoryStore.legacyURL(for:))
-        if let current { ChangeHistoryStore.delete(at: current) }
-        if let legacy { ChangeHistoryStore.delete(at: legacy) }
         activity?.clear()
         historyIsDirty = false
+        historyQueue.async {
+            if let current { ChangeHistoryStore.delete(at: current) }
+            if let legacy { ChangeHistoryStore.delete(at: legacy) }
+        }
         updateChangeMetrics()
     }
 
@@ -1048,20 +1102,29 @@ final class IndexViewModel: ObservableObject {
         }
     }
 
-    private func persistChangeHistory(force: Bool = false) {
-        guard let activity, let controller, startupTask == nil, let historyURL, historyIsDirty || force,
-              force || Date().timeIntervalSince(lastHistorySave) >= 60 else { return }
+    private func historyCheckpoint(controller: IndexController?) -> HistoryCheckpoint? {
+        guard let controller, let activity, let historyURL else { return nil }
+        return HistoryCheckpoint(controller: controller, activity: activity, scope: activityScope, url: historyURL)
+    }
+
+    private func persistChangeHistory() {
+        guard startupTask == nil, historyIsDirty, !historySaveInProgress,
+              Date().timeIntervalSince(lastHistorySave) >= 60,
+              let history = historyCheckpoint(controller: controller) else { return }
         historyIsDirty = false
+        historySaveInProgress = true
         lastHistorySave = Date()
-        let archive = controller.withStore { store in
-            activity.archive(scope: activityScope, eventID: store.lastEventID, records: store.recordCount,
-                             allocated: store.totals(at: store.rootPath)?.allocatedSize ?? 0)
-        }
-        let history = StoredChangeHistory(activity: archive)
-        if force {
-            try? ChangeHistoryStore.saveSync(history, to: historyURL)
-        } else {
-            ChangeHistoryStore.saveAsync(history, to: historyURL)
+        let generation = generation
+        let historyGeneration = historyGeneration
+        historyQueue.async { [weak self] in
+            let saved = (try? history.save()) != nil
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                historySaveInProgress = false
+                if !saved, self.generation == generation, self.historyGeneration == historyGeneration {
+                    historyIsDirty = true
+                }
+            }
         }
     }
 
@@ -1139,23 +1202,30 @@ final class IndexViewModel: ObservableObject {
         guard calibrationJournal.lastFullCalibrationDate != nil,
               now.timeIntervalSince(lastAutomaticLocalCalibration) >= 900 else { return }
         lastAutomaticLocalCalibration = now
-        let candidates = controller.calibrationCandidates().filter { $0.metadata.path != rootPath }
-        var best: (metadata: FileMetadata, allocatedSize: Int64)?
-        var bestScore = -Double.infinity
-        for candidate in candidates {
-            let effectiveDate = calibrationJournal.effectiveDate(for: candidate.metadata)
-            let age = now.timeIntervalSince(effectiveDate)
-            let risky = calibrationJournal.isRisky(candidate.metadata)
-            guard age >= 86_400 || risky && age >= 3_600 else { continue }
-            let sizeScore = min(3_600, log10(Double(max(1, candidate.allocatedSize))) * 60)
-            let score = age + (risky ? 86_400 : 0) + sizeScore
-            if score > bestScore {
-                best = candidate
-                bestScore = score
+        let root = rootPath
+        let journal = calibrationJournal
+        let generation = generation
+        Task {
+            let path = await Task.detached(priority: .utility) { () -> String? in
+                var bestPath: String?
+                var bestScore = -Double.infinity
+                for candidate in controller.calibrationCandidates() where candidate.metadata.path != root {
+                    let age = now.timeIntervalSince(journal.effectiveDate(for: candidate.metadata))
+                    let risky = journal.isRisky(candidate.metadata)
+                    guard age >= 86_400 || risky && age >= 3_600 else { continue }
+                    let sizeScore = min(3_600, log10(Double(max(1, candidate.allocatedSize))) * 60)
+                    let score = age + (risky ? 86_400 : 0) + sizeScore
+                    if score > bestScore {
+                        bestPath = candidate.metadata.path
+                        bestScore = score
+                    }
+                }
+                return bestPath
+            }.value
+            guard self.generation == generation, self.controller === controller, let path else { return }
+            if canCalibrate {
+                calibrate(scope: .directory(path))
             }
-        }
-        if let best {
-            calibrate(scope: .directory(best.metadata.path))
         }
     }
 
@@ -1212,6 +1282,46 @@ extension SearchResult {
     var displayFreeableSize: Int64 {
         if metadata.kind == .directory { return totals?.freeableSize ?? 0 }
         return DirectoryTotals.file(metadata).freeableSize
+    }
+}
+
+fileprivate extension IndexViewModel {
+    func checkHistoryResponsiveness() async throws {
+        guard let historyURL else { throw SelfTest.Failure("Missing history URL") }
+        var enqueued = false
+        try await checkIndexContention("history checkpoint and clear") {
+            historyIsDirty = true
+            lastHistorySave = .distantPast
+            persistChangeHistory()
+            enqueued = !historyIsDirty
+            clearChangeHistory()
+        }
+        let historyQueue = historyQueue
+        await Task.detached { historyQueue.sync {} }.value
+        guard enqueued, !FileManager.default.fileExists(atPath: historyURL.path) else {
+            throw SelfTest.Failure("Queued checkpoint did not precede clearing history")
+        }
+        try await checkIndexContention("stop and save") { stopMonitoring() }
+    }
+
+    private func checkIndexContention(_ operation: String, perform: () -> Void) async throws {
+        guard let controller else { throw SelfTest.Failure("Missing index during \(operation)") }
+        let release = DispatchSemaphore(value: 0)
+        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .utility).async {
+                controller.withStore { _ in
+                    ready.resume()
+                    _ = release.wait(timeout: .now() + 2)
+                }
+            }
+        }
+        let started = ContinuousClock.now
+        perform()
+        let elapsed = started.duration(to: .now)
+        release.signal()
+        guard elapsed < .milliseconds(750) else {
+            throw SelfTest.Failure("\(operation) blocked the main actor for \(elapsed)")
+        }
     }
 }
 
@@ -1440,7 +1550,7 @@ enum SelfTest {
             throw Failure("SpaceHelperApp persistent history self-test failed")
         }
         model.changeInterval = .minute
-        model.stopMonitoring()
+        try await model.checkHistoryResponsiveness()
         guard await wait(until: { !model.isStopping }) else {
             throw Failure("SpaceHelperApp final stop self-test failed")
         }
@@ -1541,8 +1651,10 @@ enum SelfTest {
         }
         disabledModel.clearChangeHistory()
         guard catalog.selectedID == firstID,
-              !FileManager.default.fileExists(atPath: inactiveHistory.path),
-              !FileManager.default.fileExists(atPath: legacyHistory.path),
+              await wait(until: {
+                  !FileManager.default.fileExists(atPath: inactiveHistory.path)
+                      && !FileManager.default.fileExists(atPath: legacyHistory.path)
+              }),
               FileManager.default.fileExists(atPath: selectedHistory.path) else {
             throw Failure("Clearing inactive location history affected the wrong location")
         }
