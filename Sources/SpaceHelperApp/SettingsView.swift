@@ -54,13 +54,7 @@ struct SettingsView: View {
             case .locations:
                 locationsPage
             case .general:
-                settingsScroll {
-                    generalCard
-                    Button(language.text("退出 Space Helper")) { NSApp.terminate(nil) }
-                        .controlSize(.small)
-                        .help(language.text("保存数据并结束所有后台监控"))
-                        .accessibilityIdentifier("quit-space-helper")
-                }
+                settingsScroll { generalCard }
             case .advanced:
                 settingsScroll {
                     fileEventsCard
@@ -74,6 +68,13 @@ struct SettingsView: View {
         .padding(12)
         .frame(maxWidth: 1120)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
+            Button(language.text("退出 Space Helper")) { NSApp.terminate(nil) }
+                .controlSize(.regular)
+                .help(language.text("保存数据并结束所有后台监控"))
+                .accessibilityIdentifier("quit-space-helper")
+                .padding([.trailing, .bottom], 12)
+        }
         .onChange(of: targetLocation.id) { _, id in
             if targetID != id { targetID = id }
             selectedExclusion = nil
@@ -222,13 +223,15 @@ struct SettingsView: View {
         return VStack(spacing: 12) {
             if let warning = diskAccessWarning { diskAccessNotice(warning) }
             HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(spacing: 0) {
                     locationsList
+                    Divider()
                     AddMonitoringLocationButton(catalog: catalog, selectAfterAdding: false)
-                        .controlSize(.small)
                         .help(language.text("启动磁盘和自定义位置都不会进入其他挂载卷；外置盘、网络卷和 DMG 不会被索引。"))
                         .accessibilityIdentifier("add-monitoring-location")
                 }
+                .frame(width: 220)
+                .nativeGroupBackground()
                 if let model = catalog.model(for: location.id) {
                     settingsScroll {
                         locationDetails(for: location, model: model)
@@ -262,8 +265,6 @@ struct SettingsView: View {
         }
         .listStyle(.inset)
         .scrollContentBackground(.hidden)
-        .frame(width: 220)
-        .nativeGroupBackground()
         .accessibilityLabel(language.text("监控位置"))
         .accessibilityIdentifier("settings-locations")
     }

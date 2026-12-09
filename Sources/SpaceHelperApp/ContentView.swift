@@ -28,11 +28,12 @@ private struct AllocationProbeCountButton: View {
             : "—"
         let title = language.text("复测文件 \(count)")
         Button(action: open) {
-            Text(title).lineLimit(1).frame(width: 104, alignment: .leading)
+            Text(title).lineLimit(1)
         }
         .buttonStyle(BrowseButtonStyle())
         .help(language.text("查看复测文件清单"))
         .accessibilityIdentifier("allocation-probe-count")
+        .frame(width: 104, alignment: .leading)
     }
 }
 
@@ -254,11 +255,11 @@ struct ContentView: View {
             Text(language.text(category.label) + " " + count.formatted(.number.locale(language.locale)))
                 .lineLimit(1)
                 .foregroundStyle(count > 0 ? tint : .secondary)
-                .frame(width: width, alignment: .leading)
         }
         .buttonStyle(BrowseButtonStyle(tint: tint))
         .disabled(count == 0)
         .help(category == .permissions ? language.text("查看访问受限的路径") : language.text("查看错误路径"))
+        .frame(width: width, alignment: .leading)
     }
 
     private var directoryMetrics: some View {

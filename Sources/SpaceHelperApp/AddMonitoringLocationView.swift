@@ -9,11 +9,20 @@ struct AddMonitoringLocationButton: View {
     @State private var isPresented = false
 
     var body: some View {
-        Button(language.text("添加监控位置…")) { isPresented = true }
-            .sheet(isPresented: $isPresented) {
-                AddMonitoringLocationView(catalog: catalog, selectAfterAdding: selectAfterAdding)
-                    .environment(\.interfaceLanguage, language)
-            }
+        Button {
+            isPresented = true
+        } label: {
+            Label(language.text("添加监控位置…"), systemImage: "plus")
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(BrowseButtonStyle())
+        .sheet(isPresented: $isPresented) {
+            AddMonitoringLocationView(catalog: catalog, selectAfterAdding: selectAfterAdding)
+                .environment(\.interfaceLanguage, language)
+        }
     }
 
     static func checkSheetSizing() throws {
