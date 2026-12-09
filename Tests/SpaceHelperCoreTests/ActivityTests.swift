@@ -4,6 +4,36 @@ import XCTest
 @testable import SpaceHelperCore
 
 final class ActivityTests: XCTestCase {
+    func testHistoricalTrendUsesRetainedResolutionAndClipsToWindow() {
+        let hour = Date(timeIntervalSince1970: 360_000)
+        let start = hour + 12
+        let original = SpaceActivity(root: "/r", now: start)
+        original.record(["/r/project/log": 4096], source: .live, now: start + 5)
+        let archive = original.archive(scope: ["volume"], eventID: 3, records: 2, allocated: 4096, now: start + 30)
+        let resumedAt = hour + 7200
+        let resumed = SpaceActivity(root: "/r", now: resumedAt)
+        resumed.restore(archive, scope: ["volume"], eventID: 3, records: 2, allocated: 4096)
+        resumed.record(["/r/project/log": 1024], source: .live, now: resumedAt + 18)
+        resumed.record(["/r/project/log": -512], source: .live, now: resumedAt + 27)
+        resumed.record(["/r/project/log": 256], source: .live, now: resumedAt + 132)
+        resumed.record(["/r/project/log": 512], source: .live, now: resumedAt + 170)
+        let now = resumedAt + 180
+
+        XCTAssertEqual(resumed.trendHistoryStart(now: now), start)
+        let old = resumed.historicalTrend(directory: "/r/project", in: start...(hour + 3600), now: now)
+        XCTAssertEqual(old.resolution, 3600)
+        XCTAssertEqual(old.points, [ActivityTrendPoint(date: start, deltaBytes: 4096, netBytes: 4096)])
+        XCTAssertEqual(old.gaps, [(start + 30)..<(hour + 3600)])
+
+        let minute = resumed.historicalTrend(directory: "/r/project", in: resumedAt...(resumedAt + 59), now: now)
+        XCTAssertEqual(minute.resolution, 60)
+        XCTAssertEqual(minute.points, [ActivityTrendPoint(date: resumedAt, deltaBytes: 512, netBytes: 512)])
+        let seconds = resumed.historicalTrend(directory: "/r/project", in: (resumedAt + 120)...(resumedAt + 150), now: now)
+        XCTAssertEqual(seconds.resolution, 1)
+        XCTAssertEqual(seconds.points, [ActivityTrendPoint(date: resumedAt + 132, deltaBytes: 256, netBytes: 256)])
+        XCTAssertTrue(resumed.historicalTrend(directory: "/r/other", in: start...now, now: now).points.isEmpty)
+    }
+
     func testTrendPreservesRealBucketSpacingAndOneChange() throws {
         let start = Date(timeIntervalSince1970: 3_600)
         let activity = SpaceActivity(root: "/r", now: start)

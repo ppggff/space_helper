@@ -92,6 +92,12 @@
 "小块明细" = "Small Tiles";
 "项目明细" = "Item Details";
 "实时变化" = "Live Changes";
+"图表历史" = "Chart History";
+"回到实时" = "Back to Live";
+"缩短时间范围" = "Zoom In on Time";
+"扩大时间范围" = "Zoom Out on Time";
+"正在载入历史" = "Loading History";
+"此时段无样本" = "No Samples in This Range";
 "历史积累中" = "Collecting History";
 "其中对账补齐 %@" = "Includes %@ from reconciliation";
 "部分明细已汇总" = "Some details were rolled up";

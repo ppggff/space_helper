@@ -3,11 +3,32 @@ import SpaceHelperCore
 
 struct TrendView: View {
     @Environment(\.interfaceLanguage) private var language
-    let trend: ActivityTrend?
+    @ObservedObject var model: IndexViewModel
+    let plotHeight: CGFloat
     @State private var hoverX: CGFloat?
+    @State private var viewport = TrendViewport()
 
     var body: some View {
-        if let trend, let latest = trend.points.last {
+        let now = Date()
+        let earliest = model.trendHistoryStart(now: now) ?? now
+        let current = model.directoryTrend
+        let end = current?.through ?? now
+        let start = current?.from ?? max(earliest, end - (model.changeInterval.seconds ?? 3600))
+        let live = min(start, end - 1)...end
+        let trend = viewport.window(live: live, earliest: earliest)
+            .flatMap { model.historicalTrend(in: $0, now: now) } ?? current
+        VStack(spacing: 2) {
+            TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
+            chart(trend)
+                .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest))
+                .frame(height: plotHeight)
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("file-activity-trend")
+        }
+    }
+
+    @ViewBuilder private func chart(_ trend: ActivityTrend?) -> some View {
+        if let trend {
             VStack(spacing: 2) {
                 GeometryReader { geometry in
                     plot(trend, size: geometry.size)
@@ -24,7 +45,9 @@ struct TrendView: View {
                 .lineLimit(1)
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(language.text("净变化趋势，\(trend.points.count) 条变化，\(time(latest.date, in: trend))，\(language.signedBytes(latest.deltaBytes))"))
+            .accessibilityLabel(trend.points.last.map {
+                language.text("净变化趋势，\(trend.points.count) 条变化，\(time($0.date, in: trend))，\(language.signedBytes($0.deltaBytes))")
+            } ?? language.text(trend.gaps.isEmpty ? "此时段暂无净变化" : "区间含监控中断"))
         } else {
             Text(language.text("此时段暂无净变化"))
                 .font(.caption2)
@@ -82,6 +105,14 @@ struct TrendView: View {
                     .padding(.leading, 4)
                     .frame(maxHeight: .infinity, alignment: selected.netBytes >= 0 ? .bottomLeading : .topLeading)
             }
+            if trend.points.isEmpty {
+                Text(language.text(trend.gaps.isEmpty ? "此时段暂无净变化" : "区间含监控中断"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+                    .background(.background.opacity(0.9), in: RoundedRectangle(cornerRadius: 3))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            }
         }
         .contentShape(Rectangle())
         .onContinuousHover { phase in
@@ -126,6 +157,7 @@ struct TrendView: View {
 
     private func time(_ date: Date, in trend: ActivityTrend) -> String {
         let showDate = !Calendar.current.isDate(trend.from, inSameDayAs: trend.through)
+            || (viewport.historical != nil && !Calendar.current.isDateInToday(date))
         return date.formatted(Date.FormatStyle(date: showDate ? .abbreviated : .omitted,
                                                time: trend.resolution == 1 ? .standard : .shortened,
                                                locale: language.locale))

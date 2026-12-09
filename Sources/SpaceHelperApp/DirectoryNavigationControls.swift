@@ -73,15 +73,40 @@ enum DashboardSwipePage: Equatable {
     case interval(directory: String, value: ChangeInterval)
 }
 
+struct TrendScrollIntent {
+    private enum Axis { case horizontal, vertical }
+    private var axis: Axis?
+    private var horizontalTravel: CGFloat = 0
+    private var verticalTravel: CGFloat = 0
+
+    var isHorizontal: Bool { axis == .horizontal }
+
+    mutating func advance(horizontal: CGFloat, vertical: CGFloat) -> CGFloat? {
+        if let axis { return axis == .horizontal ? horizontal : nil }
+        horizontalTravel += horizontal
+        verticalTravel += abs(vertical)
+        if abs(horizontalTravel) >= 6 && abs(horizontalTravel) >= verticalTravel * 1.2 {
+            axis = .horizontal
+            return horizontalTravel
+        }
+        if verticalTravel >= 6 && verticalTravel >= abs(horizontalTravel) * 1.2 {
+            axis = .vertical
+        }
+        return nil
+    }
+}
+
 /// Observe the dashboard once and keep one owner for each complete gesture.
 struct DashboardSwipeInput: NSViewRepresentable {
     let frames: [DashboardPane: CGRect]
+    let chartInput: TrendChartInput
     let report: (DashboardSwipeEvent) -> Void
 
     func makeNSView(context: Context) -> Region { Region() }
 
     func updateNSView(_ view: Region, context: Context) {
         view.frames = frames
+        view.chartInput = chartInput
         view.report = report
     }
 
@@ -97,9 +122,13 @@ struct DashboardSwipeInput: NSViewRepresentable {
 
     final class Region: NSView {
         var frames: [DashboardPane: CGRect] = [:]
+        weak var chartInput: TrendChartInput?
         var report: ((DashboardSwipeEvent) -> Void)?
         private var monitor: Any?
         private var gesture: (pane: DashboardPane, movement: DirectorySwipeGesture)?
+        private weak var scrollChart: TrendChartGestureRegion.Region?
+        private var chartScrollIntent: TrendScrollIntent?
+        private var chartMomentum = false
 
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -113,22 +142,64 @@ struct DashboardSwipeInput: NSViewRepresentable {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
             gesture = nil
+            chartScrollIntent = nil
+            chartMomentum = false
+            scrollChart = nil
         }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard window != nil, monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                self?.observe(event)
-                return event
+                guard let self else { return event }
+                return self.observe(event)
             }
         }
 
-        private func observe(_ event: NSEvent) {
-            guard let window, event.window === window, event.momentumPhase.isEmpty else { return }
+        private func chart(at event: NSEvent) -> TrendChartGestureRegion.Region? {
+            let point = convert(event.locationInWindow, from: nil)
+            guard visibleRect.contains(point), frames[.changes]?.contains(point) == true,
+                  let chart = chartInput?.region, chart.window === window,
+                  chart.contains(windowPoint: event.locationInWindow) else { return nil }
+            return chart
+        }
+
+        private func observe(_ event: NSEvent) -> NSEvent? {
+            guard let window, event.window === window else { return event }
             guard window.isKeyWindow, window.attachedSheet == nil else {
                 finishGesture(nil)
-                return
+                chartScrollIntent = nil
+                chartMomentum = false
+                scrollChart = nil
+                return event
+            }
+            if !event.momentumPhase.isEmpty {
+                guard chartMomentum else { return event }
+                scrollChart?.scroll?(event.scrollingDeltaX)
+                if event.momentumPhase == .ended || event.momentumPhase == .cancelled { chartMomentum = false }
+                return nil
+            }
+            if event.phase == .began {
+                scrollChart = chart(at: event)
+                chartScrollIntent = scrollChart == nil ? nil : TrendScrollIntent()
+                chartMomentum = false
+                if chartScrollIntent != nil { finishGesture(nil) }
+            }
+            if var intent = chartScrollIntent {
+                let delta = intent.advance(horizontal: event.scrollingDeltaX, vertical: event.scrollingDeltaY)
+                chartScrollIntent = intent
+                if event.phase == .cancelled || event.phase == .ended {
+                    chartScrollIntent = nil
+                    chartMomentum = event.phase == .ended && intent.isHorizontal
+                    return event
+                }
+                if let delta { scrollChart?.scroll?(delta) }
+                return intent.isHorizontal ? nil : event
+            }
+            if event.phase.isEmpty, abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY),
+               let chart = chart(at: event) {
+                chart.scroll?(event.scrollingDeltaX)
+                return nil
             }
 
             let pane: DashboardPane?
@@ -141,6 +212,7 @@ struct DashboardSwipeInput: NSViewRepresentable {
             }
             route(phase: event.phase, startingIn: pane, horizontal: event.scrollingDeltaX,
                   vertical: event.scrollingDeltaY, naturalScrolling: event.isDirectionInvertedFromDevice)
+            return event
         }
 
         func route(phase: NSEvent.Phase, startingIn pane: DashboardPane?, horizontal: CGFloat,

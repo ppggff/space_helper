@@ -103,11 +103,28 @@ struct VolumeCapacityReport: Equatable, Sendable {
     let complete: Bool
 }
 
+struct VolumeCapacityTrend: Equatable, Sendable {
+    let range: ClosedRange<Date>
+    let segments: [[VolumeChartPoint]]
+    let complete: Bool
+}
+
 @MainActor
 final class VolumeHistoryModel: ObservableObject {
     @Published private(set) var reports: [ChangeInterval: VolumeCapacityReport] = [:]
+    private(set) var historyStart: Date?
+    private let diagnostics: VolumeDiagnostics
 
-    func update(_ current: [ChangeInterval: VolumeCapacityReport]) { reports = current }
+    init(diagnostics: VolumeDiagnostics) { self.diagnostics = diagnostics }
+
+    func update(_ current: [ChangeInterval: VolumeCapacityReport], historyStart: Date?) {
+        self.historyStart = historyStart
+        reports = current
+    }
+
+    func trend(in range: ClosedRange<Date>) async -> VolumeCapacityTrend? {
+        await diagnostics.trend(in: range)
+    }
 }
 
 // Accessed on the volume sampler's serial queue.
@@ -246,6 +263,16 @@ final class VolumeHistory {
     private func minuteKey(_ date: Date) -> Int { Int(date.timeIntervalSince1970 / 60) }
     private func dayKey(_ date: Date) -> Int { minuteKey(date) / 1_440 }
 
+    var oldestSample: Date? { minutes.keys.min().flatMap { minutes[$0]?.first.date } }
+
+    func trend(in range: ClosedRange<Date>) -> VolumeCapacityTrend {
+        let history = (minuteKey(range.lowerBound)...minuteKey(range.upperBound)).compactMap { minutes[$0] }
+        let (segments, gap) = chartSegments(in: range, history: history)
+        let complete = !gap && segments.first?.first.map { $0.date.timeIntervalSince(range.lowerBound) <= 90 } == true
+            && segments.last?.last.map { range.upperBound.timeIntervalSince($0.date) <= 90 } == true
+        return VolumeCapacityTrend(range: range, segments: segments, complete: complete)
+    }
+
     func reports(at latest: VolumeCapacitySample) -> [ChangeInterval: VolumeCapacityReport] {
         let firstVisible = min(minuteKey(sessionStart), minuteKey(latest.date - 7 * 86_400 - 90))
         let lastVisible = minuteKey(latest.date)
@@ -269,8 +296,17 @@ final class VolumeHistory {
             if hasBaseline, let old = baseline?.used[item.key] { output[item.key] = item.value - old }
         }
 
+        let (segments, gap) = chartSegments(in: from...max(from, latest.date), history: range)
+        let complete = !gap && (baseline.map { $0.date.timeIntervalSince(from) <= 15 } ?? false)
+        return VolumeCapacityReport(from: from, latest: latest,
+                                    availableChange: hasBaseline ? baseline.map { latest.available - $0.available } : nil,
+                                    usedChanges: changes, segments: segments, complete: complete)
+    }
+
+    private func chartSegments(in range: ClosedRange<Date>, history: some Collection<VolumeMinute>)
+        -> (segments: [[VolumeChartPoint]], gap: Bool) {
         // Keep extrema when reducing long ranges for the chart.
-        let stride = max(1, range.count / 180)
+        let stride = max(1, history.count / 180)
         var segments: [[VolumeChartPoint]] = []
         var segment: [VolumeChartPoint] = []
         var bin: [VolumeChartPoint] = []
@@ -285,23 +321,22 @@ final class VolumeHistory {
             }
             bin.removeAll(keepingCapacity: true)
         }
-        for (index, minute) in range.enumerated() {
-            if let previous, minute.first.date.timeIntervalSince(previous) > 90 {
+        for (index, minute) in history.enumerated() {
+            let points = minute.points.filter { range.contains($0.date) }
+            guard let first = points.first, let last = points.last else { continue }
+            if let previous, first.date.timeIntervalSince(previous) > 90 {
                 gap = true
                 collect()
                 if !segment.isEmpty { segments.append(segment) }
                 segment = []
             }
-            bin.append(contentsOf: minute.points.filter { $0.date >= from })
-            previous = minute.last.date
+            bin.append(contentsOf: points)
+            previous = last.date
             if (index + 1).isMultiple(of: stride) { collect() }
         }
         collect()
         if !segment.isEmpty { segments.append(segment) }
-        let complete = !gap && (baseline.map { $0.date.timeIntervalSince(from) <= 15 } ?? false)
-        return VolumeCapacityReport(from: from, latest: latest,
-                                    availableChange: hasBaseline ? baseline.map { latest.available - $0.available } : nil,
-                                    usedChanges: changes, segments: segments, complete: complete)
+        return (segments, gap)
     }
 }
 
@@ -345,6 +380,15 @@ extension VolumeHistory {
               reports[.session]?.availableChange == nil else {
             throw SelfTest.Failure("Volume capacity history lost its migration, outage, minimum or session baseline")
         }
+        let older = restored.trend(in: (start - 120)...(start + 10))
+        let narrow = restored.trend(in: (start + 5)...(start + 15))
+        let empty = restored.trend(in: (start - 90)...(start - 60))
+        guard restored.oldestSample == start - 120, !older.complete, older.segments.count == 2,
+              older.segments.flatMap({ $0 }).map(\.available) == [1400, 1000, 200],
+              narrow.complete, narrow.segments.flatMap({ $0 }).map(\.available) == [200],
+              !empty.complete, empty.segments.isEmpty else {
+            throw SelfTest.Failure("A historical disk window lost an extremum or drew through an outage")
+        }
         let quiet = VolumeAvailabilityScale(minimum: 3_370_000_000, maximum: 3_371_000_000)
         let shifted = VolumeAvailabilityScale(minimum: 3_369_000_000, maximum: 3_372_000_000)
         let overnight = VolumeAvailabilityScale(minimum: 3_020_000_000, maximum: 22_270_000_000)
@@ -359,6 +403,6 @@ extension VolumeHistory {
         guard restored.reports(at: second)[.session]?.availableChange == -50 else {
             throw SelfTest.Failure("Volume capacity history borrowed a baseline from a previous app session")
         }
-        print("VOLUME_HISTORY PASS (diagnostic import, restart, extrema, gaps, session and disk scale)")
+        print("VOLUME_HISTORY PASS (diagnostic import, restart, extrema, gaps, historical windows, session and disk scale)")
     }
 }

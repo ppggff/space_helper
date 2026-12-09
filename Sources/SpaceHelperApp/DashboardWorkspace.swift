@@ -130,6 +130,7 @@ struct DashboardWorkspace<Pane: View>: View {
     @ViewBuilder var pane: (DashboardPane, AnyPublisher<DirectorySwipeUpdate, Never>) -> Pane
     @State private var dragSource: DashboardPane?
     @State private var swipeEvents = PassthroughSubject<DashboardSwipeEvent, Never>()
+    @State private var trendChartInput = TrendChartInput()
 
     var body: some View {
         let sides = arrangement.secondary
@@ -156,9 +157,11 @@ struct DashboardWorkspace<Pane: View>: View {
         .overlay(alignment: .bottom) { edge(.bottom).frame(height: 8) }
         .overlay(alignment: .leading) { edge(.left).frame(width: 8).padding(.vertical, 8) }
         .overlay(alignment: .trailing) { edge(.right).frame(width: 8).padding(.vertical, 8) }
+        .environment(\.trendChartInput, trendChartInput)
         .backgroundPreferenceValue(DashboardSwipeFrames.self) { anchors in
             GeometryReader { geometry in
-                DashboardSwipeInput(frames: anchors.mapValues { geometry[$0] }, report: swipeEvents.send)
+                DashboardSwipeInput(frames: anchors.mapValues { geometry[$0] }, chartInput: trendChartInput,
+                                    report: swipeEvents.send)
                     .frame(width: geometry.size.width, height: geometry.size.height)
             }
         }

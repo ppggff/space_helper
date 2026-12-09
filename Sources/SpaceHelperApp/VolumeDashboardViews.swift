@@ -175,6 +175,7 @@ struct VolumeChangeTable: View {
 struct VolumeAvailabilitySection: View {
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
+    let history: VolumeHistoryModel
     let plotHeight: CGFloat
 
     var body: some View {
@@ -189,8 +190,7 @@ struct VolumeAvailabilitySection: View {
                 metric(language.text("最低可用"), value: low.map { language.bytes($0.available) } ?? "—",
                        note: low.map { sampleTime($0.date) })
             }
-            VolumeAvailabilityPlot(report: report)
-                .frame(height: plotHeight)
+            VolumeAvailabilityPlot(report: report, history: history, plotHeight: plotHeight)
             if let volume = VolumeDisplayRow.rows(for: report, includesAvailable: false)
                 .max(by: { ($0.change?.magnitude ?? 0) < ($1.change?.magnitude ?? 0) }),
                let change = volume.change, change != 0 {
@@ -247,31 +247,68 @@ struct VolumeAvailabilityScale {
 private struct VolumeAvailabilityPlot: View {
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
+    let history: VolumeHistoryModel
+    let plotHeight: CGFloat
     @State private var hover: CGFloat?
+    @State private var viewport = TrendViewport()
+    @State private var historicalTrend: VolumeCapacityTrend?
     private let axisWidth: CGFloat = 50
     private let axisGap: CGFloat = 4
     private let verticalInset: CGFloat = 7
 
     var body: some View {
-        let points = report.segments.flatMap { $0 }
+        let end = report.latest.date
+        let live = min(report.from, end - 1)...end
+        let earliest = history.historyStart ?? live.lowerBound
+        let liveTrend = VolumeCapacityTrend(range: live, segments: report.segments, complete: report.complete)
+        let requested = viewport.window(live: live, earliest: earliest)
+        let range = requested ?? live
+        let cached = requested == nil ? liveTrend : historicalTrend ?? liveTrend
+        let isLoading = requested != nil && historicalTrend?.range != range
+        let segments = cached.range == range ? cached.segments : cached.segments.compactMap { segment in
+            let visible = segment.filter { range.contains($0.date) }
+            return visible.isEmpty ? nil : visible
+        }
+        VStack(spacing: 2) {
+            TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
+            chart(range: range, segments: segments, complete: cached.complete, isLoading: isLoading)
+                .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest,
+                                                leadingInset: axisWidth + axisGap + 4))
+                .frame(height: plotHeight)
+        }
+        .task(id: requested) {
+            guard let requested else {
+                historicalTrend = nil
+                return
+            }
+            let result = await history.trend(in: requested)
+            guard !Task.isCancelled else { return }
+            historicalTrend = result
+        }
+    }
+
+    private func chart(range: ClosedRange<Date>, segments: [[VolumeChartPoint]], complete: Bool, isLoading: Bool) -> some View {
+        let points = segments.joined()
         let minimum = points.map(\.available).min() ?? report.latest.available
         let maximum = points.map(\.available).max() ?? minimum
         let scale = VolumeAvailabilityScale(minimum: minimum, maximum: maximum)
-        VStack(spacing: 2) {
+        return VStack(spacing: 2) {
             GeometryReader { geometry in
                 let width = max(0, geometry.size.width - axisWidth - axisGap)
                 HStack(spacing: axisGap) {
                     axis(scale: scale, height: geometry.size.height)
                         .frame(width: axisWidth, height: geometry.size.height)
-                    plot(scale: scale, size: CGSize(width: width, height: geometry.size.height))
+                    plot(scale: scale, size: CGSize(width: width, height: geometry.size.height), range: range, segments: segments)
                 }
             }
             HStack {
-                Text(time(report.from))
+                Text(time(range.lowerBound, in: range))
                 Spacer()
-                if !report.complete { Text(language.text("部分区间无样本")) }
+                if isLoading && segments.isEmpty { Text(language.text("正在载入历史")) }
+                else if !isLoading && segments.isEmpty { Text(language.text("此时段无样本")) }
+                else if !isLoading && !complete { Text(language.text("部分区间无样本")) }
                 Spacer()
-                Text(time(report.latest.date))
+                Text(time(range.upperBound, in: range))
             }
             .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
             .lineLimit(1)
@@ -279,14 +316,16 @@ private struct VolumeAvailabilityPlot: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(language.text("磁盘可用空间趋势"))
-        .accessibilityValue(language.bytes(report.latest.available))
+        .accessibilityValue(points.last.map { language.bytes($0.available) } ?? language.text("此时段无样本"))
         .accessibilityIdentifier("disk-availability-trend")
     }
 
-    private func time(_ date: Date) -> String {
-        let showDate = !Calendar.current.isDate(report.from, inSameDayAs: report.latest.date)
+    private func time(_ date: Date, in range: ClosedRange<Date>) -> String {
+        let showDate = !Calendar.current.isDate(range.lowerBound, inSameDayAs: range.upperBound)
+            || (viewport.historical != nil && !Calendar.current.isDateInToday(date))
+        let detailed = range.upperBound.timeIntervalSince(range.lowerBound) <= 120
         return date.formatted(Date.FormatStyle(date: showDate ? .abbreviated : .omitted,
-                                               time: .shortened, locale: language.locale))
+                                               time: detailed ? .standard : .shortened, locale: language.locale))
     }
 
     private func ordinate(_ fraction: Double, height: CGFloat) -> CGFloat {
@@ -308,14 +347,15 @@ private struct VolumeAvailabilityPlot: View {
         .accessibilityHidden(true)
     }
 
-    private func plot(scale: VolumeAvailabilityScale, size: CGSize) -> some View {
-        let duration = max(1, report.latest.date.timeIntervalSince(report.from))
+    private func plot(scale: VolumeAvailabilityScale, size: CGSize, range: ClosedRange<Date>,
+                      segments: [[VolumeChartPoint]]) -> some View {
+        let duration = max(1, range.upperBound.timeIntervalSince(range.lowerBound))
         func position(_ point: VolumeChartPoint) -> CGPoint {
-            let x = max(0, size.width - 8) * min(1, max(0, point.date.timeIntervalSince(report.from) / duration))
+            let x = max(0, size.width - 8) * min(1, max(0, point.date.timeIntervalSince(range.lowerBound) / duration))
             return CGPoint(x: 4 + x, y: ordinate(scale.position(of: point.available), height: size.height))
         }
         let selected = hover.flatMap { hover in
-            report.segments.first { segment in
+            segments.first { segment in
                 guard let first = segment.first, let last = segment.last else { return false }
                 return hover >= position(first).x - 3 && hover <= position(last).x + 3
             }?.min { abs(position($0).x - hover) < abs(position($1).x - hover) }
@@ -331,7 +371,7 @@ private struct VolumeAvailabilityPlot: View {
                 }
                 context.stroke(guides, with: .color(.secondary.opacity(0.23)),
                                style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                for segment in report.segments {
+                for segment in segments {
                     guard let first = segment.first else { continue }
                     let origin = position(first)
                     if segment.count == 1 {
@@ -348,7 +388,7 @@ private struct VolumeAvailabilityPlot: View {
             }
             if let selected {
                 Circle().fill(.blue).frame(width: 5, height: 5).position(position(selected))
-                Text(time(selected.date) + " · " + language.bytes(selected.available))
+                Text(time(selected.date, in: range) + " · " + language.bytes(selected.available))
                     .font(.caption2.monospacedDigit())
                     .padding(.horizontal, 4)
                     .background(.background, in: RoundedRectangle(cornerRadius: 3))

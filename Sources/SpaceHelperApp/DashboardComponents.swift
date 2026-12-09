@@ -542,16 +542,15 @@ struct ChangeView: View {
                             let height = min(260, max(62, geometry.size.height * 0.44))
                             if showsDisk {
                                 if let volume {
-                                    VolumeAvailabilitySection(report: volume, plotHeight: height)
+                                    VolumeAvailabilitySection(report: volume, history: volumeHistory, plotHeight: height)
                                         .id(diskInterval)
                                 } else {
                                     Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
                                 }
                             } else {
                                 fileSummary
-                                TrendView(trend: model.directoryTrend)
-                                    .frame(height: height)
-                                    .accessibilityIdentifier("file-activity-trend")
+                                TrendView(model: model, plotHeight: height)
+                                    .id([model.rootPath, model.currentDirectoryPath, model.changeInterval.rawValue])
                                 fileChanges(changes)
                             }
                         }

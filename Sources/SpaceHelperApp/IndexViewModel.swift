@@ -1051,6 +1051,14 @@ final class IndexViewModel: ObservableObject {
         return activity?.report(directory: directory, interval: (interval ?? changeInterval).seconds, now: now)
     }
 
+    func trendHistoryStart(now: Date) -> Date? {
+        activity?.trendHistoryStart(now: now)
+    }
+
+    func historicalTrend(in range: ClosedRange<Date>, now: Date) -> ActivityTrend? {
+        activity?.historicalTrend(directory: currentDirectoryPath, in: range, now: now)
+    }
+
     func indexedDirectoryTotals(at path: String) async -> DirectoryTotals? {
         guard let controller, PathRules.contains(path, under: rootPath) else { return nil }
         let totals = await Task.detached(priority: .userInitiated) {
@@ -1487,6 +1495,31 @@ enum SelfTest {
               case .ended(.back)? = routed.last?.update else {
             throw Failure("A swipe stopped belonging to the panel where it began")
         }
+        var horizontalChartScroll = TrendScrollIntent()
+        var verticalChartScroll = TrendScrollIntent()
+        guard horizontalChartScroll.advance(horizontal: 2, vertical: 3) == nil,
+              horizontalChartScroll.advance(horizontal: 15, vertical: 1) == 17,
+              horizontalChartScroll.advance(horizontal: -8, vertical: 20) == -8,
+              verticalChartScroll.advance(horizontal: 1, vertical: 7) == nil,
+              verticalChartScroll.advance(horizontal: 20, vertical: 0) == nil else {
+            throw Failure("Chart scrolling did not lock horizontal and vertical gestures separately")
+        }
+        let liveEnd = Date(timeIntervalSince1970: 360_000)
+        let liveRange = (liveEnd - 60)...liveEnd
+        let earliest = liveEnd - 3600
+        var viewport = TrendViewport()
+        viewport.pan(0.5, live: liveRange, earliest: earliest)
+        guard viewport.historical == (liveEnd - 90)...(liveEnd - 30) else { throw Failure("The chart did not pan into history") }
+        viewport.zoom(by: 2, anchor: 0.25, live: liveRange, earliest: earliest)
+        let zoomed = (liveEnd - 82.5)...(liveEnd - 52.5)
+        guard viewport.window(live: (liveEnd - 55)...(liveEnd + 5), earliest: earliest) == zoomed else {
+            throw Failure("The chart zoom moved its anchor or resumed following new live samples")
+        }
+        viewport.pan(1000, live: liveRange, earliest: earliest)
+        guard viewport.historical == earliest...(earliest + 30) else { throw Failure("The chart panned past retained history") }
+        viewport.reset()
+        guard viewport.window(live: liveRange, earliest: earliest) == nil else { throw Failure("The chart did not resume live tracking") }
+        print("TREND_NAVIGATION PASS (pan, anchored zoom, history bounds, live reset and scroll axes)")
         let probeCases: [([Int32], DiskAccessStatus)] = [
             ([0, ENOENT], .granted), ([ENOENT, ENOENT], .inconclusive),
             ([0, EIO], .inconclusive), ([EIO, 0], .inconclusive),

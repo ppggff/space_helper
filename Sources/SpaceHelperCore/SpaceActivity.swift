@@ -308,6 +308,56 @@ public final class SpaceActivity: @unchecked Sendable {
 
     }
 
+    public func trendHistoryStart(now: Date = Date()) -> Date {
+        lock.withLock { trendHistoryStart(atHour: Int(now.timeIntervalSince1970) / 3600) }
+    }
+
+    private func trendHistoryStart(atHour hour: Int) -> Date {
+        max(began, Date(timeIntervalSince1970: Double((hour - retentionDays * 24) * 3600)))
+    }
+
+    public func historicalTrend(directory: String, in range: ClosedRange<Date>, now: Date = Date()) -> ActivityTrend {
+        let currentSecond = Int(now.timeIntervalSince1970)
+        let currentMinute = currentSecond / 60
+        let start = range.lowerBound.timeIntervalSince1970
+        let end = min(range.upperBound, now).timeIntervalSince1970
+        let resolution: Int
+        let buckets: [Int: ActivityBucket]
+        let gaps: [MonitoringGap]
+        let earliest: Date
+        (resolution, buckets, gaps, earliest) = lock.withLock {
+            let earliest = trendHistoryStart(atHour: currentSecond / 3600)
+            if end - start <= 60, start >= Double(currentSecond - 60), start >= started.timeIntervalSince1970 {
+                return (1, seconds, self.gaps, earliest)
+            }
+            if end - start <= 3600, start >= Double((currentMinute - 60) * 60) {
+                return (60, minutes, self.gaps, earliest)
+            }
+            return (3600, hours, self.gaps, earliest)
+        }
+        let firstKey = range.lowerBound <= earliest
+            ? Int(floor(earliest.timeIntervalSince1970 / Double(resolution)))
+            : Int(ceil(start / Double(resolution)))
+        let lastKey = Int(floor(end / Double(resolution)))
+        var points: [ActivityTrendPoint] = []
+        var level: Int64 = 0
+        if end >= earliest.timeIntervalSince1970, firstKey <= lastKey {
+            for key in firstKey...lastKey {
+                guard let delta = buckets[key]?.paths[directory], delta != 0 else { continue }
+                level += delta
+                let date = max(earliest, Date(timeIntervalSince1970: Double(key * resolution)))
+                points.append(ActivityTrendPoint(date: date,
+                                                 deltaBytes: delta, netBytes: level))
+            }
+        }
+        let chartGaps = gaps.compactMap { gap -> Range<Date>? in
+            let lower = max(range.lowerBound, gap.start), upper = min(range.upperBound, gap.end)
+            return lower < upper ? lower..<upper : nil
+        }
+        return ActivityTrend(from: range.lowerBound, through: range.upperBound, resolution: resolution,
+                             points: points, gaps: chartGaps)
+    }
+
     public func report(directory: String, interval: TimeInterval?, summaryOnly: Bool = false, now: Date = Date()) -> ActivityReport {
         let (seconds, minutes, hours, session, gaps, unavailable, currentIssues, started, began, retentionDays, archivedStartMinute) =
             lock.withLock { (self.seconds, self.minutes, self.hours, self.session, self.gaps, self.unavailable,

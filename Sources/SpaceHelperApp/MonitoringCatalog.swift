@@ -148,7 +148,7 @@ final class MonitoringCatalog: ObservableObject {
     private let settingsURL: URL
     private let dataDirectory: URL
     private let volumeDiagnostics: VolumeDiagnostics
-    let volumeHistory = VolumeHistoryModel()
+    let volumeHistory: VolumeHistoryModel
     let allocationProbes = AllocationProbes()
     private var diagnosticRecorders: [UUID: DiagnosticsRecorder] = [:]
     var diagnosticsDirectory: URL { dataDirectory.appendingPathComponent("Diagnostics", isDirectory: true) }
@@ -220,10 +220,12 @@ final class MonitoringCatalog: ObservableObject {
         self.settingsURL = settingsURL ?? Self.defaultSettingsURL
         self.diskAccessProbe = diskAccessProbe
         dataDirectory = self.settingsURL.deletingLastPathComponent()
-        volumeDiagnostics = VolumeDiagnostics(
+        let volumes = VolumeDiagnostics(
             url: dataDirectory.appendingPathComponent("Diagnostics/volume-capacity.jsonl"),
             historyDirectory: dataDirectory.appendingPathComponent("VolumeHistory", isDirectory: true)
         )
+        volumeDiagnostics = volumes
+        volumeHistory = VolumeHistoryModel(diagnostics: volumes)
         launchAtLogin = SMAppService.mainApp.status == .enabled
         let diagnosticArgument = CommandLine.arguments.contains("--record-diagnostics")
 
@@ -265,10 +267,10 @@ final class MonitoringCatalog: ObservableObject {
         for location in locations {
             installModel(for: location)
         }
-        volumeDiagnostics.start(retentionDays: historyRetentionDays, diagnosticsEnabled: diagnosticsEnabled) { [weak self] reports, jump in
+        volumeDiagnostics.start(retentionDays: historyRetentionDays, diagnosticsEnabled: diagnosticsEnabled) { [weak self] reports, historyStart, jump in
             Task { @MainActor in
                 guard let self, !self.isTerminating else { return }
-                self.volumeHistory.update(reports)
+                self.volumeHistory.update(reports, historyStart: historyStart)
                 self.allocationProbes.tick(controllers: self.models.compactMapValues(\.allocationProbeController),
                                            settings: self.allocationProbeSettings, urgent: jump)
             }

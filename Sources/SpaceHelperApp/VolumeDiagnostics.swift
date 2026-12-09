@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SpaceHelperCore
 
 final class VolumeDiagnostics: @unchecked Sendable {
@@ -19,7 +20,7 @@ final class VolumeDiagnostics: @unchecked Sendable {
     var logURLs: [URL] { [recorder.url, recorder.previousURL] }
 
     func start(retentionDays: Int, diagnosticsEnabled: Bool,
-               publish: @escaping @Sendable ([ChangeInterval: VolumeCapacityReport], Bool) -> Void) {
+               publish: @escaping @Sendable ([ChangeInterval: VolumeCapacityReport], Date?, Bool) -> Void) {
         queue.async { [self] in
             guard timer == nil else { return }
             self.diagnosticsEnabled = diagnosticsEnabled
@@ -67,6 +68,20 @@ final class VolumeDiagnostics: @unchecked Sendable {
         queue.sync { history?.flush() }
     }
 
+    func trend(in range: ClosedRange<Date>) async -> VolumeCapacityTrend? {
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async { [self] in
+                    let isCancelled = cancelled.withLock { $0 }
+                    continuation.resume(returning: isCancelled ? nil : history?.trend(in: range))
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
     func clear() throws {
         try queue.sync { try recorder.clear() }
     }
@@ -74,7 +89,7 @@ final class VolumeDiagnostics: @unchecked Sendable {
     deinit { timer?.cancel() }
 
     private func sample(uptime: TimeInterval,
-                        publish: ([ChangeInterval: VolumeCapacityReport], Bool) -> Void) {
+                        publish: ([ChangeInterval: VolumeCapacityReport], Date?, Bool) -> Void) {
         guard let capture = VolumeCapacitySample.capture(), let history else { return }
         let sample = capture.sample
         let delta = previousAvailable.map { sample.available - $0 }
@@ -94,7 +109,7 @@ final class VolumeDiagnostics: @unchecked Sendable {
         let drop = (delta ?? 0) <= -threshold
         if drop || lastPublishedUptime.map({ uptime - $0 >= 9.5 }) != false {
             lastPublishedUptime = uptime
-            publish(history.reports(at: sample), drop)
+            publish(history.reports(at: sample), history.oldestSample, drop)
         }
     }
 }
