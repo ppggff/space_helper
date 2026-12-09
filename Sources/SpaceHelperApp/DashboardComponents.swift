@@ -130,8 +130,9 @@ struct PanelView<Trailing: View, Content: View>: View {
             scope.wrappedValue = showsDisk ? .directory : .disk
         } label: {
             Image(systemName: showsDisk ? "internaldrive" : "folder")
-                .font(.system(size: 12, weight: .medium))
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
+                .opacity(0.85)
                 .frame(width: 22, height: 22)
                 .contentShape(Rectangle())
         }

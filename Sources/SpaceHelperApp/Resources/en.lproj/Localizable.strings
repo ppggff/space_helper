@@ -288,6 +288,7 @@
 "自动检查更新" = "Automatically check for updates";
 
 "复测文件" = "Files to recheck";
+"复测文件 %@" = "%@ to recheck";
 "稀疏文件复测" = "Sparse file rechecks";
 "复测间隔（秒）" = "Recheck interval (seconds)";
 "每卷每轮复测文件数" = "Files per volume per round";

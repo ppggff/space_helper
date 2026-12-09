@@ -264,7 +264,16 @@ struct SettingsView: View {
     }
 
     private func locationDetails(for location: MonitorLocation, model: IndexViewModel) -> some View {
-        settingsSection(location.displayName(in: language)) {
+        settingsSection(header: {
+            HStack(spacing: 8) {
+                Text(location.displayName(in: language)).font(.headline)
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 8)
+                Button(language.text("复测文件")) { probeLocation = location }
+                    .fixedSize()
+                    .accessibilityIdentifier("allocation-probe-files")
+            }
+        }) {
             Text(location.path).font(.caption).foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.middle).help(location.path)
                 .pathContextMenu(location.path, detail: .folder(model))
@@ -273,9 +282,6 @@ struct SettingsView: View {
             exclusionsSettings(for: location)
             Divider()
             calibrationSettings(for: location, model: model)
-            Divider()
-            Button(language.text("复测文件")) { probeLocation = location }
-                .accessibilityIdentifier("allocation-probe-files")
         }
     }
 
@@ -538,8 +544,13 @@ struct SettingsView: View {
     }
 
     private func settingsSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        settingsSection(header: { Text(title).font(.headline) }, content: content)
+    }
+
+    private func settingsSection<Header: View, Content: View>(@ViewBuilder header: () -> Header,
+                                                             @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.headline)
+            header()
             Divider()
             content()
         }

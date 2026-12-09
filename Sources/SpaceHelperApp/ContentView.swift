@@ -15,6 +15,22 @@ private struct QueryTimingLabel: View {
     }
 }
 
+private struct AllocationProbeCountLabel: View {
+    @Environment(\.interfaceLanguage) private var language
+    @ObservedObject var probes: AllocationProbes
+    let locationID: UUID
+    let isMonitoring: Bool
+
+    var body: some View {
+        let count = isMonitoring && probes.discoveredLocations.contains(locationID)
+            ? (probes.rows[locationID]?.count ?? 0).formatted(.number.locale(language.locale))
+            : "—"
+        let title = language.text("复测文件 \(count)")
+        Text(title).lineLimit(1).frame(width: 104, alignment: .leading).help(title)
+            .accessibilityIdentifier("allocation-probe-count")
+    }
+}
+
 struct ContentView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
@@ -196,14 +212,14 @@ struct ContentView: View {
 
     private var footer: some View {
         let errors = max(model.issueCount - model.permissionIssueCount, model.errorText == nil ? 0 : 1)
-        let freeable = model.query.isEmpty ? model.currentDirectoryTotals.map { language.bytes($0.freeableSize) } : nil
         let calibrationTime = model.lastCalibrationDurationMilliseconds > 0 ? UIFormat.milliseconds(model.lastCalibrationDurationMilliseconds) : "—"
         return HStack(spacing: 6) {
             footerValue(language.text(model.statusMessage), width: 142)
             footerValue(language.text("\(model.recordsCount) 条"), width: 76)
             issueButton(.permissions, count: model.permissionIssueCount, width: 80, tint: .orange)
             issueButton(.errors, count: errors, width: 64, tint: .red)
-            footerValue(language.text("预计可释放 \(freeable ?? "—")"), width: 104)
+            AllocationProbeCountLabel(probes: catalog.allocationProbes, locationID: catalog.selectedID,
+                                      isMonitoring: model.isMonitoring)
             QueryTimingLabel(updates: model.queryTimingUpdates)
             footerValue(language.text("校准 \(calibrationTime)"), width: 72)
             Spacer(minLength: 0)
