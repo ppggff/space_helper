@@ -7,6 +7,7 @@ struct MainWindowView: View {
     @ObservedObject var catalog: MonitoringCatalog
     @ObservedObject var updates: AppUpdates
     @Binding var selectedSection: Section
+    @State private var confirmsQuit = false
 
     enum Section {
         case monitoring
@@ -22,11 +23,21 @@ struct MainWindowView: View {
                     HStack(spacing: 6) {
                         Text(language.text("设置")).font(.headline)
                         Spacer()
+                        Button(language.text("退出 Space Helper")) { confirmsQuit = true }
+                            .help(language.text("保存数据并结束所有后台监控"))
+                            .accessibilityIdentifier("quit-space-helper")
                         Button(language.text("返回")) { selectedSection = .monitoring }
                     }
                     .padding(.horizontal, 10)
                     .padding(.top, 10)
                     SettingsView(catalog: catalog, updates: updates)
+                }
+                .alert(language.text("退出 Space Helper？"), isPresented: $confirmsQuit) {
+                    Button(language.text("取消"), role: .cancel) {}
+                        .keyboardShortcut(.defaultAction)
+                    Button(language.text("退出"), role: .destructive) { NSApp.terminate(nil) }
+                } message: {
+                    Text(language.text("保存数据并结束所有后台监控"))
                 }
             }
         }

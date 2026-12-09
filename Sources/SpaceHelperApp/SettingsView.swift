@@ -68,13 +68,6 @@ struct SettingsView: View {
         .padding(12)
         .frame(maxWidth: 1120)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
-            Button(language.text("退出 Space Helper")) { NSApp.terminate(nil) }
-                .controlSize(.regular)
-                .help(language.text("保存数据并结束所有后台监控"))
-                .accessibilityIdentifier("quit-space-helper")
-                .padding([.trailing, .bottom], 12)
-        }
         .onChange(of: targetLocation.id) { _, id in
             if targetID != id { targetID = id }
             selectedExclusion = nil

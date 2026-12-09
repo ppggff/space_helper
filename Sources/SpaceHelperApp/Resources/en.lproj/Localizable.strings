@@ -166,6 +166,7 @@
 "校准失败" = "Calibration Failed";
 "启动失败" = "Could Not Start";
 "退出 Space Helper" = "Quit Space Helper";
+"退出 Space Helper？" = "Quit Space Helper?";
 "保存数据并结束所有后台监控" = "Save data and end all background monitoring";
 "返回" = "Back";
 "%@ 可用 · %@ 已使用" = "%@ free · %@ used";
