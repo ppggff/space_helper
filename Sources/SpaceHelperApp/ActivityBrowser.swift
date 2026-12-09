@@ -16,6 +16,7 @@ struct ActivityPathRow: View {
     let openDirectory: (String) -> Void
     let locate: (FileMetadata) -> Void
     var selected = false
+    var usesFileList = false
 
     var body: some View {
         activityRow.pathContextMenu(path, detail: spaceDetail, canReveal: canReveal)
@@ -60,18 +61,33 @@ struct ActivityPathRow: View {
         }
     }
 
-    private func row(status: String? = nil, icon: String? = nil) -> some View {
-        HStack(spacing: 6) {
-            Text(PathRules.name(of: path)).lineLimit(1).truncationMode(.middle)
-            if let status { Text(status).foregroundStyle(.secondary) }
-            Spacer()
-            Text(language.signedBytes(delta)).monospacedDigit().foregroundStyle(delta > 0 ? .orange : .green)
-            if let icon { Image(systemName: icon).accessibilityHidden(true) }
+    @ViewBuilder private func row(status: String? = nil, icon: String? = nil) -> some View {
+        if usesFileList {
+            FileListRow(name: PathRules.name(of: path), detail: status, symbol: fileSymbol) {
+                FileListCell(value: language.signedBytes(delta), width: 90, tint: MetricView.changeTint(delta))
+            }
+            .help(path)
+        } else {
+            HStack(spacing: 6) {
+                Text(PathRules.name(of: path)).lineLimit(1).truncationMode(.middle)
+                if let status { Text(status).foregroundStyle(.secondary) }
+                Spacer()
+                Text(language.signedBytes(delta)).monospacedDigit().foregroundStyle(delta > 0 ? .orange : .green)
+                if let icon { Image(systemName: icon).accessibilityHidden(true) }
+            }
+            .font(.caption2)
+            .padding(.horizontal, 3).padding(.vertical, 2)
+            .contentShape(Rectangle())
+            .help(path)
         }
-        .font(.caption2)
-        .padding(.horizontal, 3).padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .help(path)
+    }
+
+    private var fileSymbol: String {
+        switch status {
+        case .indexed(let record): record.kind == .directory ? "folder" : "doc"
+        case .missing(let hasChildren), .unindexed(let hasChildren): hasChildren ? "folder" : "doc"
+        case nil: "doc"
+        }
     }
 }
 
@@ -134,16 +150,15 @@ struct ActivityBrowser: View {
                 if rows.isEmpty {
                     Text(language.text("没有已记录的子项变化")).font(.caption).foregroundStyle(.secondary)
                 } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(rows, id: \.key) { row in
-                                ActivityPathRow(path: row.key, delta: row.value, status: statuses[row.key], model: model,
-                                                openDirectory: browseDirectory, locate: { record in
-                                    dismiss()
-                                    model.locate(record)
-                                })
-                                Divider()
-                            }
+                    FileListTable(title: language.text("名称"), columns: {
+                        FileListCell(value: language.text("净变化"), width: 90, tint: .secondary)
+                    }) {
+                        ForEach(rows, id: \.key) { row in
+                            ActivityPathRow(path: row.key, delta: row.value, status: statuses[row.key], model: model,
+                                            openDirectory: browseDirectory, locate: { record in
+                                                dismiss()
+                                                model.locate(record)
+                                            }, usesFileList: true)
                         }
                     }
                 }

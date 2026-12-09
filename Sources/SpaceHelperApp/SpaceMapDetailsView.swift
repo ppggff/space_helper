@@ -4,9 +4,10 @@ import SpaceHelperCore
 struct SpaceMapDetailsView: View {
     @Environment(\.interfaceLanguage) private var language
     let title: String
-    let rows: ArraySlice<SearchResult>
+    let rows: [SearchResult]
     @State private var selected: SearchResult?
     @ObservedObject var model: IndexViewModel
+    var hasFilteredFiles = false
     let close: () -> Void
 
     var body: some View {
@@ -22,51 +23,50 @@ struct SpaceMapDetailsView: View {
             if let selected = current {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 5) {
-                    let path = model.relativePath(selected.id)
-                    if path != selected.metadata.name {
-                        Text(path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                            .pathContextMenu(for: selected.metadata, model: model)
-                    }
-                    LabeledContent(language.text("按路径分配量"), value: language.bytes(selected.displayAllocatedSize))
-                    let total = max(1, model.currentDirectoryTotals?.allocatedSize ?? 0)
-                    LabeledContent(language.text("占当前目录"), value: UIFormat.percent(Double(selected.displayAllocatedSize) / Double(total)))
-                    let delta = model.directoryChanges[selected.id] ?? 0
-                    LabeledContent(language.text("\(language.text(model.changeInterval.label))净变化"), value: language.signedBytes(delta))
-                        .foregroundStyle(MetricView.changeTint(delta))
-                    HStack {
-                        Spacer()
-                        if selected.metadata.kind == .directory {
-                            Button(language.text("进入目录")) { close(); model.open(selected) }
-                        } else {
-                            Button(language.text("在列表中定位")) { close(); model.locate(selected.metadata) }
+                        let path = model.relativePath(selected.id)
+                        if path != selected.metadata.name {
+                            Text(path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                                .pathContextMenu(for: selected.metadata, model: model)
                         }
-                    }
+                        LabeledContent(language.text("按路径分配量"), value: language.bytes(selected.displayAllocatedSize))
+                        let total = max(1, model.currentDirectoryTotals?.allocatedSize ?? 0)
+                        LabeledContent(language.text("占当前目录"), value: UIFormat.percent(Double(selected.displayAllocatedSize) / Double(total)))
+                        let delta = model.directoryChanges[selected.id] ?? 0
+                        LabeledContent(language.text("\(language.text(model.changeInterval.label))净变化"), value: language.signedBytes(delta))
+                            .foregroundStyle(MetricView.changeTint(delta))
+                        HStack {
+                            Spacer()
+                            if selected.metadata.kind == .directory {
+                                Button(language.text("进入目录")) { close(); model.open(selected) }
+                            } else {
+                                Button(language.text("在列表中定位")) { close(); model.locate(selected.metadata) }
+                            }
+                        }
                     }
                 }
             } else if selected != nil || rows.isEmpty {
-                Text(language.text("当前目录中已没有这些项目")).foregroundStyle(.secondary)
+                Text(language.text(selected == nil && hasFilteredFiles ? "没有符合显示门槛的项目" : "当前目录中已没有这些项目"))
+                    .foregroundStyle(.secondary)
             } else {
                 Text(language.text("\(rows.count) 项")).font(.caption).foregroundStyle(.secondary)
-                List(rows) { item in
-                    Button {
-                        guard startsBrowseClick() else { return }
-                        if item.metadata.kind == .directory { model.select(item.metadata) }
-                        else { selected = item; model.select(item.metadata) }
-                    } label: {
-                        HStack {
-                            Text(item.metadata.name).lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            Text(language.bytes(item.displayAllocatedSize)).monospacedDigit()
-                            Image(systemName: "chevron.right").font(.caption2).accessibilityHidden(true)
+                FileListTable(title: language.text("名称"), columns: {
+                    FileListCell(value: language.text("已分配"), width: 72, tint: .secondary)
+                }) {
+                    ForEach(rows) { item in
+                        Button {
+                            guard startsBrowseClick() else { return }
+                            if item.metadata.kind != .directory { selected = item }
+                            model.select(item.metadata)
+                        } label: {
+                            FileListRow(name: item.metadata.name, symbol: item.metadata.kind == .directory ? "folder" : "doc") {
+                                FileListCell(value: language.bytes(item.displayAllocatedSize), width: 72)
+                            }
                         }
-                        .font(.caption2)
-                        .contentShape(Rectangle())
+                        .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == item.id))
+                        .help(item.id)
+                        .pathContextMenu(for: item.metadata, model: model)
                     }
-                    .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == item.id))
-                    .help(item.id)
-                    .pathContextMenu(for: item.metadata, model: model)
                 }
-                .listStyle(.plain)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

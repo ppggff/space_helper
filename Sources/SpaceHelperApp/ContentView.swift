@@ -43,6 +43,9 @@ struct ContentView: View {
     let openSettings: () -> Void
     @State private var issueDetail: ScanIssueCategory?
     @State private var probeLocation: MonitorLocation?
+    @State private var pendingStop: MonitorLocation?
+    @State private var storageScopes: [DashboardPane: DashboardStorageScope] = [:]
+    @State private var diskInterval: ChangeInterval = .minute
 
     private var model: IndexViewModel { catalog.selectedModel }
 
@@ -54,11 +57,11 @@ struct ContentView: View {
                     .lineLimit(1).truncationMode(.middle).help(model.rootPath)
                     .pathContextMenu(model.rootPath, detail: .folder(model))
                 Spacer()
-                Button(language.text("设置"), action: openSettings)
                 if model.isMonitoring {
-                    Button(language.text("停止"), action: catalog.toggleSelectedMonitoring)
+                    Button(language.text("停止")) { pendingStop = catalog.selectedLocation }
                         .disabled(model.isStopping)
                 }
+                Button(language.text("设置"), action: openSettings)
             }
             DirectoryBreadcrumb(root: model.rootPath, rootName: catalog.selectedLocation.displayName(in: language),
                                 path: model.isMonitoring ? model.currentDirectoryPath : model.rootPath, trail: model.directoryTrail,
@@ -106,36 +109,21 @@ struct ContentView: View {
             .onChange(of: model.fuzzySearch) { if !model.query.isEmpty { model.refresh() } }
             .onChange(of: model.searchScope) { if !model.query.isEmpty { model.refresh() } }
 
-            if model.isMonitoring {
-                if model.query.isEmpty {
-                    directoryMetrics.opacity(model.isNavigating ? 0.62 : 1)
-                    dashboard
-                    .opacity(model.isNavigating ? 0.62 : 1)
-                    .allowsHitTesting(!model.isNavigating)
-                    .accessibilityHidden(model.isNavigating)
-                } else {
-                    DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory)
-                }
-            } else if catalog.selectedLocation.kind == .startupVolume {
+            if !model.isMonitoring {
                 HStack {
-                    Button(language.text("监控启动磁盘"), action: catalog.toggleSelectedMonitoring)
+                    Button(language.text(catalog.selectedLocation.kind == .startupVolume
+                                         ? "监控启动磁盘" : "开始监控当前位置"), action: catalog.toggleSelectedMonitoring)
                         .disabled(model.isStopping || !catalog.selectedLocation.isEnabled)
                         .keyboardShortcut(.defaultAction)
                     Spacer()
                 }
+            }
+
+            if !model.isMonitoring || model.query.isEmpty {
+                if model.isMonitoring { directoryMetrics.opacity(model.isNavigating ? 0.62 : 1) }
                 dashboard
             } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "externaldrive.badge.wifi")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.secondary)
-                    Text(language.text("选择监控位置")).font(.headline)
-                    Button(catalog.selectedLocation.kind == .startupVolume ? language.text("监控启动磁盘") : language.text("开始监控当前位置"),
-                           action: catalog.toggleSelectedMonitoring)
-                        .disabled(model.isStopping || !catalog.selectedLocation.isEnabled)
-                        .keyboardShortcut(.defaultAction)
-                }
-                .frame(maxWidth: .infinity, minHeight: 280, maxHeight: .infinity)
+                DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory)
             }
 
             footer
@@ -143,6 +131,14 @@ struct ContentView: View {
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
+        .alert(language.text("停止监控？"), isPresented: Binding(get: { pendingStop != nil }, set: {
+            if !$0 { pendingStop = nil }
+        }), presenting: pendingStop) { location in
+            Button(language.text("取消"), role: .cancel) {}.keyboardShortcut(.defaultAction)
+            Button(language.text("停止"), role: .destructive) { catalog.model(for: location.id)?.stopMonitoring() }
+        } message: { location in
+            Text(language.text("将停止监控“\(location.displayName(in: language))”。已有索引和历史会保留。"))
+        }
         .sheet(item: $issueDetail) { category in
             ScanIssueDetailsView(model: model, category: category)
         }
@@ -155,11 +151,19 @@ struct ContentView: View {
 
     private var dashboard: some View {
         DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
+            let scope = Binding(get: { storageScopes[pane] ?? (model.isMonitoring ? .directory : .disk) },
+                                set: { storageScopes[pane] = $0 })
             switch pane {
-            case .directory: DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes)
+            case .directory:
+                DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes,
+                                   storageScope: scope, diskInterval: diskInterval)
             case .map: SpaceMapView(model: model, volumeHistory: catalog.volumeHistory,
-                                    style: $catalog.spaceMapStyle, swipeUpdates: swipes)
-            case .changes: ChangeView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes)
+                                    style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
+                                    diskInterval: diskInterval, startupModel: catalog.startupVolumeModel,
+                                    minimumAllocated: catalog.spaceMapMinimumAllocated)
+            case .changes:
+                ChangeView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes,
+                           scope: scope, diskInterval: $diskInterval)
             }
         }
     }

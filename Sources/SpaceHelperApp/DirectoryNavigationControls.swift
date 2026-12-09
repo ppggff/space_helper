@@ -186,6 +186,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
     let title: String
     var storageScope: Binding<DashboardStorageScope>? = nil
     var allowsSwipe = true
+    var diskInterval: Binding<ChangeInterval>? = nil
     @ViewBuilder var trailing: Trailing
     @ViewBuilder var content: Content
     @State private var motion = Motion.idle
@@ -238,6 +239,9 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
                     }
                     content
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .opacity(suspendsDirectoryContent ? 0.62 : 1)
+                        .allowsHitTesting(!suspendsDirectoryContent)
+                        .accessibilityHidden(suspendsDirectoryContent)
                         .offset(x: offset)
                 }
                 .clipped()
@@ -321,12 +325,18 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
     private var currentPage: DashboardSwipePage {
         switch mode {
         case .directories: .directory(model.currentDirectoryPath)
-        case .intervals: .interval(directory: model.currentDirectoryPath, value: model.changeInterval)
+        case .intervals: .interval(directory: diskInterval == nil ? model.currentDirectoryPath : "/",
+                                  value: diskInterval?.wrappedValue ?? model.changeInterval)
         }
     }
 
+    private var suspendsDirectoryContent: Bool {
+        storageScope?.wrappedValue == .directory && model.isNavigating
+    }
+
     private var visiblePage: DashboardSwipePage? {
-        allowsSwipe && model.isMonitoring && !model.isNavigating && model.query.isEmpty ? currentPage : nil
+        allowsSwipe && (diskInterval != nil || (model.isMonitoring && !model.isNavigating && model.query.isEmpty))
+            ? currentPage : nil
     }
 
     private func destination(for direction: DirectorySwipeGesture.Direction) -> DashboardSwipePage? {
@@ -336,8 +346,9 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
             let path = direction == .back ? model.previousDirectoryPath : model.nextDirectoryPath
             return path.map(DashboardSwipePage.directory)
         case .intervals:
-            return model.changeInterval.adjacent(direction == .back ? -1 : 1).map {
-                .interval(directory: model.currentDirectoryPath, value: $0)
+            guard case .interval(let path, let interval) = currentPage else { return nil }
+            return interval.adjacent(direction == .back ? -1 : 1).map {
+                .interval(directory: path, value: $0)
             }
         }
     }
@@ -346,7 +357,8 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
         switch page {
         case .directory:
             if direction == .back { model.goBack() } else { model.goForward() }
-        case let .interval(_, interval): model.changeInterval = interval
+        case let .interval(_, interval):
+            if let diskInterval { diskInterval.wrappedValue = interval } else { model.changeInterval = interval }
         }
     }
 

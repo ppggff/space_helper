@@ -125,7 +125,7 @@ struct PanelView<Trailing: View, Content: View>: View {
 
     private func storageScopeButton(_ scope: Binding<DashboardStorageScope>) -> some View {
         let showsDisk = scope.wrappedValue == .disk
-        let title = language.text(showsDisk ? "切换到目录" : "切换到磁盘")
+        let title = language.text(showsDisk ? "切换到目录" : "切换到内置启动磁盘")
         return Button {
             scope.wrappedValue = showsDisk ? .directory : .disk
         } label: {
@@ -186,16 +186,18 @@ struct SpaceMapView: View {
     @ObservedObject var volumeHistory: VolumeHistoryModel
     @Binding var style: SpaceMapStyle
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
+    @Binding var scope: DashboardStorageScope
+    let diskInterval: ChangeInterval
+    let startupModel: IndexViewModel?
+    let minimumAllocated: Int64
     @State private var details: Details?
-    @State private var scope = DashboardStorageScope.directory
+    @State private var showsAllFiles = false
+    @State private var summary = SpaceMapSummary(rows: [], minimumAllocated: 0)
 
-    private var showsDisk: Bool {
-        model.showsStartupVolumeCapacity && (scope == .disk || !model.isMonitoring)
-    }
+    private var showsDisk: Bool { scope == .disk }
 
     private var volume: VolumeCapacityReport? {
-        guard model.showsStartupVolumeCapacity else { return nil }
-        return volumeHistory.reports[model.changeInterval]
+        volumeHistory.reports[diskInterval]
     }
 
     private enum Details: Identifiable {
@@ -232,7 +234,7 @@ struct SpaceMapView: View {
 
     var body: some View {
         DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates, title: language.text("空间分布"),
-                            storageScope: model.isMonitoring && model.showsStartupVolumeCapacity ? $scope : nil,
+                            storageScope: $scope,
                             allowsSwipe: !showsDisk, trailing: {
             if model.isMonitoring && !showsDisk {
                 DirectoryNavigationButtons(model: model)
@@ -247,63 +249,103 @@ struct SpaceMapView: View {
         }) {
             Group {
                 if let volume, showsDisk {
-                    DiskSpaceDistribution(report: volume,
-                                          indexedBytes: model.isMonitoring ? model.totals.uniqueAllocatedSize : nil,
-                                          indexedChange: model.isMonitoring && model.hasFullChangeHistory && !model.activityGap
-                                              ? model.intervalChangeBytes : nil,
-                                          browseDirectories: model.isMonitoring ? { scope = .directory } : nil)
+                    let startup = startupModel.flatMap { $0.isMonitoring && $0.totals.allocatedSize > 0 ? $0 : nil }
+                    DiskSpaceDistribution(report: volume, indexedBytes: startup?.totals.uniqueAllocatedSize,
+                                          indexedChange: { startupIndexChange(startup, at: volume.latest.date) },
+                                          browseDirectories: startup === model ? { scope = .directory } : nil)
                 } else if showsDisk {
                     Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                } else if !model.isMonitoring {
+                    DirectoryMonitoringPlaceholder()
                 } else if let details {
                     detailsView(details)
                 } else if model.results.isEmpty {
                     Text(language.text("当前目录为空")).font(.caption2).foregroundStyle(.secondary)
                 } else {
-                    let summary = SpaceMapSummary(rows: model.results)
-                    let items = items(from: summary)
                     if style == .bars {
-                        ScrollView { bars(items) }
+                        VStack(alignment: .leading, spacing: 5) {
+                            ScrollView { bars(showsAllFiles ? summary.ordered : summary.visible) }
+                            hiddenFilesFooter
+                        }
                     } else {
-                        treemap(items, otherCount: summary.otherCount)
+                        treemap(items(from: summary), otherCount: summary.otherCount)
                     }
                 }
             }
 
         }
+        .onChange(of: model.results, initial: true) { refreshSummary() }
+        .onChange(of: minimumAllocated) {
+            showsAllFiles = false
+            refreshSummary()
+        }
         .onChange(of: model.currentDirectoryPath) {
             details = nil
-            scope = .directory
+            showsAllFiles = false
+        }
+        .onChange(of: ObjectIdentifier(model)) {
+            details = nil
+            showsAllFiles = false
+            refreshSummary()
         }
         .onChange(of: style) { details = nil }
-        .onChange(of: scope) { details = nil }
+        .onChange(of: scope) {
+            details = nil
+            refreshSummary()
+        }
     }
 
-    private func bars(_ items: [MapItem]) -> some View {
-        VStack(spacing: 4) {
-            ForEach(items) { item in
+    private func refreshSummary() {
+        guard !showsDisk else { return }
+        summary = SpaceMapSummary(rows: model.results, minimumAllocated: minimumAllocated)
+    }
+
+    private func startupIndexChange(_ startup: IndexViewModel?, at date: Date) -> Int64? {
+        guard let activity = startup?.historyReport(at: "/", interval: diskInterval, now: date),
+              activity.complete, !activity.gap else { return nil }
+        return activity.net
+    }
+
+    @ViewBuilder private var hiddenFilesFooter: some View {
+        if summary.hiddenCount > 0 {
+            HStack(spacing: 5) {
+                Text(language.text(showsAllFiles ? "已显示全部项目" : "已隐藏 \(summary.hiddenCount) 个小文件 · 共 \(language.bytes(summary.hiddenAllocated))"))
+                    .foregroundStyle(.secondary).lineLimit(1)
+                Button(language.text(showsAllFiles ? "使用门槛" : "显示全部")) { showsAllFiles.toggle() }
+                    .buttonStyle(PanelLinkStyle())
+                    .fixedSize()
+            }
+            .font(.caption2)
+        }
+    }
+
+    private func bars(_ rows: [SearchResult]) -> some View {
+        let leadingColors = Dictionary(uniqueKeysWithValues: summary.leading.enumerated().map { ($0.element.id, $0.offset) })
+        return LazyVStack(spacing: 4) {
+            ForEach(rows) { result in
+                let share = share(of: result.displayAllocatedSize)
                 Button {
-                    if let result = item.result {
-                        if startsBrowseClick() { model.select(result.metadata) }
-                    } else { details = .others }
+                    if startsBrowseClick() { model.select(result.metadata) }
                 } label: {
                     HStack(spacing: 5) {
-                        Text(item.name).lineLimit(1).truncationMode(.middle)
+                        Text(result.metadata.name).lineLimit(1).truncationMode(.middle)
                             .frame(minWidth: 36, idealWidth: 78, maxWidth: 78, alignment: .leading)
                         GeometryReader { geometry in
                             Capsule().fill(.quaternary.opacity(0.3))
-                            Capsule().fill(colors[item.colorIndex % colors.count])
-                                .frame(width: geometry.size.width * min(1, share(of: item)))
+                            Capsule().fill(colors[leadingColors[result.id] ?? colors.count - 1])
+                                .frame(width: geometry.size.width * min(1, share))
                         }
                         .frame(height: 7)
-                        Text(language.bytes(item.allocated)).monospacedDigit()
+                        Text(language.bytes(result.displayAllocatedSize)).monospacedDigit()
                             .lineLimit(1).minimumScaleFactor(0.8)
                             .frame(width: 64, alignment: .trailing)
-                        Text(UIFormat.percent(share(of: item))).monospacedDigit().frame(width: 40, alignment: .trailing)
+                        Text(UIFormat.percent(share)).monospacedDigit().frame(width: 40, alignment: .trailing)
                     }
                 }
                 .font(.caption2)
-                .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == item.id))
-                .pathContextMenu(for: item.result?.metadata, model: model)
+                .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == result.id))
+                .pathContextMenu(for: result.metadata, model: model)
+                .accessibilityIdentifier("space-map-bar")
             }
         }
     }
@@ -341,6 +383,7 @@ struct SpaceMapView: View {
                     HStack(spacing: 12) {
                         if !small.isEmpty { Button(language.text("小块明细（\(small.count)）")) { details = .small(small) } }
                         if otherCount > 0 { Button(language.text("其他（\(otherCount) 项）")) { details = .others } }
+                        Button(language.text("查看全部项目")) { details = .all }
                         if let item = items.first(where: { $0.id == model.locatedPath }) {
                             Spacer(minLength: 2)
                             Text(item.name + " · " + language.bytes(item.allocated))
@@ -360,7 +403,7 @@ struct SpaceMapView: View {
         let tint: Color = delta > 0 ? .orange : .green
         let shape = RoundedRectangle(cornerRadius: 3)
         let allocated = language.bytes(item.allocated)
-        let values = [allocated, UIFormat.percent(share(of: item))] + (delta == 0 ? [] : [language.signedBytes(delta)])
+        let values = [allocated, UIFormat.percent(share(of: item.allocated))] + (delta == 0 ? [] : [language.signedBytes(delta)])
         let selected = model.locatedPath == item.id
         return Button {
             guard startsBrowseClick() else { return }
@@ -400,26 +443,39 @@ struct SpaceMapView: View {
 
     private func detailsView(_ choice: Details) -> some View {
         let title: String
-        let rows: ArraySlice<SearchResult>
+        let rows: [SearchResult]
         switch choice {
         case .others:
             title = language.text("其他项目")
-            rows = model.results.sorted { $0.displayAllocatedSize > $1.displayAllocatedSize }
-                .dropFirst(SpaceMapSummary.leadingCount)
+            rows = summary.otherRows(includesHidden: showsAllFiles)
         case .small(let paths):
             title = language.text("小块明细")
             let names = Set(paths)
-            rows = model.results.filter { names.contains($0.id) }
-                .sorted { $0.displayAllocatedSize > $1.displayAllocatedSize }[...]
+            rows = summary.visible.filter { names.contains($0.id) }
         case .all:
             title = language.text("项目明细")
-            rows = model.results.sorted { $0.displayAllocatedSize > $1.displayAllocatedSize }[...]
+            rows = showsAllFiles ? summary.ordered : summary.visible
         }
-        return SpaceMapDetailsView(title: title, rows: rows, model: model, close: { details = nil }).id(choice.id)
+        return VStack(alignment: .leading, spacing: 5) {
+            SpaceMapDetailsView(title: title, rows: rows, model: model,
+                                hasFilteredFiles: choice.id != "small" && !showsAllFiles && summary.hiddenCount > 0,
+                                close: { details = nil }).id(choice.id)
+            if choice.id != "small" { hiddenFilesFooter }
+        }
     }
 
-    private func share(of item: MapItem) -> Double {
-        Double(item.allocated) / Double(max(1, model.currentDirectoryTotals?.allocatedSize ?? 0))
+    private func share(of allocated: Int64) -> Double {
+        Double(allocated) / Double(max(1, model.currentDirectoryTotals?.allocatedSize ?? 0))
+    }
+}
+
+private struct DirectoryMonitoringPlaceholder: View {
+    @Environment(\.interfaceLanguage) private var language
+
+    var body: some View {
+        Text(language.text("开始监控后显示目录数据"))
+            .font(.caption).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -428,16 +484,17 @@ struct ChangeView: View {
     @ObservedObject var model: IndexViewModel
     @ObservedObject var volumeHistory: VolumeHistoryModel
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
+    @Binding var scope: DashboardStorageScope
+    @Binding var diskInterval: ChangeInterval
     @State private var showsHistory = false
-    @State private var scope = DashboardStorageScope.directory
     @State private var statuses: [String: ActivityPathStatus] = [:]
 
     private var volume: VolumeCapacityReport? {
-        model.showsStartupVolumeCapacity ? volumeHistory.reports[model.changeInterval] : nil
+        volumeHistory.reports[diskInterval]
     }
 
     private var showsDisk: Bool {
-        model.showsStartupVolumeCapacity && (!model.isMonitoring || scope == .disk)
+        scope == .disk
     }
 
     private var changes: [(path: String, delta: Int64)] {
@@ -453,7 +510,6 @@ struct ChangeView: View {
         GeometryReader { geometry in
             panel(changes: changes, compactIntervals: geometry.size.width < 444)
         }
-        .onChange(of: model.currentDirectoryPath) { scope = .directory }
         .task(id: showsDisk ? [:] : Dictionary(uniqueKeysWithValues: changes)) {
             guard !showsDisk else { return }
             let resolved = await model.activityPaths(changes.map(\.path), includeHistory: false)
@@ -463,36 +519,42 @@ struct ChangeView: View {
 
     private func panel(changes: [(path: String, delta: Int64)], compactIntervals: Bool) -> some View {
         DashboardSwipePanel(model: model, mode: .intervals, swipeUpdates: swipeUpdates, title: language.text("实时变化"),
-                            storageScope: model.isMonitoring && model.showsStartupVolumeCapacity ? $scope : nil, trailing: {
-            IntervalPicker(interval: $model.changeInterval, compact: compactIntervals)
-                .fixedSize()
-                .accessibilityIdentifier("change-interval")
+                            storageScope: $scope, diskInterval: showsDisk ? $diskInterval : nil, trailing: {
+            if showsDisk || model.isMonitoring {
+                IntervalPicker(interval: showsDisk ? $diskInterval : $model.changeInterval, compact: compactIntervals)
+                    .fixedSize()
+                    .accessibilityIdentifier("change-interval")
+            }
         }) {
-            GeometryReader { geometry in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 5) {
-                        let height = min(260, max(62, geometry.size.height * 0.44))
-                        if showsDisk {
-                            if let volume {
-                                VolumeAvailabilitySection(report: volume, plotHeight: height)
-                                    .id(model.changeInterval)
+            if !showsDisk && !model.isMonitoring {
+                DirectoryMonitoringPlaceholder()
+            } else {
+                GeometryReader { geometry in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 5) {
+                            let height = min(260, max(62, geometry.size.height * 0.44))
+                            if showsDisk {
+                                if let volume {
+                                    VolumeAvailabilitySection(report: volume, plotHeight: height)
+                                        .id(diskInterval)
+                                } else {
+                                    Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                                }
                             } else {
-                                Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                                fileSummary
+                                TrendView(trend: model.directoryTrend)
+                                    .frame(height: height)
+                                    .accessibilityIdentifier("file-activity-trend")
+                                fileChanges(changes)
                             }
-                        } else if model.isMonitoring {
-                            fileSummary
-                            TrendView(trend: model.directoryTrend)
-                                .frame(height: height)
-                                .accessibilityIdentifier("file-activity-trend")
-                            fileChanges(changes)
                         }
                     }
                 }
             }
-            .sheet(isPresented: $showsHistory) {
-                ActivityBrowser(model: model, directory: model.currentDirectoryPath)
-                    .environment(\.dashboardDragHandle, nil)
-            }
+        }
+        .sheet(isPresented: $showsHistory) {
+            ActivityBrowser(model: model, directory: model.currentDirectoryPath)
+                .environment(\.dashboardDragHandle, nil)
         }
     }
 
@@ -555,7 +617,8 @@ struct DirectoryTableView: View {
     @ObservedObject var model: IndexViewModel
     @ObservedObject var volumeHistory: VolumeHistoryModel
     var swipeUpdates = Empty<DirectorySwipeUpdate, Never>().eraseToAnyPublisher()
-    @State private var scope = DashboardStorageScope.directory
+    var storageScope: Binding<DashboardStorageScope>? = nil
+    var diskInterval = ChangeInterval.minute
 
     private func sortButton(_ field: DirectorySort) -> some View {
         Button(language.text(field.label) + (model.tableSortField == field ? (model.tableAscending ? " ↑" : " ↓") : "")) {
@@ -568,30 +631,30 @@ struct DirectoryTableView: View {
     var body: some View {
         GeometryReader { geometry in
             let compact = geometry.size.width < 480
-            let isSearching = !model.query.isEmpty
-            let diskAvailable = !isSearching && model.showsStartupVolumeCapacity
-            let showsDisk = diskAvailable && (scope == .disk || !model.isMonitoring)
+            let isSearching = storageScope == nil && !model.query.isEmpty
+            let showsDisk = storageScope?.wrappedValue == .disk
             let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
             DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates,
                                 title: isSearching ? language.text("搜索结果") : language.text("当前目录与变化"),
-                                storageScope: diskAvailable && model.isMonitoring ? $scope : nil,
+                                storageScope: storageScope,
                                 allowsSwipe: !showsDisk, trailing: {
-                if !isSearching && !showsDisk { DirectoryNavigationButtons(model: model) }
-                Text(isSearching ? language.text("\(language.text(model.searchScope.label)) · 最多 100 项") : language.text(model.changeInterval.label))
+                if !isSearching && !showsDisk && model.isMonitoring { DirectoryNavigationButtons(model: model) }
+                Text(isSearching ? language.text("\(language.text(model.searchScope.label)) · 最多 100 项") : language.text((showsDisk ? diskInterval : model.changeInterval).label))
                     .font(.caption2).foregroundStyle(.secondary)
             }) {
                 if showsDisk {
-                    if let volume = volumeHistory.reports[model.changeInterval] {
+                    if let volume = volumeHistory.reports[diskInterval] {
                         VolumeChangeTable(report: volume)
                     } else {
                         Text(language.text("磁盘容量历史积累中")).font(.caption).foregroundStyle(.secondary)
                     }
-                } else {
+                } else if model.isMonitoring {
                     fileTable(compact: compact, isSearching: isSearching, total: total)
+                } else {
+                    DirectoryMonitoringPlaceholder()
                 }
             }
         }
-        .onChange(of: model.currentDirectoryPath) { scope = .directory }
     }
 
     private func fileTable(compact: Bool, isSearching: Bool, total: Int64) -> some View {

@@ -48,19 +48,16 @@ struct ScanIssueDetailsView: View {
                     if issues.isEmpty {
                         Text(language.text("暂无待处理路径")).font(.caption).foregroundStyle(.secondary)
                     } else {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 0) {
-                                ForEach(issues, id: \.path) { issue in
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(issue.path).textSelection(.enabled)
-                                            .pathContextMenu(issue.path)
-                                        Text(category.reason(for: issue, in: language)).foregroundStyle(.secondary)
-                                    }
-                                    .font(.caption)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.vertical, 5)
-                                    Divider()
+                        FileListTable(title: language.text("路径"), columns: {
+                            FileListCell(value: language.text("原因"), width: 172, tint: .secondary)
+                        }) {
+                            ForEach(issues, id: \.path) { issue in
+                                FileListRow(name: PathRules.name(of: issue.path), detail: issue.path) {
+                                    FileListCell(value: category.reason(for: issue, in: language), width: 172, tint: .secondary)
                                 }
+                                .textSelection(.enabled)
+                                .help(issue.path)
+                                .pathContextMenu(issue.path, canReveal: issue.code != ENOENT)
                             }
                         }
                     }

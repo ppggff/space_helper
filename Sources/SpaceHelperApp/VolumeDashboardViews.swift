@@ -49,7 +49,7 @@ struct DiskSpaceDistribution: View {
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
     let indexedBytes: Int64?
-    let indexedChange: Int64?
+    let indexedChange: () -> Int64?
     let browseDirectories: (() -> Void)?
     @State private var expandsData = false
 
@@ -98,7 +98,7 @@ struct DiskSpaceDistribution: View {
             if let indexedBytes {
                 Text(language.text("根目录索引（去重估算） \(language.bytes(indexedBytes))"))
             }
-            if report.complete, let indexedChange,
+            if report.complete, let indexedChange = indexedChange(),
                let delta = report.usedChanges[VolumeCapacitySample.dataMount] {
                 Text(language.text("卷与目录变化差额（估算）") + " " + language.signedBytes(delta - indexedChange))
             }

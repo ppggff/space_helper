@@ -1,31 +1,60 @@
 import SpaceHelperCore
 
 struct SpaceMapSummary {
-    static let leadingCount = 7
+    private static let leadingCount = 7
 
-    let leading: [SearchResult]
-    let otherCount: Int
+    let ordered: [SearchResult]
+    let visible: [SearchResult]
+    let leading: ArraySlice<SearchResult>
+    let hiddenCount: Int
+    let hiddenAllocated: Int64
     let otherAllocated: Int64
 
-    init(rows: [SearchResult]) {
-        var largest: [(index: Int, size: Int64)] = []
-        largest.reserveCapacity(Self.leadingCount + 1)
-        var remainingSize: Int64 = 0
-        for index in rows.indices {
-            let size = rows[index].displayAllocatedSize
-            if largest.count == Self.leadingCount, size <= largest[Self.leadingCount - 1].size {
-                remainingSize += size
-                continue
-            }
-            // Insert after equal-sized rows to preserve their original order.
-            let position = largest.firstIndex { $0.size < size } ?? largest.endIndex
-            largest.insert((index, size), at: position)
-            if largest.count > Self.leadingCount {
-                remainingSize += largest.removeLast().size
-            }
+    var otherCount: Int { ordered.count - leading.count }
+
+    init(rows: [SearchResult], minimumAllocated: Int64) {
+        let ordered = rows.sorted { $0.displayAllocatedSize > $1.displayAllocatedSize }
+        var hiddenCount = 0
+        var hiddenAllocated: Int64 = 0
+        let visible = ordered.filter { row in
+            guard row.metadata.kind == .file, row.displayAllocatedSize < minimumAllocated else { return true }
+            hiddenCount += 1
+            hiddenAllocated += row.displayAllocatedSize
+            return false
         }
-        leading = largest.map { rows[$0.index] }
-        otherCount = rows.count - largest.count
-        otherAllocated = remainingSize
+        leading = visible.prefix(Self.leadingCount)
+        self.ordered = ordered
+        self.visible = visible
+        self.hiddenCount = hiddenCount
+        self.hiddenAllocated = hiddenAllocated
+        otherAllocated = hiddenAllocated + visible.dropFirst(Self.leadingCount).reduce(0) { $0 + $1.displayAllocatedSize }
+    }
+
+    func otherRows(includesHidden: Bool) -> [SearchResult] {
+        if !includesHidden { return Array(visible.dropFirst(leading.count)) }
+        let shownOnMap = Set(leading.map(\.id))
+        return ordered.filter { !shownOnMap.contains($0.id) }
+    }
+
+    static func verifyMinimumSize() throws {
+        func row(_ id: UInt64, size: UInt64, kind: ItemKind = .file) -> SearchResult {
+            let metadata = FileMetadata(path: "/fixture/\(id)", identity: FileIdentity(deviceID: 1, fileID: id),
+                                        physicalDeviceID: 1, kind: kind, logicalSize: 1_000, allocatedSize: size,
+                                        dataAllocatedSize: size, linkCount: 1, cloneID: nil, cloneReferenceCount: 1,
+                                        flags: 0, extendedFlags: 0, modificationSeconds: 0, modificationNanoseconds: 0)
+            let totals = kind == .directory ? DirectoryTotals(logicalSize: 1_000, allocatedSize: Int64(size),
+                                                             fileCount: 1, directoryCount: 0) : nil
+            return SearchResult(metadata: metadata, totals: totals)
+        }
+        let rows = (0..<8).map { row(UInt64($0), size: UInt64(20 + $0)) }
+            + [row(8, size: 10), row(9, size: 9), row(10, size: 0), row(11, size: 2, kind: .directory)]
+        let filtered = SpaceMapSummary(rows: rows, minimumAllocated: 10)
+        let unfiltered = SpaceMapSummary(rows: rows, minimumAllocated: 0)
+        guard filtered.visible.count == 10, filtered.hiddenCount == 2, filtered.hiddenAllocated == 9,
+              filtered.otherAllocated == 41, filtered.otherCount == 5,
+              filtered.otherRows(includesHidden: false).map(\.displayAllocatedSize) == [20, 10, 2],
+              filtered.otherRows(includesHidden: true).count == 5, unfiltered.visible.count == 12
+        else { throw SelfTest.Failure("Display size threshold changed the treemap totals or hid a directory") }
+        print("SPACE_MAP_MINIMUM PASS (allocated size, inclusive threshold, folders, other totals)")
     }
 }

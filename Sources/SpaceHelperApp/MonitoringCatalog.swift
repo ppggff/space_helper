@@ -45,6 +45,7 @@ private struct StoredMonitoringSettings: Codable {
     var fileEventLatencyMS: Int?
     var diagnosticsEnabled: Bool?
     var allocationProbes: AllocationProbeSettings?
+    var spaceMapMinimumMB: Int?
 }
 
 enum MonitorLocationError: LocalizedError {
@@ -89,6 +90,13 @@ final class MonitoringCatalog: ObservableObject {
     }
     @Published var spaceMapStyle: SpaceMapStyle = .bars {
         didSet { saveSettings() }
+    }
+    @Published var spaceMapMinimumMB = 0 {
+        didSet { if oldValue != spaceMapMinimumMB { saveSettings() } }
+    }
+
+    var spaceMapMinimumAllocated: Int64 {
+        Int64(min(max(0, spaceMapMinimumMB), 1_000_000_000)) * 1_000_000
     }
     @Published var dashboardArrangement = DashboardArrangement() {
         didSet { saveSettings() }
@@ -176,6 +184,10 @@ final class MonitoringCatalog: ObservableObject {
         models[id]
     }
 
+    var startupVolumeModel: IndexViewModel? {
+        locations.first { $0.kind == .startupVolume && $0.path == "/" }.flatMap { models[$0.id] }
+    }
+
     var selectedLocation: MonitorLocation {
         locations.first { $0.id == selectedID } ?? locations[0]
     }
@@ -221,6 +233,7 @@ final class MonitoringCatalog: ObservableObject {
             activeIDs = stored.activeIDs
             showWindowAtLaunch = stored.showWindowAtLaunch
             spaceMapStyle = stored.spaceMapStyle.flatMap(SpaceMapStyle.init(rawValue:)) ?? .bars
+            spaceMapMinimumMB = min(max(0, stored.spaceMapMinimumMB ?? 0), 1_000_000_000)
             dashboardArrangement = stored.dashboardArrangement ?? DashboardArrangement()
             appearance = stored.appearance.flatMap(AppAppearance.init(rawValue:)) ?? .system
             interfaceLanguage = stored.interfaceLanguage.flatMap(InterfaceLanguage.init(rawValue:)) ?? .simplifiedChinese
@@ -592,7 +605,8 @@ final class MonitoringCatalog: ObservableObject {
             interfaceLanguage: interfaceLanguage.rawValue,
             fileEventLatencyMS: fileEventLatency.rawValue,
             diagnosticsEnabled: diagnosticsEnabled,
-            allocationProbes: allocationProbeSettings
+            allocationProbes: allocationProbeSettings,
+            spaceMapMinimumMB: spaceMapMinimumMB
         )
         do {
             try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)

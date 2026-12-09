@@ -1,4 +1,5 @@
 import SwiftUI
+import SpaceHelperCore
 
 struct AllocationProbeList: View {
     @Environment(\.dismiss) private var dismiss
@@ -40,20 +41,15 @@ struct AllocationProbeList: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    HStack(spacing: 8) {
-                        Text(language.text("路径")).frame(maxWidth: .infinity, alignment: .leading)
+                    FileListTable(title: language.text("名称"), columns: {
                         header("逻辑", width: 72)
                         header("已分配", width: 72)
                         header("上次复测", width: 84)
                         header("预计下次", width: 84)
                         header("状态", width: 72)
+                    }) {
+                        ForEach(rows.dropFirst(visiblePage * pageSize).prefix(pageSize)) { row in rowView(row) }
                     }
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    List(Array(rows.dropFirst(visiblePage * pageSize).prefix(pageSize))) { row in
-                        rowView(row)
-                    }
-                    .listStyle(.inset)
                 }
                 if lastPage > 0 {
                     HStack {
@@ -84,25 +80,20 @@ struct AllocationProbeList: View {
     }
 
     private func header(_ label: String.LocalizationValue, width: CGFloat) -> some View {
-        Text(language.text(label)).frame(width: width, alignment: .trailing)
+        FileListCell(value: language.text(label), width: width, tint: .secondary)
     }
 
     private func rowView(_ row: AllocationProbeRow) -> some View {
-        HStack(spacing: 8) {
-            Text(row.path)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .help(row.path)
-            Text(language.bytes(Int64(clamping: row.logical))).frame(width: 72, alignment: .trailing)
-            Text(language.bytes(Int64(clamping: row.allocated))).frame(width: 72, alignment: .trailing)
-            Text(row.lastAttempt.map(time) ?? "—").frame(width: 84, alignment: .trailing)
-            Text(time(row.nextAttempt)).frame(width: 84, alignment: .trailing)
-            Text(language.text(row.unreadable ? "暂不可读" : (row.lastAttempt == nil ? "待复测" : "已复测")))
-                .foregroundStyle(row.unreadable ? .orange : .secondary)
-                .frame(width: 72, alignment: .trailing)
+        FileListRow(name: PathRules.name(of: row.path), detail: (row.path as NSString).deletingLastPathComponent) {
+            FileListCell(value: language.bytes(Int64(clamping: row.logical)), width: 72)
+            FileListCell(value: language.bytes(Int64(clamping: row.allocated)), width: 72)
+            FileListCell(value: row.lastAttempt.map(time) ?? "—", width: 84)
+            FileListCell(value: time(row.nextAttempt), width: 84)
+            FileListCell(value: language.text(row.unreadable ? "暂不可读" : (row.lastAttempt == nil ? "待复测" : "已复测")),
+                         width: 72, tint: row.unreadable ? .orange : .secondary)
         }
-        .font(.caption.monospacedDigit())
+        .help(row.path)
+        .pathContextMenu(row.path)
     }
 
     private func time(_ date: Date) -> String {

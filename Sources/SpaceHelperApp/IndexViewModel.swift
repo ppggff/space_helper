@@ -1046,9 +1046,9 @@ final class IndexViewModel: ObservableObject {
         self[keyPath: keyPath] = value
     }
 
-    func historyReport(at directory: String) -> ActivityReport? {
+    func historyReport(at directory: String, interval: ChangeInterval? = nil, now: Date = Date()) -> ActivityReport? {
         guard PathRules.contains(directory, under: rootPath) else { return nil }
-        return activity?.report(directory: directory, interval: changeInterval.seconds)
+        return activity?.report(directory: directory, interval: (interval ?? changeInterval).seconds, now: now)
     }
 
     func indexedDirectoryTotals(at path: String) async -> DirectoryTotals? {
@@ -1107,10 +1107,6 @@ final class IndexViewModel: ObservableObject {
     var allocationProbeController: IndexController? {
         guard isMonitoring, startupTask == nil, !isStopping else { return nil }
         return controller
-    }
-
-    var showsStartupVolumeCapacity: Bool {
-        rootPath == "/" && (!isMonitoring || currentDirectoryPath == "/")
     }
 
     private func resetDirectoryChangeTracking() {
@@ -1438,6 +1434,7 @@ enum SelfTest {
     static func run() async throws {
         try VolumeHistory.verifyPersistence()
         try AllocationProbes.verifyRoundBudget()
+        try SpaceMapSummary.verifyMinimumSize()
         var swipe = DirectorySwipeGesture()
         swipe.add(horizontal: 2, vertical: 5, naturalScrolling: true)
         swipe.add(horizontal: 13, vertical: 3, naturalScrolling: true)
