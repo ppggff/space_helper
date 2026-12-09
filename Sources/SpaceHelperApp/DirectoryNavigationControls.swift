@@ -175,8 +175,12 @@ struct DashboardSwipeInput: NSViewRepresentable {
             }
             if !event.momentumPhase.isEmpty {
                 guard chartMomentum else { return event }
-                scrollChart?.scroll?(event.scrollingDeltaX)
-                if event.momentumPhase == .ended || event.momentumPhase == .cancelled { chartMomentum = false }
+                if event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+                    chartMomentum = false
+                    scrollChart = nil
+                } else {
+                    scrollChart?.scroll?(event.scrollingDeltaX)
+                }
                 return nil
             }
             if event.phase == .began {
@@ -186,14 +190,17 @@ struct DashboardSwipeInput: NSViewRepresentable {
                 if chartScrollIntent != nil { finishGesture(nil) }
             }
             if var intent = chartScrollIntent {
-                let delta = intent.advance(horizontal: event.scrollingDeltaX, vertical: event.scrollingDeltaY)
-                chartScrollIntent = intent
+                if event.phase != .cancelled, let delta = intent.advance(horizontal: event.scrollingDeltaX,
+                                                                         vertical: event.scrollingDeltaY) {
+                    scrollChart?.scroll?(delta)
+                }
                 if event.phase == .cancelled || event.phase == .ended {
                     chartScrollIntent = nil
                     chartMomentum = event.phase == .ended && intent.isHorizontal
-                    return event
+                    if !chartMomentum { scrollChart = nil }
+                } else {
+                    chartScrollIntent = intent
                 }
-                if let delta { scrollChart?.scroll?(delta) }
                 return intent.isHorizontal ? nil : event
             }
             if event.phase.isEmpty, abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY),

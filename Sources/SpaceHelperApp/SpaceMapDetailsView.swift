@@ -7,6 +7,7 @@ struct SpaceMapDetailsView: View {
     let rows: [SearchResult]
     @State private var selected: SearchResult?
     @ObservedObject var model: IndexViewModel
+    var isSheet = false
     var hasFilteredItems = false
     let close: () -> Void
 
@@ -18,7 +19,11 @@ struct SpaceMapDetailsView: View {
                 Text(selected?.metadata.name ?? title).font(.headline).textSelection(.enabled)
                     .pathContextMenu(for: current?.metadata, model: model)
                 Spacer(minLength: 10)
-                Button(language.text("返回图表"), action: close).buttonStyle(PanelLinkStyle())
+                if isSheet {
+                    Button(language.text("完成"), action: close).keyboardShortcut(.cancelAction)
+                } else {
+                    Button(language.text("返回图表"), action: close).buttonStyle(PanelLinkStyle())
+                }
             }
             if let selected = current {
                 ScrollView {
@@ -69,7 +74,6 @@ struct SpaceMapDetailsView: View {
                 }
             }
         }
-        .padding(.horizontal, FileListLayout.containerInset - DashboardPanelMetrics.inset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }

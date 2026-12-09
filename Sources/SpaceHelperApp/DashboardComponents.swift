@@ -190,26 +190,16 @@ struct SpaceMapView: View {
     let diskInterval: ChangeInterval
     let startupModel: IndexViewModel?
     let minimumAllocated: Int64
-    @State private var details: Details?
-    @State private var showsAllItems = false
+    @State private var showsOtherProjects = false
+    @State private var showsProjectSheet = false
+    @State private var showsAllDetailItems = false
+    @State private var hoveredItemID: String?
     @State private var summary = SpaceMapSummary(rows: [], minimumAllocated: 0)
 
     private var showsDisk: Bool { scope == .disk }
 
     private var volume: VolumeCapacityReport? {
         volumeHistory.reports[diskInterval]
-    }
-
-    private enum Details: Identifiable {
-        case small([String]), others, all
-
-        var id: String {
-            switch self {
-            case .small: return "small"
-            case .others: return "others"
-            case .all: return "all"
-            }
-        }
     }
 
     private func items(from summary: SpaceMapSummary) -> [MapItem] {
@@ -257,49 +247,57 @@ struct SpaceMapView: View {
                     Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
                 } else if !model.isMonitoring {
                     DirectoryMonitoringPlaceholder()
-                } else if let details {
-                    detailsView(details)
+                } else if showsOtherProjects {
+                    detailsView(isSheet: false)
                 } else if model.results.isEmpty {
                     Text(language.text("当前目录为空")).font(.caption2).foregroundStyle(.secondary)
                 } else {
-                    if style == .bars {
-                        let rows = showsAllItems ? summary.ordered : summary.visible
-                        VStack(alignment: .leading, spacing: 5) {
-                            if rows.isEmpty && summary.hiddenCount > 0 {
+                    VStack(alignment: .leading, spacing: 7) {
+                        if style == .bars {
+                            if summary.visible.isEmpty && summary.hiddenCount > 0 {
                                 Text(language.text("没有符合显示门槛的项目"))
                                     .font(.caption).foregroundStyle(.secondary)
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else {
-                                ScrollView { bars(rows) }
+                                ScrollView { bars(summary.visible) }
                             }
-                            hiddenItemsFooter
+                        } else {
+                            treemap(items(from: summary))
                         }
-                    } else {
-                        treemap(items(from: summary), otherCount: summary.otherCount)
+                        projectsFooter
                     }
                 }
             }
 
         }
+        .sheet(isPresented: $showsProjectSheet) {
+            detailsView(isSheet: true)
+                .padding(FileListLayout.containerInset)
+                .frame(minWidth: 420, idealWidth: 530, minHeight: 300, idealHeight: 420)
+                .environment(\.dashboardDragHandle, nil)
+        }
         .onChange(of: model.results, initial: true) { refreshSummary() }
         .onChange(of: minimumAllocated) {
-            showsAllItems = false
+            hoveredItemID = nil
+            showsAllDetailItems = false
             refreshSummary()
         }
-        .onChange(of: model.currentDirectoryPath) {
-            details = nil
-            showsAllItems = false
-        }
+        .onChange(of: model.currentDirectoryPath) { resetProjectDetails() }
         .onChange(of: ObjectIdentifier(model)) {
-            details = nil
-            showsAllItems = false
+            resetProjectDetails()
             refreshSummary()
         }
-        .onChange(of: style) { details = nil }
+        .onChange(of: style) { resetProjectDetails() }
         .onChange(of: scope) {
-            details = nil
+            resetProjectDetails()
             refreshSummary()
         }
+    }
+
+    private func resetProjectDetails() {
+        showsProjectSheet = false
+        showsOtherProjects = false
+        hoveredItemID = nil
     }
 
     private func refreshSummary() {
@@ -313,12 +311,55 @@ struct SpaceMapView: View {
         return activity.net
     }
 
-    @ViewBuilder private var hiddenItemsFooter: some View {
+    private func trackHover(_ id: String, hovering: Bool) {
+        if hovering { hoveredItemID = id }
+        else if hoveredItemID == id { hoveredItemID = nil }
+    }
+
+    private var footerItem: (name: String, bytes: Int64, result: SearchResult?)? {
+        guard let id = hoveredItemID ?? model.locatedPath else { return nil }
+        if style == .treemap, let item = items(from: summary).first(where: { $0.id == id }) {
+            return (item.name, item.allocated, item.result)
+        }
+        return summary.visible.first(where: { $0.id == id }).map {
+            ($0.metadata.name, $0.displayAllocatedSize, $0)
+        }
+    }
+
+    private var projectsFooter: some View {
+        HStack(spacing: 8) {
+            Button(language.text("查看全部项目")) {
+                showsAllDetailItems = false
+                showsProjectSheet = true
+            }
+            .buttonStyle(PanelLinkStyle())
+            .fixedSize()
+            Spacer(minLength: 0)
+            if let item = footerItem {
+                let size = language.bytes(item.bytes)
+                HStack(spacing: 4) {
+                    Text(item.name).truncationMode(.middle).minimumScaleFactor(0.8)
+                    Text("·")
+                    Text(size).monospacedDigit().fixedSize()
+                }
+                .font(.caption2).lineLimit(1)
+                .foregroundStyle(.secondary)
+                .help(item.name + " · " + size)
+                .pathContextMenu(for: item.result?.metadata, model: model)
+            } else if summary.hiddenCount > 0 {
+                Text(language.text("已隐藏 \(summary.hiddenCount) 项 · 共 \(language.bytes(summary.hiddenAllocated))"))
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .frame(height: 16)
+    }
+
+    @ViewBuilder private func hiddenItemsFooter(_ showsAll: Binding<Bool>) -> some View {
         if summary.hiddenCount > 0 {
             HStack(spacing: 5) {
-                Text(language.text(showsAllItems ? "已显示全部项目" : "已隐藏 \(summary.hiddenCount) 项 · 共 \(language.bytes(summary.hiddenAllocated))"))
+                Text(language.text(showsAll.wrappedValue ? "已显示全部项目" : "已隐藏 \(summary.hiddenCount) 项 · 共 \(language.bytes(summary.hiddenAllocated))"))
                     .foregroundStyle(.secondary).lineLimit(1)
-                Button(language.text(showsAllItems ? "使用门槛" : "显示全部")) { showsAllItems.toggle() }
+                Button(language.text(showsAll.wrappedValue ? "使用门槛" : "显示全部")) { showsAll.wrappedValue.toggle() }
                     .buttonStyle(PanelLinkStyle())
                     .fixedSize()
             }
@@ -351,56 +392,34 @@ struct SpaceMapView: View {
                 }
                 .font(.caption2)
                 .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == result.id))
+                .onHover { trackHover(result.id, hovering: $0) }
                 .pathContextMenu(for: result.metadata, model: model)
                 .accessibilityIdentifier("space-map-bar")
             }
         }
     }
 
-    @ViewBuilder private func treemap(_ items: [MapItem], otherCount: Int) -> some View {
+    @ViewBuilder private func treemap(_ items: [MapItem]) -> some View {
         let visible = items.filter { $0.allocated > 0 }
         if visible.isEmpty {
-            VStack(alignment: .leading, spacing: 7) {
-                Text(language.text("当前目录没有已分配空间")).foregroundStyle(.secondary)
-                Button(language.text("查看项目明细")) { details = .all }.buttonStyle(PanelLinkStyle())
-            }
-            .font(.caption2)
+            Text(language.text("当前目录没有已分配空间"))
+                .font(.caption2).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
             GeometryReader { geometry in
-                let footerHeight: CGFloat = 16
-                let footerGap: CGFloat = 9
-                let bounds = CGRect(x: 0, y: 0, width: geometry.size.width,
-                                    height: max(0, geometry.size.height - footerHeight - footerGap))
+                let bounds = CGRect(origin: .zero, size: geometry.size)
                 let rectangles = SpaceTreemapLayout.rectangles(for: visible.map { Double($0.allocated) }, in: bounds)
                 let tiles = Array(zip(visible, rectangles))
-                let small = tiles.compactMap { item, rectangle in
-                    rectangle.width < 72 || rectangle.height < 36 ? item.result?.id : nil
-                } + items.filter { $0.allocated == 0 }.compactMap { $0.result?.id }
-                VStack(alignment: .leading, spacing: footerGap) {
-                    ZStack(alignment: .topLeading) {
-                        ForEach(tiles, id: \.0.id) { item, rectangle in
-                            if rectangle.width > 1 && rectangle.height > 1 {
-                                tile(item, size: rectangle.size)
-                                    .frame(width: rectangle.width - 1, height: rectangle.height - 1)
-                                    .position(x: rectangle.midX, y: rectangle.midY)
-                            }
+                ZStack(alignment: .topLeading) {
+                    ForEach(tiles, id: \.0.id) { item, rectangle in
+                        if rectangle.width > 1 && rectangle.height > 1 {
+                            tile(item, size: rectangle.size)
+                                .frame(width: rectangle.width - 1, height: rectangle.height - 1)
+                                .position(x: rectangle.midX, y: rectangle.midY)
                         }
                     }
-                    .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)
-                    HStack(spacing: 12) {
-                        if !small.isEmpty { Button(language.text("小块明细（\(small.count)）")) { details = .small(small) } }
-                        if otherCount > 0 { Button(language.text("其他（\(otherCount) 项）")) { details = .others } }
-                        Button(language.text("查看全部项目")) { details = .all }
-                        if let item = items.first(where: { $0.id == model.locatedPath }) {
-                            Spacer(minLength: 2)
-                            Text(item.name + " · " + language.bytes(item.allocated))
-                                .font(.caption2).lineLimit(1).help(item.name)
-                                .pathContextMenu(for: item.result?.metadata, model: model)
-                        }
-                    }
-                    .buttonStyle(PanelLinkStyle())
-                    .frame(height: footerHeight)
                 }
+                .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)
             }
         }
     }
@@ -415,7 +434,11 @@ struct SpaceMapView: View {
         return Button {
             guard startsBrowseClick() else { return }
             if let result = item.result { model.select(result.metadata) }
-            else { details = .others }
+            else {
+                hoveredItemID = nil
+                showsAllDetailItems = false
+                showsOtherProjects = true
+            }
         } label: {
             shape.fill(colors[item.colorIndex % colors.count].opacity(0.24))
             .overlay {
@@ -441,34 +464,24 @@ struct SpaceMapView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(BrowseButtonStyle(selected: selected))
-        .help(([item.name] + values).joined(separator: " · "))
+        .onHover { trackHover(item.id, hovering: $0) }
         .accessibilityLabel(item.name)
         .accessibilityValue(values.joined(separator: "，"))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .pathContextMenu(for: item.result?.metadata, model: model)
     }
 
-    private func detailsView(_ choice: Details) -> some View {
-        let title: String
-        let rows: [SearchResult]
-        switch choice {
-        case .others:
-            title = language.text("其他项目")
-            rows = summary.otherRows(includesHidden: showsAllItems)
-        case .small(let paths):
-            title = language.text("小块明细")
-            let names = Set(paths)
-            rows = summary.visible.filter { names.contains($0.id) }
-        case .all:
-            title = language.text("项目明细")
-            rows = showsAllItems ? summary.ordered : summary.visible
-        }
+    private func detailsView(isSheet: Bool) -> some View {
+        let title = language.text(isSheet ? "项目明细" : "其他项目")
+        let rows = isSheet ? (showsAllDetailItems ? summary.ordered : summary.visible)
+            : summary.otherRows(includesHidden: showsAllDetailItems)
         return VStack(alignment: .leading, spacing: 5) {
-            SpaceMapDetailsView(title: title, rows: rows, model: model,
-                                hasFilteredItems: choice.id != "small" && !showsAllItems && summary.hiddenCount > 0,
-                                close: { details = nil }).id(choice.id)
-            if choice.id != "small" { hiddenItemsFooter }
+            SpaceMapDetailsView(title: title, rows: rows, model: model, isSheet: isSheet,
+                                hasFilteredItems: !showsAllDetailItems && summary.hiddenCount > 0,
+                                close: resetProjectDetails)
+            hiddenItemsFooter($showsAllDetailItems)
         }
+        .padding(.horizontal, isSheet ? 0 : FileListLayout.containerInset - DashboardPanelMetrics.inset)
     }
 
     private func share(of allocated: Int64) -> Double {
@@ -548,8 +561,7 @@ struct ChangeView: View {
                                     Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
                                 }
                             } else {
-                                fileSummary
-                                TrendView(model: model, plotHeight: height)
+                                TrendView(model: model, plotHeight: height) { fileSummary }
                                     .id([model.rootPath, model.currentDirectoryPath, model.changeInterval.rawValue])
                                 fileChanges(changes)
                             }
@@ -564,37 +576,34 @@ struct ChangeView: View {
         }
     }
 
-    @ViewBuilder private var fileSummary: some View {
-        HStack {
-            Text(language.text("净变化")).font(.caption2).foregroundStyle(.secondary)
-            Text(language.signedBytes(model.intervalChangeBytes))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(MetricView.changeTint(model.intervalChangeBytes))
-            if !model.hasFullChangeHistory {
-                Spacer(minLength: 4)
-                Text(language.text("历史积累中"))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
+    private var fileSummary: some View {
         let probed = model.activitySources[ActivitySource.allocationProbe.rawValue] ?? 0
         let reconciled = model.activityCorrection - probed
-        if reconciled != 0 {
-            Text(language.text("其中对账补齐 \(language.signedBytes(reconciled))")).font(.caption2)
-        }
-        if probed != 0 {
-            Text(language.text("复测发现 \(language.signedBytes(probed))")).font(.caption2)
-                .help(language.text("复测差额计入发现时刻，实际变化可能发生在两次读取之间。"))
-        }
-        if model.activityLimited || model.activityGap || model.pastCoverageIncomplete || !model.uncoveredPaths.isEmpty {
-            Text([model.activityLimited ? language.text("部分明细已汇总") : nil,
-                  model.activityGap ? language.text("区间含监控中断") : nil,
-                  model.pastCoverageIncomplete ? language.text("区间覆盖不完整")
-                    : (model.uncoveredPaths.isEmpty ? nil : language.text("当前目录含未覆盖路径"))]
-                .compactMap { $0 }.joined(separator: " · "))
-                .font(.caption2).foregroundStyle(.secondary)
-                .help(model.uncoveredPaths.prefix(20).joined(separator: "\n"))
+        let notes = [model.pastCoverageIncomplete ? language.text("区间覆盖不完整")
+                        : (model.uncoveredPaths.isEmpty ? nil : language.text("当前目录含未覆盖路径")),
+                     model.activityGap ? language.text("区间含监控中断") : nil,
+                     model.activityLimited ? language.text("部分明细已汇总") : nil,
+                     reconciled == 0 ? nil : language.text("其中对账补齐 \(language.signedBytes(reconciled))"),
+                     probed == 0 ? nil : language.text("复测发现 \(language.signedBytes(probed))")]
+            .compactMap { $0 }
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 5) {
+                Text(language.text("净变化")).font(.caption2).foregroundStyle(.secondary)
+                Text(language.signedBytes(model.intervalChangeBytes))
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(MetricView.changeTint(model.intervalChangeBytes))
+                    .layoutPriority(1)
+                if !model.hasFullChangeHistory {
+                    Text(language.text("历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            if !notes.isEmpty {
+                Text(notes.joined(separator: " · "))
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    .help((notes + (probed == 0 ? [] : [language.text("复测差额计入发现时刻，实际变化可能发生在两次读取之间。")])
+                           + Array(model.uncoveredPaths.prefix(20))).joined(separator: "\n"))
+            }
         }
     }
 

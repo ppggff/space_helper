@@ -1,10 +1,11 @@
 import SwiftUI
 import SpaceHelperCore
 
-struct TrendView: View {
+struct TrendView<Summary: View>: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
     let plotHeight: CGFloat
+    @ViewBuilder var summary: () -> Summary
     @State private var hoverX: CGFloat?
     @State private var viewport = TrendViewport()
 
@@ -18,7 +19,11 @@ struct TrendView: View {
         let trend = viewport.window(live: live, earliest: earliest)
             .flatMap { model.historicalTrend(in: $0, now: now) } ?? current
         VStack(spacing: 2) {
-            TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
+            HStack(alignment: .top, spacing: 6) {
+                summary()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
+            }
             chart(trend)
                 .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest))
                 .frame(height: plotHeight)

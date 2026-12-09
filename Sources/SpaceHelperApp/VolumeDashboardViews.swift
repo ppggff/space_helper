@@ -182,15 +182,16 @@ struct VolumeAvailabilitySection: View {
         let points = report.segments.joined()
         let low = points.min { $0.available < $1.available }
         let delta = report.availableChange
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 8) {
-                metric(language.text("磁盘可用空间"), value: language.bytes(report.latest.available))
-                metric(language.text("可用空间变化"), value: delta.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) } ?? "—",
-                       tint: delta.map { MetricView.changeTint(-$0) } ?? .secondary)
-                metric(language.text("最低可用"), value: low.map { language.bytes($0.available) } ?? "—",
-                       note: low.map { sampleTime($0.date) })
+        VStack(alignment: .leading, spacing: 4) {
+            VolumeAvailabilityPlot(report: report, history: history, plotHeight: plotHeight) {
+                HStack(alignment: .top, spacing: 5) {
+                    metric(language.text("磁盘可用空间"), value: language.bytes(report.latest.available))
+                    metric(language.text("可用空间变化"), value: delta.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) } ?? "—",
+                           tint: delta.map { MetricView.changeTint(-$0) } ?? .secondary)
+                    metric(language.text("最低可用"), value: low.map { language.bytes($0.available) } ?? "—",
+                           note: low.map { sampleTime($0.date) })
+                }
             }
-            VolumeAvailabilityPlot(report: report, history: history, plotHeight: plotHeight)
             if let volume = VolumeDisplayRow.rows(for: report, includesAvailable: false)
                 .max(by: { ($0.change?.magnitude ?? 0) < ($1.change?.magnitude ?? 0) }),
                let change = volume.change, change != 0 {
@@ -207,14 +208,23 @@ struct VolumeAvailabilitySection: View {
     }
 
     private func metric(_ title: String, value: String, tint: Color = .primary, note: String? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 1) {
             Text(title).font(.caption2).foregroundStyle(.secondary)
-            Text(value).font(.subheadline.monospacedDigit().weight(.semibold))
-                .foregroundStyle(tint).minimumScaleFactor(0.8)
-            if let note { Text(note).font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
+            ViewThatFits(in: .horizontal) {
+                if let note {
+                    HStack(spacing: 3) {
+                        Text(value).font(.caption.monospacedDigit().weight(.semibold)).foregroundStyle(tint)
+                        Text(note).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    .fixedSize()
+                }
+                Text(value).font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(tint).minimumScaleFactor(0.8)
+            }
         }
         .lineLimit(1)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .help(([title, value] + (note.map { [$0] } ?? [])).joined(separator: " · "))
     }
 
     private func sampleTime(_ date: Date) -> String {
@@ -244,11 +254,12 @@ struct VolumeAvailabilityScale {
     }
 }
 
-private struct VolumeAvailabilityPlot: View {
+private struct VolumeAvailabilityPlot<Summary: View>: View {
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
     let history: VolumeHistoryModel
     let plotHeight: CGFloat
+    @ViewBuilder var summary: () -> Summary
     @State private var hover: CGFloat?
     @State private var viewport = TrendViewport()
     @State private var historicalTrend: VolumeCapacityTrend?
@@ -261,29 +272,41 @@ private struct VolumeAvailabilityPlot: View {
         let live = min(report.from, end - 1)...end
         let earliest = history.historyStart ?? live.lowerBound
         let liveTrend = VolumeCapacityTrend(range: live, segments: report.segments, complete: report.complete)
-        let requested = viewport.window(live: live, earliest: earliest)
-        let range = requested ?? live
-        let cached = requested == nil ? liveTrend : historicalTrend ?? liveTrend
-        let isLoading = requested != nil && historicalTrend?.range != range
-        let segments = cached.range == range ? cached.segments : cached.segments.compactMap { segment in
-            let visible = segment.filter { range.contains($0.date) }
-            return visible.isEmpty ? nil : visible
+        let window = viewport.window(live: live, earliest: earliest)
+        let request = window.flatMap { window in
+            historicalTrend?.covers(window) == true ? nil : VolumeCapacityTrend.bufferedRange(
+                around: window, within: min(earliest, live.lowerBound)...live.upperBound
+            )
         }
+        // Keep the previous plotted window while a new range is loading.
+        let displayed = window == nil ? liveTrend : displayedTrend ?? liveTrend
         VStack(spacing: 2) {
-            TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
-            chart(range: range, segments: segments, complete: cached.complete, isLoading: isLoading)
+            HStack(alignment: .top, spacing: 6) {
+                summary()
+                TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
+            }
+            chart(range: displayed.range, segments: displayed.segments, complete: displayed.complete,
+                  isLoading: request != nil)
                 .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest,
                                                 leadingInset: axisWidth + axisGap + 4))
                 .frame(height: plotHeight)
         }
-        .task(id: requested) {
-            guard let requested else {
-                historicalTrend = nil
-                return
-            }
-            let result = await history.trend(in: requested)
-            guard !Task.isCancelled else { return }
+        .onChange(of: window, initial: true) { updateDisplayedTrend(for: window) }
+        .task(id: request) {
+            guard let request else { return }
+            guard let result = await history.trend(in: request), !Task.isCancelled else { return }
             historicalTrend = result
+            updateDisplayedTrend(for: viewport.window(live: live, earliest: earliest))
+        }
+    }
+
+    @State private var displayedTrend: VolumeCapacityTrend?
+
+    private func updateDisplayedTrend(for window: ClosedRange<Date>?) {
+        if let window, let historicalTrend, historicalTrend.covers(window) {
+            displayedTrend = historicalTrend.showing(window)
+        } else if window == nil {
+            displayedTrend = nil
         }
     }
 
@@ -304,7 +327,7 @@ private struct VolumeAvailabilityPlot: View {
             HStack {
                 Text(time(range.lowerBound, in: range))
                 Spacer()
-                if isLoading && segments.isEmpty { Text(language.text("正在载入历史")) }
+                if isLoading { Text(language.text("正在载入历史")) }
                 else if !isLoading && segments.isEmpty { Text(language.text("此时段无样本")) }
                 else if !isLoading && !complete { Text(language.text("部分区间无样本")) }
                 Spacer()

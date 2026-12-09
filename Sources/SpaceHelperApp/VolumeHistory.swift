@@ -107,6 +107,32 @@ struct VolumeCapacityTrend: Equatable, Sendable {
     let range: ClosedRange<Date>
     let segments: [[VolumeChartPoint]]
     let complete: Bool
+
+    /// Align requests so a continuous pan can reuse nearby samples.
+    static func bufferedRange(around window: ClosedRange<Date>, within limits: ClosedRange<Date>) -> ClosedRange<Date> {
+        let duration = max(1, window.upperBound.timeIntervalSince(window.lowerBound))
+        let step = pow(2, ceil(log2(duration)))
+        let center = window.lowerBound.addingTimeInterval(duration / 2).timeIntervalSinceReferenceDate
+        let bucket = Date(timeIntervalSinceReferenceDate: floor(center / step) * step)
+        return max(limits.lowerBound, bucket - step)...min(limits.upperBound, bucket + 2 * step)
+    }
+
+    func covers(_ window: ClosedRange<Date>) -> Bool {
+        range.contains(window.lowerBound) && range.contains(window.upperBound)
+            && range.upperBound.timeIntervalSince(range.lowerBound) <= 8 * window.upperBound.timeIntervalSince(window.lowerBound)
+    }
+
+    func showing(_ window: ClosedRange<Date>) -> Self {
+        guard range != window else { return self }
+        let visible = segments.compactMap { segment -> [VolumeChartPoint]? in
+            let points = segment.filter { window.contains($0.date) }
+            return points.isEmpty ? nil : points
+        }
+        let complete = visible.count == 1
+            && visible.first?.first.map { $0.date.timeIntervalSince(window.lowerBound) <= 90 } == true
+            && visible.last?.last.map { window.upperBound.timeIntervalSince($0.date) <= 90 } == true
+        return Self(range: window, segments: visible, complete: complete)
+    }
 }
 
 @MainActor
@@ -389,6 +415,17 @@ extension VolumeHistory {
               !empty.complete, empty.segments.isEmpty else {
             throw SelfTest.Failure("A historical disk window lost an extremum or drew through an outage")
         }
+        let limits = (start - 120)...(start + 60)
+        let firstWindow = (start - 1)...(start + 15)
+        let nextWindow = start...(start + 16)
+        let buffered = VolumeCapacityTrend.bufferedRange(around: firstWindow, within: limits)
+        let cached = restored.trend(in: buffered)
+        guard buffered == VolumeCapacityTrend.bufferedRange(around: nextWindow, within: limits),
+              cached.covers(firstWindow), cached.covers(nextWindow),
+              !cached.covers((start + 7)...(start + 9)),
+              cached.showing((start + 5)...(start + 15)) == narrow else {
+            throw SelfTest.Failure("Panning the disk trend did not reuse nearby samples or recover the visible window")
+        }
         let quiet = VolumeAvailabilityScale(minimum: 3_370_000_000, maximum: 3_371_000_000)
         let shifted = VolumeAvailabilityScale(minimum: 3_369_000_000, maximum: 3_372_000_000)
         let overnight = VolumeAvailabilityScale(minimum: 3_020_000_000, maximum: 22_270_000_000)
@@ -403,6 +440,6 @@ extension VolumeHistory {
         guard restored.reports(at: second)[.session]?.availableChange == -50 else {
             throw SelfTest.Failure("Volume capacity history borrowed a baseline from a previous app session")
         }
-        print("VOLUME_HISTORY PASS (diagnostic import, restart, extrema, gaps, historical windows, session and disk scale)")
+        print("VOLUME_HISTORY PASS (diagnostic import, restart, extrema, gaps, buffered panning, session and disk scale)")
     }
 }

@@ -49,11 +49,6 @@ struct TrendNavigation: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            if viewport.historical != nil {
-                Text(language.text("图表历史"))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
             zoomButton("缩短时间范围", icon: "plus", factor: 2)
             zoomButton("扩大时间范围", icon: "minus", factor: 0.5)
             if viewport.historical != nil {
@@ -63,6 +58,7 @@ struct TrendNavigation: View {
             }
         }
         .font(.caption2)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func zoomButton(_ title: String.LocalizationValue, icon: String, factor: Double) -> some View {
