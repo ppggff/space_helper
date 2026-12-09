@@ -132,7 +132,7 @@ struct PanelView<Trailing: View, Content: View>: View {
             Image(systemName: showsDisk ? "internaldrive" : "folder")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
-                .opacity(0.85)
+                .opacity(0.6)
                 .frame(width: 22, height: 22)
                 .contentShape(Rectangle())
         }

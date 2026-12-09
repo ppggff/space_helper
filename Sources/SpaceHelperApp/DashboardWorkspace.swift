@@ -355,6 +355,7 @@ private struct DashboardDropEdge: View {
 
 private struct DashboardSplit<First: View, Second: View>: View {
     @Environment(\.interfaceLanguage) private var language
+    @Environment(\.displayScale) private var displayScale
     let axis: Axis
     @Binding var fraction: Double
     @ViewBuilder var first: First
@@ -370,10 +371,13 @@ private struct DashboardSplit<First: View, Second: View>: View {
             let available = max(0, (horizontal ? geometry.size.width : geometry.size.height) - spacing)
             let minShare = Double(min(0.45, (horizontal ? 210 : 148) / max(1, available)))
             let clamped = min(1 - minShare, max(minShare, dragFraction ?? fraction))
+            // At fractional split positions, text and symbols can round to different pixel rows.
+            let firstLength = min(available, (available * clamped * displayScale).rounded() / displayScale)
+            let secondLength = available - firstLength
             let layout = horizontal ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             layout {
-                first.frame(width: horizontal ? available * clamped : nil,
-                            height: horizontal ? nil : available * clamped)
+                first.frame(width: horizontal ? firstLength : nil,
+                            height: horizontal ? nil : firstLength)
                 Rectangle().fill(.clear)
                     .overlay {
                         Capsule().fill(hovering || dragStart != nil ? Color.accentColor.opacity(0.55) : Color.secondary.opacity(0.34))
@@ -399,8 +403,8 @@ private struct DashboardSplit<First: View, Second: View>: View {
                     .accessibilityAdjustableAction { direction in
                         fraction = min(1 - minShare, max(minShare, clamped + (direction == .increment ? 0.05 : -0.05)))
                     }
-                second.frame(width: horizontal ? available * (1 - clamped) : nil,
-                             height: horizontal ? nil : available * (1 - clamped))
+                second.frame(width: horizontal ? secondLength : nil,
+                             height: horizontal ? nil : secondLength)
             }
         }
     }
