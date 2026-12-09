@@ -77,6 +77,58 @@ struct TrendNavigation: View {
     }
 }
 
+struct TrendChartFrame<Summary: View, Plot: View>: View {
+    @Binding var viewport: TrendViewport
+    let live: ClosedRange<Date>
+    let earliest: Date
+    let height: CGFloat
+    @ViewBuilder var summary: () -> Summary
+    @ViewBuilder var plot: () -> Plot
+
+    var body: some View {
+        VStack(spacing: 2) {
+            HStack(alignment: .top, spacing: 6) {
+                summary()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
+            }
+            plot()
+                .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest))
+                .frame(height: height)
+        }
+    }
+}
+
+struct TrendTimeAxis: View {
+    let start: String
+    let end: String
+    var detail: String? = nil
+
+    static let plotInset: CGFloat = 4
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(start).layoutPriority(1)
+            Spacer(minLength: 2)
+            if let detail { Text(detail).help(detail) }
+            Spacer(minLength: 2)
+            Text(end).layoutPriority(1)
+        }
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .padding(.horizontal, Self.plotInset)
+    }
+
+    static func label(_ date: Date, in range: ClosedRange<Date>, historical: Bool, precise: Bool,
+                      language: InterfaceLanguage) -> String {
+        let showDate = !Calendar.current.isDate(range.lowerBound, inSameDayAs: range.upperBound)
+            || (historical && !Calendar.current.isDateInToday(date))
+        return date.formatted(Date.FormatStyle(date: showDate ? .abbreviated : .omitted,
+                                               time: precise ? .standard : .shortened, locale: language.locale))
+    }
+}
+
 /// Both charts use the dashboard's scroll monitor so a swipe has a single owner.
 final class TrendChartInput {
     weak var region: TrendChartGestureRegion.Region?
@@ -86,19 +138,19 @@ struct TrendChartInteraction: ViewModifier {
     @Binding var viewport: TrendViewport
     let live: ClosedRange<Date>
     let earliest: Date
-    var leadingInset: CGFloat = 4
     @GestureState private var pinch: MagnifyGesture.Value?
 
     func body(content: Content) -> some View {
         GeometryReader { geometry in
-            let plotWidth = max(1, geometry.size.width - leadingInset - 4)
+            let inset = TrendTimeAxis.plotInset
+            let plotWidth = max(1, geometry.size.width - 2 * inset)
             content
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .contentShape(Rectangle())
                 .simultaneousGesture(MagnifyGesture().updating($pinch) { value, state, _ in state = value })
                 .onChange(of: pinch) { previous, current in
                     guard let current else { return }
-                    let anchor = min(1, max(0, (current.startLocation.x - leadingInset) / plotWidth))
+                    let anchor = min(1, max(0, (current.startLocation.x - inset) / plotWidth))
                     let factor = current.magnification / (previous?.magnification ?? 1)
                     viewport.zoom(by: factor, anchor: anchor, live: live, earliest: earliest)
                 }

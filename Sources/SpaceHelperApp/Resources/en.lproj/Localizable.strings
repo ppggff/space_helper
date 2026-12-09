@@ -351,6 +351,7 @@
 "磁盘可用空间" = "Disk free space";
 "部分区间无样本" = "Samples missing for part of the interval";
 "磁盘可用空间趋势" = "Disk free space trend";
+"磁盘空间趋势" = "Disk space trends";
 "复测发现 %@" = "Found by rechecking %@";
 "磁盘容量历史积累中" = "Collecting disk capacity history";
 "复测差额计入发现时刻，实际变化可能发生在两次读取之间。" = "Rechecked changes appear at the detection time. The change may have occurred between readings.";
@@ -360,6 +361,7 @@
 "已折叠" = "Collapsed";
 "卷" = "Volume";
 "已用" = "Used";
+"可用" = "Free";
 "切换到目录" = "Switch to Directory";
 "切换到磁盘" = "Switch to Disk";
 "当前视图" = "Current View";

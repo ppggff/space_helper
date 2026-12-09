@@ -99,6 +99,7 @@ final class VolumeDiagnostics: @unchecked Sendable {
         if diagnosticsEnabled {
             var event = DiagnosticsEvent(category: jump ? "volume_capacity_jump" : "volume_capacity")
             event.details["availableBytes"] = String(sample.available)
+            if let capacity = sample.capacity { event.details["capacityBytes"] = String(capacity) }
             if let delta { event.details["deltaBytes"] = String(delta) }
             event.details["uptime"] = String(uptime)
             event.details["startupDevice"] = capture.startupDevice

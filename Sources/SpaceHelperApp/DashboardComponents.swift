@@ -552,7 +552,7 @@ struct ChangeView: View {
                 GeometryReader { geometry in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 5) {
-                            let height = min(260, max(62, geometry.size.height * 0.44))
+                            let height = min(260, max(84, geometry.size.height * 0.44))
                             if showsDisk {
                                 if let volume {
                                     VolumeAvailabilitySection(report: volume, history: volumeHistory, plotHeight: height)

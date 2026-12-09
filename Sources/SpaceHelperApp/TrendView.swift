@@ -18,16 +18,8 @@ struct TrendView<Summary: View>: View {
         let live = min(start, end - 1)...end
         let trend = viewport.window(live: live, earliest: earliest)
             .flatMap { model.historicalTrend(in: $0, now: now) } ?? current
-        VStack(spacing: 2) {
-            HStack(alignment: .top, spacing: 6) {
-                summary()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
-            }
+        TrendChartFrame(viewport: $viewport, live: live, earliest: earliest, height: plotHeight, summary: summary) {
             chart(trend)
-                .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest))
-                .frame(height: plotHeight)
-                .frame(maxWidth: .infinity)
                 .accessibilityIdentifier("file-activity-trend")
         }
     }
@@ -38,16 +30,8 @@ struct TrendView<Summary: View>: View {
                 GeometryReader { geometry in
                     plot(trend, size: geometry.size)
                 }
-                HStack(spacing: 4) {
-                    Text(time(trend.from, in: trend))
-                    Spacer(minLength: 2)
-                    if trend.resolution > 1 { Text(trend.resolution == 60 ? language.text("按分钟") : language.text("按小时")) }
-                    Spacer(minLength: 2)
-                    Text(time(trend.through, in: trend))
-                }
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                TrendTimeAxis(start: time(trend.from, in: trend), end: time(trend.through, in: trend),
+                              detail: trend.resolution > 1 ? language.text(trend.resolution == 60 ? "按分钟" : "按小时") : nil)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(trend.points.last.map {
@@ -62,7 +46,7 @@ struct TrendView<Summary: View>: View {
     }
 
     private func plot(_ trend: ActivityTrend, size: CGSize) -> some View {
-        let inset: CGFloat = 4
+        let inset = TrendTimeAxis.plotInset
         let plotWidth = max(0, size.width - 2 * inset)
         let plotHeight = max(0, size.height - 2 * inset)
         let duration = max(1, trend.through.timeIntervalSince(trend.from))
@@ -161,10 +145,7 @@ struct TrendView<Summary: View>: View {
     }
 
     private func time(_ date: Date, in trend: ActivityTrend) -> String {
-        let showDate = !Calendar.current.isDate(trend.from, inSameDayAs: trend.through)
-            || (viewport.historical != nil && !Calendar.current.isDateInToday(date))
-        return date.formatted(Date.FormatStyle(date: showDate ? .abbreviated : .omitted,
-                                               time: trend.resolution == 1 ? .standard : .shortened,
-                                               locale: language.locale))
+        TrendTimeAxis.label(date, in: trend.from...trend.through, historical: viewport.historical != nil,
+                            precise: trend.resolution == 1, language: language)
     }
 }
