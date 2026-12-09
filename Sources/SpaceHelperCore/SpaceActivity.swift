@@ -76,6 +76,7 @@ struct MonitoringGap: Codable, Sendable {
 public struct ActivityArchive: Codable, Sendable {
     var root: String
     var scope: [String]
+    var fileSystemVolumeUUID: String?
     var began: Date
     var saved: Date
     var hours: [Int: ActivityBucket]
@@ -178,20 +179,30 @@ public final class SpaceActivity: @unchecked Sendable {
         issuesSince = hour
     }
 
-    public func archive(scope: [String], eventID: UInt64, records: Int, allocated: Int64, now: Date = Date()) -> ActivityArchive {
+    public func archive(scope: [String], fileSystemVolumeUUID: String? = nil, eventID: UInt64,
+                        records: Int, allocated: Int64, now: Date = Date()) -> ActivityArchive {
         lock.withLock {
             let second = Int(now.timeIntervalSince1970)
             retainIssues(through: second / 3600)
             prune(at: second)
-            return ActivityArchive(root: root, scope: scope, began: began, saved: now,
+            return ActivityArchive(root: root, scope: scope, fileSystemVolumeUUID: fileSystemVolumeUUID, began: began, saved: now,
                                    hours: hours, minutes: minutes, gaps: gaps, unavailable: unavailable,
                                    eventID: eventID, records: records, allocated: allocated)
         }
     }
 
-    public func restore(_ archive: ActivityArchive, scope: [String], eventID: UInt64, records: Int, allocated: Int64) {
+    public func restore(_ archive: ActivityArchive, scope: [String], fileSystemVolumeUUID: String? = nil,
+                        eventID: UInt64, records: Int, allocated: Int64) {
         lock.withLock {
-            guard archive.root == root, archive.scope == scope, archive.began <= archive.saved else { return }
+            guard archive.root == root, archive.began <= archive.saved else { return }
+            let sameJournalScope = archive.scope == scope
+            if let savedVolumeUUID = archive.fileSystemVolumeUUID, let fileSystemVolumeUUID {
+                // The first scope entry identifies the FSEvents journal. The rest are exclusions.
+                guard savedVolumeUUID == fileSystemVolumeUUID,
+                      archive.scope.dropFirst() == scope.dropFirst() else { return }
+            } else {
+                guard sameJournalScope else { return }
+            }
             began = archive.began
             hours = archive.hours
             minutes = archive.minutes
@@ -205,7 +216,8 @@ public final class SpaceActivity: @unchecked Sendable {
                     gaps.replaceSubrange(0..<2, with: [combined])
                 }
             }
-            skipStartupCorrections = archive.eventID != eventID || archive.records != records || archive.allocated != allocated
+            skipStartupCorrections = !sameJournalScope || archive.eventID != eventID
+                || archive.records != records || archive.allocated != allocated
             prune(at: Int(started.timeIntervalSince1970))
         }
     }

@@ -76,6 +76,57 @@ final class ActivityTests: XCTestCase {
         XCTAssertTrue(resumed.report(directory: "/r", interval: 86400, now: start + 5600).children.isEmpty)
     }
 
+    func testHistorySurvivesAReplacedEventJournalOnTheSameVolume() throws {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let first = SpaceActivity(root: "/r", now: start)
+        first.record(["/r/file": 4096], source: .live, now: start + 5)
+        let archive = first.archive(scope: ["old-journal", "/r/excluded"], fileSystemVolumeUUID: "volume",
+                                    eventID: 10, records: 2, allocated: 4096, now: start + 8)
+        let loaded = try JSONDecoder().decode(ActivityArchive.self, from: JSONEncoder().encode(archive))
+        let resumed = SpaceActivity(root: "/r", now: start + 15)
+        resumed.restore(loaded, scope: ["new-journal", "/r/excluded"], fileSystemVolumeUUID: "volume",
+                        eventID: 10, records: 2, allocated: 4096)
+        resumed.record(["/r/file": 16_384], source: .replay, now: start + 16)
+        resumed.record(["/r/file": 8192], source: .recovery, now: start + 17)
+        resumed.record(["/r/file": 512], source: .live, now: start + 20)
+
+        let report = resumed.report(directory: "/r", interval: 86_400, now: start + 90)
+        XCTAssertEqual(report.net, 4608)
+        XCTAssertEqual(report.trend?.gaps, [(start + 8)..<(start + 15)])
+
+        resumed.caughtUp()
+        resumed.record(["/r/file": 128], source: .recovery, now: start + 95)
+        XCTAssertEqual(resumed.report(directory: "/r", interval: 86_400, now: start + 100).net, 4736)
+    }
+
+    func testHistoryDoesNotFollowAnUnverifiedVolumeOrDifferentExclusions() {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let days: Double = 86_400
+        let scope = ["old-journal", "/r/excluded"]
+        let newJournal = ["new-journal", "/r/excluded"]
+        let first = SpaceActivity(root: "/r", now: start)
+        first.record(["/r/file": 4096], source: .live, now: start + 5)
+        let identified = first.archive(scope: scope, fileSystemVolumeUUID: "volume", eventID: 10, records: 2,
+                                       allocated: 4096, now: start + 8)
+        let legacy = first.archive(scope: scope, eventID: 10, records: 2, allocated: 4096, now: start + 8)
+        let rejected: [(ActivityArchive, [String], String?)] = [
+            (identified, scope, "different-volume"),
+            (identified, ["new-journal", "/r/other-exclusion"], "volume"),
+            (identified, newJournal, nil),
+            (legacy, newJournal, "volume"),
+        ]
+        for (archive, resumeScope, volume) in rejected {
+            let resumed = SpaceActivity(root: "/r", now: start + 15)
+            resumed.restore(archive, scope: resumeScope, fileSystemVolumeUUID: volume,
+                            eventID: 10, records: 2, allocated: 4096)
+            XCTAssertEqual(resumed.report(directory: "/r", interval: days, now: start + 90).net, 0)
+        }
+
+        let upgraded = SpaceActivity(root: "/r", now: start + 15)
+        upgraded.restore(legacy, scope: scope, fileSystemVolumeUUID: "volume", eventID: 10, records: 2, allocated: 4096)
+        XCTAssertEqual(upgraded.report(directory: "/r", interval: days, now: start + 90).net, 4096)
+    }
+
     func testDelayedOfflineWriteDoesNotRaiseLiveRate() {
         let start = Int64(Date().timeIntervalSince1970) - 10
         let history = SpaceActivity(root: "/r", now: Date(timeIntervalSince1970: Double(start)))

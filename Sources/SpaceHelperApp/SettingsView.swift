@@ -163,10 +163,7 @@ struct SettingsView: View {
         switch catalog.diskAccessStatus {
         case .denied: return "受保护文件读取被拒绝"
         case .inconclusive: return "尚未确认受保护文件访问"
-        case .granted:
-            guard let model = catalog.model(for: targetLocation.id), model.isMonitoring,
-                  model.permissionIssueCount > 0 else { return nil }
-            return "\(model.permissionIssueCount) 个路径访问受限"
+        case .granted: return nil
         }
     }
 

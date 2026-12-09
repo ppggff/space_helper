@@ -207,7 +207,6 @@
 "打开完全磁盘访问设置" = "Open Full Disk Access Settings";
 "受保护文件读取被拒绝" = "Protected file access denied";
 "尚未确认受保护文件访问" = "Protected file access unconfirmed";
-"%lld 个路径访问受限" = "%lld paths with restricted access";
 "受保护文件读取检查通过" = "Protected file access verified";
 "重新验证完全磁盘访问" = "Verify Full Disk Access Again";
 "添加监控位置…" = "Add Monitoring Location…";

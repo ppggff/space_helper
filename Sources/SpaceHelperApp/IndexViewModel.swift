@@ -29,15 +29,18 @@ private enum CalibrationScope: Sendable {
     case full
 }
 
+private typealias ActivityScope = (journal: [String], fileSystemVolumeUUID: String?)
+
 private struct HistoryCheckpoint: Sendable {
     let controller: IndexController
     let activity: SpaceActivity
-    let scope: [String]
+    let scope: ActivityScope
     let url: URL
 
     func save() throws {
         let archive = controller.withStore { store in
-            activity.archive(scope: scope, eventID: store.lastEventID, records: store.recordCount,
+            activity.archive(scope: scope.journal, fileSystemVolumeUUID: scope.fileSystemVolumeUUID,
+                             eventID: store.lastEventID, records: store.recordCount,
                              allocated: store.totals(at: store.rootPath)?.allocatedSize ?? 0)
         }
         try ChangeHistoryStore.saveSync(StoredChangeHistory(activity: archive), to: url)
@@ -202,7 +205,7 @@ final class IndexViewModel: ObservableObject {
     @Published private(set) var activityResolution = 1
     @Published private(set) var uncoveredPaths: [String] = []
 
-    private var activityScope: [String] = []
+    private var activityScope: ActivityScope = ([], nil)
     // Archive, write and delete in submission order for this location. The
     // queue may wait for the index, so callers from the window only enqueue.
     private let historyQueue = DispatchQueue(label: "com.spacehelper.location-history", qos: .utility)
@@ -396,21 +399,25 @@ final class IndexViewModel: ObservableObject {
             let controller = IndexController(rootPath: normalized, store: saved.map { snapshots.store(from: $0) },
                                              savedFSEventsUUID: saved?.fsEventsUUID, excludedPaths: scannerExclusions,
                                              latency: latency, diagnostics: recorder)
-            let scope = [FSEventsWatcher.volumeUUID(for: normalized) ?? "unknown"] + selfExclusions.sorted()
+            let eventLogUUID = FSEventsWatcher.volumeUUID(for: normalized)
+            let scope: ActivityScope = (
+                [eventLogUUID ?? "unknown"] + selfExclusions.sorted(),
+                try? URL(fileURLWithPath: normalized).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            )
             let oldHistory = historyQueue.sync {
                 ChangeHistoryStore.load(from: history) ?? ChangeHistoryStore.load(from: legacyHistory)
             }
             if let old = oldHistory {
                 if let archive = old.activity {
                     controller.withStore { store in
-                        activity.restore(archive, scope: scope, eventID: store.lastEventID, records: store.recordCount,
+                        activity.restore(archive, scope: scope.journal, fileSystemVolumeUUID: scope.fileSystemVolumeUUID,
+                                         eventID: store.lastEventID, records: store.recordCount,
                                          allocated: store.totals(at: normalized)?.allocatedSize ?? 0)
                     }
                 } else { ChangeHistoryStore.migrate(old, into: activity, root: normalized) }
             }
             controller.observeActivity(activity)
-            return (controller, CalibrationStore.load(from: journal, expectedVolumeUUID: FSEventsWatcher.volumeUUID(for: normalized)),
-                    scope, recorder)
+            return (controller, CalibrationStore.load(from: journal, expectedVolumeUUID: eventLogUUID), scope, recorder)
         }
         startupTask = Task {
             let (controller, savedJournal, scope, recorder) = await load.value

@@ -34,22 +34,6 @@
 			<string>%lld records</string>
 		</dict>
 	</dict>
-	<key>%lld 个路径访问受限</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%#@count@</string>
-		<key>count</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>lld</string>
-			<key>one</key>
-			<string>%lld path with restricted access</string>
-			<key>other</key>
-			<string>%lld paths with restricted access</string>
-		</dict>
-	</dict>
 	<key>%lld 天</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>

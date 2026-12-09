@@ -195,6 +195,7 @@ public final class FSEventsWatcher: FileSystemWatching {
         return FSEventsGetLastEventIdForDeviceBeforeTime(volume.st_dev, Date().timeIntervalSince1970)
     }
 
+    /// The device's FSEvents journal UUID. It can change independently of the file system's volume UUID.
     public static func volumeUUID(for path: String) -> String? {
         var status = stat()
         guard stat(path, &status) == 0, let uuid = FSEventsCopyUUIDForDevice(status.st_dev) else {
