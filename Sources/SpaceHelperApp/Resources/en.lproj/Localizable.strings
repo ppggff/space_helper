@@ -337,3 +337,7 @@
 "已用" = "Used";
 "切换到目录" = "Switch to Directory";
 "切换到磁盘" = "Switch to Disk";
+"当前视图" = "Current View";
+"可用空间变化" = "Free Space Change";
+"最低可用" = "Lowest Free Space";
+"变化最大的卷" = "Largest Volume Change";

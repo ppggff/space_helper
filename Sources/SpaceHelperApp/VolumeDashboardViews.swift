@@ -178,20 +178,48 @@ struct VolumeAvailabilitySection: View {
     let plotHeight: CGFloat
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text(language.text("磁盘可用空间")).font(.caption.weight(.medium))
-                Spacer(minLength: 4)
-                Text(language.bytes(report.latest.available)).font(.caption.monospacedDigit())
-                if let delta = report.availableChange, delta != 0 {
-                    Text(language.signedBytes(delta))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(MetricView.changeTint(-delta))
-                }
+        let points = report.segments.joined()
+        let low = points.min { $0.available < $1.available }
+        let delta = report.availableChange
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                metric(language.text("磁盘可用空间"), value: language.bytes(report.latest.available))
+                metric(language.text("可用空间变化"), value: delta.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) } ?? "—",
+                       tint: delta.map { MetricView.changeTint(-$0) } ?? .secondary)
+                metric(language.text("最低可用"), value: low.map { language.bytes($0.available) } ?? "—",
+                       note: low.map { sampleTime($0.date) })
             }
             VolumeAvailabilityPlot(report: report)
                 .frame(height: plotHeight)
+            if let volume = VolumeDisplayRow.rows(for: report, includesAvailable: false)
+                .max(by: { ($0.change?.magnitude ?? 0) < ($1.change?.magnitude ?? 0) }),
+               let change = volume.change, change != 0 {
+                HStack(spacing: 6) {
+                    Text(language.text("变化最大的卷")).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Text(language.text(volume.name)).lineLimit(1)
+                    Text(language.signedBytes(change)).monospacedDigit()
+                        .foregroundStyle(MetricView.changeTint(change))
+                }
+                .font(.caption2)
+            }
         }
+    }
+
+    private func metric(_ title: String, value: String, tint: Color = .primary, note: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+            Text(value).font(.subheadline.monospacedDigit().weight(.semibold))
+                .foregroundStyle(tint).minimumScaleFactor(0.8)
+            if let note { Text(note).font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
+        }
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func sampleTime(_ date: Date) -> String {
+        date.formatted(Date.FormatStyle(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated,
+                                       time: .shortened, locale: language.locale))
     }
 }
 
@@ -220,11 +248,23 @@ private struct VolumeAvailabilityPlot: View {
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
     @State private var hover: CGFloat?
+    private let axisWidth: CGFloat = 50
+    private let axisGap: CGFloat = 4
+    private let verticalInset: CGFloat = 7
 
     var body: some View {
+        let points = report.segments.flatMap { $0 }
+        let minimum = points.map(\.available).min() ?? report.latest.available
+        let maximum = points.map(\.available).max() ?? minimum
+        let scale = VolumeAvailabilityScale(minimum: minimum, maximum: maximum)
         VStack(spacing: 2) {
             GeometryReader { geometry in
-                plot(size: geometry.size)
+                let width = max(0, geometry.size.width - axisWidth - axisGap)
+                HStack(spacing: axisGap) {
+                    axis(scale: scale, height: geometry.size.height)
+                        .frame(width: axisWidth, height: geometry.size.height)
+                    plot(scale: scale, size: CGSize(width: width, height: geometry.size.height))
+                }
             }
             HStack {
                 Text(time(report.from))
@@ -235,6 +275,7 @@ private struct VolumeAvailabilityPlot: View {
             }
             .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
             .lineLimit(1)
+            .padding(.leading, axisWidth + axisGap + 4)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(language.text("磁盘可用空间趋势"))
@@ -248,15 +289,30 @@ private struct VolumeAvailabilityPlot: View {
                                                time: .shortened, locale: language.locale))
     }
 
-    private func plot(size: CGSize) -> some View {
-        let points = report.segments.flatMap { $0 }
-        let minimum = points.map(\.available).min() ?? report.latest.available
-        let maximum = points.map(\.available).max() ?? minimum
-        let scale = VolumeAvailabilityScale(minimum: minimum, maximum: maximum)
+    private func ordinate(_ fraction: Double, height: CGFloat) -> CGFloat {
+        verticalInset + max(0, height - 2 * verticalInset) * fraction
+    }
+
+    private func axis(scale: VolumeAvailabilityScale, height: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            ForEach([0.0, 0.5, 1.0], id: \.self) { level in
+                let value = scale.upper - (scale.upper - scale.lower) * level
+                Text(language.bytes(Int64(exactly: value) ?? .max))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                    .frame(width: axisWidth, alignment: .trailing)
+                    .position(x: axisWidth / 2, y: ordinate(level, height: height))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func plot(scale: VolumeAvailabilityScale, size: CGSize) -> some View {
         let duration = max(1, report.latest.date.timeIntervalSince(report.from))
         func position(_ point: VolumeChartPoint) -> CGPoint {
             let x = max(0, size.width - 8) * min(1, max(0, point.date.timeIntervalSince(report.from) / duration))
-            return CGPoint(x: 4 + x, y: 4 + max(0, size.height - 8) * scale.position(of: point.available))
+            return CGPoint(x: 4 + x, y: ordinate(scale.position(of: point.available), height: size.height))
         }
         let selected = hover.flatMap { hover in
             report.segments.first { segment in
@@ -266,6 +322,15 @@ private struct VolumeAvailabilityPlot: View {
         }
         return ZStack(alignment: .topLeading) {
             Canvas { context, _ in
+                let guides = Path { path in
+                    for level in [0.0, 0.5, 1.0] {
+                        let y = ordinate(level, height: size.height)
+                        path.move(to: CGPoint(x: 4, y: y))
+                        path.addLine(to: CGPoint(x: max(4, size.width - 4), y: y))
+                    }
+                }
+                context.stroke(guides, with: .color(.secondary.opacity(0.23)),
+                               style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                 for segment in report.segments {
                     guard let first = segment.first else { continue }
                     let origin = position(first)

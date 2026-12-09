@@ -129,16 +129,17 @@ struct PanelView<Trailing: View, Content: View>: View {
         return Button {
             scope.wrappedValue = showsDisk ? .directory : .disk
         } label: {
-            Image(systemName: showsDisk ? "folder" : "internaldrive")
+            Image(systemName: showsDisk ? "internaldrive" : "folder")
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(.secondary)
                 .frame(width: 22, height: 22)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(title)
-        .accessibilityLabel(title)
+        .accessibilityLabel(language.text("当前视图"))
         .accessibilityValue(language.text(showsDisk ? "磁盘" : "目录"))
+        .accessibilityHint(title)
         .accessibilityIdentifier("storage-scope")
     }
 
