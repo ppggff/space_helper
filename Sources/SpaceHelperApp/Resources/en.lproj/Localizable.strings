@@ -331,3 +331,13 @@
 "复测差额计入发现时刻，实际变化可能发生在两次读取之间。" = "Rechecked changes appear at the detection time. The change may have occurred between readings.";
 "状态" = "Status";
 "其余容器占用" = "Other container usage";
+"空间范围" = "Storage Scope";
+"已展开" = "Expanded";
+"已折叠" = "Collapsed";
+"卷" = "Volume";
+"已用" = "Used";
+"曲线显示" = "Trend Series";
+"叠加" = "Both";
+"文件" = "Files";
+"磁盘占用变化 %@" = "Disk usage change %@";
+"磁盘线表示区间内磁盘占用的净变化。" = "The disk line shows the net change in used disk space over the interval.";

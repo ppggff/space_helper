@@ -184,6 +184,8 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
     var mode: Mode = .directories
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     let title: String
+    var storageScope: Binding<DashboardStorageScope>? = nil
+    var allowsSwipe = true
     @ViewBuilder var trailing: Trailing
     @ViewBuilder var content: Content
     @State private var motion = Motion.idle
@@ -223,7 +225,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
         GeometryReader { geometry in
             let width = max(0, geometry.size.width - 2 * DashboardPanelMetrics.inset)
             let offset = motion.offset(width: width)
-            PanelView(title: title, trailing: { trailing }) {
+            PanelView(title: title, storageScope: storageScope, trailing: { trailing }) {
                 ZStack {
                     if abs(offset) >= 24, let direction = motion.direction {
                         Image(systemName: direction.symbol)
@@ -263,6 +265,10 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
             motion = .idle
         }
         .onChange(of: reduceMotion) { motion = .idle }
+        .onChange(of: allowsSwipe) {
+            gestureSource = nil
+            motion = .idle
+        }
         .onDisappear {
             gestureSource = nil
             motion = .idle
@@ -320,7 +326,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
     }
 
     private var visiblePage: DashboardSwipePage? {
-        model.isMonitoring && !model.isNavigating && model.query.isEmpty ? currentPage : nil
+        allowsSwipe && model.isMonitoring && !model.isNavigating && model.query.isEmpty ? currentPage : nil
     }
 
     private func destination(for direction: DirectorySwipeGesture.Direction) -> DashboardSwipePage? {

@@ -86,29 +86,31 @@ enum DashboardPanelMetrics {
     static let headerHeight: CGFloat = 29
 }
 
+enum DashboardStorageScope: Hashable {
+    case directory, disk
+}
+
 struct PanelView<Trailing: View, Content: View>: View {
     @Environment(\.interfaceLanguage) private var language
     @Environment(\.dashboardDragHandle) private var dashboardDragHandle
     let title: String
+    var storageScope: Binding<DashboardStorageScope>? = nil
     @ViewBuilder var trailing: Trailing
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                if let dashboardDragHandle {
-                    Label(title, systemImage: "line.3.horizontal")
-                        .labelStyle(.titleAndIcon)
-                        .font(.callout.weight(.semibold))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .onDrag(dashboardDragHandle.begin)
-                        .help(language.text("拖到另一张卡的标题交换位置，拖到内容区边缘把两张卡排在一起。"))
-                        .accessibilityHint(language.text("拖动可重新排列面板"))
-                } else {
-                    Text(title).font(.callout.weight(.semibold))
-                    Spacer()
+            HStack(spacing: 6) {
+                panelTitle
+                if let storageScope {
+                    Picker(language.text("空间范围"), selection: storageScope) {
+                        Text(language.text("目录")).tag(DashboardStorageScope.directory)
+                        Text(language.text("磁盘")).tag(DashboardStorageScope.disk)
+                    }
+                    .dashboardSegments()
+                    .fixedSize()
+                    .accessibilityIdentifier("storage-scope")
+                    Spacer(minLength: 0)
                 }
                 trailing.lineLimit(1)
             }
@@ -125,6 +127,23 @@ struct PanelView<Trailing: View, Content: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .nativeGroupBackground()
+    }
+
+    @ViewBuilder private var panelTitle: some View {
+        if let dashboardDragHandle {
+            Label(title, systemImage: "line.3.horizontal")
+                .labelStyle(.titleAndIcon)
+                .font(.callout.weight(.semibold))
+                .lineLimit(1)
+                .frame(maxWidth: storageScope == nil ? .infinity : nil, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onDrag(dashboardDragHandle.begin)
+                .help(language.text("拖到另一张卡的标题交换位置，拖到内容区边缘把两张卡排在一起。"))
+                .accessibilityHint(language.text("拖动可重新排列面板"))
+        } else {
+            Text(title).font(.callout.weight(.semibold)).lineLimit(1)
+                .frame(maxWidth: storageScope == nil ? .infinity : nil, alignment: .leading)
+        }
     }
 }
 
@@ -153,7 +172,11 @@ struct SpaceMapView: View {
     @Binding var style: SpaceMapStyle
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     @State private var details: Details?
-    @State private var showsDisk = false
+    @State private var scope = DashboardStorageScope.directory
+
+    private var showsDisk: Bool {
+        model.showsStartupVolumeCapacity && (scope == .disk || !model.isMonitoring)
+    }
 
     private var volume: VolumeCapacityReport? {
         guard model.showsStartupVolumeCapacity else { return nil }
@@ -193,33 +216,28 @@ struct SpaceMapView: View {
     }
 
     var body: some View {
-        DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates, title: language.text("空间分布"), trailing: {
-            if model.isMonitoring {
+        DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates, title: language.text("空间分布"),
+                            storageScope: model.isMonitoring && model.showsStartupVolumeCapacity ? $scope : nil,
+                            allowsSwipe: !showsDisk, trailing: {
+            if model.isMonitoring && !showsDisk {
                 DirectoryNavigationButtons(model: model)
-                if !showsDisk || volume == nil {
-                    Picker(language.text("空间分布显示方式"), selection: $style) {
-                        Text(language.text("横条")).tag(SpaceMapStyle.bars)
-                        Text(language.text("矩形树图")).tag(SpaceMapStyle.treemap)
-                    }
-                    .dashboardSegments()
-                    .fixedSize()
-                    .help(language.text("按当前目录的分配量显示空间占比"))
+                Picker(language.text("空间分布显示方式"), selection: $style) {
+                    Text(language.text("横条")).tag(SpaceMapStyle.bars)
+                    Text(language.text("矩形树图")).tag(SpaceMapStyle.treemap)
                 }
-                if volume != nil {
-                    Button(language.text(showsDisk ? "目录" : "磁盘")) { showsDisk.toggle() }
-                        .buttonStyle(PanelLinkStyle())
-                        .accessibilityIdentifier("space-map-disk")
-                }
+                .dashboardSegments()
+                .fixedSize()
+                .help(language.text("按当前目录的分配量显示空间占比"))
             }
         }) {
             Group {
-                if let volume, showsDisk || !model.isMonitoring {
+                if let volume, showsDisk {
                     DiskSpaceDistribution(report: volume,
                                           indexedBytes: model.isMonitoring ? model.totals.uniqueAllocatedSize : nil,
                                           indexedChange: model.isMonitoring && model.hasFullChangeHistory && !model.activityGap
                                               ? model.intervalChangeBytes : nil,
-                                          browseDirectories: model.isMonitoring ? { showsDisk = false } : nil)
-                } else if !model.isMonitoring {
+                                          browseDirectories: model.isMonitoring ? { scope = .directory } : nil)
+                } else if showsDisk {
                     Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
                 } else if let details {
                     detailsView(details)
@@ -239,10 +257,10 @@ struct SpaceMapView: View {
         }
         .onChange(of: model.currentDirectoryPath) {
             details = nil
-            showsDisk = false
+            scope = .directory
         }
         .onChange(of: style) { details = nil }
-        .onChange(of: showsDisk) { details = nil }
+        .onChange(of: scope) { details = nil }
     }
 
     private func bars(_ items: [MapItem]) -> some View {
@@ -270,7 +288,6 @@ struct SpaceMapView: View {
                 }
                 .font(.caption2)
                 .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == item.id))
-                .help(item.name + " · " + language.bytes(item.allocated))
                 .pathContextMenu(for: item.result?.metadata, model: model)
             }
         }
@@ -397,7 +414,20 @@ struct ChangeView: View {
     @ObservedObject var volumeHistory: VolumeHistoryModel
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     @State private var showsHistory = false
+    @State private var series = TrendSeriesSelection.both
     @State private var statuses: [String: ActivityPathStatus] = [:]
+
+    private var volume: VolumeCapacityReport? {
+        model.showsStartupVolumeCapacity ? volumeHistory.reports[model.changeInterval] : nil
+    }
+
+    private var showsFiles: Bool {
+        model.isMonitoring && (!model.showsStartupVolumeCapacity || series != .disk)
+    }
+
+    private var showsDisk: Bool {
+        model.showsStartupVolumeCapacity && (!model.isMonitoring || series != .files)
+    }
 
     private var changes: [(path: String, delta: Int64)] {
         let sorted = model.directoryChanges.sorted {
@@ -427,68 +457,103 @@ struct ChangeView: View {
             GeometryReader { geometry in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 5) {
-                        if model.isMonitoring {
-                            HStack {
-                                Text(language.text("净变化")).font(.caption2).foregroundStyle(.secondary)
-                                Text(language.signedBytes(model.intervalChangeBytes))
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(MetricView.changeTint(model.intervalChangeBytes))
-                                if !model.hasFullChangeHistory {
-                                    Spacer(minLength: 4)
-                                    Text(language.text("历史积累中"))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                            }
-                            let probed = model.activitySources[ActivitySource.allocationProbe.rawValue] ?? 0
-                            let reconciled = model.activityCorrection - probed
-                            if reconciled != 0 {
-                                Text(language.text("其中对账补齐 \(language.signedBytes(reconciled))")).font(.caption2)
-                            }
-                            if probed != 0 {
-                                Text(language.text("复测发现 \(language.signedBytes(probed))")).font(.caption2)
-                                    .help(language.text("复测差额计入发现时刻，实际变化可能发生在两次读取之间。"))
-                            }
-                            if model.activityLimited || model.activityGap || model.pastCoverageIncomplete || !model.uncoveredPaths.isEmpty {
-                                Text([model.activityLimited ? language.text("部分明细已汇总") : nil,
-                                      model.activityGap ? language.text("区间含监控中断") : nil,
-                                      model.pastCoverageIncomplete ? language.text("区间覆盖不完整") : (model.uncoveredPaths.isEmpty ? nil : language.text("当前目录含未覆盖路径"))].compactMap { $0 }.joined(separator: " · "))
-                                    .font(.caption2).foregroundStyle(.secondary)
-                                    .help(model.uncoveredPaths.prefix(20).joined(separator: "\n"))
-                            }
-                            TrendView(trend: model.directoryTrend)
+                        trendControls
+                        if showsFiles { fileSummary }
+
+                        if showsDisk && volume == nil && !showsFiles {
+                            Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                        } else {
+                            TrendView(trend: showsFiles ? model.directoryTrend : nil, volume: showsDisk ? volume : nil)
                                 .frame(height: min(260, max(62, geometry.size.height * 0.44)))
                         }
-                        if model.showsStartupVolumeCapacity, let volume = volumeHistory.reports[model.changeInterval] {
-                            if model.isMonitoring { Divider().padding(.vertical, 2) }
-                            VolumeAvailabilitySection(report: volume)
-                        } else if !model.isMonitoring {
-                            Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
-                        }
+
                         if model.isMonitoring {
-                            Divider().padding(.vertical, 4)
-                            HStack {
-                                Text(language.text("增长与缩小")).font(.caption2).foregroundStyle(.secondary)
-                                Spacer()
-                                Button(language.text("查看全部变化")) { showsHistory = true }
-                                    .buttonStyle(PanelLinkStyle())
-                            }
-                            }
-                            if changes.isEmpty {
-                                Text(language.text("此区间暂无空间变化")).font(.caption2).foregroundStyle(.secondary)
-                            } else {
-                                ForEach(changes, id: \.path) { path, delta in
-                                    ActivityPathRow(path: path, delta: delta, status: statuses[path], model: model,
-                                                    openDirectory: { model.openDirectory($0) }, locate: model.locate,
-                                                    selected: model.locatedPath == path)
-                                }
+                            fileChanges(changes)
                         }
                     }
                 }
             }
-            .sheet(isPresented: $showsHistory) { ActivityBrowser(model: model, directory: model.currentDirectoryPath)
-                    .environment(\.dashboardDragHandle, nil) }
+            .sheet(isPresented: $showsHistory) {
+                ActivityBrowser(model: model, directory: model.currentDirectoryPath)
+                    .environment(\.dashboardDragHandle, nil)
+            }
+        }
+    }
+
+    @ViewBuilder private var trendControls: some View {
+        if model.showsStartupVolumeCapacity {
+            HStack(spacing: 6) {
+                if model.isMonitoring {
+                    Picker(language.text("曲线显示"), selection: $series) {
+                        Text(language.text("叠加")).tag(TrendSeriesSelection.both)
+                        Text(language.text("文件")).tag(TrendSeriesSelection.files)
+                        Text(language.text("磁盘")).tag(TrendSeriesSelection.disk)
+                    }
+                    .dashboardSegments()
+                    .fixedSize()
+                    .accessibilityIdentifier("trend-series")
+                    .help(language.text("磁盘线表示区间内磁盘占用的净变化。"))
+                }
+                Spacer(minLength: 0)
+                if showsDisk, let volume {
+                    Text(language.text("磁盘可用空间") + " " + language.bytes(volume.latest.available))
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var fileSummary: some View {
+        HStack {
+            Text(language.text("净变化")).font(.caption2).foregroundStyle(.secondary)
+            Text(language.signedBytes(model.intervalChangeBytes))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(MetricView.changeTint(model.intervalChangeBytes))
+            if !model.hasFullChangeHistory {
+                Spacer(minLength: 4)
+                Text(language.text("历史积累中"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        let probed = model.activitySources[ActivitySource.allocationProbe.rawValue] ?? 0
+        let reconciled = model.activityCorrection - probed
+        if reconciled != 0 {
+            Text(language.text("其中对账补齐 \(language.signedBytes(reconciled))")).font(.caption2)
+        }
+        if probed != 0 {
+            Text(language.text("复测发现 \(language.signedBytes(probed))")).font(.caption2)
+                .help(language.text("复测差额计入发现时刻，实际变化可能发生在两次读取之间。"))
+        }
+        if model.activityLimited || model.activityGap || model.pastCoverageIncomplete || !model.uncoveredPaths.isEmpty {
+            Text([model.activityLimited ? language.text("部分明细已汇总") : nil,
+                  model.activityGap ? language.text("区间含监控中断") : nil,
+                  model.pastCoverageIncomplete ? language.text("区间覆盖不完整")
+                    : (model.uncoveredPaths.isEmpty ? nil : language.text("当前目录含未覆盖路径"))]
+                .compactMap { $0 }.joined(separator: " · "))
+                .font(.caption2).foregroundStyle(.secondary)
+                .help(model.uncoveredPaths.prefix(20).joined(separator: "\n"))
+        }
+    }
+
+    @ViewBuilder private func fileChanges(_ changes: [(path: String, delta: Int64)]) -> some View {
+        Divider().padding(.vertical, 4)
+        HStack {
+            Text(language.text("增长与缩小")).font(.caption2).foregroundStyle(.secondary)
+            Spacer()
+            Button(language.text("查看全部变化")) { showsHistory = true }
+                .buttonStyle(PanelLinkStyle())
+        }
+        if changes.isEmpty {
+            Text(language.text("此区间暂无空间变化")).font(.caption2).foregroundStyle(.secondary)
+        } else {
+            ForEach(changes, id: \.path) { path, delta in
+                ActivityPathRow(path: path, delta: delta, status: statuses[path], model: model,
+                                openDirectory: { model.openDirectory($0) }, locate: model.locate,
+                                selected: model.locatedPath == path)
+            }
         }
     }
 }
@@ -498,6 +563,7 @@ struct DirectoryTableView: View {
     @ObservedObject var model: IndexViewModel
     @ObservedObject var volumeHistory: VolumeHistoryModel
     var swipeUpdates = Empty<DirectorySwipeUpdate, Never>().eraseToAnyPublisher()
+    @State private var scope = DashboardStorageScope.directory
 
     private func sortButton(_ field: DirectorySort) -> some View {
         Button(language.text(field.label) + (model.tableSortField == field ? (model.tableAscending ? " ↑" : " ↓") : "")) {
@@ -511,72 +577,77 @@ struct DirectoryTableView: View {
         GeometryReader { geometry in
             let compact = geometry.size.width < 480
             let isSearching = !model.query.isEmpty
-            let volume = !isSearching && model.showsStartupVolumeCapacity
-                ? volumeHistory.reports[model.changeInterval] : nil
+            let diskAvailable = !isSearching && model.showsStartupVolumeCapacity
+            let showsDisk = diskAvailable && (scope == .disk || !model.isMonitoring)
             let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
             DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates,
-                                title: isSearching ? language.text("搜索结果") : language.text("当前目录与变化"), trailing: {
-                if !isSearching { DirectoryNavigationButtons(model: model) }
+                                title: isSearching ? language.text("搜索结果") : language.text("当前目录与变化"),
+                                storageScope: diskAvailable && model.isMonitoring ? $scope : nil,
+                                allowsSwipe: !showsDisk, trailing: {
+                if !isSearching && !showsDisk { DirectoryNavigationButtons(model: model) }
                 Text(isSearching ? language.text("\(language.text(model.searchScope.label)) · 最多 100 项") : language.text(model.changeInterval.label))
                     .font(.caption2).foregroundStyle(.secondary)
             }) {
-                VStack(spacing: 0) {
-                    if model.isMonitoring {
-                        HStack {
-                            sortButton(.name).frame(maxWidth: .infinity, alignment: .leading)
-                            sortButton(.allocated).frame(width: 72, alignment: .trailing)
-                            if !compact {
-                                Text(model.query.isEmpty ? language.text("占比") : language.text("占根目录")).frame(width: 46, alignment: .trailing)
-                                sortButton(.logical).frame(width: 65, alignment: .trailing)
-                                sortButton(.files).frame(width: 58, alignment: .trailing)
-                            }
-                            if model.query.isEmpty {
-                                sortButton(.change).frame(width: 68, alignment: .trailing)
-                            } else {
-                                Text(language.text("位置")).frame(width: 68, alignment: .trailing)
-                            }
-                        }
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .frame(height: 24)
-                        .background(.quaternary.opacity(0.12))
+                if showsDisk {
+                    if let volume = volumeHistory.reports[model.changeInterval] {
+                        VolumeChangeTable(report: volume)
+                    } else {
+                        Text(language.text("磁盘容量历史积累中")).font(.caption).foregroundStyle(.secondary)
                     }
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(spacing: 0) {
-                                if let volume {
-                                    VolumeChangesSection(report: volume,
-                                                         indexedChange: model.isMonitoring ? model.intervalChangeBytes : nil,
-                                                         showsDifference: model.isMonitoring && model.hasFullChangeHistory && !model.activityGap,
-                                                         isExpanded: !model.isMonitoring)
-                                    if model.isMonitoring { Divider() }
-                                }
-                                ForEach(model.tableResults) { result in
-                                    DirectoryRowView(
-                                        result: result, model: model, compact: compact,
-                                        share: min(1, Double(result.displayAllocatedSize) / Double(total)),
-                                        delta: isSearching ? 0 : model.directoryChanges[result.id] ?? 0,
-                                        isSelected: model.locatedPath == result.id,
-                                        searchLocation: isSearching ? model.relativePath(result.id) : nil,
-                                        searchHighlight: isSearching ? model.searchHighlights[result.id] : nil
-                                    ).equatable()
-                                }
-                            }
-                        }
-                        .onChange(of: model.isLoading) { _, loading in
-                            if !loading, let path = model.locatedPath { proxy.scrollTo(path, anchor: .center) }
-                        }
-                        .overlay(alignment: .topLeading) {
-                            if volume == nil && model.tableResults.isEmpty && !model.isLoading {
-                                Text(!model.isMonitoring ? language.text("磁盘容量历史积累中")
-                                     : (isSearching ? language.text("没有匹配的文件") : language.text("当前目录为空")))
-                                    .font(.caption).foregroundStyle(.secondary).padding(.top, 5)
-                            }
-                        }
-                    }
-                    .frame(minHeight: 80, maxHeight: .infinity)
+                } else {
+                    fileTable(compact: compact, isSearching: isSearching, total: total)
                 }
             }
+        }
+        .onChange(of: model.currentDirectoryPath) { scope = .directory }
+    }
+
+    private func fileTable(compact: Bool, isSearching: Bool, total: Int64) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                sortButton(.name).frame(maxWidth: .infinity, alignment: .leading)
+                sortButton(.allocated).frame(width: 72, alignment: .trailing)
+                if !compact {
+                    Text(isSearching ? language.text("占根目录") : language.text("占比")).frame(width: 46, alignment: .trailing)
+                    sortButton(.logical).frame(width: 65, alignment: .trailing)
+                    sortButton(.files).frame(width: 58, alignment: .trailing)
+                }
+                if isSearching {
+                    Text(language.text("位置")).frame(width: 68, alignment: .trailing)
+                } else {
+                    sortButton(.change).frame(width: 68, alignment: .trailing)
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .frame(height: 24)
+            .background(.quaternary.opacity(0.12))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(model.tableResults) { result in
+                            DirectoryRowView(
+                                result: result, model: model, compact: compact,
+                                share: min(1, Double(result.displayAllocatedSize) / Double(total)),
+                                delta: isSearching ? 0 : model.directoryChanges[result.id] ?? 0,
+                                isSelected: model.locatedPath == result.id,
+                                searchLocation: isSearching ? model.relativePath(result.id) : nil,
+                                searchHighlight: isSearching ? model.searchHighlights[result.id] : nil
+                            ).equatable()
+                        }
+                    }
+                }
+                .onChange(of: model.isLoading) { _, loading in
+                    if !loading, let path = model.locatedPath { proxy.scrollTo(path, anchor: .center) }
+                }
+                .overlay(alignment: .topLeading) {
+                    if model.tableResults.isEmpty && !model.isLoading {
+                        Text(isSearching ? language.text("没有匹配的文件") : language.text("当前目录为空"))
+                            .font(.caption).foregroundStyle(.secondary).padding(.top, 5)
+                    }
+                }
+            }
+            .frame(minHeight: 80, maxHeight: .infinity)
         }
     }
 }
