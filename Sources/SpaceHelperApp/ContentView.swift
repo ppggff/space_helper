@@ -15,19 +15,24 @@ private struct QueryTimingLabel: View {
     }
 }
 
-private struct AllocationProbeCountLabel: View {
+private struct AllocationProbeCountButton: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var probes: AllocationProbes
     let locationID: UUID
     let isMonitoring: Bool
+    let open: () -> Void
 
     var body: some View {
         let count = isMonitoring && probes.discoveredLocations.contains(locationID)
             ? (probes.rows[locationID]?.count ?? 0).formatted(.number.locale(language.locale))
             : "—"
         let title = language.text("复测文件 \(count)")
-        Text(title).lineLimit(1).frame(width: 104, alignment: .leading).help(title)
-            .accessibilityIdentifier("allocation-probe-count")
+        Button(action: open) {
+            Text(title).lineLimit(1).frame(width: 104, alignment: .leading)
+        }
+        .buttonStyle(BrowseButtonStyle())
+        .help(language.text("查看复测文件清单"))
+        .accessibilityIdentifier("allocation-probe-count")
     }
 }
 
@@ -36,6 +41,7 @@ struct ContentView: View {
     @ObservedObject var catalog: MonitoringCatalog
     let openSettings: () -> Void
     @State private var issueDetail: ScanIssueCategory?
+    @State private var probeLocation: MonitorLocation?
 
     private var model: IndexViewModel { catalog.selectedModel }
 
@@ -139,6 +145,11 @@ struct ContentView: View {
         .sheet(item: $issueDetail) { category in
             ScanIssueDetailsView(model: model, category: category)
         }
+        .sheet(item: $probeLocation) { location in
+            if let model = catalog.model(for: location.id) {
+                AllocationProbeList(location: location, model: model, probes: catalog.allocationProbes)
+            }
+        }
     }
 
     private var dashboard: some View {
@@ -218,8 +229,10 @@ struct ContentView: View {
             footerValue(language.text("\(model.recordsCount) 条"), width: 76)
             issueButton(.permissions, count: model.permissionIssueCount, width: 80, tint: .orange)
             issueButton(.errors, count: errors, width: 64, tint: .red)
-            AllocationProbeCountLabel(probes: catalog.allocationProbes, locationID: catalog.selectedID,
-                                      isMonitoring: model.isMonitoring)
+            AllocationProbeCountButton(probes: catalog.allocationProbes, locationID: catalog.selectedID,
+                                       isMonitoring: model.isMonitoring) {
+                probeLocation = catalog.selectedLocation
+            }
             QueryTimingLabel(updates: model.queryTimingUpdates)
             footerValue(language.text("校准 \(calibrationTime)"), width: 72)
             Spacer(minLength: 0)

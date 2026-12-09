@@ -41,27 +41,26 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Picker(language.text("设置"), selection: $page) {
-                    ForEach(Page.allCases, id: \.self) { option in
-                        Text(language.text(option.title)).tag(option)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .accessibilityIdentifier("settings-page")
-                Spacer(minLength: 8)
-                if page == .locations {
-                    AddMonitoringLocationButton(catalog: catalog, selectAfterAdding: false)
-                        .help(language.text("启动磁盘和自定义位置都不会进入其他挂载卷；外置盘、网络卷和 DMG 不会被索引。"))
+            Picker(language.text("设置"), selection: $page) {
+                ForEach(Page.allCases, id: \.self) { option in
+                    Text(language.text(option.title)).tag(option)
                 }
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .accessibilityIdentifier("settings-page")
             switch page {
             case .locations:
                 locationsPage
             case .general:
-                settingsScroll { generalCard }
+                settingsScroll {
+                    generalCard
+                    Button(language.text("退出 Space Helper")) { NSApp.terminate(nil) }
+                        .controlSize(.small)
+                        .help(language.text("保存数据并结束所有后台监控"))
+                        .accessibilityIdentifier("quit-space-helper")
+                }
             case .advanced:
                 settingsScroll {
                     fileEventsCard
@@ -223,7 +222,13 @@ struct SettingsView: View {
         return VStack(spacing: 12) {
             if let warning = diskAccessWarning { diskAccessNotice(warning) }
             HStack(alignment: .top, spacing: 12) {
-                if catalog.locations.count > 1 { locationsList }
+                VStack(alignment: .leading, spacing: 8) {
+                    locationsList
+                    AddMonitoringLocationButton(catalog: catalog, selectAfterAdding: false)
+                        .controlSize(.small)
+                        .help(language.text("启动磁盘和自定义位置都不会进入其他挂载卷；外置盘、网络卷和 DMG 不会被索引。"))
+                        .accessibilityIdentifier("add-monitoring-location")
+                }
                 if let model = catalog.model(for: location.id) {
                     settingsScroll {
                         locationDetails(for: location, model: model)

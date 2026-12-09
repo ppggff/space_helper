@@ -22,8 +22,6 @@ struct MainWindowView: View {
                     HStack(spacing: 6) {
                         Text(language.text("设置")).font(.headline)
                         Spacer()
-                        Button(language.text("退出 Space Helper")) { NSApp.terminate(nil) }
-                            .help(language.text("保存数据并结束所有后台监控"))
                         Button(language.text("返回")) { selectedSection = .monitoring }
                     }
                     .padding(.horizontal, 10)
