@@ -172,3 +172,130 @@ struct VolumeChangeTable: View {
         .padding(.horizontal, 4)
     }
 }
+struct VolumeAvailabilitySection: View {
+    @Environment(\.interfaceLanguage) private var language
+    let report: VolumeCapacityReport
+    let plotHeight: CGFloat
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(language.text("磁盘可用空间")).font(.caption.weight(.medium))
+                Spacer(minLength: 4)
+                Text(language.bytes(report.latest.available)).font(.caption.monospacedDigit())
+                if let delta = report.availableChange, delta != 0 {
+                    Text(language.signedBytes(delta))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(MetricView.changeTint(-delta))
+                }
+            }
+            VolumeAvailabilityPlot(report: report)
+                .frame(height: plotHeight)
+        }
+    }
+}
+
+struct VolumeAvailabilityScale {
+    let lower: Double
+    let upper: Double
+
+    init(minimum: Int64, maximum: Int64) {
+        // Leave room for ordinary writes to move the line without rescaling
+        // the entire chart's height to a few megabytes of churn.
+        let step = Double(256 * 1024 * 1024)
+        let low = floor(Double(minimum) / step)
+        let high = ceil(Double(maximum) / step)
+        let padding = floor(max(0, 4 - (high - low)) / 2)
+        let bottom = max(0, low - padding)
+        lower = bottom * step
+        upper = max(high, bottom + 4) * step
+    }
+
+    func position(of bytes: Int64) -> Double {
+        (upper - Double(bytes)) / (upper - lower)
+    }
+}
+
+private struct VolumeAvailabilityPlot: View {
+    @Environment(\.interfaceLanguage) private var language
+    let report: VolumeCapacityReport
+    @State private var hover: CGFloat?
+
+    var body: some View {
+        VStack(spacing: 2) {
+            GeometryReader { geometry in
+                plot(size: geometry.size)
+            }
+            HStack {
+                Text(time(report.from))
+                Spacer()
+                if !report.complete { Text(language.text("部分区间无样本")) }
+                Spacer()
+                Text(time(report.latest.date))
+            }
+            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(language.text("磁盘可用空间趋势"))
+        .accessibilityValue(language.bytes(report.latest.available))
+        .accessibilityIdentifier("disk-availability-trend")
+    }
+
+    private func time(_ date: Date) -> String {
+        let showDate = !Calendar.current.isDate(report.from, inSameDayAs: report.latest.date)
+        return date.formatted(Date.FormatStyle(date: showDate ? .abbreviated : .omitted,
+                                               time: .shortened, locale: language.locale))
+    }
+
+    private func plot(size: CGSize) -> some View {
+        let points = report.segments.flatMap { $0 }
+        let minimum = points.map(\.available).min() ?? report.latest.available
+        let maximum = points.map(\.available).max() ?? minimum
+        let scale = VolumeAvailabilityScale(minimum: minimum, maximum: maximum)
+        let duration = max(1, report.latest.date.timeIntervalSince(report.from))
+        func position(_ point: VolumeChartPoint) -> CGPoint {
+            let x = max(0, size.width - 8) * min(1, max(0, point.date.timeIntervalSince(report.from) / duration))
+            return CGPoint(x: 4 + x, y: 4 + max(0, size.height - 8) * scale.position(of: point.available))
+        }
+        let selected = hover.flatMap { hover in
+            report.segments.first { segment in
+                guard let first = segment.first, let last = segment.last else { return false }
+                return hover >= position(first).x - 3 && hover <= position(last).x + 3
+            }?.min { abs(position($0).x - hover) < abs(position($1).x - hover) }
+        }
+        return ZStack(alignment: .topLeading) {
+            Canvas { context, _ in
+                for segment in report.segments {
+                    guard let first = segment.first else { continue }
+                    let origin = position(first)
+                    if segment.count == 1 {
+                        context.fill(Path(ellipseIn: CGRect(x: origin.x - 2, y: origin.y - 2, width: 4, height: 4)),
+                                     with: .color(.blue))
+                    } else {
+                        let line = Path { path in
+                            path.move(to: origin)
+                            for point in segment.dropFirst() { path.addLine(to: position(point)) }
+                        }
+                        context.stroke(line, with: .color(.blue), style: StrokeStyle(lineWidth: 1.4, lineJoin: .round))
+                    }
+                }
+            }
+            if let selected {
+                Circle().fill(.blue).frame(width: 5, height: 5).position(position(selected))
+                Text(time(selected.date) + " · " + language.bytes(selected.available))
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 4)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 3))
+                    .frame(maxHeight: .infinity, alignment: .bottomLeading)
+            }
+        }
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let location): hover = location.x
+            case .ended: hover = nil
+            }
+        }
+    }
+}

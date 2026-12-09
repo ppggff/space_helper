@@ -103,13 +103,7 @@ struct PanelView<Trailing: View, Content: View>: View {
             HStack(spacing: 6) {
                 panelTitle
                 if let storageScope {
-                    Picker(language.text("空间范围"), selection: storageScope) {
-                        Text(language.text("目录")).tag(DashboardStorageScope.directory)
-                        Text(language.text("磁盘")).tag(DashboardStorageScope.disk)
-                    }
-                    .dashboardSegments()
-                    .fixedSize()
-                    .accessibilityIdentifier("storage-scope")
+                    storageScopeButton(storageScope)
                     Spacer(minLength: 0)
                 }
                 trailing.lineLimit(1)
@@ -127,6 +121,25 @@ struct PanelView<Trailing: View, Content: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .nativeGroupBackground()
+    }
+
+    private func storageScopeButton(_ scope: Binding<DashboardStorageScope>) -> some View {
+        let showsDisk = scope.wrappedValue == .disk
+        let title = language.text(showsDisk ? "切换到目录" : "切换到磁盘")
+        return Button {
+            scope.wrappedValue = showsDisk ? .directory : .disk
+        } label: {
+            Image(systemName: showsDisk ? "folder" : "internaldrive")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityValue(language.text(showsDisk ? "磁盘" : "目录"))
+        .accessibilityIdentifier("storage-scope")
     }
 
     @ViewBuilder private var panelTitle: some View {
@@ -414,19 +427,15 @@ struct ChangeView: View {
     @ObservedObject var volumeHistory: VolumeHistoryModel
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     @State private var showsHistory = false
-    @State private var series = TrendSeriesSelection.both
+    @State private var scope = DashboardStorageScope.directory
     @State private var statuses: [String: ActivityPathStatus] = [:]
 
     private var volume: VolumeCapacityReport? {
         model.showsStartupVolumeCapacity ? volumeHistory.reports[model.changeInterval] : nil
     }
 
-    private var showsFiles: Bool {
-        model.isMonitoring && (!model.showsStartupVolumeCapacity || series != .disk)
-    }
-
     private var showsDisk: Bool {
-        model.showsStartupVolumeCapacity && (!model.isMonitoring || series != .files)
+        model.showsStartupVolumeCapacity && (!model.isMonitoring || scope == .disk)
     }
 
     private var changes: [(path: String, delta: Int64)] {
@@ -442,14 +451,17 @@ struct ChangeView: View {
         GeometryReader { geometry in
             panel(changes: changes, compactIntervals: geometry.size.width < 444)
         }
-        .task(id: Dictionary(uniqueKeysWithValues: changes)) {
+        .onChange(of: model.currentDirectoryPath) { scope = .directory }
+        .task(id: showsDisk ? [:] : Dictionary(uniqueKeysWithValues: changes)) {
+            guard !showsDisk else { return }
             let resolved = await model.activityPaths(changes.map(\.path), includeHistory: false)
             if !Task.isCancelled { statuses = resolved }
         }
     }
 
     private func panel(changes: [(path: String, delta: Int64)], compactIntervals: Bool) -> some View {
-        DashboardSwipePanel(model: model, mode: .intervals, swipeUpdates: swipeUpdates, title: language.text("实时变化"), trailing: {
+        DashboardSwipePanel(model: model, mode: .intervals, swipeUpdates: swipeUpdates, title: language.text("实时变化"),
+                            storageScope: model.isMonitoring && model.showsStartupVolumeCapacity ? $scope : nil, trailing: {
             IntervalPicker(interval: $model.changeInterval, compact: compactIntervals)
                 .fixedSize()
                 .accessibilityIdentifier("change-interval")
@@ -457,17 +469,19 @@ struct ChangeView: View {
             GeometryReader { geometry in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 5) {
-                        trendControls
-                        if showsFiles { fileSummary }
-
-                        if showsDisk && volume == nil && !showsFiles {
-                            Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
-                        } else {
-                            TrendView(trend: showsFiles ? model.directoryTrend : nil, volume: showsDisk ? volume : nil)
-                                .frame(height: min(260, max(62, geometry.size.height * 0.44)))
-                        }
-
-                        if model.isMonitoring {
+                        let height = min(260, max(62, geometry.size.height * 0.44))
+                        if showsDisk {
+                            if let volume {
+                                VolumeAvailabilitySection(report: volume, plotHeight: height)
+                                    .id(model.changeInterval)
+                            } else {
+                                Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                            }
+                        } else if model.isMonitoring {
+                            fileSummary
+                            TrendView(trend: model.directoryTrend)
+                                .frame(height: height)
+                                .accessibilityIdentifier("file-activity-trend")
                             fileChanges(changes)
                         }
                     }
@@ -476,30 +490,6 @@ struct ChangeView: View {
             .sheet(isPresented: $showsHistory) {
                 ActivityBrowser(model: model, directory: model.currentDirectoryPath)
                     .environment(\.dashboardDragHandle, nil)
-            }
-        }
-    }
-
-    @ViewBuilder private var trendControls: some View {
-        if model.showsStartupVolumeCapacity {
-            HStack(spacing: 6) {
-                if model.isMonitoring {
-                    Picker(language.text("曲线显示"), selection: $series) {
-                        Text(language.text("叠加")).tag(TrendSeriesSelection.both)
-                        Text(language.text("文件")).tag(TrendSeriesSelection.files)
-                        Text(language.text("磁盘")).tag(TrendSeriesSelection.disk)
-                    }
-                    .dashboardSegments()
-                    .fixedSize()
-                    .accessibilityIdentifier("trend-series")
-                    .help(language.text("磁盘线表示区间内磁盘占用的净变化。"))
-                }
-                Spacer(minLength: 0)
-                if showsDisk, let volume {
-                    Text(language.text("磁盘可用空间") + " " + language.bytes(volume.latest.available))
-                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
             }
         }
     }

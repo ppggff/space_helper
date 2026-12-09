@@ -345,21 +345,20 @@ extension VolumeHistory {
               reports[.session]?.availableChange == nil else {
             throw SelfTest.Failure("Volume capacity history lost its migration, outage, minimum or session baseline")
         }
-        let overlay = DiskTrendSeries(report: hour, from: hour.from, through: current.date)
-        guard overlay.segments.count == 2, overlay.points.last?.change == 550,
-              overlay.points.map(\.change).max() == 1_200 else {
-            throw SelfTest.Failure("The disk trend lost a gap or reversed used-space growth")
-        }
-        let clipped = DiskTrendSeries(report: hour, from: start + 20, through: latest.date)
-        guard clipped.segments.count == 1, clipped.points.first?.observed.date == latest.date,
-              clipped.points.last?.change == -700 else {
-            throw SelfTest.Failure("The aligned disk trend lost its preceding sample or plotted outside the range")
+        let quiet = VolumeAvailabilityScale(minimum: 3_370_000_000, maximum: 3_371_000_000)
+        let shifted = VolumeAvailabilityScale(minimum: 3_369_000_000, maximum: 3_372_000_000)
+        let overnight = VolumeAvailabilityScale(minimum: 3_020_000_000, maximum: 22_270_000_000)
+        guard quiet.lower == shifted.lower, quiet.upper == shifted.upper,
+              overnight.position(of: 3_020_000_000) <= 1,
+              overnight.position(of: 22_270_000_000) >= 0,
+              overnight.position(of: 3_020_000_000) > overnight.position(of: 22_270_000_000) else {
+            throw SelfTest.Failure("The disk plot amplified tiny writes or clipped overnight free-space changes")
         }
         let second = sample(74, available: 800, used: 1_100)
         restored.record(second)
         guard restored.reports(at: second)[.session]?.availableChange == -50 else {
             throw SelfTest.Failure("Volume capacity history borrowed a baseline from a previous app session")
         }
-        print("VOLUME_HISTORY PASS (diagnostic import, restart, extrema, gaps, session and overlay alignment)")
+        print("VOLUME_HISTORY PASS (diagnostic import, restart, extrema, gaps, session and disk scale)")
     }
 }
