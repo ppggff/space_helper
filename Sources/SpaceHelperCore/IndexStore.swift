@@ -1,4 +1,5 @@
 import CSpaceHelper
+import Darwin
 import Foundation
 
 private struct ContentDifference: Error {}
@@ -135,6 +136,8 @@ private struct AppendedColumns {
 
 public final class IndexStore {
     public let rootPath: String
+    private var allocationProbeRows: Set<UInt32> = []
+    private var allocationProbeBaseCursor = 0
     var activity: SpaceActivity?
     private var activityBatch: [String: Int64]?
     private var activitySource = ActivitySource.live
@@ -463,6 +466,13 @@ public final class IndexStore {
             guard prepared.replay(changes.mutations) else { return false }
         }
         guard liveCount == prepared.liveCount else { return false }
+        if allocationProbeBaseCursor == baseCount {
+            // A checkpoint preserves live records, but can renumber their rows.
+            for row in allocationProbeRows {
+                if let id = prepared.id(for: path(of: row)) { prepared.allocationProbeRows.insert(id) }
+            }
+            prepared.allocationProbeBaseCursor = prepared.baseCount
+        }
         transferSearch(to: prepared)
         saveChanges?.valid = false
         saveChanges = nil
@@ -576,6 +586,8 @@ public final class IndexStore {
         nextSiblings = other.nextSiblings
         identityToID = other.identityToID
         liveCount = other.liveCount
+        allocationProbeRows = other.allocationProbeRows
+        allocationProbeBaseCursor = other.allocationProbeBaseCursor
         clearChildLookups()
         root = other.root
     }
@@ -739,6 +751,8 @@ public final class IndexStore {
         copy.nextSiblings = nextSiblings
         copy.identityToID = identityToID.copy()
         copy.liveCount = liveCount
+        copy.allocationProbeRows = allocationProbeRows
+        copy.allocationProbeBaseCursor = allocationProbeBaseCursor
         copy.root = root
         copy.lastEventID = lastEventID
         copy.lastCalibrationDate = lastCalibrationDate
@@ -946,6 +960,42 @@ public final class IndexStore {
         return metadata(id)
     }
 
+    // Existing mapped checkpoints already contain the required columns. Read
+    // them in chunks on demand so reopening an index does not scan the disk.
+    func discoverAllocationProbeRows() -> Bool {
+        guard allocationProbeBaseCursor < baseCount else { return true }
+        let end = min(baseCount, allocationProbeBaseCursor + 65_536)
+        let logical = snapshotColumnValues(.logicalSizes, as: UInt64.self)
+        for raw in allocationProbeBaseCursor..<end {
+            let id = UInt32(raw)
+            let length = logical(id)
+            guard length >= Self.minimumProbeSize, isLive(id),
+                  value(.kinds, id, as: UInt8.self) == ItemKind.file.rawValue else { continue }
+            let flags = value(.flags, id, as: UInt32.self)
+            let extended = value(.extendedFlags, id, as: UInt64.self)
+            let allocated = value(.allocatedSizes, id, as: UInt64.self)
+            if Self.shouldProbe(kind: .file, logical: length, allocated: allocated, flags: flags, extended: extended) {
+                allocationProbeRows.insert(id)
+            }
+        }
+        allocationProbeBaseCursor = end
+        return end == baseCount
+    }
+
+    func allocationProbeCandidates() -> [FileMetadata] {
+        allocationProbeRows.map { metadata($0) }
+    }
+
+    private static let minimumProbeSize: UInt64 = 1_073_741_824
+
+    private static func shouldProbe(kind: ItemKind, logical: UInt64, allocated: UInt64,
+                                    flags: UInt32, extended: UInt64) -> Bool {
+        guard kind == .file, logical >= minimumProbeSize,
+              flags & (UInt32(SF_DATALESS) | UInt32(UF_COMPRESSED)) == 0 else { return false }
+        return extended & UInt64(EF_IS_SPARSE) != 0
+            || (logical > allocated && logical - allocated >= 256 * 1024 * 1024)
+    }
+
     func calibrationCandidates() -> [(metadata: FileMetadata, allocatedSize: Int64)] {
         (0..<count).compactMap { id in
             let id = UInt32(id)
@@ -1114,6 +1164,8 @@ public final class IndexStore {
         nextSiblings = SiblingLinks()
         identityToID = IdentityIndex()
         liveCount = 0
+        allocationProbeRows.removeAll()
+        allocationProbeBaseCursor = 0
         clearChildLookups()
         initialDirectoryIDs.removeAll()
         peakScanDirectoryPaths = 0
@@ -2348,6 +2400,10 @@ public final class IndexStore {
     }
 
     private func appendColumns(_ fields: RecordFields, parent: Int32, nameOffset: UInt32) {
+        if Self.shouldProbe(kind: fields.kind, logical: fields.logicalSize, allocated: fields.allocatedSize,
+                            flags: fields.flags, extended: fields.extendedFlags) {
+            allocationProbeRows.insert(UInt32(count))
+        }
         appended.nameOffsets.append(nameOffset)
         appended.nameLengths.append(UInt32(fields.nameBytes.count))
         appended.parents.append(parent)
@@ -2377,6 +2433,12 @@ public final class IndexStore {
     }
 
     private func setMetadata(_ record: FileMetadata, at id: UInt32) {
+        if Self.shouldProbe(kind: record.kind, logical: record.logicalSize, allocated: record.allocatedSize,
+                            flags: record.flags, extended: record.extendedFlags) {
+            allocationProbeRows.insert(id)
+        } else if !allocationProbeRows.isEmpty {
+            allocationProbeRows.remove(id)
+        }
         if id < baseCount {
             overrides[id] = record
             return
@@ -2463,6 +2525,7 @@ public final class IndexStore {
     private func markDeleted(_ id: UInt32) {
         guard isLive(id) else { return }
         liveCount -= 1
+        if !allocationProbeRows.isEmpty { allocationProbeRows.remove(id) }
         if id < baseCount {
             deletedOverlay.insert(id)
         } else {

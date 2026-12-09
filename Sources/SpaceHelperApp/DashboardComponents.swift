@@ -149,9 +149,16 @@ private struct MapItem: Identifiable {
 struct SpaceMapView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
+    @ObservedObject var volumeHistory: VolumeHistoryModel
     @Binding var style: SpaceMapStyle
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     @State private var details: Details?
+    @State private var showsDisk = false
+
+    private var volume: VolumeCapacityReport? {
+        guard model.showsStartupVolumeCapacity else { return nil }
+        return volumeHistory.reports[model.changeInterval]
+    }
 
     private enum Details: Identifiable {
         case small([String]), others, all
@@ -187,17 +194,34 @@ struct SpaceMapView: View {
 
     var body: some View {
         DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates, title: language.text("空间分布"), trailing: {
-            DirectoryNavigationButtons(model: model)
-            Picker(language.text("空间分布显示方式"), selection: $style) {
-                Text(language.text("横条")).tag(SpaceMapStyle.bars)
-                Text(language.text("矩形树图")).tag(SpaceMapStyle.treemap)
+            if model.isMonitoring {
+                DirectoryNavigationButtons(model: model)
+                if !showsDisk || volume == nil {
+                    Picker(language.text("空间分布显示方式"), selection: $style) {
+                        Text(language.text("横条")).tag(SpaceMapStyle.bars)
+                        Text(language.text("矩形树图")).tag(SpaceMapStyle.treemap)
+                    }
+                    .dashboardSegments()
+                    .fixedSize()
+                    .help(language.text("按当前目录的分配量显示空间占比"))
+                }
+                if volume != nil {
+                    Button(language.text(showsDisk ? "目录" : "磁盘")) { showsDisk.toggle() }
+                        .buttonStyle(PanelLinkStyle())
+                        .accessibilityIdentifier("space-map-disk")
+                }
             }
-            .dashboardSegments()
-            .fixedSize()
-            .help(language.text("按当前目录的分配量显示空间占比"))
         }) {
             Group {
-                if let details {
+                if let volume, showsDisk || !model.isMonitoring {
+                    DiskSpaceDistribution(report: volume,
+                                          indexedBytes: model.isMonitoring ? model.totals.uniqueAllocatedSize : nil,
+                                          indexedChange: model.isMonitoring && model.hasFullChangeHistory && !model.activityGap
+                                              ? model.intervalChangeBytes : nil,
+                                          browseDirectories: model.isMonitoring ? { showsDisk = false } : nil)
+                } else if !model.isMonitoring {
+                    Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                } else if let details {
                     detailsView(details)
                 } else if model.results.isEmpty {
                     Text(language.text("当前目录为空")).font(.caption2).foregroundStyle(.secondary)
@@ -213,8 +237,12 @@ struct SpaceMapView: View {
             }
 
         }
-        .onChange(of: model.currentDirectoryPath) { details = nil }
+        .onChange(of: model.currentDirectoryPath) {
+            details = nil
+            showsDisk = false
+        }
         .onChange(of: style) { details = nil }
+        .onChange(of: showsDisk) { details = nil }
     }
 
     private func bars(_ items: [MapItem]) -> some View {
@@ -366,6 +394,7 @@ struct SpaceMapView: View {
 struct ChangeView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
+    @ObservedObject var volumeHistory: VolumeHistoryModel
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     @State private var showsHistory = false
     @State private var statuses: [String: ActivityPathStatus] = [:]
@@ -398,46 +427,62 @@ struct ChangeView: View {
             GeometryReader { geometry in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Text(language.text("净变化")).font(.caption2).foregroundStyle(.secondary)
-                            Text(language.signedBytes(model.intervalChangeBytes))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(MetricView.changeTint(model.intervalChangeBytes))
-                            if !model.hasFullChangeHistory {
-                                Spacer(minLength: 4)
-                                Text(language.text("历史积累中"))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                        if model.isMonitoring {
+                            HStack {
+                                Text(language.text("净变化")).font(.caption2).foregroundStyle(.secondary)
+                                Text(language.signedBytes(model.intervalChangeBytes))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(MetricView.changeTint(model.intervalChangeBytes))
+                                if !model.hasFullChangeHistory {
+                                    Spacer(minLength: 4)
+                                    Text(language.text("历史积累中"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
                             }
-                        }
-                        if model.activityCorrection != 0 {
-                            Text(language.text("其中对账补齐 \(language.signedBytes(model.activityCorrection))")).font(.caption2)
-                        }
-                        if model.activityLimited || model.activityGap || model.pastCoverageIncomplete || !model.uncoveredPaths.isEmpty {
-                            Text([model.activityLimited ? language.text("部分明细已汇总") : nil,
-                                  model.activityGap ? language.text("区间含监控中断") : nil,
-                                  model.pastCoverageIncomplete ? language.text("区间覆盖不完整") : (model.uncoveredPaths.isEmpty ? nil : language.text("当前目录含未覆盖路径"))].compactMap { $0 }.joined(separator: " · "))
-                                .font(.caption2).foregroundStyle(.secondary)
-                                .help(model.uncoveredPaths.prefix(20).joined(separator: "\n"))
-                        }
-                        TrendView(trend: model.directoryTrend)
-                            .frame(height: min(260, max(62, geometry.size.height * 0.44)))
-                        Divider().padding(.vertical, 4)
-                        HStack {
-                            Text(language.text("增长与缩小")).font(.caption2).foregroundStyle(.secondary)
-                            Spacer()
-                            Button(language.text("查看全部变化")) { showsHistory = true }
-                                .buttonStyle(PanelLinkStyle())
-                        }
-                        if changes.isEmpty {
-                            Text(language.text("此区间暂无空间变化")).font(.caption2).foregroundStyle(.secondary)
-                        } else {
-                            ForEach(changes, id: \.path) { path, delta in
-                                ActivityPathRow(path: path, delta: delta, status: statuses[path], model: model,
-                                                openDirectory: { model.openDirectory($0) }, locate: model.locate,
-                                                selected: model.locatedPath == path)
+                            let probed = model.activitySources[ActivitySource.allocationProbe.rawValue] ?? 0
+                            let reconciled = model.activityCorrection - probed
+                            if reconciled != 0 {
+                                Text(language.text("其中对账补齐 \(language.signedBytes(reconciled))")).font(.caption2)
                             }
+                            if probed != 0 {
+                                Text(language.text("复测发现 \(language.signedBytes(probed))")).font(.caption2)
+                                    .help(language.text("复测差额计入发现时刻，实际变化可能发生在两次读取之间。"))
+                            }
+                            if model.activityLimited || model.activityGap || model.pastCoverageIncomplete || !model.uncoveredPaths.isEmpty {
+                                Text([model.activityLimited ? language.text("部分明细已汇总") : nil,
+                                      model.activityGap ? language.text("区间含监控中断") : nil,
+                                      model.pastCoverageIncomplete ? language.text("区间覆盖不完整") : (model.uncoveredPaths.isEmpty ? nil : language.text("当前目录含未覆盖路径"))].compactMap { $0 }.joined(separator: " · "))
+                                    .font(.caption2).foregroundStyle(.secondary)
+                                    .help(model.uncoveredPaths.prefix(20).joined(separator: "\n"))
+                            }
+                            TrendView(trend: model.directoryTrend)
+                                .frame(height: min(260, max(62, geometry.size.height * 0.44)))
+                        }
+                        if model.showsStartupVolumeCapacity, let volume = volumeHistory.reports[model.changeInterval] {
+                            if model.isMonitoring { Divider().padding(.vertical, 2) }
+                            VolumeAvailabilitySection(report: volume)
+                        } else if !model.isMonitoring {
+                            Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if model.isMonitoring {
+                            Divider().padding(.vertical, 4)
+                            HStack {
+                                Text(language.text("增长与缩小")).font(.caption2).foregroundStyle(.secondary)
+                                Spacer()
+                                Button(language.text("查看全部变化")) { showsHistory = true }
+                                    .buttonStyle(PanelLinkStyle())
+                            }
+                            }
+                            if changes.isEmpty {
+                                Text(language.text("此区间暂无空间变化")).font(.caption2).foregroundStyle(.secondary)
+                            } else {
+                                ForEach(changes, id: \.path) { path, delta in
+                                    ActivityPathRow(path: path, delta: delta, status: statuses[path], model: model,
+                                                    openDirectory: { model.openDirectory($0) }, locate: model.locate,
+                                                    selected: model.locatedPath == path)
+                                }
                         }
                     }
                 }
@@ -451,6 +496,7 @@ struct ChangeView: View {
 struct DirectoryTableView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
+    @ObservedObject var volumeHistory: VolumeHistoryModel
     var swipeUpdates = Empty<DirectorySwipeUpdate, Never>().eraseToAnyPublisher()
 
     private func sortButton(_ field: DirectorySort) -> some View {
@@ -465,6 +511,8 @@ struct DirectoryTableView: View {
         GeometryReader { geometry in
             let compact = geometry.size.width < 480
             let isSearching = !model.query.isEmpty
+            let volume = !isSearching && model.showsStartupVolumeCapacity
+                ? volumeHistory.reports[model.changeInterval] : nil
             let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
             DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates,
                                 title: isSearching ? language.text("搜索结果") : language.text("当前目录与变化"), trailing: {
@@ -473,27 +521,36 @@ struct DirectoryTableView: View {
                     .font(.caption2).foregroundStyle(.secondary)
             }) {
                 VStack(spacing: 0) {
-                    HStack {
-                        sortButton(.name).frame(maxWidth: .infinity, alignment: .leading)
-                        sortButton(.allocated).frame(width: 72, alignment: .trailing)
-                        if !compact {
-                            Text(model.query.isEmpty ? language.text("占比") : language.text("占根目录")).frame(width: 46, alignment: .trailing)
-                            sortButton(.logical).frame(width: 65, alignment: .trailing)
-                            sortButton(.files).frame(width: 58, alignment: .trailing)
+                    if model.isMonitoring {
+                        HStack {
+                            sortButton(.name).frame(maxWidth: .infinity, alignment: .leading)
+                            sortButton(.allocated).frame(width: 72, alignment: .trailing)
+                            if !compact {
+                                Text(model.query.isEmpty ? language.text("占比") : language.text("占根目录")).frame(width: 46, alignment: .trailing)
+                                sortButton(.logical).frame(width: 65, alignment: .trailing)
+                                sortButton(.files).frame(width: 58, alignment: .trailing)
+                            }
+                            if model.query.isEmpty {
+                                sortButton(.change).frame(width: 68, alignment: .trailing)
+                            } else {
+                                Text(language.text("位置")).frame(width: 68, alignment: .trailing)
+                            }
                         }
-                        if model.query.isEmpty {
-                            sortButton(.change).frame(width: 68, alignment: .trailing)
-                        } else {
-                            Text(language.text("位置")).frame(width: 68, alignment: .trailing)
-                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(height: 24)
+                        .background(.quaternary.opacity(0.12))
                     }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .frame(height: 24)
-                    .background(.quaternary.opacity(0.12))
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(spacing: 0) {
+                                if let volume {
+                                    VolumeChangesSection(report: volume,
+                                                         indexedChange: model.isMonitoring ? model.intervalChangeBytes : nil,
+                                                         showsDifference: model.isMonitoring && model.hasFullChangeHistory && !model.activityGap,
+                                                         isExpanded: !model.isMonitoring)
+                                    if model.isMonitoring { Divider() }
+                                }
                                 ForEach(model.tableResults) { result in
                                     DirectoryRowView(
                                         result: result, model: model, compact: compact,
@@ -510,8 +567,9 @@ struct DirectoryTableView: View {
                             if !loading, let path = model.locatedPath { proxy.scrollTo(path, anchor: .center) }
                         }
                         .overlay(alignment: .topLeading) {
-                            if model.tableResults.isEmpty && !model.isLoading {
-                                Text(model.query.isEmpty ? language.text("当前目录为空") : language.text("没有匹配的文件"))
+                            if volume == nil && model.tableResults.isEmpty && !model.isLoading {
+                                Text(!model.isMonitoring ? language.text("磁盘容量历史积累中")
+                                     : (isSearching ? language.text("没有匹配的文件") : language.text("当前目录为空")))
                                     .font(.caption).foregroundStyle(.secondary).padding(.top, 5)
                             }
                         }

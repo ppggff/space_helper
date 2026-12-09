@@ -27,6 +27,7 @@ struct SettingsView: View {
     @State private var confirmsDiagnosticClear = false
     @State private var clearingDiagnostics = false
     @State private var diagnosticMessage: String.LocalizationValue?
+    @State private var probeLocation: MonitorLocation?
 
     init(catalog: MonitoringCatalog, updates: AppUpdates) {
         self.catalog = catalog
@@ -65,6 +66,7 @@ struct SettingsView: View {
                 settingsScroll {
                     fileEventsCard
                     automaticSettingsCard
+                    allocationProbeSettingsCard
                     diskAccessCard
                     diagnosticsCard
                 }
@@ -104,6 +106,11 @@ struct SettingsView: View {
         }
         .confirmationDialog(language.text("清理所有本地诊断记录？"), isPresented: $confirmsDiagnosticClear) {
             Button(language.text("清理诊断记录"), role: .destructive, action: clearDiagnostics)
+        }
+        .sheet(item: $probeLocation) { location in
+            if let model = catalog.model(for: location.id) {
+                AllocationProbeList(location: location, model: model, probes: catalog.allocationProbes)
+            }
         }
     }
 
@@ -266,6 +273,9 @@ struct SettingsView: View {
             exclusionsSettings(for: location)
             Divider()
             calibrationSettings(for: location, model: model)
+            Divider()
+            Button(language.text("复测文件")) { probeLocation = location }
+                .accessibilityIdentifier("allocation-probe-files")
         }
     }
 
@@ -277,6 +287,28 @@ struct SettingsView: View {
             Text(language.text("适用于所有监控位置。更改时会重新启动正在运行的监控。"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var allocationProbeSettingsCard: some View {
+        settingsSection(language.text("稀疏文件复测")) {
+            settingRow("复测间隔（秒）") {
+                Stepper(value: $catalog.allocationProbeSettings.intervalSeconds, in: 10...600, step: 10) {
+                    Text(catalog.allocationProbeSettings.intervalSeconds, format: .number)
+                        .monospacedDigit()
+                }
+                .accessibilityIdentifier("allocation-probe-interval")
+            }
+            settingRow("每卷每轮复测文件数") {
+                Stepper(value: $catalog.allocationProbeSettings.filesPerRound, in: 1...512) {
+                    Text(catalog.allocationProbeSettings.filesPerRound, format: .number)
+                        .monospacedDigit()
+                }
+                .accessibilityIdentifier("allocation-probe-budget")
+            }
+            Text(language.text("同一卷上的监控位置共享额度。超出一轮额度的文件继续排队。"))
+                .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }

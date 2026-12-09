@@ -1,7 +1,7 @@
 import Foundation
 
 public enum ActivitySource: String, Codable, Sendable {
-    case live, replay, calibration, coverage, recovery
+    case live, replay, calibration, coverage, recovery, allocationProbe
 }
 
 /// Deltas are inclusive at each path. Parent totals remain usable when fine detail is compacted.

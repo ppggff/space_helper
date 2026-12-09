@@ -180,6 +180,39 @@ final class RecoveryTransactionTests: XCTestCase {
         )
     }
 
+    func testAllocationProbeUpdatesSilentSparseWritesAndRejectsStaleSamples() throws {
+        let disk = temporaryDirectory.appendingPathComponent("disk")
+        try Data().write(to: disk)
+        let handle = try FileHandle(forWritingTo: disk)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: 2 * 1024 * 1024 * 1024)
+        let scanner = DirectoryScanner()
+        let controller = makeController(scanner: scanner, factory: FakeWatcherFactory())
+        let history = SpaceActivity(root: temporaryDirectory.path)
+        controller.observeActivity(history)
+        try controller.start()
+        defer { controller.stop() }
+
+        let before = try XCTUnwrap(controller.allocationProbeCandidates().first)
+        XCTAssertEqual(before.path, disk.path)
+        try handle.seek(toOffset: 1_048_576)
+        try handle.write(contentsOf: Data(repeating: 1, count: 16_384))
+        try handle.synchronize()
+        let after = try XCTUnwrap(scanner.metadata(at: disk.path))
+        let growth = Int64(after.allocatedSize) - Int64(before.allocatedSize)
+        XCTAssertGreaterThan(growth, 0)
+        XCTAssertTrue(controller.applyAllocationProbe(expected: before, observed: after))
+        XCTAssertFalse(controller.applyAllocationProbe(expected: before, observed: before))
+        XCTAssertEqual(controller.allocationProbeCandidates().first?.allocatedSize, after.allocatedSize)
+        let report = history.report(directory: temporaryDirectory.path, interval: 3_600)
+        XCTAssertEqual(report.children[disk.path], growth)
+        XCTAssertEqual(report.sources[ActivitySource.allocationProbe.rawValue], growth)
+
+        try FileManager.default.removeItem(at: disk)
+        XCTAssertTrue(controller.applyAllocationProbe(expected: after, observed: nil))
+        XCTAssertTrue(controller.allocationProbeCandidates().isEmpty)
+    }
+
     func testSnapshotSearchDuringStartupRescanSwitchesAfterInstallation() throws {
         let root = temporaryDirectory.path
         let old = temporaryDirectory.appendingPathComponent("match-old")

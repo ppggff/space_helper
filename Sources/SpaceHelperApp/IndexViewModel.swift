@@ -1104,6 +1104,15 @@ final class IndexViewModel: ObservableObject {
         publishIfChanged(report.complete, at: \.hasFullChangeHistory)
     }
 
+    var allocationProbeController: IndexController? {
+        guard isMonitoring, startupTask == nil, !isStopping else { return nil }
+        return controller
+    }
+
+    var showsStartupVolumeCapacity: Bool {
+        rootPath == "/" && (!isMonitoring || currentDirectoryPath == "/")
+    }
+
     private func resetDirectoryChangeTracking() {
         directoryRatePerSecond = 0
         intervalChangeBytes = 0
@@ -1427,6 +1436,8 @@ enum SelfTest {
     }
 
     static func run() async throws {
+        try VolumeHistory.verifyPersistence()
+        try AllocationProbes.verifyRoundBudget()
         var swipe = DirectorySwipeGesture()
         swipe.add(horizontal: 2, vertical: 5, naturalScrolling: true)
         swipe.add(horizontal: 13, vertical: 3, naturalScrolling: true)

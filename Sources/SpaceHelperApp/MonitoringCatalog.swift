@@ -44,6 +44,7 @@ private struct StoredMonitoringSettings: Codable {
     var interfaceLanguage: String?
     var fileEventLatencyMS: Int?
     var diagnosticsEnabled: Bool?
+    var allocationProbes: AllocationProbeSettings?
 }
 
 enum MonitorLocationError: LocalizedError {
@@ -110,8 +111,12 @@ final class MonitoringCatalog: ObservableObject {
     @Published var historyRetentionDays = 7 {
         didSet {
             applyPerformanceSettings()
+            volumeDiagnostics.setRetention(historyRetentionDays)
             saveSettings()
         }
+    }
+    @Published var allocationProbeSettings = AllocationProbeSettings() {
+        didSet { if oldValue != allocationProbeSettings { saveSettings() } }
     }
     @Published var fileEventLatency: FileEventLatency = .standard {
         didSet {
@@ -135,6 +140,8 @@ final class MonitoringCatalog: ObservableObject {
     private let settingsURL: URL
     private let dataDirectory: URL
     private let volumeDiagnostics: VolumeDiagnostics
+    let volumeHistory = VolumeHistoryModel()
+    let allocationProbes = AllocationProbes()
     private var diagnosticRecorders: [UUID: DiagnosticsRecorder] = [:]
     var diagnosticsDirectory: URL { dataDirectory.appendingPathComponent("Diagnostics", isDirectory: true) }
     /// 完全磁盘访问探测。生产使用真实探测，自检注入固定结果，避免测试依赖宿主 TCC 状态。
@@ -201,7 +208,10 @@ final class MonitoringCatalog: ObservableObject {
         self.settingsURL = settingsURL ?? Self.defaultSettingsURL
         self.diskAccessProbe = diskAccessProbe
         dataDirectory = self.settingsURL.deletingLastPathComponent()
-        volumeDiagnostics = VolumeDiagnostics(url: dataDirectory.appendingPathComponent("Diagnostics/volume-capacity.jsonl"))
+        volumeDiagnostics = VolumeDiagnostics(
+            url: dataDirectory.appendingPathComponent("Diagnostics/volume-capacity.jsonl"),
+            historyDirectory: dataDirectory.appendingPathComponent("VolumeHistory", isDirectory: true)
+        )
         launchAtLogin = SMAppService.mainApp.status == .enabled
         let diagnosticArgument = CommandLine.arguments.contains("--record-diagnostics")
 
@@ -220,6 +230,9 @@ final class MonitoringCatalog: ObservableObject {
             fileEventLatency = stored.fileEventLatencyMS.flatMap(FileEventLatency.init(rawValue:)) ?? .standard
             fullDiskAccessAcknowledged = stored.fullDiskAccessAcknowledged ?? false
             diagnosticsEnabled = stored.diagnosticsEnabled ?? diagnosticArgument
+            if let probes = stored.allocationProbes {
+                allocationProbeSettings = AllocationProbeSettings(intervalSeconds: Int(probes.interval), filesPerRound: probes.budget)
+            }
         } else {
             let startup = MonitorLocation(id: UUID(), path: "/", kind: .startupVolume, isEnabled: true, excludedPaths: [])
             locations = [startup]
@@ -239,7 +252,14 @@ final class MonitoringCatalog: ObservableObject {
         for location in locations {
             installModel(for: location)
         }
-        volumeDiagnostics.setEnabled(diagnosticsEnabled)
+        volumeDiagnostics.start(retentionDays: historyRetentionDays, diagnosticsEnabled: diagnosticsEnabled) { [weak self] reports, jump in
+            Task { @MainActor in
+                guard let self, !self.isTerminating else { return }
+                self.volumeHistory.update(reports)
+                self.allocationProbes.tick(controllers: self.models.compactMapValues(\.allocationProbeController),
+                                           settings: self.allocationProbeSettings, urgent: jump)
+            }
+        }
     }
 
     func select(_ id: UUID) {
@@ -299,7 +319,8 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     func prepareForTermination() {
-        volumeDiagnostics.setEnabled(false)
+        allocationProbes.stop()
+        volumeDiagnostics.stop()
         for task in ruleRestarts.values { task.cancel() }
         for model in models.values {
             model.prepareForTermination()
@@ -308,9 +329,11 @@ final class MonitoringCatalog: ObservableObject {
 
     func beginTermination() -> [@Sendable () async throws -> Void] {
         isTerminating = true
-        volumeDiagnostics.setEnabled(false)
+        allocationProbes.stop()
+        volumeDiagnostics.stop()
         for task in ruleRestarts.values { task.cancel() }
-        return models.values.map { $0.terminationWork() }
+        let volumes = volumeDiagnostics
+        return models.values.map { $0.terminationWork() } + [{ volumes.flushHistory() }]
     }
 
     func overlaps(for path: String) -> [MonitorLocation] {
@@ -568,7 +591,8 @@ final class MonitoringCatalog: ObservableObject {
             appearance: appearance == .system ? nil : appearance.rawValue,
             interfaceLanguage: interfaceLanguage.rawValue,
             fileEventLatencyMS: fileEventLatency.rawValue,
-            diagnosticsEnabled: diagnosticsEnabled
+            diagnosticsEnabled: diagnosticsEnabled,
+            allocationProbes: allocationProbeSettings
         )
         do {
             try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)

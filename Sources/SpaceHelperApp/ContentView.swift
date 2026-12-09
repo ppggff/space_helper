@@ -38,7 +38,7 @@ struct ContentView: View {
                 }
             }
             DirectoryBreadcrumb(root: model.rootPath, rootName: catalog.selectedLocation.displayName(in: language),
-                                path: model.currentDirectoryPath, trail: model.directoryTrail,
+                                path: model.isMonitoring ? model.currentDirectoryPath : model.rootPath, trail: model.directoryTrail,
                                 model: model, canBrowse: model.isMonitoring, open: { model.openDirectory($0) })
                 .padding(.horizontal, 4)
                 .frame(height: 28)
@@ -86,19 +86,21 @@ struct ContentView: View {
             if model.isMonitoring {
                 if model.query.isEmpty {
                     directoryMetrics.opacity(model.isNavigating ? 0.62 : 1)
-                    DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
-                        switch pane {
-                        case .directory: DirectoryTableView(model: model, swipeUpdates: swipes)
-                        case .map: SpaceMapView(model: model, style: $catalog.spaceMapStyle, swipeUpdates: swipes)
-                        case .changes: ChangeView(model: model, swipeUpdates: swipes)
-                        }
-                    }
+                    dashboard
                     .opacity(model.isNavigating ? 0.62 : 1)
                     .allowsHitTesting(!model.isNavigating)
                     .accessibilityHidden(model.isNavigating)
                 } else {
-                    DirectoryTableView(model: model)
+                    DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory)
                 }
+            } else if catalog.selectedLocation.kind == .startupVolume {
+                HStack {
+                    Button(language.text("监控启动磁盘"), action: catalog.toggleSelectedMonitoring)
+                        .disabled(model.isStopping || !catalog.selectedLocation.isEnabled)
+                        .keyboardShortcut(.defaultAction)
+                    Spacer()
+                }
+                dashboard
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "externaldrive.badge.wifi")
@@ -120,6 +122,17 @@ struct ContentView: View {
         .background(.quaternary.opacity(0.1))
         .sheet(item: $issueDetail) { category in
             ScanIssueDetailsView(model: model, category: category)
+        }
+    }
+
+    private var dashboard: some View {
+        DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
+            switch pane {
+            case .directory: DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes)
+            case .map: SpaceMapView(model: model, volumeHistory: catalog.volumeHistory,
+                                    style: $catalog.spaceMapStyle, swipeUpdates: swipes)
+            case .changes: ChangeView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes)
+            }
         }
     }
 

@@ -821,6 +821,44 @@ public final class IndexController: @unchecked Sendable {
         withStore { $0.calibrationCandidates() }
     }
 
+    public func discoverAllocationProbeRows() -> Bool {
+        queue.sync {
+            !status.isWatching || rebuildInProgress || store.discoverAllocationProbeRows()
+        }
+    }
+
+    public func allocationProbeCandidates() -> [FileMetadata] {
+        queue.sync {
+            guard status.isWatching, !rebuildInProgress else { return [] }
+            return store.allocationProbeCandidates()
+        }
+    }
+
+    /// Commit a metadata read performed outside the index queue. A newer
+    /// event, move or replacement in the index wins over the sampled value.
+    @discardableResult
+    public func applyAllocationProbe(expected: FileMetadata, observed: FileMetadata?) -> Bool {
+        queue.sync {
+            guard status.isWatching, !rebuildInProgress, !isTerminating,
+                  !scanner.isExcluded(expected.path), store.record(at: expected.path) == expected else { return false }
+            if let observed {
+                guard observed.path == expected.path, observed.kind == .file else { return false }
+                if observed.identity == expected.identity,
+                   observed.allocatedSize == expected.allocatedSize, observed.logicalSize == expected.logicalSize,
+                   observed.extendedFlags == expected.extendedFlags, observed.flags == expected.flags { return true }
+            }
+            let owner = store.beginActivityBatch(source: .allocationProbe)
+            defer { store.finishActivityBatch(owner) }
+            if let observed {
+                guard store.apply(observed) else { return false }
+            } else {
+                guard store.remove(at: expected.path) else { return false }
+            }
+            scheduleSaveLocked()
+            return true
+        }
+    }
+
     private func updateQueueMetricsLocked() {
         status.pendingEventCount = pendingEvents.count
         status.recoveryEventCount = recoveryEvents.count
