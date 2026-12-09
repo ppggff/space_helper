@@ -31,7 +31,6 @@ struct ContentView: View {
                     .lineLimit(1).truncationMode(.middle).help(model.rootPath)
                     .pathContextMenu(model.rootPath, detail: .folder(model))
                 Spacer()
-                if model.isMonitoring { AddMonitoringLocationButton(catalog: catalog) }
                 Button(language.text("设置"), action: openSettings)
                 if model.isMonitoring {
                     Button(language.text("停止"), action: catalog.toggleSelectedMonitoring)
@@ -106,13 +105,10 @@ struct ContentView: View {
                         .font(.system(size: 32))
                         .foregroundStyle(.secondary)
                     Text(language.text("选择监控位置")).font(.headline)
-                    HStack {
-                        Button(catalog.selectedLocation.kind == .startupVolume ? language.text("监控启动磁盘") : language.text("开始监控当前位置"),
-                               action: catalog.toggleSelectedMonitoring)
-                            .disabled(model.isStopping || !catalog.selectedLocation.isEnabled)
-                            .keyboardShortcut(.defaultAction)
-                        AddMonitoringLocationButton(catalog: catalog)
-                    }
+                    Button(catalog.selectedLocation.kind == .startupVolume ? language.text("监控启动磁盘") : language.text("开始监控当前位置"),
+                           action: catalog.toggleSelectedMonitoring)
+                        .disabled(model.isStopping || !catalog.selectedLocation.isEnabled)
+                        .keyboardShortcut(.defaultAction)
                 }
                 .frame(maxWidth: .infinity, minHeight: 280, maxHeight: .infinity)
             }

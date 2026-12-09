@@ -51,7 +51,6 @@ struct TrendView: View {
         let selected = hoverX.flatMap { position in
             trend.points.min { abs(x($0.date) - position) < abs(x($1.date) - position) }
         } ?? (trend.points.count == 1 ? trend.points.first : nil)
-        let tint = MetricView.changeTint(trend.points.last?.netBytes ?? 0)
         return ZStack(alignment: .topLeading) {
             ForEach(trend.gaps.indices, id: \.self) { index in
                 let gap = trend.gaps[index]
@@ -64,17 +63,14 @@ struct TrendView: View {
                 path.addLine(to: CGPoint(x: inset + plotWidth, y: y(0)))
             }
             .stroke(.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            Path { path in
-                var level: Int64 = 0
-                path.move(to: CGPoint(x: inset, y: y(level)))
-                for point in trend.points {
-                    path.addLine(to: CGPoint(x: x(point.date), y: y(level)))
-                    level = point.netBytes
-                    path.addLine(to: CGPoint(x: x(point.date), y: y(level)))
+            Canvas { context, _ in
+                let paths = Self.stepPaths(trend.points, from: inset, through: inset + plotWidth, x: x, y: y)
+                for sign in [Int64(0), -1, 1] {
+                    guard let path = paths[sign] else { continue }
+                    context.stroke(path, with: .color(MetricView.changeTint(sign)),
+                                   style: StrokeStyle(lineWidth: 1.4, lineJoin: .round))
                 }
-                path.addLine(to: CGPoint(x: inset + plotWidth, y: y(level)))
             }
-            .stroke(tint, style: StrokeStyle(lineWidth: 1.4, lineJoin: .round))
             if let selected {
                 Circle().fill(MetricView.changeTint(selected.deltaBytes))
                     .frame(width: 6, height: 6)
@@ -94,6 +90,38 @@ struct TrendView: View {
             case .ended: hoverX = nil
             }
         }
+    }
+
+    private static func stepPaths(_ points: [ActivityTrendPoint], from startX: CGFloat, through endX: CGFloat,
+                                  x: (Date) -> CGFloat, y: (Int64) -> CGFloat) -> [Int64: Path] {
+        var paths: [Int64: Path] = [:]
+        func append(from start: CGPoint, to end: CGPoint, level: Int64) {
+            guard start != end else { return }
+            let sign = level.signum()
+            if paths[sign]?.currentPoint != start {
+                paths[sign, default: Path()].move(to: start)
+            }
+            paths[sign, default: Path()].addLine(to: end)
+        }
+
+        var level: Int64 = 0
+        var previous = CGPoint(x: startX, y: y(level))
+        for point in points {
+            let step = CGPoint(x: x(point.date), y: previous.y)
+            let next = CGPoint(x: step.x, y: y(point.netBytes))
+            append(from: previous, to: step, level: level)
+            if level != 0, level.signum() == -point.netBytes.signum() {
+                let zero = CGPoint(x: step.x, y: y(0))
+                append(from: step, to: zero, level: level)
+                append(from: zero, to: next, level: point.netBytes)
+            } else {
+                append(from: step, to: next, level: level == 0 ? point.netBytes : level)
+            }
+            level = point.netBytes
+            previous = next
+        }
+        append(from: previous, to: CGPoint(x: endX, y: previous.y), level: level)
+        return paths
     }
 
     private func time(_ date: Date, in trend: ActivityTrend) -> String {

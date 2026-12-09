@@ -226,15 +226,14 @@
 "移除位置" = "Remove Location";
 "移除 %@" = "Remove %@";
 "启动磁盘和自定义位置都不会进入其他挂载卷；外置盘、网络卷和 DMG 不会被索引。" = "Scans stay on the startup volume. External drives, network volumes and mounted disk images are excluded.";
-"在主窗口切换当前查看的位置。" = "Switch the current location in the main window.";
-"按位置管理" = "Manage by Location";
-"操作目标" = "Target Location";
 "跳过路径" = "Excluded Paths";
 "没有自定义跳过路径" = "No custom excluded paths";
 "添加跳过路径" = "Add Excluded Path";
 "移除跳过路径" = "Remove Excluded Path";
 "路径会连同整个子树跳过。修改规则时，正在运行的位置会自动重启索引。" = "Exclusions apply to the entire subtree. Changing the list restarts indexing for active locations.";
 "通用" = "General";
+"高级" = "Advanced";
+"文件事件" = "File Events";
 "界面语言" = "Interface Language";
 "外观" = "Appearance";
 "跟随系统" = "Follow System";
