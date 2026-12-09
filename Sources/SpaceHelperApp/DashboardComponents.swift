@@ -191,7 +191,7 @@ struct SpaceMapView: View {
     let startupModel: IndexViewModel?
     let minimumAllocated: Int64
     @State private var details: Details?
-    @State private var showsAllFiles = false
+    @State private var showsAllItems = false
     @State private var summary = SpaceMapSummary(rows: [], minimumAllocated: 0)
 
     private var showsDisk: Bool { scope == .disk }
@@ -263,9 +263,16 @@ struct SpaceMapView: View {
                     Text(language.text("当前目录为空")).font(.caption2).foregroundStyle(.secondary)
                 } else {
                     if style == .bars {
+                        let rows = showsAllItems ? summary.ordered : summary.visible
                         VStack(alignment: .leading, spacing: 5) {
-                            ScrollView { bars(showsAllFiles ? summary.ordered : summary.visible) }
-                            hiddenFilesFooter
+                            if rows.isEmpty && summary.hiddenCount > 0 {
+                                Text(language.text("没有符合显示门槛的项目"))
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                ScrollView { bars(rows) }
+                            }
+                            hiddenItemsFooter
                         }
                     } else {
                         treemap(items(from: summary), otherCount: summary.otherCount)
@@ -276,16 +283,16 @@ struct SpaceMapView: View {
         }
         .onChange(of: model.results, initial: true) { refreshSummary() }
         .onChange(of: minimumAllocated) {
-            showsAllFiles = false
+            showsAllItems = false
             refreshSummary()
         }
         .onChange(of: model.currentDirectoryPath) {
             details = nil
-            showsAllFiles = false
+            showsAllItems = false
         }
         .onChange(of: ObjectIdentifier(model)) {
             details = nil
-            showsAllFiles = false
+            showsAllItems = false
             refreshSummary()
         }
         .onChange(of: style) { details = nil }
@@ -306,12 +313,12 @@ struct SpaceMapView: View {
         return activity.net
     }
 
-    @ViewBuilder private var hiddenFilesFooter: some View {
+    @ViewBuilder private var hiddenItemsFooter: some View {
         if summary.hiddenCount > 0 {
             HStack(spacing: 5) {
-                Text(language.text(showsAllFiles ? "已显示全部项目" : "已隐藏 \(summary.hiddenCount) 个小文件 · 共 \(language.bytes(summary.hiddenAllocated))"))
+                Text(language.text(showsAllItems ? "已显示全部项目" : "已隐藏 \(summary.hiddenCount) 项 · 共 \(language.bytes(summary.hiddenAllocated))"))
                     .foregroundStyle(.secondary).lineLimit(1)
-                Button(language.text(showsAllFiles ? "使用门槛" : "显示全部")) { showsAllFiles.toggle() }
+                Button(language.text(showsAllItems ? "使用门槛" : "显示全部")) { showsAllItems.toggle() }
                     .buttonStyle(PanelLinkStyle())
                     .fixedSize()
             }
@@ -447,20 +454,20 @@ struct SpaceMapView: View {
         switch choice {
         case .others:
             title = language.text("其他项目")
-            rows = summary.otherRows(includesHidden: showsAllFiles)
+            rows = summary.otherRows(includesHidden: showsAllItems)
         case .small(let paths):
             title = language.text("小块明细")
             let names = Set(paths)
             rows = summary.visible.filter { names.contains($0.id) }
         case .all:
             title = language.text("项目明细")
-            rows = showsAllFiles ? summary.ordered : summary.visible
+            rows = showsAllItems ? summary.ordered : summary.visible
         }
         return VStack(alignment: .leading, spacing: 5) {
             SpaceMapDetailsView(title: title, rows: rows, model: model,
-                                hasFilteredFiles: choice.id != "small" && !showsAllFiles && summary.hiddenCount > 0,
+                                hasFilteredItems: choice.id != "small" && !showsAllItems && summary.hiddenCount > 0,
                                 close: { details = nil }).id(choice.id)
-            if choice.id != "small" { hiddenFilesFooter }
+            if choice.id != "small" { hiddenItemsFooter }
         }
     }
 

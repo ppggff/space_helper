@@ -423,7 +423,7 @@ struct SettingsView: View {
                     .accessibilityIdentifier("space-map-custom-minimum")
                 }
             }
-            Text(language.text("按文件的已分配空间筛选。文件夹、总占用和占比仍按完整数据展示。"))
+            Text(language.text("按文件或文件夹的已分配空间筛选。总占用和占比仍按完整数据计算。"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

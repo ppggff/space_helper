@@ -7,7 +7,7 @@ struct SpaceMapDetailsView: View {
     let rows: [SearchResult]
     @State private var selected: SearchResult?
     @ObservedObject var model: IndexViewModel
-    var hasFilteredFiles = false
+    var hasFilteredItems = false
     let close: () -> Void
 
     var body: some View {
@@ -45,7 +45,7 @@ struct SpaceMapDetailsView: View {
                     }
                 }
             } else if selected != nil || rows.isEmpty {
-                Text(language.text(selected == nil && hasFilteredFiles ? "没有符合显示门槛的项目" : "当前目录中已没有这些项目"))
+                Text(language.text(selected == nil && hasFilteredItems ? "没有符合显示门槛的项目" : "当前目录中已没有这些项目"))
                     .foregroundStyle(.secondary)
             } else {
                 Text(language.text("\(rows.count) 项")).font(.caption).foregroundStyle(.secondary)

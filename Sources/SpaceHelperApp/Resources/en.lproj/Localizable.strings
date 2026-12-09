@@ -298,8 +298,8 @@
 "不限" = "No minimum";
 "自定义" = "Custom";
 "自定义门槛（MB）" = "Custom minimum (MB)";
-"按文件的已分配空间筛选。文件夹、总占用和占比仍按完整数据展示。" = "Filters files by allocated size. Folders, totals, and percentages still reflect all data.";
-"已隐藏 %lld 个小文件 · 共 %@" = "%lld small files hidden · %@ total";
+"按文件或文件夹的已分配空间筛选。总占用和占比仍按完整数据计算。" = "Filters files and folders by allocated size. Totals and percentages still reflect all data.";
+"已隐藏 %lld 项 · 共 %@" = "%lld items hidden · %@ total";
 "已显示全部项目" = "Showing all items";
 "没有符合显示门槛的项目" = "No items meet the minimum size";
 "使用门槛" = "Apply minimum";

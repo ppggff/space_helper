@@ -17,7 +17,7 @@ struct SpaceMapSummary {
         var hiddenCount = 0
         var hiddenAllocated: Int64 = 0
         let visible = ordered.filter { row in
-            guard row.metadata.kind == .file, row.displayAllocatedSize < minimumAllocated else { return true }
+            guard row.displayAllocatedSize < minimumAllocated else { return true }
             hiddenCount += 1
             hiddenAllocated += row.displayAllocatedSize
             return false
@@ -50,11 +50,13 @@ struct SpaceMapSummary {
             + [row(8, size: 10), row(9, size: 9), row(10, size: 0), row(11, size: 2, kind: .directory)]
         let filtered = SpaceMapSummary(rows: rows, minimumAllocated: 10)
         let unfiltered = SpaceMapSummary(rows: rows, minimumAllocated: 0)
-        guard filtered.visible.count == 10, filtered.hiddenCount == 2, filtered.hiddenAllocated == 9,
+        let allOtherRows = filtered.otherRows(includesHidden: true)
+        guard filtered.visible.count == 9, filtered.hiddenCount == 3, filtered.hiddenAllocated == 11,
               filtered.otherAllocated == 41, filtered.otherCount == 5,
-              filtered.otherRows(includesHidden: false).map(\.displayAllocatedSize) == [20, 10, 2],
-              filtered.otherRows(includesHidden: true).count == 5, unfiltered.visible.count == 12
-        else { throw SelfTest.Failure("Display size threshold changed the treemap totals or hid a directory") }
-        print("SPACE_MAP_MINIMUM PASS (allocated size, inclusive threshold, folders, other totals)")
+              filtered.otherRows(includesHidden: false).map(\.displayAllocatedSize) == [20, 10],
+              allOtherRows.count == 5, allOtherRows.contains(where: { $0.metadata.kind == .directory }),
+              unfiltered.visible.count == 12
+        else { throw SelfTest.Failure("Display size threshold did not filter files and folders or changed the treemap totals") }
+        print("SPACE_MAP_MINIMUM PASS (inclusive allocated size for files and folders, unchanged other totals)")
     }
 }
