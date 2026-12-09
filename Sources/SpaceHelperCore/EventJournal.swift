@@ -100,26 +100,34 @@ struct EventJournal {
 
     private mutating func compactToLimit() {
         let mustScan = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
+        let target = max(1, limit - limit / 8)
         while eventsByPath.count > limit {
             let covered = Set(eventsByPath.values.filter { $0.flags & mustScan != 0 }.map(\.path))
-            if !covered.isEmpty {
-                eventsByPath = eventsByPath.filter { path, _ in
-                    var ancestor = path
-                    while ancestor != rootPath, let parent = PathRules.parent(of: ancestor) {
-                        if covered.contains(parent) { return false }
-                        ancestor = parent
-                    }
-                    return true
+            var coverageByParent: [String: Bool] = [:]
+            func isCovered(_ path: String) -> Bool {
+                if let cached = coverageByParent[path] { return cached }
+                let result = covered.contains(path) || (path != rootPath && Self.parent(of: path).map(isCovered) == true)
+                coverageByParent[path] = result
+                return result
+            }
+            var groups: [String: [FileSystemEvent]] = [:]
+            for event in eventsByPath.values where event.path != rootPath {
+                let parent = Self.parent(of: event.path) ?? rootPath
+                if !covered.isEmpty && isCovered(parent) {
+                    eventsByPath.removeValue(forKey: event.path)
+                } else {
+                    groups[parent, default: []].append(event)
                 }
-                if eventsByPath.count <= limit { return }
             }
-            let groups = Dictionary(grouping: eventsByPath.values.filter { $0.path != rootPath }) {
-                PathRules.parent(of: $0.path) ?? rootPath
+            if eventsByPath.count <= limit { return }
+
+            var candidates = groups.compactMap { path, siblings in
+                siblings.count > 1 ? (path: path, count: siblings.count, length: path.count) : nil
             }
-            var parents = groups.keys.filter { groups[$0]!.count > 1 }.sorted {
-                let left = groups[$0]!.count, right = groups[$1]!.count
-                return left == right ? $0.count > $1.count : left > right
+            candidates.sort {
+                $0.count == $1.count ? $0.length > $1.length : $0.count > $1.count
             }
+            var parents = candidates.map(\.path)
             if parents.isEmpty {
                 // Disjoint branches must eventually meet. Advance the deepest
                 // ones first so an unrelated shallow scope need not become "/".
@@ -127,7 +135,6 @@ struct EventJournal {
                 let deepest = depths.map(\.1).max()
                 parents = depths.filter { $0.1 == deepest }.map(\.0)
             }
-            let target = max(1, limit - limit / 8)
             var projected = eventsByPath.count
             var promoted: [FileSystemEvent] = []
             for path in parents {
@@ -145,6 +152,15 @@ struct EventJournal {
                     eventID: max(eventsByPath[event.path]?.eventID ?? 0, event.eventID))
             }
         }
+    }
+
+    private static func parent(of path: String) -> String? {
+        // Journal keys are lexically normalized. Keep their parent keys in
+        // native UTF-8 so lookups do not repeatedly bridge through NSString.
+        guard path != "/" else { return nil }
+        let bytes = path.utf8
+        guard let separator = bytes.lastIndex(of: 47), separator != bytes.startIndex else { return "/" }
+        return String(decoding: bytes[..<separator], as: UTF8.self)
     }
 
     mutating func drain() -> [FileSystemEvent] {

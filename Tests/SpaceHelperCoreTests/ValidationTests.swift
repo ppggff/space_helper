@@ -573,6 +573,25 @@ final class ValidationTests: XCTestCase {
         XCTAssertEqual(journal.events.map(\.eventID).max(), 13)
     }
 
+    func testEventJournalCompactionKeepsUnicodePathsOutsideCoveredSubtree() {
+        let root = "/Users/資料"
+        let coveredPath = root + "/編譯"
+        let sibling = root + "/編譯結果/file"
+        let mustScan = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
+        var journal = EventJournal(rootPath: root, limit: 4)
+        let coveredChildren = (1...8).map { index in
+            FileSystemEvent(path: coveredPath + "/子目錄/file-\(index)", flags: 0, eventID: UInt64(index + 2))
+        }
+
+        XCTAssertTrue(journal.append(contentsOf: [
+            FileSystemEvent(path: coveredPath, flags: mustScan, eventID: 1),
+            FileSystemEvent(path: sibling, flags: 0, eventID: 2),
+        ] + coveredChildren))
+        XCTAssertEqual(Set(journal.events.map(\.path)), [coveredPath, sibling])
+        XCTAssertEqual(journal.events.first { $0.path == coveredPath }?.flags, mustScan)
+        XCTAssertEqual(journal.events.map(\.eventID).max(), 10)
+    }
+
     func testFileOnlyOverflowNeedsOnlyAListingOfTheBusyDirectory() {
         var journal = EventJournal(rootPath: "/", limit: 8)
         let flags = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile)
