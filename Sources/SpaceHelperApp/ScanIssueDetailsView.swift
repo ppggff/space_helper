@@ -43,30 +43,29 @@ struct ScanIssueDetailsView: View {
             if category == .errors, let message = model.errorText {
                 Text(language.text(message)).font(.caption).foregroundStyle(.red).textSelection(.enabled)
             }
-            PanelView(title: language.text("路径"), trailing: issues.map { language.text("\($0.count) 项") } ?? "") {
-                if let issues {
-                    if issues.isEmpty {
-                        Text(language.text("暂无待处理路径")).font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        FileListTable(title: language.text("路径"), columns: {
-                            FileListCell(value: language.text("原因"), width: 172, tint: .secondary)
-                        }) {
-                            ForEach(issues, id: \.path) { issue in
-                                FileListRow(name: PathRules.name(of: issue.path), detail: issue.path) {
-                                    FileListCell(value: category.reason(for: issue, in: language), width: 172, tint: .secondary)
-                                }
-                                .textSelection(.enabled)
-                                .help(issue.path)
-                                .pathContextMenu(issue.path, canReveal: issue.code != ENOENT)
+            FileListSectionHeading(title: language.text("路径"), count: issues.map { language.text("\($0.count) 项") })
+            if let issues {
+                if issues.isEmpty {
+                    Text(language.text("暂无待处理路径")).font(.caption).foregroundStyle(.secondary)
+                } else {
+                    FileListTable(title: language.text("路径"), columns: {
+                        FileListCell(value: language.text("原因"), width: 172, tint: .secondary)
+                    }) {
+                        ForEach(issues, id: \.path) { issue in
+                            FileListRow(name: PathRules.name(of: issue.path), detail: issue.path) {
+                                FileListCell(value: category.reason(for: issue, in: language), width: 172, tint: .secondary)
                             }
+                            .textSelection(.enabled)
+                            .help(issue.path)
+                            .pathContextMenu(issue.path, canReveal: issue.code != ENOENT)
                         }
                     }
-                } else {
-                    ProgressView().controlSize(.small)
                 }
+            } else {
+                ProgressView().controlSize(.small)
             }
         }
-        .padding(10)
+        .padding(FileListLayout.containerInset)
         .frame(minWidth: 520, idealWidth: 650, minHeight: 320, idealHeight: 410, alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
         .task(id: model.coverageRevision) {

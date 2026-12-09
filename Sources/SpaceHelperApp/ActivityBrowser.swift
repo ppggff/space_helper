@@ -146,25 +146,24 @@ struct ActivityBrowser: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            PanelView(title: language.text("增长与缩小"), trailing: language.text("\(rows.count) 项")) {
-                if rows.isEmpty {
-                    Text(language.text("没有已记录的子项变化")).font(.caption).foregroundStyle(.secondary)
-                } else {
-                    FileListTable(title: language.text("名称"), columns: {
-                        FileListCell(value: language.text("净变化"), width: 90, tint: .secondary)
-                    }) {
-                        ForEach(rows, id: \.key) { row in
-                            ActivityPathRow(path: row.key, delta: row.value, status: statuses[row.key], model: model,
-                                            openDirectory: browseDirectory, locate: { record in
-                                                dismiss()
-                                                model.locate(record)
-                                            }, usesFileList: true)
-                        }
+            FileListSectionHeading(title: language.text("增长与缩小"), count: language.text("\(rows.count) 项"))
+            if rows.isEmpty {
+                Text(language.text("没有已记录的子项变化")).font(.caption).foregroundStyle(.secondary)
+            } else {
+                FileListTable(title: language.text("名称"), columns: {
+                    FileListCell(value: language.text("净变化"), width: 90, tint: .secondary)
+                }) {
+                    ForEach(rows, id: \.key) { row in
+                        ActivityPathRow(path: row.key, delta: row.value, status: statuses[row.key], model: model,
+                                        openDirectory: browseDirectory, locate: { record in
+                                            dismiss()
+                                            model.locate(record)
+                                        }, usesFileList: true)
                     }
                 }
             }
         }
-        .padding(10)
+        .padding(FileListLayout.containerInset)
         .frame(minWidth: 520, idealWidth: 640, minHeight: 380, idealHeight: 480, alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
         .task(id: HistorySelection(directory: directory, interval: model.changeInterval, changes: changes)) {

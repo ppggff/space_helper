@@ -73,7 +73,7 @@ struct AllocationProbeList: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .padding(14)
+        .padding(FileListLayout.containerInset)
         .frame(minWidth: 730, idealWidth: 850, minHeight: 340, idealHeight: 450)
         .onChange(of: filter) { page = 0 }
         .onChange(of: lastPage) { _, limit in page = min(page, limit) }

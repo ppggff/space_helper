@@ -69,6 +69,7 @@ struct SpaceMapDetailsView: View {
                 }
             }
         }
+        .padding(.horizontal, FileListLayout.containerInset - DashboardPanelMetrics.inset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
