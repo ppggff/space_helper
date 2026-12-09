@@ -126,6 +126,10 @@ public final class IndexController: @unchecked Sendable {
     private var nextSaveDate = Date.distantPast
     private var compactionRetryDate = Date.distantPast
     private var pendingEvents: EventJournal
+    private var incomingEventCount = 0
+    private var excludedEventCount = 0
+    private var outsideRootEventCount = 0
+    private var eventOverflowCount = 0
     private var processingScheduled = false
     private var hasEscalatedCatchupWork = false
     private var deepWorkQueue: [String] = []
@@ -275,8 +279,8 @@ public final class IndexController: @unchecked Sendable {
         let normalized = PathRules.normalize(rootPath)
         let store = store ?? IndexStore(rootPath: normalized)
         self.store = store
-        pendingEvents = EventJournal(rootPath: normalized)
-        recoveryEvents = EventJournal(rootPath: normalized)
+        pendingEvents = EventJournal(rootPath: normalized, pathsAreScoped: true)
+        recoveryEvents = EventJournal(rootPath: normalized, pathsAreScoped: true)
         self.lastSavedEventID = store.lastEventID
         self.lastSavedRevision = store.revision
         status.lastCalibrationDate = store.lastCalibrationDate
@@ -577,6 +581,7 @@ public final class IndexController: @unchecked Sendable {
                 event.records = store.recordCount
                 event.eventID = store.lastEventID
                 event.issueCount = status.totalIssueCount
+                addEventCounts(to: &event)
                 event.durationMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
                 event.queueWaitMilliseconds = (started - requested) * 1000
                 diagnostics?.record(event)
@@ -665,8 +670,8 @@ public final class IndexController: @unchecked Sendable {
                 store.finishActivityBatch(activityBatch)
                 if !recoveryRequested, !pendingEvents.isEmpty {
                     let pruned = pendingEvents.didPrune
-                    let events = pendingEvents.drain()
-                    processLocked(events, allowFullRebuild: !pruned)
+                    let batch = pendingEvents.drain()
+                    processLocked(batch.events, filteredThrough: batch.filteredThrough, allowFullRebuild: !pruned)
                     didReconcile = true
                 }
                 var event = DiagnosticsEvent(category: "calibration")
@@ -711,23 +716,18 @@ public final class IndexController: @unchecked Sendable {
                 self.diagnostics?.record(event)
                 return
             }
-            if let received, let observed = self.browsedDirectory, incoming.contains(where: { event in
-                let path = PathRules.canonicalEventPath(event.path, under: self.store.rootPath)
-                return (path == observed.path || PathRules.parent(of: path) == observed.path)
-                    && !self.scanner.isExcluded(path)
-            }) {
-                self.diagnostics?.recordStage("fsevents_index_queue", since: received)
-            }
+            let observedPath = received == nil ? nil : self.browsedDirectory?.path
+            let indexStarted = observedPath.map { _ in ProcessInfo.processInfo.systemUptime }
             var events = incoming
             if historyTail {
                 guard self.tailWatcher != nil else { return }
-                if events.contains(where: { $0.flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 }) {
+                if events.contains(where: { $0.flags & Self.historyDoneFlag != 0 }) {
                     self.resetHistoryTail()
                     self.diagnostics?.record(DiagnosticsEvent(category: "history_verified"))
                 }
             } else if self.historyTailCursor != nil {
                 events = incoming.filter { event in
-                    if event.flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0, event.uncertaintyFlags == 0 {
+                    if event.flags & Self.historyDoneFlag != 0, event.uncertaintyFlags == 0 {
                         if !self.primaryHistoryDone {
                             self.primaryHistoryDone = true
                             self.scheduleHistoryTail(generation: generation, delay: 1)
@@ -741,27 +741,71 @@ public final class IndexController: @unchecked Sendable {
                 }
             }
             guard !events.isEmpty else { return }
+            let batch = self.prepareEvents(events, countForDiagnostics: received != nil)
+            if let received, let indexStarted, let observedPath, batch.events.contains(where: { event in
+                event.uncertaintyFlags == 0 && event.flags & Self.historyDoneFlag == 0
+                    && (event.path == observedPath || PathRules.parent(of: event.path) == observedPath)
+            }) {
+                self.diagnostics?.recordStage("fsevents_index_queue", since: received, until: indexStarted)
+            }
             if self.activeRecoveryGeneration == generation {
-                self.bufferRecoveryEventsLocked(events)
+                self.bufferRecoveryEventsLocked(batch.events, filteredThrough: batch.filteredThrough)
                 return
             }
-            guard !self.rebuildInProgress else {
-                self.pendingEvents.append(contentsOf: events)
-                return
-            }
-            if self.pendingEvents.append(contentsOf: events) {
-                var event = DiagnosticsEvent(category: "event_overflow")
-                event.events = self.pendingEvents.count
-                event.eventID = self.pendingEvents.latestEventID
-                event.details = ["limit": String(EventJournal.defaultLimit), "incoming": String(events.count), "scope": "live"]
-                self.diagnostics?.record(event)
-            }
-            guard !self.processingScheduled else { return }
+            self.bufferPendingEventsLocked(batch.events, filteredThrough: batch.filteredThrough)
+            guard !self.rebuildInProgress, !self.processingScheduled, !self.pendingEvents.isEmpty else { return }
             self.processingScheduled = true
             self.queue.async {
                 self.processPendingLocked()
             }
         }
+    }
+
+    private static let historyDoneFlag = UInt32(kFSEventStreamEventFlagHistoryDone)
+
+    private func prepareEvents(_ events: [FileSystemEvent], countForDiagnostics: Bool = false) -> EventJournal.Batch {
+        var batch = EventJournal.Batch()
+        batch.events.reserveCapacity(events.count)
+        var excluded = 0
+        var outsideRoot = 0
+        let root = store.rootPath
+        let rootPrefix = root + "/"
+        for event in events {
+            if event.uncertaintyFlags != 0 || event.flags & Self.historyDoneFlag != 0 {
+                batch.events.append(event)
+                continue
+            }
+            var path = PathRules.normalize(event.path)
+            if root == "/" {
+                path = PathRules.canonicalEventPath(path, under: root)
+            } else if path != root, !path.hasPrefix(rootPrefix) {
+                path = PathRules.canonicalEventPath(path, under: root)
+                guard path == root || path.hasPrefix(rootPrefix) else {
+                    outsideRoot += 1
+                    batch.filteredThrough = max(batch.filteredThrough, event.eventID)
+                    continue
+                }
+            }
+            if scanner.isExcluded(path) {
+                excluded += 1
+                batch.filteredThrough = max(batch.filteredThrough, event.eventID)
+            } else {
+                batch.events.append(FileSystemEvent(path: path, flags: event.flags, eventID: event.eventID))
+            }
+        }
+        if countForDiagnostics {
+            incomingEventCount += events.count
+            excludedEventCount += excluded
+            outsideRootEventCount += outsideRoot
+        }
+        return batch
+    }
+
+    private func addEventCounts(to event: inout DiagnosticsEvent) {
+        event.details["incomingEventCount"] = String(incomingEventCount)
+        event.details["excludedEventCount"] = String(excludedEventCount)
+        event.details["outsideRootEventCount"] = String(outsideRootEventCount)
+        event.details["eventOverflowCount"] = String(eventOverflowCount)
     }
 
     private func processPendingLocked() {
@@ -771,10 +815,8 @@ public final class IndexController: @unchecked Sendable {
             return
         }
         let pruned = pendingEvents.didPrune
-        let events = pendingEvents.drain()
-        if !events.isEmpty {
-            processLocked(events, allowFullRebuild: !pruned)
-        }
+        let batch = pendingEvents.drain()
+        processLocked(batch.events, filteredThrough: batch.filteredThrough, allowFullRebuild: !pruned)
         processingScheduled = false
         if !pendingEvents.isEmpty, activeRecoveryGeneration == nil, !rebuildInProgress {
             processingScheduled = true
@@ -787,12 +829,13 @@ public final class IndexController: @unchecked Sendable {
 
     public func process(_ events: [FileSystemEvent]) {
         queue.sync {
+            let batch = prepareEvents(events)
             if activeRecoveryGeneration != nil {
-                bufferRecoveryEventsLocked(events)
+                bufferRecoveryEventsLocked(batch.events, filteredThrough: batch.filteredThrough)
             } else if rebuildInProgress {
-                pendingEvents.append(contentsOf: events)
+                bufferPendingEventsLocked(batch.events, filteredThrough: batch.filteredThrough)
             } else {
-                processLocked(events)
+                processLocked(batch.events, filteredThrough: batch.filteredThrough)
             }
         }
         waitForRecovery()
@@ -1201,10 +1244,24 @@ public final class IndexController: @unchecked Sendable {
         status.isWatching = true
     }
 
-    private func bufferRecoveryEventsLocked(_ events: [FileSystemEvent]) {
-        guard !events.isEmpty else { return }
-        if recoveryEvents.append(contentsOf: events) {
+    private func bufferPendingEventsLocked(_ events: [FileSystemEvent], filteredThrough: UInt64 = 0) {
+        if pendingEvents.append(contentsOf: events, filteredThrough: filteredThrough) {
+            eventOverflowCount += 1
+            if let diagnostics {
+                var event = DiagnosticsEvent(category: "event_overflow")
+                event.events = pendingEvents.count
+                event.eventID = pendingEvents.latestEventID
+                event.details = ["limit": String(EventJournal.defaultLimit), "incoming": String(events.count), "scope": "live"]
+                diagnostics.record(event)
+            }
+        }
+    }
+
+    private func bufferRecoveryEventsLocked(_ events: [FileSystemEvent], filteredThrough: UInt64 = 0) {
+        if recoveryEvents.append(contentsOf: events, filteredThrough: filteredThrough) {
             recoveryNeedsRestart = recoveryNeedsRestart || recoveryEvents.containsUncertainty
+            eventOverflowCount += 1
+            guard let diagnostics else { return }
             var event = DiagnosticsEvent(category: "event_overflow")
             event.events = recoveryEvents.count
             event.eventID = recoveryEvents.latestEventID
@@ -1214,27 +1271,27 @@ public final class IndexController: @unchecked Sendable {
                 "scope": "recovery",
                 "generation": String(activeRecoveryGeneration ?? 0)
             ]
-            diagnostics?.record(event)
+            diagnostics.record(event)
         }
     }
 
     private func requestRecoveryLocked(
         reason: String,
         buffering events: [FileSystemEvent] = [],
+        filteredThrough: UInt64 = 0,
         context: [String: String] = [:]
     ) {
         recoveryReason = reason
         if activeRecoveryGeneration != nil {
-            bufferRecoveryEventsLocked(events)
+            bufferRecoveryEventsLocked(events, filteredThrough: filteredThrough)
             recoveryRequested = true
             return
         }
+        bufferPendingEventsLocked(events, filteredThrough: filteredThrough)
         if rebuildInProgress {
-            pendingEvents.append(contentsOf: events)
             recoveryRequested = true
             return
         }
-        pendingEvents.append(contentsOf: events)
         do {
             try beginRecoveryLocked(reason: reason, context: context)
         } catch {
@@ -1257,13 +1314,14 @@ public final class IndexController: @unchecked Sendable {
         recoveryNeedsRestart = false
         recoveryReason = reason
         recoveryEvents.removeAll()
-        let buffered = (pendingEvents.drain() + Array(deferredEvents.values)).filter {
-            $0.uncertaintyFlags == 0 && $0.flags & UInt32(kFSEventStreamEventFlagHistoryDone) == 0
+        let pending = pendingEvents.drain()
+        let buffered = (pending.events + Array(deferredEvents.values)).filter {
+            $0.uncertaintyFlags == 0 && $0.flags & Self.historyDoneFlag == 0
         }
         deferredEvents.removeAll()
         deferredEventDates.removeAll()
         cancelDeferredWork()
-        bufferRecoveryEventsLocked(buffered)
+        bufferRecoveryEventsLocked(buffered, filteredThrough: pending.filteredThrough)
         workGeneration &+= 1
         deepWorkQueue.removeAll()
         deepWorkCancellation?.cancel()
@@ -1359,7 +1417,8 @@ public final class IndexController: @unchecked Sendable {
 
         let buffered = recoveryEvents.drain()
         status.eventQueueCaughtUp = !awaitingHistory
-        processLocked(buffered, allowDeferral: false, allowFullRebuild: false, isRecoveryReplay: true)
+        processLocked(buffered.events, filteredThrough: buffered.filteredThrough,
+                      allowDeferral: false, allowFullRebuild: false, isRecoveryReplay: true)
         let restart = recoveryNeedsRestart || recoveryRequested
         recoveryNeedsRestart = false
         recoveryRequested = false
@@ -1381,10 +1440,11 @@ public final class IndexController: @unchecked Sendable {
         event.details = [
             "generation": String(generation),
             "reason": recoveryReason,
-            "bufferedEvents": String(buffered.count),
+            "bufferedEvents": String(buffered.events.count),
             "peakScanDirectoryPaths": String(peakScanDirectoryPaths),
             "restartRequired": String(restart)
         ]
+        addEventCounts(to: &event)
         diagnostics?.record(event)
         scheduleSaveLocked()
         if restart {
@@ -1409,7 +1469,8 @@ public final class IndexController: @unchecked Sendable {
         rebuildInProgress = false
         recoveryNeedsRestart = false
         recoveryRequested = false
-        pendingEvents.append(contentsOf: recoveryEvents.drain())
+        let buffered = recoveryEvents.drain()
+        bufferPendingEventsLocked(buffered.events, filteredThrough: buffered.filteredThrough)
         status.lastError = error.localizedDescription
         status.isCaughtUp = false
         status.eventQueueCaughtUp = false
@@ -1488,17 +1549,40 @@ public final class IndexController: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    private func finishEventCursorLocked(through received: UInt64, processingFailed: Bool = false) -> Bool {
+        let hasFollowup = deepWorkInProgress || !deepWorkQueue.isEmpty || !deferredEvents.isEmpty || !pendingEvents.isEmpty
+        if received > 0, !awaitingHistory, !processingFailed, !hasFollowup {
+            store.setLastEventID(latestReceivedEventID)
+            status.eventQueueCaughtUp = true
+            status.isCaughtUp = !status.hasIncompleteSubtrees
+            return true
+        }
+        if processingFailed || hasFollowup {
+            status.isCaughtUp = false
+            status.eventQueueCaughtUp = false
+        }
+        return false
+    }
+
     private func processLocked(
         _ events: [FileSystemEvent],
+        filteredThrough: UInt64 = 0,
         allowDeferral: Bool = true,
         allowFullRebuild: Bool = true,
         isRecoveryReplay: Bool = false,
         comparedDirectoryListing: Bool = false,
         preparedListings: [String: PreparedListing] = [:]
     ) {
-        guard !events.isEmpty else { return }
+        latestReceivedEventID = max(latestReceivedEventID, filteredThrough)
+        guard !events.isEmpty else {
+            if filteredThrough > 0, finishEventCursorLocked(through: filteredThrough) {
+                store.activity?.caughtUp()
+            }
+            return
+        }
         let repairingCoverage = events.contains { event in
-            store.coverage.retryPaths[PathRules.canonicalEventPath(event.path, under: store.rootPath)] != nil
+            store.coverage.retryPaths[event.path] != nil
         }
         let replay = awaitingHistory || events.contains { $0.eventID != 0 && $0.eventID <= activityResumeFence }
         let source: ActivitySource = repairingCoverage ? .coverage : (isRecoveryReplay ? .recovery : (replay ? .replay : .live))
@@ -1511,8 +1595,7 @@ public final class IndexController: @unchecked Sendable {
             if let activePath = deepWorkQueue.first {
                 let invalidating = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed)
                 for event in events where event.flags & invalidating != 0 {
-                    let eventPath = PathRules.normalize(PathRules.canonicalEventPath(event.path, under: store.rootPath))
-                    if PathRules.contains(activePath, under: eventPath) {
+                    if PathRules.contains(activePath, under: event.path) {
                         deepWorkCancellation?.cancel()
                         break
                     }
@@ -1524,7 +1607,7 @@ public final class IndexController: @unchecked Sendable {
             recentDirectoryWork = recentDirectoryWork.filter { started.timeIntervalSince($0.value) < 1 }
             lastDirectoryWorkPrune = started
         }
-        var maximumEventID: UInt64 = 0
+        var maximumEventID = filteredThrough
         var deepPaths = Set<String>()
         var delayableDeepPaths = Set<String>()
         var shallowPaths = Set<String>()
@@ -1542,25 +1625,23 @@ public final class IndexController: @unchecked Sendable {
                 uncertaintyFlags |= event.uncertaintyFlags
                 continue
             }
-            if event.flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 {
+            if event.flags & Self.historyDoneFlag != 0 {
                 awaitingHistory = false
                 status.isCaughtUp = !status.hasIncompleteSubtrees
                 status.eventQueueCaughtUp = true
                 hasEscalatedCatchupWork = false
                 continue
             }
-            let reported = PathRules.canonicalEventPath(PathRules.normalize(event.path), under: store.rootPath)
-            guard PathRules.contains(reported, under: store.rootPath), !scanner.isExcluded(reported) else { continue }
+            let path = event.path
             if !store.cleanDeferredDirectories.isEmpty {
                 // A repeated hint can cover a silent sibling even when it
                 // produces no store mutation. A replaced ancestor covers its subtree.
                 let subtreeFlags = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed
                     | kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagMustScanSubDirs)
-                store.noteDeferredDirectoryChange(at: reported, includingDescendants: event.flags & subtreeFlags != 0)
+                store.noteDeferredDirectoryChange(at: path, includingDescendants: event.flags & subtreeFlags != 0)
             }
             // A descendant may be the only event for a newly moved directory tree.
             // Start at the first missing component so that the replacement can attach.
-            let path = reported
             var missingAncestors: [String] = []
             var child = path
             while child != store.rootPath, let parent = PathRules.parent(of: child), parent != store.rootPath,
@@ -1649,7 +1730,7 @@ public final class IndexController: @unchecked Sendable {
             if isRecoveryReplay {
                 recoveryNeedsRestart = true
             } else {
-                requestRecoveryLocked(reason: "event-uncertainty", buffering: events,
+                requestRecoveryLocked(reason: "event-uncertainty", buffering: events, filteredThrough: filteredThrough,
                                       context: ["uncertaintyFlags": String(uncertaintyFlags)])
             }
             return
@@ -1679,6 +1760,7 @@ public final class IndexController: @unchecked Sendable {
             requestRecoveryLocked(
                 reason: "reconciliation-escalation",
                 buffering: events,
+                filteredThrough: filteredThrough,
                 context: [
                     "plannedDirectPaths": String(plannedDirectPathCount),
                     "plannedDeepRoots": String(plannedDeepRootCount),
@@ -1738,14 +1820,7 @@ public final class IndexController: @unchecked Sendable {
             }
         }
         scheduleDeepWork()
-        if maximumEventID > 0, !awaitingHistory, !processingFailed, deepWorkQueue.isEmpty, !deepWorkInProgress, deferredEvents.isEmpty {
-            store.setLastEventID(latestReceivedEventID)
-            status.eventQueueCaughtUp = !awaitingHistory
-            status.isCaughtUp = status.eventQueueCaughtUp && !status.hasIncompleteSubtrees
-        } else if processingFailed || !deepWorkQueue.isEmpty || deepWorkInProgress || !deferredEvents.isEmpty {
-            status.isCaughtUp = false
-            status.eventQueueCaughtUp = false
-        }
+        finishEventCursorLocked(through: maximumEventID, processingFailed: processingFailed)
         if let recorder {
             updateQueueMetricsLocked()
             var event = DiagnosticsEvent(category: "events")
@@ -1780,6 +1855,7 @@ public final class IndexController: @unchecked Sendable {
             if let before = allocatedBefore, let after = event.allocatedBytes {
                 event.details["allocatedDeltaBytes"] = String(after - before)
             }
+            addEventCounts(to: &event)
             recorder.record(event)
         }
         scheduleSaveLocked()
@@ -2067,14 +2143,11 @@ public final class IndexController: @unchecked Sendable {
         if !deepWorkQueue.isEmpty {
             deepWorkQueue.removeFirst()
         }
-        let journal = deepWorkJournal?.drain() ?? []
+        let journal = deepWorkJournal?.drain().events ?? []
         deepWorkJournal = nil
         replaceIssues(under: path, with: unreadable)
         store.finishActivityBatch(ownsBatch)
-        let relevantEvents = journal.filter {
-            let eventPath = PathRules.normalize(PathRules.canonicalEventPath($0.path, under: store.rootPath))
-            return PathRules.contains(eventPath, under: path)
-        }
+        let relevantEvents = journal.filter { PathRules.contains($0.path, under: path) }
         if !relevantEvents.isEmpty {
             processLocked(relevantEvents, allowDeferral: false, allowFullRebuild: false)
         }

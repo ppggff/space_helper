@@ -4,22 +4,31 @@ import Foundation
 struct EventJournal {
     static let defaultLimit = 4_096
 
+    struct Batch {
+        var events: [FileSystemEvent] = []
+        // Filtered events advance the stream without triggering path reconciliation.
+        var filteredThrough: UInt64 = 0
+    }
+
     private let rootPath: String
+    private let rootPrefix: String?
     private let limit: Int
     private var eventsByPath: [String: FileSystemEvent] = [:]
     private var uncertaintyEvent: FileSystemEvent?
     private var historyDoneEvent: FileSystemEvent?
     private var oldestEventDate: Date?
     private(set) var latestEventID: UInt64 = 0
+    private var filteredThrough: UInt64 = 0
     private(set) var didPrune = false
 
-    init(rootPath: String, limit: Int = EventJournal.defaultLimit) {
+    init(rootPath: String, limit: Int = EventJournal.defaultLimit, pathsAreScoped: Bool = false) {
         self.rootPath = PathRules.normalize(rootPath)
+        rootPrefix = !pathsAreScoped && self.rootPath != "/" ? self.rootPath + "/" : nil
         self.limit = max(1, limit)
     }
 
     var isEmpty: Bool {
-        eventsByPath.isEmpty && uncertaintyEvent == nil && historyDoneEvent == nil && latestEventID == 0
+        eventsByPath.isEmpty && uncertaintyEvent == nil && historyDoneEvent == nil && filteredThrough == 0
     }
 
     var count: Int {
@@ -42,25 +51,24 @@ struct EventJournal {
         if let historyDoneEvent {
             result.append(historyDoneEvent)
         }
-        if result.isEmpty, latestEventID > 0 {
-            result.append(FileSystemEvent(path: rootPath, flags: 0, eventID: latestEventID))
-        }
-        guard !result.isEmpty, result.map(\.eventID).max() != latestEventID else { return result }
-        let first = result[0]
+        guard let first = result.first, !result.contains(where: { $0.eventID == latestEventID }) else { return result }
         result[0] = FileSystemEvent(path: first.path, flags: first.flags, eventID: latestEventID)
         return result
     }
 
+    // Path events have already been normalized and filtered for the monitor.
+    // A subtree journal can still receive paths outside its own root.
     @discardableResult
-    mutating func append(contentsOf incoming: [FileSystemEvent]) -> Bool {
+    mutating func append(contentsOf incoming: [FileSystemEvent], filteredThrough: UInt64 = 0) -> Bool {
         var prunedNow = false
-        if !incoming.isEmpty {
+        self.filteredThrough = max(self.filteredThrough, filteredThrough)
+        if !incoming.isEmpty || filteredThrough > 0 {
             let now = Date()
             oldestEventDate = min(oldestEventDate ?? now, now)
         }
         for event in incoming {
-            latestEventID = max(latestEventID, event.eventID)
             if event.uncertaintyFlags != 0 {
+                latestEventID = max(latestEventID, event.eventID)
                 uncertaintyEvent = FileSystemEvent(
                     path: rootPath,
                     flags: (uncertaintyEvent?.flags ?? 0) | event.uncertaintyFlags | UInt32(kFSEventStreamEventFlagMustScanSubDirs),
@@ -69,11 +77,13 @@ struct EventJournal {
                 continue
             }
             if event.flags & UInt32(kFSEventStreamEventFlagHistoryDone) != 0 {
+                latestEventID = max(latestEventID, event.eventID)
                 historyDoneEvent = event
                 continue
             }
-            let path = PathRules.normalize(PathRules.canonicalEventPath(event.path, under: rootPath))
-            guard PathRules.contains(path, under: rootPath) else { continue }
+            let path = event.path
+            if let rootPrefix, path != rootPath, !path.hasPrefix(rootPrefix) { continue }
+            latestEventID = max(latestEventID, event.eventID)
             if let existing = eventsByPath[path] {
                 eventsByPath[path] = FileSystemEvent(
                     path: path,
@@ -163,8 +173,8 @@ struct EventJournal {
         return String(decoding: bytes[..<separator], as: UTF8.self)
     }
 
-    mutating func drain() -> [FileSystemEvent] {
-        let result = events
+    mutating func drain() -> Batch {
+        let result = Batch(events: events, filteredThrough: filteredThrough)
         removeAll()
         return result
     }
@@ -175,6 +185,7 @@ struct EventJournal {
         historyDoneEvent = nil
         oldestEventDate = nil
         latestEventID = 0
+        filteredThrough = 0
         didPrune = false
     }
 

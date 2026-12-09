@@ -111,8 +111,8 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
         }
     }
 
-    func recordStage(_ category: String, since start: TimeInterval) {
-        let end = ProcessInfo.processInfo.systemUptime
+    func recordStage(_ category: String, since start: TimeInterval,
+                     until end: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         var event = DiagnosticsEvent(category: category)
         event.durationMilliseconds = (end - start) * 1000
         event.details = ["uptime": String(end)]

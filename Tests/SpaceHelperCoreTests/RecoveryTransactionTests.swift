@@ -162,7 +162,8 @@ final class RecoveryTransactionTests: XCTestCase {
     private func makeController(
         scanner: DirectoryScanner,
         factory: FakeWatcherFactory,
-        store: IndexStore? = nil
+        store: IndexStore? = nil,
+        diagnostics: DiagnosticsRecorder? = nil
     ) -> IndexController {
         let store = store ?? IndexStore(rootPath: temporaryDirectory.path, records: try! DirectoryScanner().scan(root: temporaryDirectory.path).records)
         store.setLastEventID(1)
@@ -174,7 +175,7 @@ final class RecoveryTransactionTests: XCTestCase {
             snapshotStore: SnapshotStore(),
             excludedPaths: [],
             latency: 0.01,
-            diagnostics: nil,
+            diagnostics: diagnostics,
             eventClock: { 1 },
             watcherFactory: factory.make
         )
@@ -505,6 +506,8 @@ final class RecoveryTransactionTests: XCTestCase {
 
     func testResumeKeepsCheckpointUntilArchivedStartupChangesAreReplayed() throws {
         let root = temporaryDirectory.path
+        let excluded = temporaryDirectory.appendingPathComponent("excluded")
+        try FileManager.default.createDirectory(at: excluded, withIntermediateDirectories: true)
         let store = IndexStore(rootPath: root, records: try DirectoryScanner().scan(root: root).records)
         store.setLastEventID(1)
         let offline = temporaryDirectory.appendingPathComponent("offline-tail")
@@ -515,7 +518,7 @@ final class RecoveryTransactionTests: XCTestCase {
         let missed = FileSystemEvent(path: offline.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 25)
         var calls = 0
         let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: FSEventsWatcher.volumeUUID(for: root),
-            scanner: DirectoryScanner(), snapshotStore: SnapshotStore(), excludedPaths: [], latency: 0.01,
+            scanner: DirectoryScanner(), snapshotStore: SnapshotStore(), excludedPaths: [excluded.path], latency: 0.01,
             diagnostics: nil, archivedEventClock: { calls += 1; return calls == 1 ? 10 : 100 },
             watcherFactory: { root, since, latency, handler in
                 if since == 10 { return FakeWatcher(sinceWhen: since, history: [missed], handler: handler) }
@@ -524,10 +527,11 @@ final class RecoveryTransactionTests: XCTestCase {
         try controller.start()
         defer { controller.stop() }
         factory.watchers[0].emit([FileSystemEvent(path: live.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 40)])
+        factory.watchers[0].emit([FileSystemEvent(path: excluded.path + "/file", flags: 0, eventID: 45)])
         XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: live.path) != nil } })
         XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
         XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
-        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: offline.path) != nil && $0.lastEventID == 40 } })
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: offline.path) != nil && $0.lastEventID == 45 } })
         XCTAssertTrue(controller.currentStatus().eventQueueCaughtUp)
     }
 
@@ -787,12 +791,14 @@ final class RecoveryTransactionTests: XCTestCase {
 
     func testRecoveryCursorWaitsForBufferedDirectoryDeepScan() throws {
         let factory = FakeWatcherFactory()
+        let excluded = temporaryDirectory.appendingPathComponent("excluded")
+        try FileManager.default.createDirectory(at: excluded, withIntermediateDirectories: true)
         let deepScanStarted = DispatchSemaphore(value: 0)
         let allowDeepScan = DispatchSemaphore(value: 0)
         let lock = NSLock()
         var scanCount = 0
         var didInject = false
-        var scanner = DirectoryScanner()
+        var scanner = DirectoryScanner(excludedPaths: [excluded.path])
         scanner.scanStartedObserver = {
             lock.lock()
             scanCount += 1
@@ -827,12 +833,14 @@ final class RecoveryTransactionTests: XCTestCase {
             group.leave()
         }
         XCTAssertEqual(deepScanStarted.wait(timeout: .now() + 2), .success)
+        factory.watchers[1].emit([FileSystemEvent(path: excluded.path + "/file", flags: 0, eventID: 21)])
+        _ = controller.currentStatus()
         XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
         XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
         allowDeepScan.signal()
         XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
 
-        XCTAssertEqual(controller.withStore { $0.lastEventID }, 20)
+        XCTAssertTrue(waitUntil { controller.withStore { $0.lastEventID == 21 } })
         XCTAssertNotNil(controller.withStore { $0.record(at: temporaryDirectory.appendingPathComponent("created-directory/nested.txt").path) })
         controller.stop()
     }
@@ -1362,6 +1370,94 @@ final class RecoveryTransactionTests: XCTestCase {
         XCTAssertEqual(status.processedEventID, 5_000)
         XCTAssertEqual(controller.withStore { $0.totals(at: temporaryDirectory.path)?.logicalSize }, 8)
         controller.stop()
+    }
+
+    func testExcludedBurstAdvancesCheckpointWithoutIndexWork() throws {
+        let root = temporaryDirectory.appendingPathComponent("root")
+        let excluded = root.appendingPathComponent("excluded")
+        let log = temporaryDirectory.appendingPathComponent("events.jsonl")
+        let checkpoint = temporaryDirectory.appendingPathComponent("root.shidx")
+        try FileManager.default.createDirectory(at: excluded, withIntermediateDirectories: true)
+        let scanner = DirectoryScanner(excludedPaths: [excluded.path])
+        let store = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+        let factory = FakeWatcherFactory()
+        let recorder = try DiagnosticsRecorder(url: log)
+        let controller = IndexController(rootPath: root.path, store: store,
+            savedFSEventsUUID: FSEventsWatcher.volumeUUID(for: root.path),
+            scanner: scanner, snapshotStore: SnapshotStore(), excludedPaths: [], latency: 0.01,
+            diagnostics: recorder, eventClock: { 1 }, watcherFactory: factory.make)
+        store.setLastEventID(1)
+        try controller.start()
+        defer { controller.stop() }
+        XCTAssertTrue(waitUntil { controller.currentStatus().eventQueueCaughtUp })
+        try controller.saveSnapshot(to: checkpoint)
+        let revision = controller.withStore { $0.revision }
+
+        let first = 100, last = 5_099
+        let flags = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile)
+        factory.watchers[0].emit((first...last).map {
+            FileSystemEvent(path: "/System/Volumes/Data" + excluded.path + "/nested/../file-\($0)",
+                            flags: flags, eventID: UInt64($0))
+        })
+        XCTAssertTrue(waitUntil { controller.currentStatus().processedEventID == UInt64(last) })
+        XCTAssertEqual(controller.withStore { $0.revision }, revision)
+        try controller.flushCheckpoint()
+        let snapshots = SnapshotStore()
+        let restored = try snapshots.store(from: snapshots.load(from: checkpoint))
+        XCTAssertEqual(restored.lastEventID, UInt64(last))
+        XCTAssertNil(restored.record(at: excluded.path))
+        controller.stop()
+        recorder.flush()
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let rows = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map {
+            try decoder.decode(DiagnosticsEvent.self, from: Data($0.utf8))
+        }
+        let stop = try XCTUnwrap(rows.last { $0.category == "stop" })
+        XCTAssertEqual(stop.details["incomingEventCount"], "5001")
+        XCTAssertEqual(stop.details["excludedEventCount"], "5000")
+        XCTAssertEqual(stop.details["outsideRootEventCount"], "0")
+        XCTAssertEqual(stop.details["eventOverflowCount"], "0")
+        XCTAssertFalse(rows.contains { $0.eventID == UInt64(last) && $0.category == "events" })
+        XCTAssertFalse(rows.contains { $0.category == "shallow_reconcile" || $0.category == "deep_start" })
+    }
+
+    func testFilteredEventsPreserveCrossBoundaryRenamesAndLossNotification() throws {
+        let excluded = temporaryDirectory.appendingPathComponent("excluded")
+        let visible = temporaryDirectory.appendingPathComponent("visible")
+        let hidden = excluded.appendingPathComponent("hidden")
+        try FileManager.default.createDirectory(at: excluded, withIntermediateDirectories: true)
+        try Data([1, 2, 3]).write(to: visible)
+        let factory = FakeWatcherFactory()
+        let scanner = DirectoryScanner(excludedPaths: [excluded.path])
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        defer { controller.stop() }
+        let rename = UInt32(kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemIsFile)
+        try FileManager.default.moveItem(at: visible, to: hidden)
+        factory.watchers[0].emit([
+            FileSystemEvent(path: visible.path, flags: rename, eventID: 10),
+            FileSystemEvent(path: hidden.path, flags: rename, eventID: 11),
+        ])
+        XCTAssertTrue(waitUntil { controller.currentStatus().processedEventID == 11 })
+        XCTAssertNil(controller.withStore { $0.record(at: visible.path) })
+        XCTAssertNil(controller.withStore { $0.record(at: hidden.path) })
+
+        try FileManager.default.moveItem(at: hidden, to: visible)
+        factory.watchers[0].emit([
+            FileSystemEvent(path: hidden.path, flags: rename, eventID: 12),
+            FileSystemEvent(path: visible.path, flags: rename, eventID: 13),
+        ])
+        XCTAssertTrue(waitUntil { controller.currentStatus().processedEventID == 13 })
+        XCTAssertEqual(controller.withStore { $0.record(at: visible.path)?.logicalSize }, 3)
+
+        factory.watchers[0].emit([FileSystemEvent(path: excluded.path,
+            flags: UInt32(kFSEventStreamEventFlagUserDropped), eventID: 14)])
+        XCTAssertTrue(waitUntil { controller.currentStatus().recoveryCount == 1 })
+        let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        XCTAssertEqual(controller.withStore { Set($0.records.keys) }, Set(fresh.records.keys))
+        XCTAssertEqual(controller.withStore { $0.totals }, fresh.totals)
     }
 
     func testFiveThousandUniquePathsConvergeThroughLocalParentScans() throws {

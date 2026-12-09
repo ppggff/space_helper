@@ -239,12 +239,13 @@ public struct DirectoryScanner {
     var scanFocus: ScanFocus?
     var cancellation: ScanCancellation?
     public let excludedPaths: Set<String>
+    private let exclusionScopes: [(path: String, prefix: String)]
     var scanStartedObserver: (() -> Void)?
     var scanFinishedObserver: (() -> Void)?
     var deferredReadFinishedObserver: ((String) -> Void)?
 
     public init(excludedPaths: Set<String> = []) {
-        self.excludedPaths = Set(excludedPaths.map(PathRules.normalize))
+        self.init(excludedPaths: excludedPaths, scanStartedObserver: nil, scanFinishedObserver: nil)
     }
 
     private func resolvedWorkerCount(for root: String) -> Int {
@@ -285,13 +286,15 @@ public struct DirectoryScanner {
         deferredReadFinishedObserver: ((String) -> Void)? = nil
     ) {
         self.excludedPaths = Set(excludedPaths.map(PathRules.normalize))
+        exclusionScopes = self.excludedPaths.map { ($0, $0 + "/") }
         self.scanStartedObserver = scanStartedObserver
         self.scanFinishedObserver = scanFinishedObserver
         self.deferredReadFinishedObserver = deferredReadFinishedObserver
     }
 
     func isExcluded(_ path: String) -> Bool {
-        if excludedPaths.contains(where: { PathRules.contains(path, under: $0) }) { return true }
+        guard !exclusionScopes.isEmpty else { return false }
+        if exclusionScopes.contains(where: { $0.path == "/" || path == $0.path || path.hasPrefix($0.prefix) }) { return true }
         // Checkpoint writers stage .<excluded filename>.<UUID>.tmp beside their destination.
         guard path.hasSuffix(".tmp") else { return false }
         let url = URL(fileURLWithPath: path)
