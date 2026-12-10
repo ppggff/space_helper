@@ -44,6 +44,8 @@ fi
 rm -rf "$APP_DIR"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources" "$CONTENTS/Frameworks"
 cp "$APP_BINARY" "$CONTENTS/MacOS/space-helper-app"
+# Remove debug records that can contain absolute paths from the build machine.
+xcrun strip -S "$CONTENTS/MacOS/space-helper-app"
 cp "$INFO_PLIST" "$CONTENTS/Info.plist"
 cp Resources/fzf-LICENSE.txt "$CONTENTS/Resources/fzf-LICENSE.txt"
 cp Resources/Sparkle-LICENSE.txt "$CONTENTS/Resources/Sparkle-LICENSE.txt"
