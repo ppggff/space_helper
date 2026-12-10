@@ -274,11 +274,8 @@ struct ContentView: View {
                 detail: totals.map { language.text("去重估算 · 按路径 \(language.bytes($0.allocatedSize))") } ?? language.text("正在读取索引")
             )
             .help(totals.map { language.text("逻辑大小 \(language.bytes($0.logicalSize))") } ?? language.text("正在读取索引"))
-            MetricView(
-                title: language.text("卷可用"),
-                value: language.bytes(model.availableCapacity),
-                detail: language.text("已用 \(language.bytes(model.volumeUsedCapacity)) · \(UIFormat.percent(model.volumeUsageRatio))")
-            )
+            DiskAvailabilityMetric(history: catalog.volumeHistory, interval: model.changeInterval,
+                                   availableCapacity: model.availableCapacity, totalCapacity: model.totalCapacity)
             MetricView(
                 title: language.text("当前目录净变化"),
                 value: language.signedBytes(model.intervalChangeBytes),

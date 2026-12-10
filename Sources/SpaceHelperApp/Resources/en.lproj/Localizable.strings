@@ -55,7 +55,11 @@
 "去重估算 · 按路径 %@" = "Deduplicated estimate · %@ by path";
 "逻辑大小 %@" = "%@ logical size";
 "卷可用" = "Volume Free";
+"磁盘可用" = "Disk Free";
+"已用 %@" = "%@ used";
 "已用 %@ · %@" = "%@ used · %@";
+"历史不足" = "Insufficient History";
+"部分记录" = "Partial History";
 "当前目录净变化" = "Current Folder Net Change";
 "当前目录净速率" = "Current Folder Net Rate";
 "最近 60 秒 · 实时变化" = "Last 60 seconds · Live changes";

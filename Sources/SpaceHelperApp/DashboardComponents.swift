@@ -5,8 +5,21 @@ import SpaceHelperCore
 struct MetricView: View {
     let title: String
     let value: String
-    let detail: String
-    var tint: Color = .primary
+    let detail: Text
+    let tint: Color
+    let badge: String?
+
+    init(title: String, value: String, detail: String, tint: Color = .primary) {
+        self.init(title: title, value: value, detail: Text(verbatim: detail), tint: tint)
+    }
+
+    init(title: String, value: String, detail: Text, tint: Color = .primary, badge: String? = nil) {
+        self.title = title
+        self.value = value
+        self.detail = detail
+        self.tint = tint
+        self.badge = badge
+    }
 
     static func changeTint(_ bytes: Int64) -> Color {
         if bytes == 0 { return .secondary }
@@ -15,9 +28,18 @@ struct MetricView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption2).foregroundStyle(.secondary)
+            if let badge {
+                HStack(spacing: 4) {
+                    Text(title)
+                    Spacer(minLength: 0)
+                    Text(badge).monospacedDigit().fixedSize()
+                }
+                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            } else {
+                Text(title).font(.caption2).foregroundStyle(.secondary)
+            }
             Text(value).font(.headline).foregroundStyle(tint).lineLimit(1)
-            Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            detail.font(.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(7)

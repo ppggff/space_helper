@@ -1,5 +1,41 @@
 import SwiftUI
 
+struct DiskAvailabilityMetric: View {
+    @Environment(\.interfaceLanguage) private var language
+    @ObservedObject var history: VolumeHistoryModel
+    let interval: ChangeInterval
+    let availableCapacity: Int64
+    let totalCapacity: Int64
+
+    var body: some View {
+        let report = history.reports[interval]
+        let available = report?.latest.available ?? availableCapacity
+        let capacity = report?.latest.capacity ?? totalCapacity
+        let used = max(0, capacity - available)
+        let percent = capacity > 0 ? UIFormat.percent(Double(used) / Double(capacity)) : nil
+        let period = language.text(interval.label)
+        let delta = report?.availableChange
+        let amount = delta.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) }
+        let coverage = delta == nil ? language.text("历史不足")
+            : report?.complete == false ? language.text("部分记录") : nil
+        let usage = percent.map { language.text("已用 \(language.bytes(used)) · \($0)") }
+        return MetricView(title: language.text("磁盘可用"),
+                          value: capacity > 0 || report != nil ? language.bytes(available) : "—",
+                          detail: detail(period: period, delta: delta, amount: amount, coverage: coverage),
+                          badge: percent.map { language.text("已用 \($0)") })
+            .help([usage, period, amount, coverage].compactMap { $0 }.joined(separator: " · "))
+    }
+
+    private func detail(period: String, delta: Int64?, amount: String?, coverage: String?) -> Text {
+        guard let delta, let amount else {
+            return Text(verbatim: [period, coverage].compactMap { $0 }.joined(separator: " · "))
+        }
+        let value = Text(verbatim: amount).foregroundStyle(MetricView.changeTint(-delta))
+        let suffix = coverage.map { " · " + $0 } ?? ""
+        return Text("\(period) · \(value)\(suffix)")
+    }
+}
+
 private struct VolumeDisplayRow: Identifiable {
     let id: String
     let bytes: Int64
