@@ -113,13 +113,13 @@ struct ActivityBrowser: View {
         }
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(language.text("全部变化")).font(.headline)
-                Spacer()
+                Text(language.text("全部变化")).font(.headline).fixedSize()
+                Spacer(minLength: 6)
                 IntervalPicker(interval: $model.changeInterval)
-                    .fixedSize()
                 Button(language.text("完成")) { dismiss() }
                     .controlSize(.small)
                     .keyboardShortcut(.cancelAction)
+                    .fixedSize()
             }
             DirectoryBreadcrumb(root: model.rootPath, rootName: PathRules.name(of: model.rootPath),
                                 path: directory, trail: trail, model: model, open: browseDirectory)

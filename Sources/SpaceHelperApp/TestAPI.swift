@@ -195,8 +195,9 @@ enum TestAPI {
     }
 
     private static func changes(_ request: Request, model: IndexViewModel) throws -> [String: Any] {
-        let intervals: [String: ChangeInterval] = ["minute": .minute, "hour": .hour, "day": .day,
-                                                   "week": .week, "session": .session]
+        let intervals: [String: ChangeInterval] = Dictionary(uniqueKeysWithValues: ChangeInterval.allCases.map {
+            (String(describing: $0), $0)
+        })
         if let key = request.interval {
             guard let interval = intervals[key] else { throw Failure("Unknown interval: \(key)") }
             model.changeInterval = interval

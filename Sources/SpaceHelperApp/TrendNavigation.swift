@@ -99,6 +99,22 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
     }
 }
 
+struct TrendChartSummary<Content: View>: View {
+    let detail: String?
+    let help: String
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            content()
+            Text(detail ?? " ")
+                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                .help(help)
+                .accessibilityHidden(detail == nil)
+        }
+    }
+}
+
 struct TrendTimeAxis: View {
     let start: String
     let end: String

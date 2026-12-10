@@ -172,35 +172,6 @@ struct VolumeChangeTable: View {
         .padding(.horizontal, 4)
     }
 }
-private enum VolumeTrendSeries {
-    case available, occupied
-
-    var label: String.LocalizationValue { self == .available ? "可用" : "已用" }
-    var color: Color { self == .available ? .blue : .orange }
-
-    func value(of point: VolumeChartPoint) -> Int64? {
-        self == .available ? point.available : point.occupied
-    }
-
-    func segments(in history: [[VolumeChartPoint]]) -> [[VolumeChartPoint]] {
-        guard self == .occupied else { return history }
-        var segments: [[VolumeChartPoint]] = []
-        for sampleRun in history {
-            var run: [VolumeChartPoint] = []
-            for point in sampleRun {
-                if point.occupied != nil {
-                    run.append(point)
-                } else if !run.isEmpty {
-                    segments.append(run)
-                    run = []
-                }
-            }
-            if !run.isEmpty { segments.append(run) }
-        }
-        return segments
-    }
-}
-
 struct VolumeAvailabilitySection: View {
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
@@ -208,59 +179,53 @@ struct VolumeAvailabilitySection: View {
     let plotHeight: CGFloat
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            VolumeAvailabilityPlot(report: report, history: history, plotHeight: plotHeight) {
-                summary
-            }
-            if let volume = VolumeDisplayRow.rows(for: report, includesAvailable: false)
-                .max(by: { ($0.change?.magnitude ?? 0) < ($1.change?.magnitude ?? 0) }),
-               let change = volume.change, change != 0 {
-                HStack(spacing: 6) {
-                    Text(language.text("变化最大的卷")).foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    Text(language.text(volume.name)).lineLimit(1)
-                    Text(language.signedBytes(change)).monospacedDigit()
-                        .foregroundStyle(MetricView.changeTint(change))
-                }
-                .font(.caption2)
-            }
+        VolumeAvailabilityPlot(report: report, history: history, plotHeight: plotHeight) {
+            summary
         }
     }
 
     private var summary: some View {
-        let latest = VolumeChartPoint(report.latest)
         let low = report.segments.joined().min { $0.available < $1.available }
         let change = report.availableChange.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) } ?? "—"
         let lowest = low.map { language.bytes($0.available) } ?? "—"
         let notes = [language.text("可用空间变化") + " " + change, language.text("最低可用") + " " + lowest]
-        return VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 10) {
-                metric(.available, latest: latest)
-                metric(.occupied, latest: latest)
+        return TrendChartSummary(detail: notes.joined(separator: " · "),
+                                 help: (notes + (low.map { [sampleTime($0.date)] } ?? [])).joined(separator: " · ")) {
+            HStack(spacing: 5) {
+                Text(language.text("可用")).font(.caption2).foregroundStyle(.secondary)
+                Text(language.bytes(report.latest.available))
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .layoutPriority(1)
             }
-            Text(notes.joined(separator: " · "))
-                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                .help((notes + (low.map { [sampleTime($0.date)] } ?? [])).joined(separator: " · "))
+            .lineLimit(1)
         }
-    }
-
-    private func metric(_ series: VolumeTrendSeries, latest: VolumeChartPoint) -> some View {
-        let title = language.text(series.label)
-        let value = series.value(of: latest).map(language.bytes) ?? "—"
-        return HStack(spacing: 4) {
-            Circle().fill(series.color).frame(width: 5, height: 5).accessibilityHidden(true)
-            Text(title).font(.caption2).foregroundStyle(.secondary)
-            Text(value).font(.subheadline.monospacedDigit().weight(.semibold))
-                .minimumScaleFactor(0.75)
-                .layoutPriority(1)
-        }
-        .lineLimit(1)
-        .help(title + " " + value)
     }
 
     private func sampleTime(_ date: Date) -> String {
         date.formatted(Date.FormatStyle(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated,
                                        time: .shortened, locale: language.locale))
+    }
+}
+
+struct VolumeChangeHighlight: View {
+    @Environment(\.interfaceLanguage) private var language
+    let report: VolumeCapacityReport
+
+    var body: some View {
+        let volume = VolumeDisplayRow.rows(for: report, includesAvailable: false)
+            .max { ($0.change?.magnitude ?? 0) < ($1.change?.magnitude ?? 0) }
+        HStack(spacing: 6) {
+            Text(language.text("变化最大的卷")).foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            if let volume, let change = volume.change, change != 0 {
+                Text(language.text(volume.name)).lineLimit(1)
+                Text(language.signedBytes(change)).monospacedDigit()
+                    .foregroundStyle(MetricView.changeTint(change))
+            } else {
+                Text("—").foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption2)
     }
 }
 
@@ -334,45 +299,35 @@ private struct VolumeAvailabilityPlot<Summary: View>: View {
         let detail = isLoading ? language.text("正在载入历史")
             : trend.segments.isEmpty ? language.text("此时段无样本")
             : trend.complete ? nil : language.text("部分区间无样本")
-        let occupied = VolumeTrendSeries.occupied.segments(in: trend.segments)
         return VStack(spacing: 2) {
             GeometryReader { geometry in
                 let selected = selectedPoint(in: trend, width: geometry.size.width)
-                VStack(spacing: 3) {
-                    lane(.available, range: range, segments: trend.segments, selected: selected)
-                    lane(.occupied, range: range, segments: occupied, selected: selected)
-                }
-                .overlay(alignment: .bottomLeading) {
-                    if let selected {
-                        Text(time(selected.date, in: range) + " · " + reading(selected))
-                            .font(.caption2.monospacedDigit().weight(.medium))
-                            .lineLimit(1)
-                            .padding(.horizontal, 4).padding(.vertical, 2)
-                            .background(.background.opacity(0.9), in: RoundedRectangle(cornerRadius: 3))
-                            .padding(.leading, TrendTimeAxis.plotInset)
-                            .allowsHitTesting(false)
+                plot(range: range, segments: trend.segments, selected: selected)
+                    .overlay(alignment: .bottomLeading) {
+                        if let selected {
+                            Text(time(selected.date, in: range) + " · " + language.bytes(selected.available))
+                                .font(.caption2.monospacedDigit().weight(.medium))
+                                .lineLimit(1)
+                                .padding(.horizontal, 4).padding(.vertical, 2)
+                                .background(.background.opacity(0.9), in: RoundedRectangle(cornerRadius: 3))
+                                .padding(.leading, TrendTimeAxis.plotInset)
+                                .allowsHitTesting(false)
+                        }
                     }
-                }
-                .contentShape(Rectangle())
-                .onContinuousHover { phase in
-                    switch phase {
-                    case .active(let location): hover = location.x
-                    case .ended: hover = nil
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location): hover = location.x
+                        case .ended: hover = nil
+                        }
                     }
-                }
             }
             TrendTimeAxis(start: time(range.lowerBound, in: range), end: time(range.upperBound, in: range), detail: detail)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(language.text("磁盘空间趋势"))
-        .accessibilityValue(trend.segments.last?.last.map(reading) ?? language.text("此时段无样本"))
+        .accessibilityValue(trend.segments.last?.last.map { language.bytes($0.available) } ?? language.text("此时段无样本"))
         .accessibilityIdentifier("disk-availability-trend")
-    }
-
-    private func reading(_ point: VolumeChartPoint) -> String {
-        [VolumeTrendSeries.available, .occupied].compactMap { series in
-            series.value(of: point).map { language.text(series.label) + " " + language.bytes($0) }
-        }.joined(separator: " · ")
     }
 
     private func time(_ date: Date, in range: ClosedRange<Date>) -> String {
@@ -396,9 +351,9 @@ private struct VolumeAvailabilityPlot<Summary: View>: View {
         }?.min { abs(position($0) - hover) < abs(position($1) - hover) }
     }
 
-    private func lane(_ series: VolumeTrendSeries, range: ClosedRange<Date>, segments: [[VolumeChartPoint]],
+    private func plot(range: ClosedRange<Date>, segments: [[VolumeChartPoint]],
                       selected: VolumeChartPoint?) -> some View {
-        let values = segments.joined().compactMap(series.value(of:))
+        let values = segments.joined().map(\.available)
         let scale = VolumeAvailabilityScale(minimum: values.min() ?? 0, maximum: values.max() ?? 0)
         return Canvas { context, size in
             let inset = TrendTimeAxis.plotInset
@@ -408,37 +363,24 @@ private struct VolumeAvailabilityPlot<Summary: View>: View {
             }
             context.stroke(midline, with: .color(.secondary.opacity(0.28)),
                            style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            func position(_ point: VolumeChartPoint) -> CGPoint? {
-                guard let value = series.value(of: point) else { return nil }
-                return CGPoint(x: x(point.date, in: range, width: size.width),
-                               y: inset + max(0, size.height - 2 * inset) * scale.position(of: value))
+            func position(_ point: VolumeChartPoint) -> CGPoint {
+                CGPoint(x: x(point.date, in: range, width: size.width),
+                        y: inset + max(0, size.height - 2 * inset) * scale.position(of: point.available))
             }
-            if !values.isEmpty {
-                for segment in segments {
-                    let positions = segment.compactMap(position)
-                    guard let origin = positions.first else { continue }
-                    if positions.count == 1 {
-                        context.fill(Path(ellipseIn: CGRect(x: origin.x - 2, y: origin.y - 2, width: 4, height: 4)),
-                                     with: .color(series.color))
-                    } else {
-                        let line = Path { path in
-                            path.addLines(positions)
-                        }
-                        context.stroke(line, with: .color(series.color), style: StrokeStyle(lineWidth: 1.4, lineJoin: .round))
-                    }
+            for segment in segments {
+                let positions = segment.map(position)
+                guard let origin = positions.first else { continue }
+                if positions.count == 1 {
+                    context.fill(Path(ellipseIn: CGRect(x: origin.x - 2, y: origin.y - 2, width: 4, height: 4)),
+                                 with: .color(.blue))
+                } else {
+                    let line = Path { $0.addLines(positions) }
+                    context.stroke(line, with: .color(.blue), style: StrokeStyle(lineWidth: 1.4, lineJoin: .round))
                 }
             }
-            if let point = selected.flatMap(position) {
+            if let point = selected.map(position) {
                 context.fill(Path(ellipseIn: CGRect(x: point.x - 2.5, y: point.y - 2.5, width: 5, height: 5)),
-                             with: .color(series.color))
-            }
-        }
-        .overlay {
-            if values.isEmpty {
-                Text(language.text("此时段无样本"))
-                    .font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 4)
-                    .background(.background, in: RoundedRectangle(cornerRadius: 3))
-                    .allowsHitTesting(false)
+                             with: .color(.blue))
             }
         }
     }

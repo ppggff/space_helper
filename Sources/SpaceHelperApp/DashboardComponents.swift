@@ -64,12 +64,17 @@ struct IntervalPicker: View {
 
     @ViewBuilder var body: some View {
         if compact {
-            picker.pickerStyle(.menu)
-                .labelsHidden()
-                .controlSize(.small)
+            menu
         } else {
-            picker.dashboardSegments()
+            ViewThatFits(in: .horizontal) {
+                picker.dashboardSegments().fixedSize(horizontal: true, vertical: false)
+                menu
+            }
         }
+    }
+
+    private var menu: some View {
+        picker.pickerStyle(.menu).labelsHidden().controlSize(.small).fixedSize()
     }
 
     private var picker: some View {
@@ -528,7 +533,7 @@ struct ChangeView: View {
     var body: some View {
         let changes = changes
         GeometryReader { geometry in
-            panel(changes: changes, compactIntervals: geometry.size.width < 444)
+            panel(changes: changes, compactIntervals: geometry.size.width < 560)
         }
         .task(id: showsDisk ? [:] : Dictionary(uniqueKeysWithValues: changes)) {
             guard !showsDisk else { return }
@@ -542,7 +547,6 @@ struct ChangeView: View {
                             storageScope: $scope, diskInterval: showsDisk ? $diskInterval : nil, trailing: {
             if showsDisk || model.isMonitoring {
                 IntervalPicker(interval: showsDisk ? $diskInterval : $model.changeInterval, compact: compactIntervals)
-                    .fixedSize()
                     .accessibilityIdentifier("change-interval")
             }
         }) {
@@ -550,19 +554,24 @@ struct ChangeView: View {
                 DirectoryMonitoringPlaceholder()
             } else {
                 GeometryReader { geometry in
+                    let height = min(300, max(108, geometry.size.height * 0.58))
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 5) {
-                            let height = min(260, max(84, geometry.size.height * 0.44))
-                            if showsDisk {
-                                if let volume {
+                        if showsDisk {
+                            if let volume {
+                                chartAndChanges {
                                     VolumeAvailabilitySection(report: volume, history: volumeHistory, plotHeight: height)
                                         .id(diskInterval)
-                                } else {
-                                    Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                                } changes: {
+                                    VolumeChangeHighlight(report: volume)
                                 }
                             } else {
+                                Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                            }
+                        } else {
+                            chartAndChanges {
                                 TrendView(model: model, plotHeight: height) { fileSummary }
                                     .id([model.rootPath, model.currentDirectoryPath, model.changeInterval.rawValue])
+                            } changes: {
                                 fileChanges(changes)
                             }
                         }
@@ -576,6 +585,16 @@ struct ChangeView: View {
         }
     }
 
+    private func chartAndChanges<Chart: View, Changes: View>(@ViewBuilder chart: () -> Chart,
+                                                            @ViewBuilder changes: () -> Changes) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            chart()
+            Divider().padding(.vertical, 4)
+                .accessibilityIdentifier("change-chart-divider")
+            changes()
+        }
+    }
+
     private var fileSummary: some View {
         let probed = model.activitySources[ActivitySource.allocationProbe.rawValue] ?? 0
         let reconciled = model.activityCorrection - probed
@@ -586,7 +605,10 @@ struct ChangeView: View {
                      reconciled == 0 ? nil : language.text("其中对账补齐 \(language.signedBytes(reconciled))"),
                      probed == 0 ? nil : language.text("复测发现 \(language.signedBytes(probed))")]
             .compactMap { $0 }
-        return VStack(alignment: .leading, spacing: 1) {
+        let detail = notes.isEmpty ? nil : notes.joined(separator: " · ")
+        let help = (notes + (probed == 0 ? [] : [language.text("复测差额计入发现时刻，实际变化可能发生在两次读取之间。")])
+                    + Array(model.uncoveredPaths.prefix(20))).joined(separator: "\n")
+        return TrendChartSummary(detail: detail, help: help) {
             HStack(spacing: 5) {
                 Text(language.text("净变化")).font(.caption2).foregroundStyle(.secondary)
                 Text(language.signedBytes(model.intervalChangeBytes))
@@ -598,17 +620,10 @@ struct ChangeView: View {
                 }
             }
             .lineLimit(1)
-            if !notes.isEmpty {
-                Text(notes.joined(separator: " · "))
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    .help((notes + (probed == 0 ? [] : [language.text("复测差额计入发现时刻，实际变化可能发生在两次读取之间。")])
-                           + Array(model.uncoveredPaths.prefix(20))).joined(separator: "\n"))
-            }
         }
     }
 
     @ViewBuilder private func fileChanges(_ changes: [(path: String, delta: Int64)]) -> some View {
-        Divider().padding(.vertical, 4)
         HStack {
             Text(language.text("增长与缩小")).font(.caption2).foregroundStyle(.secondary)
             Spacer()

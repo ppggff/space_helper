@@ -62,23 +62,10 @@ struct VolumeCapacitySample: Codable, Equatable, Sendable {
 struct VolumeChartPoint: Codable, Equatable, Sendable {
     let date: Date
     let available: Int64
-    private var capacity: Int64?
-
-    var occupied: Int64? {
-        guard let capacity, available >= 0, capacity >= available else { return nil }
-        return capacity - available
-    }
 
     init(_ sample: VolumeCapacitySample) {
         date = sample.date
         available = sample.available
-        capacity = sample.capacity
-    }
-
-    func fillingCapacity(_ fallback: Int64?) -> Self {
-        var point = self
-        if point.capacity == nil { point.capacity = fallback }
-        return point
     }
 }
 
@@ -103,10 +90,7 @@ private struct VolumeMinute: Codable, Sendable {
     }
 
     var points: [VolumeChartPoint] {
-        // Older minute records only kept the capacity on their first and last samples.
-        let capacity = first.capacity == last.capacity ? first.capacity : nil
-        return [VolumeChartPoint(first), low.fillingCapacity(capacity), high.fillingCapacity(capacity), VolumeChartPoint(last)]
-            .sorted { $0.date < $1.date }
+        [VolumeChartPoint(first), low, high, VolumeChartPoint(last)].sorted { $0.date < $1.date }
     }
 }
 
@@ -359,21 +343,7 @@ final class VolumeHistory {
             guard let first = bin.first, let last = bin.last else { return }
             let low = bin.min { $0.available < $1.available } ?? first
             let high = bin.max { $0.available < $1.available } ?? last
-            var selected = [first, low, high, last]
-            if let occupiedFirst = bin.first(where: { $0.occupied != nil }) {
-                var occupiedLow = occupiedFirst
-                var occupiedHigh = occupiedFirst
-                for point in bin {
-                    guard let occupied = point.occupied else { continue }
-                    if occupied < (occupiedLow.occupied ?? .max) { occupiedLow = point }
-                    if occupied > (occupiedHigh.occupied ?? 0) { occupiedHigh = point }
-                }
-                selected += [occupiedLow, occupiedHigh]
-                for (previous, point) in zip(bin, bin.dropFirst()) where (previous.occupied == nil) != (point.occupied == nil) {
-                    selected += [previous, point]
-                }
-            }
-            for point in selected.sorted(by: { $0.date < $1.date }) where segment.last != point {
+            for point in [first, low, high, last].sorted(by: { $0.date < $1.date }) where segment.last != point {
                 segment.append(point)
             }
             bin.removeAll(keepingCapacity: true)
@@ -416,20 +386,6 @@ extension VolumeHistory {
                                  used: [VolumeCapacitySample.dataMount: used], capacity: 2_500)
         }
 
-        var minute = VolumeMinute(sample(0, available: 1_000, used: 900))
-        minute.merge(VolumeMinute(sample(8, available: 200, used: 1_700)))
-        minute.merge(VolumeMinute(sample(52, available: 900, used: 1_000)))
-        var oldMinute = try JSONSerialization.jsonObject(with: JSONEncoder().encode(minute)) as? [String: Any] ?? [:]
-        for key in ["low", "high"] {
-            var point = oldMinute[key] as? [String: Any]
-            point?.removeValue(forKey: "capacity")
-            oldMinute[key] = point
-        }
-        let recovered = try JSONDecoder().decode(VolumeMinute.self, from: JSONSerialization.data(withJSONObject: oldMinute))
-        guard recovered.points.compactMap(\.occupied).max() == 2_300 else {
-            throw SelfTest.Failure("The used-space chart lost an existing minute's extrema")
-        }
-
         let history = VolumeHistory(directory: directory, retentionDays: 7, now: start)
         history.restore(diagnostics: [diagnostic])
         history.record(sample(0, available: 1_000, used: 900))
@@ -443,6 +399,14 @@ extension VolumeHistory {
         let current = sample(60, available: 850, used: 1_050)
         restored.record(current)
         let reports = restored.reports(at: current)
+        let addedRanges: [(ChangeInterval, TimeInterval)] = [(.threeHours, 10_800), (.sixHours, 21_600),
+                                                            (.twelveHours, 43_200), (.threeDays, 259_200)]
+        for (interval, seconds) in addedRanges {
+            guard let report = reports[interval], report.from == current.date - seconds,
+                  report.segments.last?.last?.date == current.date else {
+                throw SelfTest.Failure("Disk history did not cover the new time range \(interval.rawValue)")
+            }
+        }
         guard let hour = reports[.hour], hour.availableChange == -550,
               hour.usedChanges[VolumeCapacitySample.dataMount] == 550,
               !hour.complete,
@@ -456,7 +420,6 @@ extension VolumeHistory {
         let empty = restored.trend(in: (start - 90)...(start - 60))
         guard restored.oldestSample == start - 120, !older.complete, older.segments.count == 2,
               older.segments.flatMap({ $0 }).map(\.available) == [1400, 1000, 200],
-              older.segments.first?.first?.occupied == nil, older.segments.last?.last?.occupied == 2_300,
               narrow.complete, narrow.segments.flatMap({ $0 }).map(\.available) == [200],
               !empty.complete, empty.segments.isEmpty else {
             throw SelfTest.Failure("A historical disk window lost an extremum or drew through an outage")
@@ -486,6 +449,6 @@ extension VolumeHistory {
         guard restored.reports(at: second)[.session]?.availableChange == -50 else {
             throw SelfTest.Failure("Volume capacity history borrowed a baseline from a previous app session")
         }
-        print("VOLUME_HISTORY PASS (diagnostic import, restart, free and occupied extrema, gaps, buffered panning, session and disk scale)")
+        print("VOLUME_HISTORY PASS (diagnostic import, restart, extrema, time ranges, gaps, buffered panning, session and disk scale)")
     }
 }

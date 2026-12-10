@@ -1464,7 +1464,11 @@ enum SelfTest {
         guard vertical.displacement == 0, vertical.direction == nil else {
             throw Failure("Vertical scrolling moved the directory panel")
         }
-        guard ChangeInterval.day.adjacent(-1) == .hour, ChangeInterval.day.adjacent(1) == .week,
+        guard ChangeInterval.hour.adjacent(1) == .threeHours,
+              ChangeInterval.threeHours.adjacent(1) == .sixHours,
+              ChangeInterval.sixHours.adjacent(1) == .twelveHours,
+              ChangeInterval.day.adjacent(-1) == .twelveHours, ChangeInterval.day.adjacent(1) == .threeDays,
+              ChangeInterval.threeDays.adjacent(1) == .week,
               ChangeInterval.minute.adjacent(-1) == nil, ChangeInterval.session.adjacent(1) == nil else {
             throw Failure("Swipe intervals did not follow picker order")
         }

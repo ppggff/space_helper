@@ -3,7 +3,11 @@ import Foundation
 enum ChangeInterval: String, CaseIterable {
     case minute = "1分钟"
     case hour = "1小时"
+    case threeHours = "3小时"
+    case sixHours = "6小时"
+    case twelveHours = "12小时"
     case day = "24小时"
+    case threeDays = "3天"
     case week = "7天"
     case session = "会话"
 
@@ -13,14 +17,18 @@ enum ChangeInterval: String, CaseIterable {
         switch self {
         case .minute: 60
         case .hour: 3600
+        case .threeHours: 3 * 3600
+        case .sixHours: 6 * 3600
+        case .twelveHours: 12 * 3600
         case .day: 86400
+        case .threeDays: 3 * 86400
         case .week: 604800
         case .session: nil
         }
     }
 
     var usesPersistentHistory: Bool {
-        self == .day || self == .week
+        (seconds ?? 0) > 3600
     }
 
     func adjacent(_ offset: Int) -> Self? {
