@@ -66,6 +66,13 @@ enum DashboardSide: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct DashboardViewPreferences: Codable, Equatable {
+    var storageScopes: [DashboardPane: DashboardStorageScope] = [:]
+    var directoryMode = DirectoryTableMode.contents
+    var rapidChangeDirection = RapidChangeDirection.growth
+    var rapidChangeSort = RapidChangeSort()
+}
+
 struct DashboardArrangement: Codable, Equatable {
     var primary: DashboardPane = .directory
     var side: DashboardSide = .bottom

@@ -1,6 +1,6 @@
 import Foundation
 
-enum ChangeInterval: String, CaseIterable {
+enum ChangeInterval: String, CaseIterable, Codable {
     case minute = "1分钟"
     case hour = "1小时"
     case threeHours = "3小时"

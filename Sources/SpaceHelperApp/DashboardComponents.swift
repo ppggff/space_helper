@@ -99,7 +99,7 @@ enum DashboardPanelMetrics {
     static let headerHeight: CGFloat = 29
 }
 
-enum DashboardStorageScope: Hashable {
+enum DashboardStorageScope: String, Codable {
     case directory, disk
 }
 

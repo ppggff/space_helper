@@ -79,10 +79,6 @@ struct ContentView: View {
     @State private var issueDetail: ScanIssueCategory?
     @State private var probeLocation: MonitorLocation?
     @State private var pendingStop: MonitorLocation?
-    @State private var storageScopes: [DashboardPane: DashboardStorageScope] = [:]
-    @State private var directoryMode = DirectoryTableMode.contents
-    @State private var rapidChangeDirection = RapidChangeDirection.growth
-    @State private var rapidChangeSort = RapidChangeSort()
 
     private var model: IndexViewModel { catalog.selectedModel }
     private var showsSearch: Bool { model.isMonitoring && (searchExpanded || !model.query.isEmpty) }
@@ -165,14 +161,17 @@ struct ContentView: View {
 
     private var dashboard: some View {
         DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
-            let scope = Binding(get: { storageScopes[pane] ?? (model.isMonitoring ? .directory : .disk) },
-                                set: { storageScopes[pane] = $0 })
+            let scope = Binding(
+                get: { catalog.dashboardView.storageScopes[pane] ?? (model.isMonitoring ? .directory : .disk) },
+                set: { catalog.dashboardView.storageScopes[pane] = $0 }
+            )
             switch pane {
             case .directory:
                 DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes,
-                                   storageScope: scope, directoryMode: $directoryMode,
-                                   rapidChangeThreshold: $catalog.rapidChangeThreshold, rapidChangeDirection: $rapidChangeDirection,
-                                   rapidChangeSort: $rapidChangeSort)
+                                   storageScope: scope, directoryMode: $catalog.dashboardView.directoryMode,
+                                   rapidChangeThreshold: $catalog.rapidChangeThreshold,
+                                   rapidChangeDirection: $catalog.dashboardView.rapidChangeDirection,
+                                   rapidChangeSort: $catalog.dashboardView.rapidChangeSort)
             case .map: SpaceMapView(model: model, volumeHistory: catalog.volumeHistory,
                                     style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
                                     startupModel: catalog.startupVolumeModel,

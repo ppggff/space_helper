@@ -49,6 +49,8 @@ private struct StoredMonitoringSettings: Codable {
     var spaceMapMinimumMB: Int?
     var rapidChangeMinimumMB: Int?
     var searchHistory: [String]?
+    var dashboardView: DashboardViewPreferences?
+    var locationViews: [String: LocationViewPreferences]?
 }
 
 enum MonitorLocationError: LocalizedError {
@@ -109,6 +111,9 @@ final class MonitoringCatalog: ObservableObject {
     @Published var dashboardArrangement = DashboardArrangement() {
         didSet { saveSettings() }
     }
+    @Published var dashboardView = DashboardViewPreferences() {
+        didSet { if oldValue != dashboardView { saveSettings() } }
+    }
     @Published var appearance: AppAppearance = .system {
         didSet { if oldValue != appearance { saveSettings() } }
     }
@@ -168,6 +173,7 @@ final class MonitoringCatalog: ObservableObject {
     /// 完全磁盘访问探测。生产使用真实探测，自检注入固定结果，避免测试依赖宿主 TCC 状态。
     private let diskAccessProbe: () -> DiskAccessStatus
     private var models: [UUID: IndexViewModel] = [:]
+    private var locationViews: [String: LocationViewPreferences] = [:]
     private(set) var windowSection: MainWindowView.Section? = .monitoring
     private var modelUpdateScheduled = false
     let statusItemTitle = CurrentValueSubject<String, Never>("—")
@@ -185,7 +191,7 @@ final class MonitoringCatalog: ObservableObject {
         }
     }
 
-    private var subscriptions: [UUID: AnyCancellable] = [:]
+    private var subscriptions: [UUID: [AnyCancellable]] = [:]
     private var activeIDs: Set<UUID> = []
     private var ruleRestarts: [UUID: Task<Void, Never>] = [:]
 
@@ -249,6 +255,8 @@ final class MonitoringCatalog: ObservableObject {
             spaceMapMinimumMB = min(max(0, stored.spaceMapMinimumMB ?? 0), 1_000_000_000)
             rapidChangeThreshold = stored.rapidChangeMinimumMB.flatMap(RapidChangeThreshold.init(rawValue:)) ?? .mb500
             dashboardArrangement = stored.dashboardArrangement ?? DashboardArrangement()
+            dashboardView = stored.dashboardView ?? DashboardViewPreferences()
+            locationViews = stored.locationViews ?? [:]
             appearance = stored.appearance.flatMap(AppAppearance.init(rawValue:)) ?? .system
             interfaceLanguage = stored.interfaceLanguage.flatMap(InterfaceLanguage.init(rawValue:)) ?? .simplifiedChinese
             calibrationMinutes = stored.calibrationMinutes < 1_440 ? 4_320 : stored.calibrationMinutes
@@ -315,7 +323,7 @@ final class MonitoringCatalog: ObservableObject {
             selectedModel.reportConfigurationError(status.failureMessage ?? "完全磁盘访问验证失败，未开始监控")
             return
         }
-        selectedModel.startMonitoring()
+        selectedModel.startMonitoring(restoringDirectory: true)
     }
 
     /// 重新探测并返回状态，供 UI 与启动检查共用。
@@ -343,7 +351,7 @@ final class MonitoringCatalog: ObservableObject {
     func restoreMonitoring() {
         guard verifyDiskAccess().isGranted else { return }
         for location in locations where location.isEnabled && activeIDs.contains(location.id) {
-            models[location.id]?.startMonitoring()
+            models[location.id]?.startMonitoring(restoringDirectory: true)
         }
     }
 
@@ -464,6 +472,7 @@ final class MonitoringCatalog: ObservableObject {
         locations.removeAll { $0.id == id }
         models.removeValue(forKey: id)
         subscriptions.removeValue(forKey: id)
+        locationViews.removeValue(forKey: id.uuidString)
         scheduleModelUpdate()
         if selectedID == id, let first = locations.first {
             selectedID = first.id
@@ -530,7 +539,7 @@ final class MonitoringCatalog: ObservableObject {
             guard !Task.isCancelled else { return }
             ruleRestarts.removeValue(forKey: id)
             guard locations.contains(where: { $0.id == id && $0.isEnabled }), verifyDiskAccess().isGranted else { return }
-            model.startMonitoring()
+            model.startMonitoring(restoringDirectory: true)
         }
     }
 
@@ -580,14 +589,21 @@ final class MonitoringCatalog: ObservableObject {
             lowIOCalibration: lowIOCalibration,
             fseventsLatency: fileEventLatency.seconds,
             excludedPaths: exclusions(for: location),
-            diagnosticRecorder: recorder
+            diagnosticRecorder: recorder,
+            viewPreferences: locationViews[location.id.uuidString] ?? LocationViewPreferences()
         )
         model.rootPath = location.path
         models[location.id] = model
         model.setWindowVisible(windowSection == .monitoring && location.id == selectedID)
-        subscriptions[location.id] = model.objectWillChange.sink { [weak self] _ in
-            self?.scheduleModelUpdate()
-        }
+        let key = location.id.uuidString
+        subscriptions[location.id] = [
+            model.objectWillChange.sink { [weak self] _ in self?.scheduleModelUpdate() },
+            model.$viewPreferences.removeDuplicates().dropFirst().sink { [weak self] preferences in
+                guard let self else { return }
+                self.locationViews[key] = preferences
+                self.saveSettings()
+            }
+        ]
     }
 
     func clearDiagnostics() async throws {
@@ -677,7 +693,9 @@ final class MonitoringCatalog: ObservableObject {
             allocationProbes: allocationProbeSettings,
             spaceMapMinimumMB: spaceMapMinimumMB,
             rapidChangeMinimumMB: rapidChangeThreshold.rawValue,
-            searchHistory: searchHistory.isEmpty ? nil : searchHistory
+            searchHistory: searchHistory.isEmpty ? nil : searchHistory,
+            dashboardView: dashboardView == DashboardViewPreferences() ? nil : dashboardView,
+            locationViews: locationViews.isEmpty ? nil : locationViews
         )
         do {
             try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)

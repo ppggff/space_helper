@@ -47,7 +47,7 @@ private struct HistoryCheckpoint: Sendable {
     }
 }
 
-enum DirectorySort: String {
+enum DirectorySort: String, Codable {
     case name = "名称", allocated = "已分配", logical = "逻辑", files = "文件数", change = "变化"
 
     var label: String.LocalizationValue { String.LocalizationValue(rawValue) }
@@ -63,7 +63,7 @@ enum DirectorySort: String {
     }
 }
 
-enum FileSearchScope: String, CaseIterable {
+enum FileSearchScope: String, CaseIterable, Codable {
     case location, directory
 
     var symbol: String {
@@ -79,6 +79,15 @@ enum FileSearchScope: String, CaseIterable {
         case .directory: return "此目录及子目录"
         }
     }
+}
+
+struct LocationViewPreferences: Codable, Equatable {
+    var changeInterval = ChangeInterval.minute
+    var sortField = DirectorySort.allocated
+    var ascending = false
+    var directoryPath: String?
+    var fuzzySearch = false
+    var searchScope = FileSearchScope.location
 }
 
 @MainActor
@@ -99,13 +108,25 @@ final class IndexViewModel: ObservableObject {
             }
         }
     }
-    @Published var fuzzySearch = false
-    @Published var searchScope = FileSearchScope.location
+    @Published private(set) var viewPreferences: LocationViewPreferences
+    var fuzzySearch: Bool {
+        get { viewPreferences.fuzzySearch }
+        set { viewPreferences.fuzzySearch = newValue }
+    }
+    var searchScope: FileSearchScope {
+        get { viewPreferences.searchScope }
+        set { viewPreferences.searchScope = newValue }
+    }
     @Published private(set) var searchHighlights: [String: FileSearchHighlight] = [:]
-    @Published private(set) var sortField = DirectorySort.allocated
-    @Published private(set) var ascending = false
-    @Published var changeInterval: ChangeInterval = .minute {
-        didSet { if changeInterval != oldValue { updateChangeMetrics() } }
+    private var sortField: DirectorySort { viewPreferences.sortField }
+    private var ascending: Bool { viewPreferences.ascending }
+    var changeInterval: ChangeInterval {
+        get { viewPreferences.changeInterval }
+        set {
+            guard changeInterval != newValue else { return }
+            viewPreferences.changeInterval = newValue
+            updateChangeMetrics()
+        }
     }
     @Published private(set) var availableCapacity: Int64 = 0
     @Published private(set) var totalCapacity: Int64 = 0
@@ -276,8 +297,10 @@ final class IndexViewModel: ObservableObject {
         fseventsLatency: TimeInterval = FSEventsWatcher.defaultLatency,
         excludedPaths: Set<String> = [],
         reuseSnapshotExclusions: Bool = false,
-        diagnosticRecorder: DiagnosticsRecorder? = nil
+        diagnosticRecorder: DiagnosticsRecorder? = nil,
+        viewPreferences: LocationViewPreferences = LocationViewPreferences()
     ) {
+        self.viewPreferences = viewPreferences
         snapshotURLOverride = snapshotURL
         self.reuseSnapshotExclusions = reuseSnapshotExclusions
         self.diagnosticRecorder = diagnosticRecorder
@@ -332,7 +355,7 @@ final class IndexViewModel: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    func startMonitoring() {
+    func startMonitoring(restoringDirectory: Bool = false) {
         guard !isMonitoring, !isStopping else { return }
         cachedMonitoringStatus = nil
         if persistsPreferences {
@@ -360,6 +383,7 @@ final class IndexViewModel: ObservableObject {
             }
         }
         let scannerExclusions = exclusions
+        let requestedDirectory = restoringDirectory ? viewPreferences.directoryPath : nil
         lastRecordedCatchUp = nil
         historyURL = history
         legacyHistoryURL = legacyHistory
@@ -443,7 +467,8 @@ final class IndexViewModel: ObservableObject {
             activityScope = scope
             if historyGeneration != startingHistoryGeneration { activity.clear() }
             activity.setRetention(days: Int(historyRetentionInterval / 86400))
-            let result = await Task.detached(priority: windowVisible ? .userInitiated : .utility) { () -> (MonitoringStatus, Int64?) in
+            let result = await Task.detached(priority: windowVisible ? .userInitiated : .utility) {
+                () -> (status: MonitoringStatus, calibrationBaseline: Int64?, directory: String?) in
                 let started = ProcessInfo.processInfo.systemUptime
                 do {
                     defer {
@@ -481,7 +506,15 @@ final class IndexViewModel: ObservableObject {
                     && status.isCaughtUp && status.lastCalibrationDate != nil
                     ? controller.withStore { $0.totals(at: normalized)?.allocatedSize ?? 0 }
                     : nil
-                return (status, calibrationBaseline)
+                let directory = requestedDirectory.flatMap { path -> String? in
+                    guard path.hasPrefix("/"), path == PathRules.normalize(path),
+                          PathRules.contains(path, under: normalized),
+                          !scannerExclusions.contains(where: { PathRules.contains(path, under: $0) }),
+                          controller.withStore({ $0.record(at: path)?.kind }) == .directory,
+                          (try? DirectoryScanner().metadata(at: path))?.kind == .directory else { return nil }
+                    return path
+                }
+                return (status, calibrationBaseline, directory)
             }.result
             guard self.generation == generation, !Task.isCancelled else {
                 await Task.detached(priority: .utility) { controller.stop() }.value
@@ -489,8 +522,16 @@ final class IndexViewModel: ObservableObject {
             }
             startupTask = nil
             switch result {
-            case let .success((status, calibrationBaseline)):
-                finishStart(status: status, calibrationBaseline: calibrationBaseline)
+            case .success(let startup):
+                // Navigation can already be available while the initial scan is running.
+                if let requestedDirectory, viewPreferences.directoryPath == requestedDirectory {
+                    if let directory = startup.directory {
+                        currentDirectoryPath = directory
+                    } else {
+                        viewPreferences.directoryPath = nil
+                    }
+                }
+                finishStart(status: startup.status, calibrationBaseline: startup.calibrationBaseline)
             case .failure(let error):
                 failStart(controller: controller, generation: generation, error: error)
             }
@@ -810,6 +851,7 @@ final class IndexViewModel: ObservableObject {
         if currentDirectoryPath != path {
             resetDirectoryChangeTracking()
             currentDirectoryPath = path
+            viewPreferences.directoryPath = path == rootPath ? nil : path
         }
         locatedPath = item
         refresh()
@@ -819,8 +861,10 @@ final class IndexViewModel: ObservableObject {
         guard field != .change || query.isEmpty else { return }
         let previous = tableSortField
         let reverse = !tableAscending
-        ascending = previous == field ? reverse : field == .name
-        sortField = field
+        var preferences = viewPreferences
+        preferences.ascending = previous == field ? reverse : field == .name
+        preferences.sortField = field
+        viewPreferences = preferences
         updateChangeOrder()
         if field == .change, previous == .change { return }
         refresh()
@@ -1957,7 +2001,35 @@ enum SelfTest {
         guard catalog.searchHistory == expectedSearchHistory else {
             throw Failure("Recent searches did not trim, deduplicate or respect the history limit")
         }
+        catalog.dashboardView.storageScopes = [.directory: .directory, .map: .disk, .changes: .disk]
+        catalog.dashboardView.directoryMode = .rapidChanges
+        catalog.dashboardView.rapidChangeDirection = .shrinkage
+        catalog.dashboardView.rapidChangeSort.select(.name)
+        catalog.rapidChangeThreshold = .gb1
+        let expectedDashboardView = catalog.dashboardView
+        catalog.setExcludedPaths([], id: firstID)
+        guard await wait(until: { selectedModel.canCalibrate && selectedModel.recordsCount == 5 }) else {
+            throw Failure("Could not restore the browse fixture before testing view preferences")
+        }
+        let browsePath = firstRoot.appendingPathComponent("folder").path
+        selectedModel.openDirectory(browsePath)
+        selectedModel.changeInterval = .sixHours
+        selectedModel.sort(by: .logical)
+        selectedModel.sort(by: .logical)
+        selectedModel.searchScope = .directory
+        selectedModel.fuzzySearch = true
+        selectedModel.query = "temporary-query"
+        let removedDirectory = secondRoot.appendingPathComponent("removed")
+        try FileManager.default.createDirectory(at: removedDirectory, withIntermediateDirectories: false)
+        catalog.select(secondID)
+        guard await wait(until: { secondModel.results.contains { $0.id == removedDirectory.path } }) else {
+            throw Failure("The directory to remove was not available to browse")
+        }
+        secondModel.openDirectory(removedDirectory.path)
+        secondModel.changeInterval = .hour
+        catalog.select(firstID)
         catalog.prepareForTermination()
+        try FileManager.default.removeItem(at: removedDirectory)
         try? await Task.sleep(for: .milliseconds(100))
         // 这里验证设置与快照恢复，不验证宿主权限，因此同样注入固定结果
         let restored = MonitoringCatalog(
@@ -1970,6 +2042,12 @@ enum SelfTest {
               restored.interfaceLanguage == .english, restored.appearance == .dark,
               restored.diagnosticsEnabled,
               restored.searchHistory == expectedSearchHistory,
+              restored.selectedID == firstID, restored.dashboardView == expectedDashboardView,
+              restored.rapidChangeThreshold == .gb1,
+              restored.selectedModel.changeInterval == .sixHours,
+              restored.selectedModel.tableSortField == .logical, restored.selectedModel.tableAscending,
+              restored.selectedModel.searchScope == .directory, restored.selectedModel.fuzzySearch,
+              restored.selectedModel.query.isEmpty,
               restored.fileEventLatency == .responsive, restored.selectedModel.fseventsLatency == 0.12 else {
             throw Failure("SpaceHelperApp settings restore self-test failed")
         }
@@ -1988,11 +2066,18 @@ enum SelfTest {
         restored.restoreMonitoring()
         restored.select(firstID)
         guard restored.selectedLocation.displayName(in: .english) == "项目目录",
-              await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 3 }) else {
+              await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 5 }),
+              restored.selectedModel.currentDirectoryPath == browsePath,
+              !restored.selectedModel.canGoBack, !restored.selectedModel.canGoForward else {
             throw Failure("SpaceHelperApp restored first location self-test failed")
         }
         restored.select(secondID)
-        guard await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 2 }) else {
+        guard await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 2 }),
+              restored.selectedModel.currentDirectoryPath == secondRoot.path,
+              restored.selectedModel.viewPreferences.directoryPath == nil,
+              restored.selectedModel.changeInterval == .hour,
+              restored.selectedModel.searchScope == .location, !restored.selectedModel.fuzzySearch,
+              restored.selectedModel.tableSortField == .allocated, !restored.selectedModel.tableAscending else {
             throw Failure("SpaceHelperApp restored second location self-test failed")
         }
         restored.setExcludedPaths([secondRoot.appendingPathComponent("second.txt").path], id: secondID)

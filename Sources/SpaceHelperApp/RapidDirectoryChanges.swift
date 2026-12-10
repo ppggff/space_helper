@@ -1,10 +1,10 @@
 import SwiftUI
 
-enum DirectoryTableMode {
+enum DirectoryTableMode: String, Codable {
     case contents, rapidChanges
 }
 
-struct RapidChangeSort {
+struct RapidChangeSort: Codable, Equatable {
     var field = DirectorySort.change
     var ascending = false
 
@@ -20,7 +20,7 @@ enum RapidChangeThreshold: Int, CaseIterable {
     var bytes: UInt64 { UInt64(rawValue) * 1_000_000 }
 }
 
-enum RapidChangeDirection: CaseIterable {
+enum RapidChangeDirection: String, CaseIterable, Codable {
     case growth, all, shrinkage
 
     var label: String.LocalizationValue {
