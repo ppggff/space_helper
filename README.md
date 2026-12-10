@@ -14,7 +14,7 @@ The release supports Apple Silicon Macs running macOS 14 or later.
 brew install --cask ppggff/tap/space-helper
 ```
 
-For a manual install, download the ZIP from [GitHub Releases](https://github.com/ppggff/space_helper/releases), extract it, and drag `Space Helper.app` into Applications.
+For a manual install, download the ZIP from the [latest GitHub release](https://github.com/ppggff/space_helper/releases/latest), extract it, and drag `Space Helper.app` into Applications.
 
 1. **Open the app for the first time.** Releases are signed with the project's self-signed certificate and are currently distributed without Apple notarization. Download only from the sources above. If macOS reports that it cannot verify the developer, try opening the app first, then choose **Open Anyway** for Space Helper in **System Settings → Privacy & Security**. This grants an exception for the app. You can leave your certificate trust settings as they are. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
 2. **Grant Full Disk Access before starting a monitor.** In **System Settings → Privacy & Security → Full Disk Access**, add and enable `Space Helper.app`. Quit and reopen the app if macOS asks. The **Monitoring Location** settings page shows a link and a recheck button when access needs attention. You can recheck at any time under **Settings → Advanced → Disk Access**.
@@ -25,11 +25,18 @@ For a manual install, download the ZIP from [GitHub Releases](https://github.com
 - **Browse by size.** Open folders as the first scan discovers them. Switch the space distribution panel between bars and a treemap. Select a file to highlight it, or open a folder to drill down.
 - **Search by name or path.** Press `/` to focus search and `Esc` to leave it. Search the whole location or the current folder and its descendants. Separate words with spaces, use `/` for path components, and put a phrase in quotes to keep its spaces. Enable fuzzy search to match abbreviations such as `shl` for `SpaceHelper`. Prefix a word with `=` to require a contiguous match.
 - **Track what changed.** Open a file or folder from the growth and shrinkage lists. Use **View All Changes** to browse recent or historical changes, including paths that have been removed or moved. The trend shows cumulative net changes over the selected interval.
+- **Compare disk and directory trends.** Switch between volume capacity history and indexed directory changes in the dashboard. Both views keep the selected time range. Volume free space comes from the filesystem, and directory changes come from the file index.
 - **Keep monitoring in the background.** Add or disable locations in Settings. Closing the main window leaves monitoring running. Click the menu bar item to reopen it, or press `⌘Q` to save and quit. Drag panel titles and dividers to rearrange the dashboard.
 
 ![Space Helper search showing matching files and folders, highlighted names, and their containing folders](docs/images/search.png)
 
 **How space is counted.** Allocated size is counted for each path. Deduplicated and reclaimable sizes are estimates based on hard-link and APFS clone metadata. Partially shared blocks can affect the estimates. Free space comes directly from the filesystem. The dashboard reports inaccessible paths and errors separately.
+
+## Startup and diagnostics
+
+When monitoring resumes from a saved index, **Verifying Startup History** can appear after the local queues have drained. Space Helper is still waiting for or checking the macOS file-event archive before it can advance the saved checkpoint.
+
+**Record Diagnostics** and **Allow Local Diagnostics** under **Settings → Diagnostics** are separate and off by default on a fresh install. Recording keeps rotating logs on this Mac. The connection lets processes running as the same macOS user query the running app and turn recording on or off. See [the diagnostics commands](docs/DEVELOPMENT.md) for details.
 
 ## Build from source
 
