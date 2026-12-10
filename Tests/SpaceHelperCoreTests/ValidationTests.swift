@@ -197,9 +197,45 @@ final class ValidationTests: XCTestCase {
         XCTAssertTrue(store.remove(at: file.path))
         let replacement = IndexStore(rootPath: folder.path, records: try scanner.scan(root: folder.path).records)
         XCTAssertTrue(baseline.reconcileSubtree(from: replacement, at: folder.path))
-        XCTAssertTrue(store.installComparedSubtree(from: replacement, at: folder.path, differences: differences, concurrent: concurrent))
+        var fallback: IndexStore.SubtreeInstallFallback?
+        XCTAssertTrue(store.installComparedSubtree(from: replacement, at: folder.path, differences: differences, concurrent: concurrent) {
+            fallback = $0
+        })
+        XCTAssertEqual(fallback, .concurrentOverflow)
         XCTAssertEqual(store.record(at: file.path), record)
         try assertFreshAndPersisted(IndexController(rootPath: folder.path, store: store))
+    }
+
+    func testOverflowingSubtreeComparisonStopsBeforeFinishingAndLiveInstallReconciles() throws {
+        let root = temporaryDirectory!
+        let scope = root.appendingPathComponent("scope")
+        let nested = scope.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let original = scope.appendingPathComponent("original")
+        let moved = nested.appendingPathComponent("moved")
+        try Data(repeating: 1, count: 4096).write(to: original)
+        let store = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records, lastEventID: 80)
+        let (baseline, concurrent) = store.beginSubtreeComparison()
+        let differences = baseline.beginSaveChanges(limit: 2)
+
+        try FileManager.default.moveItem(at: original, to: moved)
+        for index in 0..<8 {
+            let parent = index.isMultiple(of: 2) ? scope : nested
+            try Data(repeating: 2, count: 4096 * (index + 1)).write(to: parent.appendingPathComponent("new-\(index)"))
+        }
+        try FileManager.default.linkItem(at: moved, to: scope.appendingPathComponent("linked"))
+        let replacement = IndexStore(rootPath: scope.path, records: try scanner.scan(root: scope.path).records)
+
+        XCTAssertFalse(baseline.reconcileSubtree(from: replacement, at: scope.path, whileRecording: differences))
+        XCTAssertFalse(differences.isValid)
+        XCTAssertLessThan(baseline.recordCount, replacement.recordCount)
+        var fallback: IndexStore.SubtreeInstallFallback?
+        XCTAssertTrue(store.installComparedSubtree(from: replacement, at: scope.path, differences: differences, concurrent: concurrent) {
+            fallback = $0
+        })
+        XCTAssertEqual(fallback, .differencesOverflow)
+        XCTAssertEqual(store.lastEventID, 80)
+        try assertFreshAndPersisted(IndexController(rootPath: root.path, store: store))
     }
 
     func testPreparedSubtreeCannotAttachBelowMovedAncestor() throws {

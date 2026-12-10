@@ -325,6 +325,7 @@ public final class IndexStore {
         }
         fileprivate var mutations: [Mutation] = []
         fileprivate var valid = true
+        var isValid: Bool { valid }
         private var work = 0
         private var recentFileUpdates: [FileIdentity: Int] = [:]
         private var transientInsert: Int?
@@ -439,8 +440,8 @@ public final class IndexStore {
         return (copyForSnapshot(), concurrent)
     }
 
-    func beginSaveChanges() -> SaveChanges {
-        let changes = SaveChanges()
+    func beginSaveChanges(limit: Int = 16_384) -> SaveChanges {
+        let changes = SaveChanges(limit: limit)
         saveChanges = changes
         return changes
     }
@@ -636,7 +637,7 @@ public final class IndexStore {
     }
 
     @discardableResult
-    func reconcileSubtree(from replacement: IndexStore, at path: String) -> Bool {
+    func reconcileSubtree(from replacement: IndexStore, at path: String, whileRecording changes: SaveChanges? = nil) -> Bool {
         let path = PathRules.normalize(path)
         guard path == rootPath || PathRules.parent(of: path).flatMap({ kind(at: $0) }) == .directory else { return false }
         guard let newRoot = replacement.id(for: path) else { return false }
@@ -650,37 +651,65 @@ public final class IndexStore {
                         if firstChild(of: child) >= 0 { matched.append((child, counterpart)) }
                     } else {
                         remove(child)
+                        if changes?.valid == false { return false }
                     }
                 }
             }
         }
         guard apply(replacement.metadata(newRoot, path: path)) else { return false }
+        if changes?.valid == false { return false }
         var directories = [(newRoot, path)]
         while let (newParent, parentPath) = directories.popLast() {
             guard let oldParent = id(for: parentPath) else { return false }
+            var insertedTotals = DirectoryTotals.zero
+            func publishInsertedTotals() {
+                guard insertedTotals != .zero else { return }
+                propagate(insertedTotals, including: Int32(oldParent))
+                insertedTotals = .zero
+            }
+            defer { publishInsertedTotals() }
             for child in replacement.childIDs(of: newParent) where replacement.isLive(child) {
                 let name = replacement.name(of: child)
                 let childPath = PathRules.join(parentPath, name)
                 let record = replacement.metadata(child, path: childPath)
-                if let existing = childID(named: name, parent: oldParent) {
-                    guard apply(record, at: existing) else { return false }
+                let existing = childID(named: name, parent: oldParent)
+                if existing == nil, existingMoveSource(for: record) == nil, isLive(oldParent),
+                   value(.kinds, oldParent, as: UInt8.self) == ItemKind.directory.rawValue {
+                    insertedTotals = insertedTotals + appendInsertion(record, parent: Int32(oldParent), knownNew: true)
                 } else {
-                    guard apply(record) else { return false }
+                    // A replacement or move can read the totals of a branch
+                    // that already contains rows inserted in this pass.
+                    publishInsertedTotals()
+                    if let existing {
+                        guard apply(record, at: existing) else { return false }
+                    } else {
+                        guard apply(record) else { return false }
+                    }
                 }
+                if changes?.valid == false { return false }
                 if record.kind == .directory { directories.append((child, childPath)) }
             }
         }
         return true
     }
 
+    enum SubtreeInstallFallback: String {
+        case comparisonReplaced, differencesOverflow, concurrentOverflow, ancestorMutation, applyFailed
+    }
+
     // The background pass uses the same reconciliation and mutation rules as a
     // live install. Row IDs may change across a save, so publish by path.
     func installComparedSubtree(from replacement: IndexStore, at root: String,
-                                differences: SaveChanges, concurrent: SaveChanges) -> Bool {
-        guard comparisonChanges === concurrent, differences.valid, concurrent.valid else {
+                                differences: SaveChanges, concurrent: SaveChanges,
+                                onFallback: ((SubtreeInstallFallback) -> Void)? = nil) -> Bool {
+        func reconcile(_ reason: SubtreeInstallFallback) -> Bool {
+            onFallback?(reason)
             return reconcileSubtree(from: replacement, at: root)
         }
+        guard comparisonChanges === concurrent else { return reconcile(.comparisonReplaced) }
         comparisonChanges = nil
+        guard differences.valid else { return reconcile(.differencesOverflow) }
+        guard concurrent.valid else { return reconcile(.concurrentOverflow) }
         guard root == rootPath || PathRules.parent(of: root).flatMap({ kind(at: $0) }) == .directory else { return false }
         var entries = Set<String>()
         var branches = Set<String>()
@@ -697,7 +726,7 @@ public final class IndexStore {
             }
         }
         if branches.contains(where: { $0 != root && PathRules.contains(root, under: $0) }) {
-            return reconcileSubtree(from: replacement, at: root)
+            return reconcile(.ancestorMutation)
         }
         // A changed directory identity or a rename can affect every descendant.
         // Compare that whole branch. Mere directory metadata needs one update.
@@ -722,7 +751,7 @@ public final class IndexStore {
             let applied = branches.contains(path)
                 ? reconcileSubtree(from: replacement, at: path)
                 : apply(record)
-            if !applied { return reconcileSubtree(from: replacement, at: root) }
+            if !applied { return reconcile(.applyFailed) }
         }
         return true
     }
@@ -1368,7 +1397,7 @@ public final class IndexStore {
             return apply(metadata, at: id)
         }
 
-        let previousID = metadata.kind == .directory || metadata.linkCount == 1 ? identityID(for: metadata.identity) : nil
+        let previousID = existingMoveSource(for: metadata)
         if let previousID, isLive(previousID) {
             let previousPath = path(of: previousID)
             if previousPath != metadata.path {
@@ -1376,6 +1405,10 @@ public final class IndexStore {
             }
         }
         return insert(metadata, knownNew: previousID == nil)
+    }
+
+    private func existingMoveSource(for metadata: FileMetadata) -> UInt32? {
+        metadata.kind == .directory || metadata.linkCount == 1 ? identityID(for: metadata.identity) : nil
     }
 
     @discardableResult
@@ -1440,17 +1473,21 @@ public final class IndexStore {
                   value(.kinds, parent, as: UInt8.self) == ItemKind.directory.rawValue else { return false }
             parentID = Int32(parent)
         }
-        let transient = checkpointChanges?.valid == true && metadata.isStandaloneFile && parentID >= 0
+        propagate(appendInsertion(metadata, parent: parentID, knownNew: knownNew), including: parentID)
+        return true
+    }
+
+    private func appendInsertion(_ metadata: FileMetadata, parent: Int32, knownNew: Bool) -> DirectoryTotals {
+        let transient = checkpointChanges?.valid == true && metadata.isStandaloneFile && parent >= 0
             && (knownNew || identityID(for: metadata.identity) == nil
-                && childID(named: metadata.name, parent: UInt32(parentID)) == nil)
+                && childID(named: metadata.name, parent: UInt32(parent)) == nil)
         recordMutation(.insert(metadata), checkpointMerge: transient ? .transientInsert : .barrier)
-        let id = append(metadata, parent: parentID)
-        if parentID == -1 { root = id }
+        let id = append(metadata, parent: parent)
+        if parent == -1 { root = id }
         let contribution: DirectoryTotals = metadata.kind == .directory ? .directory : .file(metadata)
         noteActivity(metadata.path, contribution.allocatedSize)
-        propagate(contribution, from: id)
         revision &+= 1
-        return true
+        return contribution
     }
 
     @discardableResult
@@ -2503,7 +2540,11 @@ public final class IndexStore {
     }
 
     private func propagate(_ delta: DirectoryTotals, from id: UInt32) {
-        var parent = value(.parents, id, as: Int32.self)
+        propagate(delta, including: value(.parents, id, as: Int32.self))
+    }
+
+    private func propagate(_ delta: DirectoryTotals, including ancestor: Int32) {
+        var parent = ancestor
         while parent >= 0 {
             let id = UInt32(parent)
             setTotals(totals(of: id) + delta, for: id)

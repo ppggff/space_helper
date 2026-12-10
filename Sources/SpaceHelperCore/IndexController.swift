@@ -2064,7 +2064,10 @@ public final class IndexController: @unchecked Sendable {
                        return controller.store.beginSubtreeComparison()
                    }) {
                     let differences = baseline.beginSaveChanges()
-                    if baseline.reconcileSubtree(from: replacement, at: path) {
+                    // If the bounded journal fills up, discard the partial
+                    // comparison and do one full reconcile on the live store.
+                    if baseline.reconcileSubtree(from: replacement, at: path, whileRecording: differences)
+                        || !differences.isValid {
                         comparison = (differences, concurrent)
                     }
                 }
@@ -2122,15 +2125,22 @@ public final class IndexController: @unchecked Sendable {
         let ownsBatch = store.beginActivityBatch(source: reason)
         defer { finishObservedBatch(ownsBatch) }
         let revisionBefore = store.revision
+        let preserveStarted = ProcessInfo.processInfo.systemUptime
         for issue in unreadable {
             replacement.preserveSubtree(from: store, at: issue.path)
         }
+        let applyStarted = ProcessInfo.processInfo.systemUptime
         let installed: Bool
+        var installRoute = unreadable.isEmpty ? "direct" : "preserveUnreadable"
         if let (differences, concurrent) = comparison {
-            installed = store.installComparedSubtree(from: replacement, at: path, differences: differences, concurrent: concurrent)
+            installRoute = "compared"
+            installed = store.installComparedSubtree(from: replacement, at: path, differences: differences, concurrent: concurrent) {
+                installRoute = $0.rawValue
+            }
         } else {
             installed = store.reconcileSubtree(from: replacement, at: path)
         }
+        let appliedAt = ProcessInfo.processInfo.systemUptime
         guard installed else {
             failDeepWork(error: ScanError.posix(operation: "install subtree", path: path, code: EAGAIN),
                          path: path, generation: generation)
@@ -2148,9 +2158,11 @@ public final class IndexController: @unchecked Sendable {
         replaceIssues(under: path, with: unreadable)
         store.finishActivityBatch(ownsBatch)
         let relevantEvents = journal.filter { PathRules.contains($0.path, under: path) }
+        let replayStarted = ProcessInfo.processInfo.systemUptime
         if !relevantEvents.isEmpty {
             processLocked(relevantEvents, allowDeferral: false, allowFullRebuild: false)
         }
+        let replayedAt = ProcessInfo.processInfo.systemUptime
         // The journal only covers callbacks already delivered. Ask the stream
         // for events still pending after a large scan, without advancing its cursor.
         if replacement.recordCount >= Self.largeSubtreeRecordCount {
@@ -2173,6 +2185,11 @@ public final class IndexController: @unchecked Sendable {
                 "installStartUptime": String(installStarted),
                 "installWaitMilliseconds": String((installStarted - queuedAt) * 1000),
                 "installMilliseconds": String(status.lastRebuildInstallDurationMilliseconds),
+                "installRoute": installRoute,
+                "unreadableBranches": String(unreadable.count),
+                "preserveUnreadableMilliseconds": String((applyStarted - preserveStarted) * 1000),
+                "applySubtreeMilliseconds": String((appliedAt - applyStarted) * 1000),
+                "replayMilliseconds": String((replayedAt - replayStarted) * 1000),
                 "replayedEvents": String(relevantEvents.count)
             ]
             diagnostics?.record(event)
