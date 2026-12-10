@@ -63,6 +63,7 @@ struct TrendView<Summary: View>: View {
         let selected = hoverX.flatMap { position in
             trend.points.min { abs(x($0.date) - position) < abs(x($1.date) - position) }
         } ?? (trend.points.count == 1 ? trend.points.first : nil)
+        let marker = selected.map { CGPoint(x: x($0.date), y: y($0.netBytes)) }
         return ZStack(alignment: .topLeading) {
             ForEach(trend.gaps.indices, id: \.self) { index in
                 let gap = trend.gaps[index]
@@ -83,16 +84,10 @@ struct TrendView<Summary: View>: View {
                                    style: StrokeStyle(lineWidth: 1.4, lineJoin: .round))
                 }
             }
-            if let selected {
+            if let selected, let marker {
                 Circle().fill(MetricView.changeTint(selected.deltaBytes))
                     .frame(width: 6, height: 6)
-                    .position(x: x(selected.date), y: y(selected.netBytes))
-                Text("\(time(selected.date, in: trend)) · \(language.signedBytes(selected.deltaBytes))")
-                    .font(.caption2.monospacedDigit().weight(.medium))
-                    .padding(.horizontal, 4).padding(.vertical, 2)
-                    .background(.background.opacity(0.9), in: RoundedRectangle(cornerRadius: 3))
-                    .padding(.leading, 4)
-                    .frame(maxHeight: .infinity, alignment: selected.netBytes >= 0 ? .bottomLeading : .topLeading)
+                    .position(marker)
             }
             if trend.points.isEmpty {
                 Text(language.text(trend.gaps.isEmpty ? "此时段暂无净变化" : "区间含监控中断"))
@@ -101,6 +96,11 @@ struct TrendView<Summary: View>: View {
                     .padding(.horizontal, 4)
                     .background(.background.opacity(0.9), in: RoundedRectangle(cornerRadius: 3))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            }
+        }
+        .overlay {
+            if let selected, let marker {
+                TrendPointLabel(text: "\(time(selected.date, in: trend)) · \(language.signedBytes(selected.deltaBytes))", point: marker)
             }
         }
         .contentShape(Rectangle())

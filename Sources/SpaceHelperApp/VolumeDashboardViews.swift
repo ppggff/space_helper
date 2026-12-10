@@ -302,18 +302,7 @@ private struct VolumeAvailabilityPlot<Summary: View>: View {
         return VStack(spacing: 2) {
             GeometryReader { geometry in
                 let selected = selectedPoint(in: trend, width: geometry.size.width)
-                plot(range: range, segments: trend.segments, selected: selected)
-                    .overlay(alignment: .bottomLeading) {
-                        if let selected {
-                            Text(time(selected.date, in: range) + " · " + language.bytes(selected.available))
-                                .font(.caption2.monospacedDigit().weight(.medium))
-                                .lineLimit(1)
-                                .padding(.horizontal, 4).padding(.vertical, 2)
-                                .background(.background.opacity(0.9), in: RoundedRectangle(cornerRadius: 3))
-                                .padding(.leading, TrendTimeAxis.plotInset)
-                                .allowsHitTesting(false)
-                        }
-                    }
+                plot(range: range, segments: trend.segments, selected: selected, size: geometry.size)
                     .contentShape(Rectangle())
                     .onContinuousHover { phase in
                         switch phase {
@@ -352,21 +341,22 @@ private struct VolumeAvailabilityPlot<Summary: View>: View {
     }
 
     private func plot(range: ClosedRange<Date>, segments: [[VolumeChartPoint]],
-                      selected: VolumeChartPoint?) -> some View {
+                      selected: VolumeChartPoint?, size: CGSize) -> some View {
         let values = segments.joined().map(\.available)
         let scale = VolumeAvailabilityScale(minimum: values.min() ?? 0, maximum: values.max() ?? 0)
-        return Canvas { context, size in
-            let inset = TrendTimeAxis.plotInset
+        let inset = TrendTimeAxis.plotInset
+        func position(_ point: VolumeChartPoint) -> CGPoint {
+            CGPoint(x: x(point.date, in: range, width: size.width),
+                    y: inset + max(0, size.height - 2 * inset) * scale.position(of: point.available))
+        }
+        let marker = selected.map(position)
+        return Canvas { context, _ in
             let midline = Path { path in
                 path.move(to: CGPoint(x: inset, y: size.height / 2))
                 path.addLine(to: CGPoint(x: max(inset, size.width - inset), y: size.height / 2))
             }
             context.stroke(midline, with: .color(.secondary.opacity(0.28)),
                            style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            func position(_ point: VolumeChartPoint) -> CGPoint {
-                CGPoint(x: x(point.date, in: range, width: size.width),
-                        y: inset + max(0, size.height - 2 * inset) * scale.position(of: point.available))
-            }
             for segment in segments {
                 let positions = segment.map(position)
                 guard let origin = positions.first else { continue }
@@ -378,9 +368,14 @@ private struct VolumeAvailabilityPlot<Summary: View>: View {
                     context.stroke(line, with: .color(.blue), style: StrokeStyle(lineWidth: 1.4, lineJoin: .round))
                 }
             }
-            if let point = selected.map(position) {
+            if let point = marker {
                 context.fill(Path(ellipseIn: CGRect(x: point.x - 2.5, y: point.y - 2.5, width: 5, height: 5)),
                              with: .color(.blue))
+            }
+        }
+        .overlay {
+            if let selected, let marker {
+                TrendPointLabel(text: time(selected.date, in: range) + " · " + language.bytes(selected.available), point: marker)
             }
         }
     }
