@@ -3,10 +3,22 @@ import Darwin
 import Foundation
 import os
 
+public struct StartupHistoryProgress: Codable, Sendable, Equatable {
+    public let startedUptime: TimeInterval
+    public internal(set) var primaryDoneUptime: TimeInterval?
+    public internal(set) var requiredEventID: UInt64
+    public internal(set) var archivedEventID: UInt64?
+    public internal(set) var lastPollUptime: TimeInterval?
+    public internal(set) var archiveReadyUptime: TimeInterval?
+    public internal(set) var replayStartedUptime: TimeInterval?
+    public internal(set) var verifiedUptime: TimeInterval?
+}
+
 public struct MonitoringStatus: Sendable, Equatable {
     public var isWatching = false
     public var isCaughtUp = false
     public var eventQueueCaughtUp = false
+    public var isWaitingForStartupHistory = false
     public var hasIncompleteSubtrees = false
     public var isSaving = false
     public var isSavePending = false
@@ -20,6 +32,9 @@ public struct MonitoringStatus: Sendable, Equatable {
     public var activeDeepScanKnownRecordCount = 0
     public var oldestEventAgeMilliseconds: Double = 0
     public var processedEventID: UInt64 = 0
+    public var checkpointEventID: UInt64?
+    public var startupHistory: StartupHistoryProgress?
+    public var historyPollMaximumDelay: TimeInterval = IndexController.defaultHistoryPollMaximumDelay
     public var overlayMutationCount = 0
     public var mappedByteCount = 0
     public var issues: [ScanIssue] = []
@@ -92,6 +107,7 @@ typealias WatcherFactory = (String, UInt64, CFTimeInterval, @escaping ([FileSyst
 public final class IndexController: @unchecked Sendable {
     /// Maximum number of direct children compared for a visible directory.
     public static let maximumBrowsedDirectoryEntries = 32_768
+    public static let defaultHistoryPollMaximumDelay: TimeInterval = 3
     private static let largeSubtreeRecordCount = 50_000
 
     private let queue = DispatchQueue(label: "space-helper.index", qos: .utility)
@@ -105,10 +121,12 @@ public final class IndexController: @unchecked Sendable {
     }
     private let eventClock: () -> UInt64
     private let archivedEventClock: (() -> UInt64)?
+    private let historyPollMaximumDelay: TimeInterval
     private var historyTailCursor: UInt64?
     private var historyFence: UInt64?
     private var primaryHistoryDone = false
     private var tailWatcher: FileSystemWatching?
+    private var startupHistory: StartupHistoryProgress?
     private var recoveryStartCursor: UInt64 = 0
     private var activityResumeFence: UInt64 = 0
     private var activityDeepSources: [String: ActivitySource] = [:]
@@ -243,7 +261,8 @@ public final class IndexController: @unchecked Sendable {
         snapshotStore: SnapshotStore = SnapshotStore(),
         excludedPaths: Set<String> = [],
         latency: CFTimeInterval? = nil,
-        diagnostics: DiagnosticsRecorder? = nil
+        diagnostics: DiagnosticsRecorder? = nil,
+        historyPollMaximumDelay: TimeInterval = IndexController.defaultHistoryPollMaximumDelay
     ) {
         let startupVolume = PathRules.normalize(rootPath) == "/"
         self.init(
@@ -257,6 +276,7 @@ public final class IndexController: @unchecked Sendable {
             diagnostics: diagnostics,
             eventClock: { FSEventsWatcher.currentEventID(for: rootPath) },
             archivedEventClock: startupVolume ? { FSEventsWatcher.currentEventID(for: "/") } : nil,
+            historyPollMaximumDelay: historyPollMaximumDelay,
             watcherFactory: { rootPath, sinceWhen, latency, handler in
                 FSEventsWatcher(paths: [rootPath], sinceWhen: sinceWhen, latency: latency, handler: handler)
             }
@@ -274,6 +294,7 @@ public final class IndexController: @unchecked Sendable {
         diagnostics: DiagnosticsRecorder?,
         eventClock: @escaping () -> UInt64 = FSEventsWatcher.currentEventID,
         archivedEventClock: (() -> UInt64)? = nil,
+        historyPollMaximumDelay: TimeInterval = IndexController.defaultHistoryPollMaximumDelay,
         watcherFactory: @escaping WatcherFactory
     ) {
         let normalized = PathRules.normalize(rootPath)
@@ -300,6 +321,8 @@ public final class IndexController: @unchecked Sendable {
         diagnosticRecorder = diagnostics
         self.eventClock = eventClock
         self.archivedEventClock = archivedEventClock
+        self.historyPollMaximumDelay = historyPollMaximumDelay.isFinite
+            ? max(1, historyPollMaximumDelay) : Self.defaultHistoryPollMaximumDelay
         makeWatcher = watcherFactory
     }
 
@@ -330,8 +353,11 @@ public final class IndexController: @unchecked Sendable {
             event.records = store.recordCount
             event.eventID = store.lastEventID
             event.allocatedBytes = store.totals(at: store.rootPath)?.allocatedSize
-            event.details = ["initialScan": String(needsInitialScan), "fseventsLatencyMS": String(latency * 1_000)]
-            diagnostics?.record(event)
+            if let diagnostics {
+                event.details = ["initialScan": String(needsInitialScan), "fseventsLatencyMS": String(latency * 1_000),
+                                 "uptime": String(ProcessInfo.processInfo.systemUptime)]
+                diagnostics.record(event)
+            }
             if needsInitialScan {
                 try beginRecoveryLocked(reason: "initial")
                 recoveryCountBeforeStart = status.recoveryCount
@@ -722,20 +748,39 @@ public final class IndexController: @unchecked Sendable {
             if historyTail {
                 guard self.tailWatcher != nil else { return }
                 if events.contains(where: { $0.flags & Self.historyDoneFlag != 0 }) {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    self.startupHistory?.verifiedUptime = now
+                    if let recorder = self.diagnostics {
+                        var event = DiagnosticsEvent(category: "history_verified")
+                        event.durationMilliseconds = self.startupHistory?.replayStartedUptime.map { (now - $0) * 1000 }
+                        event.queueWaitMilliseconds = received.map { (now - $0) * 1000 }
+                        event.details["uptime"] = String(now)
+                        recorder.record(event)
+                    }
                     self.resetHistoryTail()
-                    self.diagnostics?.record(DiagnosticsEvent(category: "history_verified"))
                 }
             } else if self.historyTailCursor != nil {
                 events = incoming.filter { event in
                     if event.flags & Self.historyDoneFlag != 0, event.uncertaintyFlags == 0 {
                         if !self.primaryHistoryDone {
                             self.primaryHistoryDone = true
+                            let now = ProcessInfo.processInfo.systemUptime
+                            self.startupHistory?.primaryDoneUptime = now
+                            if let recorder = self.diagnostics {
+                                var finished = DiagnosticsEvent(category: "history_primary_done")
+                                finished.eventID = event.eventID
+                                finished.queueWaitMilliseconds = received.map { (now - $0) * 1000 }
+                                finished.details["uptime"] = String(now)
+                                finished.details["pollMaximumSeconds"] = String(self.historyPollMaximumDelay)
+                                recorder.record(finished)
+                            }
                             self.scheduleHistoryTail(generation: generation, delay: 1)
                         }
                         return false
                     }
                     if self.primaryHistoryDone, self.historyFence == nil, event.eventID > 0 {
                         self.historyFence = event.eventID
+                        self.startupHistory?.requiredEventID = event.eventID
                     }
                     return true
                 }
@@ -931,6 +976,10 @@ public final class IndexController: @unchecked Sendable {
     private func statusLocked() -> MonitoringStatus {
         updateQueueMetricsLocked()
         var snapshot = status
+        snapshot.checkpointEventID = snapshotURL == nil ? nil : lastSavedEventID
+        snapshot.startupHistory = startupHistory
+        snapshot.historyPollMaximumDelay = historyPollMaximumDelay
+        snapshot.isWaitingForStartupHistory = historyTailCursor != nil && primaryHistoryDone && !hasUnsettledEventWork
         if snapshot.lastError == nil {
             if let failure = latestCoverageFailure {
                 snapshot.lastError = failure.message
@@ -1196,27 +1245,51 @@ public final class IndexController: @unchecked Sendable {
     }
 
     private func scheduleHistoryTail(generation: UInt64, delay: TimeInterval) {
-        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+        let deadline = DispatchTime.now() + delay
+        queue.asyncAfter(deadline: deadline) { [weak self] in
             guard let self, generation == self.streamGeneration, let since = self.historyTailCursor,
                   let clock = self.archivedEventClock, self.tailWatcher == nil else { return }
             // A stream can report HistoryDone before changes just before launch
             // reach the device journal. Keep the live stream open and reread its
             // boundary once the journal covers an event seen after registration.
+            let recorder = self.diagnostics
+            let timerFired = recorder.map { _ in DispatchTime.now().uptimeNanoseconds }
+            let started = ProcessInfo.processInfo.systemUptime
             let archived = clock()
-            if archived > since && archived >= (self.historyFence ?? since) {
+            let ready = archived > since && archived >= (self.historyFence ?? since)
+            self.startupHistory?.lastPollUptime = started
+            self.startupHistory?.archivedEventID = archived
+            if let recorder, let timerFired {
+                var event = DiagnosticsEvent(category: "history_archive_poll")
+                event.eventID = archived
+                event.durationMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
+                event.queueWaitMilliseconds = Double(timerFired - min(timerFired, deadline.uptimeNanoseconds)) / 1e6
+                event.details = ["uptime": String(started), "scheduledDelaySeconds": String(delay),
+                                 "tailStartCursor": String(since), "requiredCursor": String(self.historyFence ?? since),
+                                 "ready": String(ready)]
+                recorder.record(event)
+            }
+            if ready {
+                if self.startupHistory?.archiveReadyUptime == nil {
+                    self.startupHistory?.archiveReadyUptime = ProcessInfo.processInfo.systemUptime
+                }
                 let tail = self.makeWatcher(self.store.rootPath, since, self.latency) { [weak self] events in
                     self?.enqueue(events, generation: generation, historyTail: true)
                 }
+                let tailStarted = ProcessInfo.processInfo.systemUptime
                 if tail.start() {
                     self.tailWatcher = tail
-                    var event = DiagnosticsEvent(category: "history_verification_start")
-                    event.eventID = since
-                    event.details = ["archiveCursor": String(archived)]
-                    self.diagnostics?.record(event)
+                    self.startupHistory?.replayStartedUptime = tailStarted
+                    if let recorder {
+                        var event = DiagnosticsEvent(category: "history_verification_start")
+                        event.eventID = since
+                        event.details = ["archiveCursor": String(archived), "uptime": String(tailStarted)]
+                        recorder.record(event)
+                    }
                     return
                 }
             }
-            self.scheduleHistoryTail(generation: generation, delay: min(15, delay * 2))
+            self.scheduleHistoryTail(generation: generation, delay: min(self.historyPollMaximumDelay, delay * 2))
         }
     }
 
@@ -1224,8 +1297,13 @@ public final class IndexController: @unchecked Sendable {
         streamGeneration &+= 1
         let generation = streamGeneration
         resetHistoryTail()
+        startupHistory = nil
         if sinceWhen != UInt64(kFSEventStreamEventIdSinceNow), let archivedEventClock {
-            historyTailCursor = max(sinceWhen, archivedEventClock())
+            let archived = archivedEventClock()
+            let startCursor = max(sinceWhen, archived)
+            historyTailCursor = startCursor
+            startupHistory = StartupHistoryProgress(startedUptime: ProcessInfo.processInfo.systemUptime,
+                                                     requiredEventID: startCursor, archivedEventID: archived)
         }
         watcher?.stop()
         watcher = nil

@@ -98,6 +98,10 @@ Scripts/run_startup_volume_test.sh 300
 
 在应用的「设置 → 诊断」开启记录，可立即为正在运行的监控收集诊断。开关保存在 `settings.json`。没有保存过开关的设置仍可用 `--record-diagnostics` 启动诊断。每个监控位置的 JSONL 日志保存在设置中的日志文件夹，按大小轮换。除核心事件外，`ui_content` 记录视图模型发布内容，`ui_catchup` 记录队列追平及覆盖状态。事件批次记录索引分配量和处理到的事件 ID，省略搜索词和文件名。
 
+「设置 → 诊断 → 允许本机诊断连接」为当前用户开关 Unix socket。连接默认关闭，设置立即生效。可用 `space-helper live-diagnostics status` 或已打包可执行文件的 `--live-diagnostics status` 查询运行实例。每个监控位置返回最近一次采样及其年龄、待处理队列、内存游标、已确认保存的检查点游标，以及启动历史核对进度。应用发现归档就绪的时间记为 `archiveReadyUptime`。同一入口的 `recording on` 和 `recording off` 对应设置里的「记录诊断信息」。
+
+启动历史检查的默认间隔上限是 3 秒。设置中的诊断区域会显示默认值。CLI 的 `watch --history-poll-max-seconds` 可覆盖本轮测试值。原生测试入口 `space-helper-app --test-api ROOT --snapshot COPY --history-poll-max-seconds 15` 将提供的测试快照和增量复制到独立工作区。该入口也接受 `{"op":"restart","historyPollMaxSeconds":3}`，下一次启动监控时采用新值。测试 API 的 `status` 返回实际生效的 `historyPollMaxSeconds`。
+
 容量日志每两秒采样启动盘共享可用空间和同一 APFS 容器下各已挂载卷的占用。两次采样间变化达到 256 MiB 时使用 `volume_capacity_jump`。采样独立于窗口和索引状态，按大小轮换。「清理诊断记录」清理容量日志、监控诊断日志和旧版诊断文件。
 
 ### 基准

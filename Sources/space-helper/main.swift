@@ -28,6 +28,8 @@ struct SpaceHelperCommand {
             try watch(arguments)
         case "benchmark":
             try benchmark(arguments)
+        case "live-diagnostics":
+            try LiveDiagnostics.runCommand(Array(arguments.dropFirst()))
         case "help", "--help", "-h":
             printUsage()
         default:
@@ -169,6 +171,14 @@ struct SpaceHelperCommand {
         } else {
             latency = nil
         }
+        var historyPollMaximum = IndexController.defaultHistoryPollMaximumDelay
+        if arguments.contains("--history-poll-max-seconds") {
+            guard let value = option("--history-poll-max-seconds", in: arguments).flatMap(Double.init),
+                  value.isFinite, value >= 1 else {
+                throw CommandError.invalidArguments("--history-poll-max-seconds requires a finite number of at least 1")
+            }
+            historyPollMaximum = value
+        }
         let duration = option("--duration", in: arguments).flatMap(Double.init) ?? 10
         let catchupTimeout = option("--catchup-timeout", in: arguments).flatMap(Double.init) ?? 0
         let catchupStable = max(0.1, option("--catchup-stable", in: arguments).flatMap(Double.init) ?? 2)
@@ -194,7 +204,8 @@ struct SpaceHelperCommand {
             savedFSEventsUUID: savedSnapshot?.fsEventsUUID,
             excludedPaths: excludedPaths(in: arguments).union(internalPaths),
             latency: latency,
-            diagnostics: recorder
+            diagnostics: recorder,
+            historyPollMaximumDelay: historyPollMaximum
         )
         let watchStarted = Date()
         try controller.start()
@@ -243,7 +254,8 @@ struct SpaceHelperCommand {
                 "activeDeepMilliseconds": String(status.activeDeepScanElapsedMilliseconds),
                 "activeDeepKnownRecords": String(status.activeDeepScanKnownRecordCount),
                 "oldestEventMilliseconds": String(status.oldestEventAgeMilliseconds),
-                "stableSeconds": String(catchupStable)
+                "stableSeconds": String(catchupStable),
+                "uptime": String(ProcessInfo.processInfo.systemUptime)
             ]
             recorder?.record(event)
             print("catchup=\(catchupSucceeded == true) elapsed=\(Date().timeIntervalSince(watchStarted)) incomplete=\(status.hasIncompleteSubtrees) issues=\(status.totalIssueCount)")
@@ -337,8 +349,9 @@ struct SpaceHelperCommand {
           space-helper search SNAPSHOT QUERY [--limit N] [--min-allocated BYTES]
           space-helper verify SNAPSHOT ROOT [--exclude PATH ...]
           space-helper watch ROOT [--snapshot SNAPSHOT] [--duration SECONDS] [--fsevents-latency-ms MS]
-                                 [--diagnostics LOG.jsonl] [--exclude PATH ...]
+                                 [--history-poll-max-seconds SECONDS] [--diagnostics LOG.jsonl] [--exclude PATH ...]
           space-helper benchmark ROOT [--runs N] [--exclude PATH ...]
+          space-helper live-diagnostics status | recording on | recording off
         """)
     }
 

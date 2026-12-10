@@ -507,32 +507,79 @@ final class RecoveryTransactionTests: XCTestCase {
     func testResumeKeepsCheckpointUntilArchivedStartupChangesAreReplayed() throws {
         let root = temporaryDirectory.path
         let excluded = temporaryDirectory.appendingPathComponent("excluded")
+        let archiveDirectory = temporaryDirectory.appendingPathComponent("archive")
+        let liveDirectory = temporaryDirectory.appendingPathComponent("current")
         try FileManager.default.createDirectory(at: excluded, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: archiveDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: liveDirectory, withIntermediateDirectories: true)
         let store = IndexStore(rootPath: root, records: try DirectoryScanner().scan(root: root).records)
         store.setLastEventID(1)
-        let offline = temporaryDirectory.appendingPathComponent("offline-tail")
-        let live = temporaryDirectory.appendingPathComponent("live")
+        let offline = archiveDirectory.appendingPathComponent("offline-tail")
+        let live = liveDirectory.appendingPathComponent("live")
         try Data([1]).write(to: offline)
         try Data([2]).write(to: live)
         let factory = FakeWatcherFactory()
         let missed = FileSystemEvent(path: offline.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 25)
+        let recorder = try DiagnosticsRecorder(url: excluded.appendingPathComponent("history.jsonl"))
+        let lock = NSLock()
         var calls = 0
+        var archiveCursor: UInt64 = 20
         let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: FSEventsWatcher.volumeUUID(for: root),
             scanner: DirectoryScanner(), snapshotStore: SnapshotStore(), excludedPaths: [excluded.path], latency: 0.01,
-            diagnostics: nil, archivedEventClock: { calls += 1; return calls == 1 ? 10 : 100 },
+            diagnostics: recorder, archivedEventClock: {
+                lock.withLock {
+                    calls += 1
+                    return calls == 1 ? 10 : archiveCursor
+                }
+            }, historyPollMaximumDelay: 1,
             watcherFactory: { root, since, latency, handler in
                 if since == 10 { return FakeWatcher(sinceWhen: since, history: [missed], handler: handler) }
                 return factory.make(rootPath: root, sinceWhen: since, latency: latency, handler: handler)
             })
+        let checkpoint = excluded.appendingPathComponent("index.shidx")
+        try controller.saveSnapshot(to: checkpoint)
         try controller.start()
         defer { controller.stop() }
         factory.watchers[0].emit([FileSystemEvent(path: live.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 40)])
         factory.watchers[0].emit([FileSystemEvent(path: excluded.path + "/file", flags: 0, eventID: 45)])
-        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: live.path) != nil } })
+        XCTAssertTrue(waitUntil {
+            lock.withLock { calls >= 2 } && controller.currentStatus().isWaitingForStartupHistory
+        })
+        XCTAssertNotNil(controller.withStore { $0.record(at: live.path) })
+        XCTAssertNil(controller.withStore { $0.record(at: offline.path) })
         XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
-        XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
+        let waiting = controller.currentStatus()
+        XCTAssertFalse(waiting.eventQueueCaughtUp)
+        XCTAssertEqual(waiting.checkpointEventID, 1)
+        XCTAssertEqual(waiting.startupHistory?.requiredEventID, 40)
+        XCTAssertEqual(waiting.startupHistory?.archivedEventID, 20)
+        XCTAssertNil(waiting.startupHistory?.archiveReadyUptime)
+        XCTAssertNil(waiting.startupHistory?.verifiedUptime)
+        lock.withLock { archiveCursor = 100 }
         XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: offline.path) != nil && $0.lastEventID == 45 } })
-        XCTAssertTrue(controller.currentStatus().eventQueueCaughtUp)
+        try controller.flushCheckpoint()
+        let caughtUp = controller.currentStatus()
+        XCTAssertTrue(caughtUp.eventQueueCaughtUp)
+        XCTAssertFalse(caughtUp.isWaitingForStartupHistory)
+        XCTAssertEqual(caughtUp.checkpointEventID, 45)
+        XCTAssertNotNil(caughtUp.startupHistory?.verifiedUptime)
+        XCTAssertEqual(try SnapshotStore().load(from: checkpoint).lastEventID, 45)
+        recorder.flush()
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let logged = try String(contentsOf: recorder.url, encoding: .utf8).split(separator: "\n").map {
+            try decoder.decode(DiagnosticsEvent.self, from: Data($0.utf8))
+        }
+        let polls = logged.filter { $0.category == "history_archive_poll" }
+        let blocked = try XCTUnwrap(polls.first)
+        XCTAssertEqual(blocked.eventID, 20)
+        XCTAssertEqual(blocked.details["requiredCursor"], "40")
+        XCTAssertEqual(blocked.details["ready"], "false")
+        XCTAssertEqual(polls.last?.eventID, 100)
+        XCTAssertEqual(polls.last?.details["ready"], "true")
+        XCTAssertTrue(polls.allSatisfy { $0.details["scheduledDelaySeconds"] == "1.0" && $0.queueWaitMilliseconds != nil })
+        XCTAssertEqual(logged.map(\.category).filter { $0 == "history_primary_done" || $0 == "history_verification_start" || $0 == "history_verified" },
+                       ["history_primary_done", "history_verification_start", "history_verified"])
     }
 
     func testDeepReplayPublishesReadableSiblingsWhilePreservingDeniedDirectory() throws {

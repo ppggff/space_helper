@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SpaceHelperCore
 
 @main
 @MainActor
@@ -12,6 +13,8 @@ enum AppEntry {
     static func main() async {
         if CommandLine.arguments.dropFirst().first == "--test-api" {
             await runDiagnostic { try await TestAPI.run(arguments: Array(CommandLine.arguments.dropFirst(2))) }
+        } else if CommandLine.arguments.dropFirst().first == "--live-diagnostics" {
+            await runDiagnostic { try LiveDiagnostics.runCommand(Array(CommandLine.arguments.dropFirst(2))) }
         } else if CommandLine.arguments.contains("--check-disk-access") {
             let status = DiskAccessSettings.probe()
             let label: String
@@ -60,6 +63,7 @@ enum AppEntry {
             }
             exit(EXIT_FAILURE)
         }
+        catalog.restoreLiveDiagnostics()
         catalog.restoreMonitoring()
         SpaceHelperApp.main()
     }

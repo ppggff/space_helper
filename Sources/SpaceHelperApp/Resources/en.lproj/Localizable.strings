@@ -164,6 +164,11 @@
 "正在重新扫描" = "Rescanning";
 "补扫中 · %lld 个路径未覆盖" = "Catching Up · Uncovered: %lld";
 "正在补齐变化" = "Catching Up";
+"正在核对启动历史" = "Verifying Startup History";
+"允许本机诊断连接" = "Allow Local Diagnostics";
+"允许当前用户查询监控状态和控制诊断记录。" = "Allow the current user to query monitoring status and control diagnostic recording.";
+"无法开启本机诊断连接：%@" = "Could not enable the local diagnostics connection: %@";
+"启动历史检查间隔上限：%lld 秒" = "Startup history check interval limit: %lld seconds";
 "监控中 · %lld 个路径未覆盖" = "Monitoring · Uncovered: %lld";
 "监控中" = "Monitoring";
 "无权读取监控位置 %@（%d）" = "Cannot read monitoring location %@ (%d)";

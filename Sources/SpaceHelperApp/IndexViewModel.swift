@@ -171,6 +171,7 @@ final class IndexViewModel: ObservableObject {
     private var lastRecordedCatchUp: Bool?
     private(set) var windowVisible = true
     private var lastStatusPoll = Date.distantPast
+    private(set) var cachedMonitoringStatus: (status: MonitoringStatus, sampledUptime: TimeInterval)?
     private var refreshTimer: Timer?
     private var pollingGeneration: UInt64?
     private var startupTask: Task<Void, Never>?
@@ -185,9 +186,11 @@ final class IndexViewModel: ObservableObject {
     private var requiredBrowseRevision: UInt64 = 0
     private var lastRevision: UInt64?
     private let snapshotURLOverride: URL?
+    private let reuseSnapshotExclusions: Bool
     private var calibrationInterval: TimeInterval
     private var historyRetentionInterval: TimeInterval
     var fseventsLatency: TimeInterval
+    var historyPollMaximumDelay = IndexController.defaultHistoryPollMaximumDelay
     private var configuredExcludedPaths: Set<String>
     private let persistsPreferences: Bool
     private var lowIOCalibration = true
@@ -241,6 +244,7 @@ final class IndexViewModel: ObservableObject {
 
     static func monitoringStatusMessage(for status: MonitoringStatus) -> String.LocalizationValue {
         if status.isRebuilding { return "正在重新扫描" }
+        if status.isWaitingForStartupHistory { return "正在核对启动历史" }
         guard status.eventQueueCaughtUp else {
             return status.hasIncompleteSubtrees ? "补扫中 · \(status.totalIssueCount) 个路径未覆盖" : "正在补齐变化"
         }
@@ -271,9 +275,11 @@ final class IndexViewModel: ObservableObject {
         lowIOCalibration: Bool = true,
         fseventsLatency: TimeInterval = FSEventsWatcher.defaultLatency,
         excludedPaths: Set<String> = [],
+        reuseSnapshotExclusions: Bool = false,
         diagnosticRecorder: DiagnosticsRecorder? = nil
     ) {
         snapshotURLOverride = snapshotURL
+        self.reuseSnapshotExclusions = reuseSnapshotExclusions
         self.diagnosticRecorder = diagnosticRecorder
         self.calibrationInterval = calibrationInterval
         historyRetentionInterval = TimeInterval(max(1, historyRetentionDays) * 86400)
@@ -328,6 +334,7 @@ final class IndexViewModel: ObservableObject {
 
     func startMonitoring() {
         guard !isMonitoring, !isStopping else { return }
+        cachedMonitoringStatus = nil
         if persistsPreferences {
             UserDefaults.standard.set(rootPath, forKey: "rootPath")
         }
@@ -391,17 +398,23 @@ final class IndexViewModel: ObservableObject {
         // Start validating the checkpoint while SwiftUI builds the first window.
         let selfExclusions = configuredExcludedPaths
         let latency = fseventsLatency
+        let historyPollMaximumDelay = historyPollMaximumDelay
+        let reuseSnapshotExclusions = reuseSnapshotExclusions
         let historyQueue = historyQueue
         let load = Task.detached(priority: windowVisible ? .userInitiated : .utility) {
             let snapshots = SnapshotStore()
             let saved = try? snapshots.load(from: snapshotURL, expectedRoot: normalized,
                                             diagnostics: recorder?.isEnabled == true ? recorder : nil)
+            var savedExclusions = reuseSnapshotExclusions ? (saved?.excludedPaths ?? []) : []
+            // Root controllers add this alias themselves after normalizing exclusions.
+            if normalized == "/" { savedExclusions.remove("/System/Volumes/Data") }
             let controller = IndexController(rootPath: normalized, store: saved.map { snapshots.store(from: $0) },
-                                             savedFSEventsUUID: saved?.fsEventsUUID, excludedPaths: scannerExclusions,
-                                             latency: latency, diagnostics: recorder)
+                                             savedFSEventsUUID: saved?.fsEventsUUID,
+                                             excludedPaths: scannerExclusions.union(savedExclusions),
+                                             latency: latency, diagnostics: recorder, historyPollMaximumDelay: historyPollMaximumDelay)
             let eventLogUUID = FSEventsWatcher.volumeUUID(for: normalized)
             let scope: ActivityScope = (
-                [eventLogUUID ?? "unknown"] + selfExclusions.sorted(),
+                [eventLogUUID ?? "unknown"] + selfExclusions.union(savedExclusions).sorted(),
                 try? URL(fileURLWithPath: normalized).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
             )
             let oldHistory = historyQueue.sync {
@@ -946,6 +959,7 @@ final class IndexViewModel: ObservableObject {
     }
 
     private func finishStart(status: MonitoringStatus, calibrationBaseline: Int64?) {
+        cachedMonitoringStatus = (status, ProcessInfo.processInfo.systemUptime)
         publishCoverageStatus(status)
         if isPresentingPreviousIndex { replacementStatusMessage = Self.monitoringStatusMessage(for: status) }
         if calibrationJournal.lastFullCalibrationDate == nil,
@@ -979,6 +993,7 @@ final class IndexViewModel: ObservableObject {
 
     private func finishStop(generation: UInt64, status: MonitoringStatus) {
         guard self.generation == generation else { return }
+        cachedMonitoringStatus = (status, ProcessInfo.processInfo.systemUptime)
         stoppingTask = nil
         isStopping = false
         statusMessage = "已停止"
@@ -1205,7 +1220,9 @@ final class IndexViewModel: ObservableObject {
         if includeStatus { lastStatusPoll = now }
         Task.detached(priority: .utility) {
             let state = controller.presentationState(includeStatus: includeStatus)
-            await self.applyPoll(revision: state.revision, status: state.status, controller: controller, generation: generation)
+            let sampledUptime = ProcessInfo.processInfo.systemUptime
+            await self.applyPoll(revision: state.revision, status: state.status, sampledUptime: sampledUptime,
+                                 controller: controller, generation: generation)
         }
     }
 
@@ -1216,11 +1233,13 @@ final class IndexViewModel: ObservableObject {
         publishIfChanged(status.coverageRevision, at: \.coverageRevision)
     }
 
-    private func applyPoll(revision: UInt64, status: MonitoringStatus?, controller: IndexController, generation: UInt64) {
+    private func applyPoll(revision: UInt64, status: MonitoringStatus?, sampledUptime: TimeInterval,
+                           controller: IndexController, generation: UInt64) {
         guard self.generation == generation, self.controller === controller else { return }
         pollingGeneration = nil
         if lastRevision != revision, contentTask == nil { refreshContent(userInitiated: false) }
         guard let status else { return }
+        cachedMonitoringStatus = (status, sampledUptime)
         // Retry binding the current path if its vnode was moved or replaced.
         if windowVisible && query.isEmpty { updateBrowsedDirectory() }
         if let diagnostics, lastRecordedCatchUp != status.eventQueueCaughtUp {
@@ -1691,6 +1710,11 @@ enum SelfTest {
         guard InterfaceLanguage.simplifiedChinese.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "补扫中 · 12 个路径未覆盖" else {
             throw Failure("SpaceHelperApp rescan status presentation self-test failed")
         }
+        presentationStatus.isWaitingForStartupHistory = true
+        guard InterfaceLanguage.simplifiedChinese.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "正在核对启动历史",
+              InterfaceLanguage.english.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "Verifying Startup History" else {
+            throw Failure("SpaceHelperApp startup history status presentation self-test failed")
+        }
         let summary = "SELFTEST records=\(model.recordsCount) results=\(searchResultCount) monitoring=\(model.isMonitoring) browse=\(browseResultCount)"
 
         model.stopMonitoring()
@@ -1911,7 +1935,7 @@ enum SelfTest {
         guard catalog.selectedModel === selectedModel, selectedModel.isMonitoring else {
             throw Failure("Changing language or appearance restarted monitoring")
         }
-        catalog.diagnosticsEnabled = true
+        try await verifyLiveDiagnostics(catalog: catalog, settingsURL: settingsURL)
         let volumeLog = catalog.diagnosticsDirectory.appendingPathComponent("volume-capacity.jsonl")
         let eventLog = catalog.diagnosticsDirectory.appendingPathComponent("monitor-\(firstID.uuidString).jsonl")
         let probe = firstRoot.appendingPathComponent("diagnostic-probe.txt")
@@ -1976,6 +2000,49 @@ enum SelfTest {
               restored.selectedLocation.displayName(in: .english) == "Internal Startup Disk" else {
             throw Failure("Clearing the startup disk name did not restore its default on the same location")
         }
+    }
+
+    private static func verifyLiveDiagnostics(catalog: MonitoringCatalog, settingsURL: URL) async throws {
+        let endpoint = try LiveDiagnostics.endpoint(for: settingsURL)
+        defer {
+            catalog.setLiveDiagnosticsEnabled(false)
+            try? FileManager.default.removeItem(at: endpoint.appendingPathExtension("lock"))
+        }
+        func send(_ op: String, enabled: Bool? = nil) async throws -> [String: Any] {
+            let data = try await Task.detached {
+                try LiveDiagnostics.request(LiveDiagnosticsRequest(op: op, enabled: enabled), at: endpoint)
+            }.value
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw Failure("Invalid live diagnostics response")
+            }
+            return object
+        }
+        guard !catalog.liveDiagnosticsEnabled, (try? await send("status")) == nil else {
+            throw Failure("Live diagnostics must start disabled")
+        }
+        catalog.setLiveDiagnosticsEnabled(true)
+        let initial = try await send("status")
+        guard initial["ok"] as? Bool == true, let result = initial["result"] as? [String: Any],
+              result["pid"] as? Int32 == getpid(),
+              let locations = result["locations"] as? [[String: Any]],
+              let selected = locations.first(where: { $0["id"] as? String == catalog.selectedID.uuidString }),
+              let sample = selected["sample"] as? [String: Any],
+              sample["historyPollMaximumSeconds"] as? Double == 3,
+              sample["sampleAgeSeconds"] as? Double != nil else {
+            throw Failure("Live diagnostics did not report the running monitor and its cached state")
+        }
+        guard try await send("restart")["ok"] as? Bool == false,
+              try await send("setRecording")["ok"] as? Bool == false,
+              !catalog.diagnosticsEnabled,
+              try await send("setRecording", enabled: true)["ok"] as? Bool == true,
+              catalog.diagnosticsEnabled else {
+            throw Failure("Live diagnostics command scope or recording control failed")
+        }
+        catalog.setLiveDiagnosticsEnabled(false)
+        guard !FileManager.default.fileExists(atPath: endpoint.path), (try? await send("status")) == nil else {
+            throw Failure("Disabling live diagnostics left a reachable listener")
+        }
+        print("LIVE_DIAGNOSTICS PASS (running monitor, cached state, recording control, disable)")
     }
 
     static func benchmark(root rootPath: String) async throws {

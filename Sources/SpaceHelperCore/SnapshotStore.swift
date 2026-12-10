@@ -7,6 +7,7 @@ public final class IndexSnapshot {
     public let savedAt: Date
     public let lastEventID: UInt64
     public let fsEventsUUID: String?
+    public let excludedPaths: Set<String>
     let store: IndexStore
 
     init(store: IndexStore, savedAt: Date, fsEventsUUID: String?) {
@@ -14,6 +15,7 @@ public final class IndexSnapshot {
         self.savedAt = savedAt
         self.lastEventID = store.lastEventID
         self.fsEventsUUID = fsEventsUUID
+        self.excludedPaths = store.coverage.excludedPaths
         self.store = store
     }
 }

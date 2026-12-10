@@ -135,6 +135,19 @@ struct SettingsView: View {
             if let diagnosticMessage {
                 Text(language.text(diagnosticMessage)).font(.caption).foregroundStyle(.secondary)
             }
+            Divider()
+            switchRow("允许本机诊断连接", isOn: Binding(
+                get: { catalog.liveDiagnosticsEnabled }, set: { catalog.setLiveDiagnosticsEnabled($0) }
+            ))
+            Text(language.text("允许当前用户查询监控状态和控制诊断记录。"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(language.text("启动历史检查间隔上限：\(Int(IndexController.defaultHistoryPollMaximumDelay)) 秒"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let error = catalog.liveDiagnosticsError {
+                Text(language.text(error)).font(.caption).foregroundStyle(.red)
+            }
         }
     }
 

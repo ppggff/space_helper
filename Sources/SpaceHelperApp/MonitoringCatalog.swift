@@ -44,6 +44,7 @@ private struct StoredMonitoringSettings: Codable {
     var interfaceLanguage: String?
     var fileEventLatencyMS: Int?
     var diagnosticsEnabled: Bool?
+    var liveDiagnosticsEnabled: Bool?
     var allocationProbes: AllocationProbeSettings?
     var spaceMapMinimumMB: Int?
 }
@@ -144,6 +145,10 @@ final class MonitoringCatalog: ObservableObject {
             saveSettings()
         }
     }
+    @Published private(set) var liveDiagnosticsEnabled = false
+    @Published private(set) var liveDiagnosticsError: String.LocalizationValue?
+    private var liveDiagnosticsServer: LiveDiagnosticsServer?
+    private var liveDiagnosticsGeneration = UUID()
 
     private let settingsURL: URL
     private let dataDirectory: URL
@@ -203,9 +208,7 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     static var defaultSettingsURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("SpaceHelper", isDirectory: true)
-            .appendingPathComponent("settings.json")
+        LiveDiagnostics.defaultSettingsURL
     }
 
     static func savedInterfaceLanguage(at url: URL) -> InterfaceLanguage {
@@ -245,6 +248,7 @@ final class MonitoringCatalog: ObservableObject {
             fileEventLatency = stored.fileEventLatencyMS.flatMap(FileEventLatency.init(rawValue:)) ?? .standard
             fullDiskAccessAcknowledged = stored.fullDiskAccessAcknowledged ?? false
             diagnosticsEnabled = stored.diagnosticsEnabled ?? diagnosticArgument
+            liveDiagnosticsEnabled = stored.liveDiagnosticsEnabled ?? false
             if let probes = stored.allocationProbes {
                 allocationProbeSettings = AllocationProbeSettings(intervalSeconds: Int(probes.interval), filesPerRound: probes.budget)
             }
@@ -333,7 +337,45 @@ final class MonitoringCatalog: ObservableObject {
         }
     }
 
+    func restoreLiveDiagnostics() {
+        if liveDiagnosticsEnabled { setLiveDiagnosticsEnabled(true) }
+    }
+
+    func setLiveDiagnosticsEnabled(_ enabled: Bool) {
+        guard !isTerminating else { return }
+        liveDiagnosticsError = nil
+        if enabled, liveDiagnosticsServer == nil {
+            let generation = UUID()
+            do {
+                let endpoint = try LiveDiagnostics.endpoint(for: settingsURL)
+                let server = LiveDiagnosticsServer(endpoint: endpoint) { [weak self] request in
+                    guard let self, self.liveDiagnosticsGeneration == generation, self.liveDiagnosticsEnabled,
+                          !self.isTerminating else { return LiveDiagnosticsReport.failure("Diagnostics connection is disabled") }
+                    return LiveDiagnosticsReport.reply(to: request, catalog: self)
+                }
+                try server.start()
+                liveDiagnosticsGeneration = generation
+                liveDiagnosticsServer = server
+            } catch {
+                liveDiagnosticsError = "无法开启本机诊断连接：\(error.localizedDescription)"
+            }
+        } else if !enabled {
+            stopLiveDiagnostics()
+        }
+        let isEnabled = liveDiagnosticsServer != nil
+        guard liveDiagnosticsEnabled != isEnabled else { return }
+        liveDiagnosticsEnabled = isEnabled
+        saveSettings()
+    }
+
+    private func stopLiveDiagnostics() {
+        liveDiagnosticsGeneration = UUID()
+        liveDiagnosticsServer?.stop()
+        liveDiagnosticsServer = nil
+    }
+
     func prepareForTermination() {
+        stopLiveDiagnostics()
         allocationProbes.stop()
         volumeDiagnostics.stop()
         for task in ruleRestarts.values { task.cancel() }
@@ -344,6 +386,7 @@ final class MonitoringCatalog: ObservableObject {
 
     func beginTermination() -> [@Sendable () async throws -> Void] {
         isTerminating = true
+        stopLiveDiagnostics()
         allocationProbes.stop()
         volumeDiagnostics.stop()
         for task in ruleRestarts.values { task.cancel() }
@@ -607,6 +650,7 @@ final class MonitoringCatalog: ObservableObject {
             interfaceLanguage: interfaceLanguage.rawValue,
             fileEventLatencyMS: fileEventLatency.rawValue,
             diagnosticsEnabled: diagnosticsEnabled,
+            liveDiagnosticsEnabled: liveDiagnosticsEnabled,
             allocationProbes: allocationProbeSettings,
             spaceMapMinimumMB: spaceMapMinimumMB
         )

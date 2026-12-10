@@ -16,6 +16,7 @@ enum TestAPI {
         let query, path, field, interval, scope: String?
         let visible, present, fuzzy: Bool?
         let timeoutMs, offset, limit: Int?
+        let historyPollMaxSeconds: Double?
 
         func validatePage() throws {
             guard (offset ?? 0) >= 0, (1...1000).contains(limit ?? 100) else {
@@ -29,13 +30,40 @@ enum TestAPI {
         }
     }
 
-    static func run(arguments: [String]) async throws {
-        let progressive = arguments.count == 2 && arguments.last == "--progressive"
-        guard (arguments.count == 1 || progressive), let path = arguments.first, !path.isEmpty else {
-            throw Failure("Usage: space-helper-app --test-api ROOT [--progressive]")
+    private struct Options {
+        let rootPath: String
+        var progressive = false
+        var sourceSnapshot: URL?
+        var historyPollMaxSeconds = IndexController.defaultHistoryPollMaximumDelay
+
+        init(_ arguments: [String]) throws {
+            let usage = Failure("Usage: space-helper-app --test-api ROOT [--progressive] [--snapshot COPY] [--history-poll-max-seconds SECONDS]")
+            var input = arguments.makeIterator()
+            guard let root = input.next(), !root.isEmpty else { throw usage }
+            rootPath = root
+            while let option = input.next() {
+                switch option {
+                case "--progressive":
+                    progressive = true
+                case "--snapshot":
+                    guard let path = input.next(), !path.isEmpty else { throw usage }
+                    sourceSnapshot = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+                case "--history-poll-max-seconds":
+                    guard let value = input.next().flatMap(Double.init), value.isFinite, value >= 1 else {
+                        throw Failure("--history-poll-max-seconds requires a finite number of at least 1")
+                    }
+                    historyPollMaxSeconds = value
+                default:
+                    throw usage
+                }
+            }
         }
+    }
+
+    static func run(arguments: [String]) async throws {
+        let options = try Options(arguments)
         let manager = FileManager.default
-        let root = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        let root = URL(fileURLWithPath: options.rootPath).standardizedFileURL.resolvingSymlinksInPath()
         var directory: ObjCBool = false
         guard manager.fileExists(atPath: root.path, isDirectory: &directory), directory.boolValue else {
             throw Failure("Test root is not a directory: \(root.path)")
@@ -46,12 +74,22 @@ enum TestAPI {
                                     attributes: [.posixPermissions: 0o700])
         defer { try? manager.removeItem(at: workspace) }
         let excludedWorkspace = PathRules.canonicalEventPath(workspace.path, under: root.path)
-        let model = IndexViewModel(snapshotURL: workspace.appendingPathComponent("test.shidx"),
-                                   excludedPaths: [workspace.path, excludedWorkspace])
+        let snapshot = workspace.appendingPathComponent("test.shidx")
+        if let source = options.sourceSnapshot {
+            try manager.copyItem(at: source, to: snapshot)
+            let delta = SnapshotStore.deltaURL(for: source)
+            if manager.fileExists(atPath: delta.path) {
+                try manager.copyItem(at: delta, to: SnapshotStore.deltaURL(for: snapshot))
+            }
+        }
+        let model = IndexViewModel(snapshotURL: snapshot,
+                                   excludedPaths: [workspace.path, excludedWorkspace],
+                                   reuseSnapshotExclusions: options.sourceSnapshot != nil)
         defer { model.prepareForTermination() }
         model.rootPath = root.path
+        model.historyPollMaximumDelay = options.historyPollMaxSeconds
         model.startMonitoring()
-        if progressive {
+        if options.progressive {
             while model.isMonitoring && model.recordsCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
         } else { await model.waitForContent() }
         guard model.isMonitoring else { throw Failure(model.errorMessage ?? "Monitor failed to start") }
@@ -83,6 +121,12 @@ enum TestAPI {
         case "changes":
             return try changes(request, model: model)
         case "restart":
+            if let maximum = request.historyPollMaxSeconds {
+                guard maximum.isFinite, maximum >= 1 else {
+                    throw Failure("historyPollMaxSeconds must be a finite number of at least 1")
+                }
+                model.historyPollMaximumDelay = maximum
+            }
             model.stopMonitoring()
             while model.isStopping { try await Task.sleep(for: .milliseconds(10)) }
             model.startMonitoring()
@@ -175,6 +219,7 @@ enum TestAPI {
          "issueCount": monitor?.totalIssueCount ?? 0,
          "permissionIssueCount": (monitor?.issueCounts[EACCES] ?? 0) + (monitor?.issueCounts[EPERM] ?? 0),
          "processedEventID": monitor?.processedEventID ?? 0, "incomplete": monitor?.hasIncompleteSubtrees ?? true, "caughtUp": monitor?.eventQueueCaughtUp ?? false,
+         "historyPollMaxSeconds": monitor?.historyPollMaximumDelay ?? model.historyPollMaximumDelay,
          "rootSessionDeltaBytes": model.sessionChangeBytes,
          "rootNetBytesPerSecond": model.changeRatePerSecond]
     }

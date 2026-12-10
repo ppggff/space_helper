@@ -24,7 +24,8 @@ def smoke(binary, root):
     (folder / "needle.txt").write_bytes(b"needle")
     (root / "a.txt").write_bytes(b"a")
     with subprocess.Popen(
-        [binary, "--test-api", str(root)], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        [binary, "--test-api", str(root), "--history-poll-max-seconds", "15"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE
     ) as process:
         def request(op, **fields):
             process.stdin.write(json.dumps(dict(op=op, **fields)).encode() + b"\n")
@@ -40,7 +41,8 @@ def smoke(binary, root):
             return [row["path"] for row in result["rows"]]
 
         try:
-            assert run("status")["records"] == 4
+            initial = run("status")
+            assert initial["records"] == 4 and initial["historyPollMaxSeconds"] == 15, initial
             assert paths(run("sort", field="name")) == ["a.txt", "folder"]
             assert paths(run("rows", offset=1, limit=1)) == ["folder"]
             assert not request("search", query="missing", limit=0)["ok"]
@@ -81,6 +83,9 @@ def smoke(binary, root):
             assert run("window", visible=True)["windowVisible"]
             run("waitForRow", path="folder/renamed.dat", present=False)
             assert run("changes", interval="session")["rootSessionDeltaBytes"] == 0
+            assert not request("restart", historyPollMaxSeconds=0)["ok"]
+            assert run("status")["historyPollMaxSeconds"] == 15
+            assert run("restart", historyPollMaxSeconds=3)["historyPollMaxSeconds"] == 3
             run("quit")
             assert process.wait(timeout=10) == 0
         finally:
