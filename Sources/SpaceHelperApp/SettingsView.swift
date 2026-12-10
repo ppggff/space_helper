@@ -53,8 +53,10 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
-            .padding(.top, 12)
             .accessibilityIdentifier("settings-page")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, pageInset)
+            .padding(.top, 12)
             switch page {
             case .locations:
                 locationsPage
