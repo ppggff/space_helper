@@ -81,11 +81,43 @@ enum FileSearchScope: String, CaseIterable, Codable {
     }
 }
 
+struct DirectoryNavigationHistory: Codable, Equatable {
+    static let limit = 100
+
+    var back: [String] = []
+    var forward: [String] = []
+    var trail = DirectoryTrail()
+
+    var paths: Set<String> {
+        var paths = Set(back.suffix(Self.limit))
+        paths.formUnion(forward.suffix(Self.limit))
+        if let tip = trail.tip { paths.insert(tip) }
+        return paths
+    }
+
+    mutating func retain(_ validPaths: Set<String>, current: String) {
+        back = Self.validStack(back, in: validPaths, current: current)
+        forward = Self.validStack(forward, in: validPaths, current: current)
+        if let tip = trail.tip, !validPaths.contains(tip) { trail = DirectoryTrail() }
+    }
+
+    private static func validStack(_ stack: [String], in validPaths: Set<String>, current: String) -> [String] {
+        var pathBefore = current
+        let newestFirst = stack.suffix(limit).reversed().filter { path in
+            guard path != pathBefore, validPaths.contains(path) else { return false }
+            pathBefore = path
+            return true
+        }
+        return newestFirst.reversed()
+    }
+}
+
 struct LocationViewPreferences: Codable, Equatable {
     var changeInterval = ChangeInterval.minute
     var sortField = DirectorySort.allocated
     var ascending = false
     var directoryPath: String?
+    var directoryHistory: DirectoryNavigationHistory?
     var fuzzySearch = false
     var searchScope = FileSearchScope.location
 }
@@ -93,7 +125,7 @@ struct LocationViewPreferences: Codable, Equatable {
 @MainActor
 final class IndexViewModel: ObservableObject {
     @Published var rootPath = NSHomeDirectory() {
-        didSet { if oldValue != rootPath { directoryTrail = DirectoryTrail() } }
+        didSet { if oldValue != rootPath { directoryHistory = DirectoryNavigationHistory() } }
     }
     @Published var query = "" {
         didSet {
@@ -139,15 +171,14 @@ final class IndexViewModel: ObservableObject {
         didSet { updateChangeOrder() }
     }
     @Published private(set) var hasFullChangeHistory = false
-    private(set) var directoryTrail = DirectoryTrail()
-    private var backDirectories: [String] = []
-    private var forwardDirectories: [String] = []
-    var previousDirectoryPath: String? { backDirectories.last }
-    var nextDirectoryPath: String? { forwardDirectories.last }
-    var canGoBack: Bool { isMonitoring && !isNavigating && !backDirectories.isEmpty }
-    var canGoForward: Bool { isMonitoring && !isNavigating && !forwardDirectories.isEmpty }
+    private var directoryHistory = DirectoryNavigationHistory()
+    var directoryTrail: DirectoryTrail { directoryHistory.trail }
+    var previousDirectoryPath: String? { directoryHistory.back.last }
+    var nextDirectoryPath: String? { directoryHistory.forward.last }
+    var canGoBack: Bool { isMonitoring && !isNavigating && previousDirectoryPath != nil }
+    var canGoForward: Bool { isMonitoring && !isNavigating && nextDirectoryPath != nil }
     @Published private(set) var currentDirectoryPath = NSHomeDirectory() {
-        didSet { directoryTrail.visit(currentDirectoryPath) }
+        didSet { directoryHistory.trail.visit(currentDirectoryPath) }
     }
     @Published private(set) var currentDirectoryTotals: DirectoryTotals?
     private var presentedDirectoryPath: String?
@@ -384,6 +415,7 @@ final class IndexViewModel: ObservableObject {
         }
         let scannerExclusions = exclusions
         let requestedDirectory = restoringDirectory ? viewPreferences.directoryPath : nil
+        let requestedHistory = restoringDirectory ? viewPreferences.directoryHistory : nil
         lastRecordedCatchUp = nil
         historyURL = history
         legacyHistoryURL = legacyHistory
@@ -394,8 +426,7 @@ final class IndexViewModel: ObservableObject {
         self.activity = activity
         activity.setRetention(days: Int(retention / 86400))
         rootPath = normalized
-        backDirectories.removeAll()
-        forwardDirectories.removeAll()
+        directoryHistory = DirectoryNavigationHistory()
         currentDirectoryPath = normalized
         resetChangeTracking()
         updateVolumeCapacity()
@@ -468,7 +499,7 @@ final class IndexViewModel: ObservableObject {
             if historyGeneration != startingHistoryGeneration { activity.clear() }
             activity.setRetention(days: Int(historyRetentionInterval / 86400))
             let result = await Task.detached(priority: windowVisible ? .userInitiated : .utility) {
-                () -> (status: MonitoringStatus, calibrationBaseline: Int64?, directory: String?) in
+                () -> (status: MonitoringStatus, calibrationBaseline: Int64?, directory: String?, history: DirectoryNavigationHistory?) in
                 let started = ProcessInfo.processInfo.systemUptime
                 do {
                     defer {
@@ -506,15 +537,23 @@ final class IndexViewModel: ObservableObject {
                     && status.isCaughtUp && status.lastCalibrationDate != nil
                     ? controller.withStore { $0.totals(at: normalized)?.allocatedSize ?? 0 }
                     : nil
-                let directory = requestedDirectory.flatMap { path -> String? in
-                    guard path.hasPrefix("/"), path == PathRules.normalize(path),
-                          PathRules.contains(path, under: normalized),
-                          !scannerExclusions.contains(where: { PathRules.contains(path, under: $0) }),
-                          controller.withStore({ $0.record(at: path)?.kind }) == .directory,
-                          (try? DirectoryScanner().metadata(at: path))?.kind == .directory else { return nil }
-                    return path
+                var paths = requestedHistory?.paths ?? []
+                if let requestedDirectory { paths.insert(requestedDirectory) }
+                let candidates = paths.filter { path in
+                    path.hasPrefix("/") && path == PathRules.normalize(path) &&
+                        PathRules.contains(path, under: normalized) &&
+                        !scannerExclusions.contains { PathRules.contains(path, under: $0) }
                 }
-                return (status, calibrationBaseline, directory)
+                // Validate each saved path once without holding the index queue during disk reads.
+                let indexed = candidates.isEmpty ? [] : controller.withStore { store in
+                    candidates.filter { store.record(at: $0)?.kind == .directory }
+                }
+                let scanner = DirectoryScanner()
+                let valid = Set(indexed.filter { (try? scanner.metadata(at: $0))?.kind == .directory })
+                let directory = requestedDirectory.flatMap { valid.contains($0) ? $0 : nil }
+                var history = requestedHistory
+                history?.retain(valid, current: directory ?? normalized)
+                return (status, calibrationBaseline, directory, history)
             }.result
             guard self.generation == generation, !Task.isCancelled else {
                 await Task.detached(priority: .utility) { controller.stop() }.value
@@ -524,11 +563,16 @@ final class IndexViewModel: ObservableObject {
             switch result {
             case .success(let startup):
                 // Navigation can already be available while the initial scan is running.
-                if let requestedDirectory, viewPreferences.directoryPath == requestedDirectory {
-                    if let directory = startup.directory {
-                        currentDirectoryPath = directory
-                    } else {
-                        viewPreferences.directoryPath = nil
+                if (requestedDirectory != nil || requestedHistory != nil),
+                   viewPreferences.directoryPath == requestedDirectory,
+                   viewPreferences.directoryHistory == requestedHistory {
+                    if let history = startup.history { directoryHistory = history }
+                    currentDirectoryPath = startup.directory ?? normalized
+                    if startup.directory != requestedDirectory || startup.history != requestedHistory {
+                        var preferences = viewPreferences
+                        preferences.directoryPath = startup.directory
+                        preferences.directoryHistory = startup.history
+                        viewPreferences = preferences
                     }
                 }
                 finishStart(status: startup.status, calibrationBaseline: startup.calibrationBaseline)
@@ -827,22 +871,22 @@ final class IndexViewModel: ObservableObject {
         guard isMonitoring, PathRules.contains(path, under: rootPath) else { return }
         guard !query.isEmpty || currentDirectoryPath != path || item != nil else { return }
         if currentDirectoryPath != path {
-            backDirectories.append(currentDirectoryPath)
-            if backDirectories.count > 100 { backDirectories.removeFirst() }
-            forwardDirectories.removeAll()
+            directoryHistory.back.append(currentDirectoryPath)
+            if directoryHistory.back.count > DirectoryNavigationHistory.limit { directoryHistory.back.removeFirst() }
+            directoryHistory.forward.removeAll()
         }
         showDirectory(path, locating: item)
     }
 
     func goBack() {
-        guard canGoBack, let path = backDirectories.popLast() else { return }
-        forwardDirectories.append(currentDirectoryPath)
+        guard canGoBack, let path = directoryHistory.back.popLast() else { return }
+        directoryHistory.forward.append(currentDirectoryPath)
         showDirectory(path)
     }
 
     func goForward() {
-        guard canGoForward, let path = forwardDirectories.popLast() else { return }
-        backDirectories.append(currentDirectoryPath)
+        guard canGoForward, let path = directoryHistory.forward.popLast() else { return }
+        directoryHistory.back.append(currentDirectoryPath)
         showDirectory(path)
     }
 
@@ -851,7 +895,10 @@ final class IndexViewModel: ObservableObject {
         if currentDirectoryPath != path {
             resetDirectoryChangeTracking()
             currentDirectoryPath = path
-            viewPreferences.directoryPath = path == rootPath ? nil : path
+            var preferences = viewPreferences
+            preferences.directoryPath = path == rootPath ? nil : path
+            preferences.directoryHistory = directoryHistory
+            viewPreferences = preferences
         }
         locatedPath = item
         refresh()
@@ -2012,7 +2059,22 @@ enum SelfTest {
             throw Failure("Could not restore the browse fixture before testing view preferences")
         }
         let browsePath = firstRoot.appendingPathComponent("folder").path
+        let nestedDirectory = URL(fileURLWithPath: browsePath).appendingPathComponent("nested")
+        let discardedHistory = firstRoot.appendingPathComponent("discarded")
+        for directory in [nestedDirectory, discardedHistory] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+        guard await wait(until: { selectedModel.recordsCount == 7 }) else {
+            throw Failure("Could not index the navigation history fixtures")
+        }
+        selectedModel.openDirectory(discardedHistory.path)
+        selectedModel.openDirectory(firstRoot.path)
         selectedModel.openDirectory(browsePath)
+        selectedModel.openDirectory(nestedDirectory.path)
+        guard await wait(until: { selectedModel.canGoBack }) else {
+            throw Failure("Could not navigate to the end of the breadcrumb")
+        }
+        selectedModel.goBack()
         selectedModel.changeInterval = .sixHours
         selectedModel.sort(by: .logical)
         selectedModel.sort(by: .logical)
@@ -2029,7 +2091,9 @@ enum SelfTest {
         secondModel.changeInterval = .hour
         catalog.select(firstID)
         catalog.prepareForTermination()
-        try FileManager.default.removeItem(at: removedDirectory)
+        for directory in [removedDirectory, discardedHistory] {
+            try FileManager.default.removeItem(at: directory)
+        }
         try? await Task.sleep(for: .milliseconds(100))
         // 这里验证设置与快照恢复，不验证宿主权限，因此同样注入固定结果
         let restored = MonitoringCatalog(
@@ -2066,10 +2130,32 @@ enum SelfTest {
         restored.restoreMonitoring()
         restored.select(firstID)
         guard restored.selectedLocation.displayName(in: .english) == "项目目录",
-              await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 5 }),
+              await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 6 }),
               restored.selectedModel.currentDirectoryPath == browsePath,
-              !restored.selectedModel.canGoBack, !restored.selectedModel.canGoForward else {
+              restored.selectedModel.canGoBack, restored.selectedModel.canGoForward,
+              restored.selectedModel.previousDirectoryPath == firstRoot.path,
+              restored.selectedModel.nextDirectoryPath == nestedDirectory.path,
+              restored.selectedModel.directoryTrail.paths(from: firstRoot.path, through: browsePath)
+                == [firstRoot.path, browsePath, nestedDirectory.path] else {
             throw Failure("SpaceHelperApp restored first location self-test failed")
+        }
+        restored.selectedModel.goForward()
+        guard await wait(until: { restored.selectedModel.canGoBack }),
+              restored.selectedModel.currentDirectoryPath == nestedDirectory.path else {
+            throw Failure("Forward navigation did not follow the restored history")
+        }
+        restored.selectedModel.goBack()
+        guard await wait(until: { restored.selectedModel.canGoBack }) else {
+            throw Failure("Back navigation did not follow the restored history")
+        }
+        restored.selectedModel.goBack()
+        guard await wait(until: { restored.selectedModel.canGoForward }),
+              restored.selectedModel.currentDirectoryPath == firstRoot.path, !restored.selectedModel.canGoBack,
+              restored.selectedModel.viewPreferences.directoryPath == nil,
+              restored.selectedModel.viewPreferences.directoryHistory?.forward.last == browsePath,
+              restored.selectedModel.directoryTrail.paths(from: firstRoot.path, through: firstRoot.path)
+                == [firstRoot.path, browsePath, nestedDirectory.path] else {
+            throw Failure("Returning to the root lost history or kept a deleted entry")
         }
         restored.select(secondID)
         guard await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 2 }),

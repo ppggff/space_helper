@@ -450,8 +450,8 @@ struct BrowseButtonStyle: ButtonStyle {
     return event.clickCount <= 1
 }
 
-struct DirectoryTrail {
-    private var tip: String?
+struct DirectoryTrail: Codable, Equatable {
+    private(set) var tip: String?
 
     mutating func visit(_ path: String) {
         if let tip, PathRules.contains(tip, under: path) { return }
