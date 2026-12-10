@@ -472,22 +472,27 @@ struct DirectoryBreadcrumb: View {
     let trail: DirectoryTrail
     let model: IndexViewModel
     var canBrowse = true
+    var compact = false
     let open: (String) -> Void
 
     var body: some View {
         let items = trail.paths(from: root, through: path)
         HStack(spacing: 5) {
-            Menu {
-                ForEach(items, id: \.self) { item in
-                    Button(item == root ? rootName : PathRules.name(of: item)) { open(item) }
-                        .disabled(item == path)
+            if !compact {
+                Menu {
+                    ForEach(items, id: \.self) { item in
+                        Button(item == root ? rootName : PathRules.name(of: item)) { open(item) }
+                            .disabled(item == path)
+                    }
+                } label: {
+                    Image(systemName: "folder")
                 }
-            } label: { Image(systemName: "folder") }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .disabled(!canBrowse)
-            .accessibilityLabel(language.text("当前路径"))
-            .pathContextMenu(path, detail: .folder(model))
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(!canBrowse)
+                .accessibilityLabel(language.text("当前路径"))
+                .pathContextMenu(path, detail: .folder(model))
+            }
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
                     HStack(spacing: 4) {
@@ -509,14 +514,15 @@ struct DirectoryBreadcrumb: View {
             }
         }
         .font(.caption)
-        .frame(height: 25)
+        .frame(height: compact ? 21 : 25)
         .help(path)
     }
 
     @ViewBuilder private func crumb(_ item: String) -> some View {
         let label = item == root ? rootName : PathRules.name(of: item)
         if item == path {
-            Text(label).fontWeight(.semibold).foregroundStyle(Color.accentColor)
+            Text(label).fontWeight(.semibold)
+                .foregroundStyle(Color.accentColor)
                 .padding(.horizontal, 6).padding(.vertical, 3)
                 .background(Color.accentColor.opacity(0.19), in: RoundedRectangle(cornerRadius: 5))
                 .accessibilityAddTraits(.isSelected)
@@ -525,7 +531,7 @@ struct DirectoryBreadcrumb: View {
             Button { open(item) } label: {
                 ZStack(alignment: .leading) {
                     Text(label).fontWeight(.semibold).hidden()
-                    Text(label).foregroundStyle(isForward ? .secondary : .primary)
+                    Text(label).foregroundStyle(compact || isForward ? .secondary : .primary)
                 }
                 .padding(.horizontal, 6).padding(.vertical, 3)
             }

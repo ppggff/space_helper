@@ -8,6 +8,8 @@ struct MainWindowView: View {
     @ObservedObject var updates: AppUpdates
     @Binding var selectedSection: Section
     @State private var confirmsQuit = false
+    @State private var searchExpanded = false
+    @State private var searchFocusRequest = 0
 
     enum Section {
         case monitoring
@@ -17,7 +19,9 @@ struct MainWindowView: View {
     var body: some View {
         Group {
             if selectedSection == .monitoring {
-                ContentView(catalog: catalog, openSettings: { selectedSection = .settings })
+                ContentView(catalog: catalog, openSettings: { selectedSection = .settings },
+                            searchExpanded: searchExpanded, searchFocusRequest: searchFocusRequest,
+                            expandSearch: { _ = expandSearch() }, dismissSearch: { _ = dismissSearch() })
             } else {
                 VStack(spacing: 0) {
                     HStack(spacing: 6) {
@@ -46,6 +50,8 @@ struct MainWindowView: View {
         .disabled(catalog.isTerminating)
         .background(MainWindowConfiguration(
             goToParent: selectedSection == .monitoring ? { catalog.selectedModel.goToParent() } : nil,
+            expandSearch: selectedSection == .monitoring ? expandSearch : nil,
+            dismissSearch: selectedSection == .monitoring ? dismissSearch : nil,
             updateBadge: updateBadge
         ))
         .onAppear { catalog.setWindowSection(selectedSection) }
@@ -61,6 +67,21 @@ struct MainWindowView: View {
             .merge(with: NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification))) { note in
             if (note.object as? NSWindow)?.identifier?.rawValue == "main" { catalog.setWindowSection(selectedSection) }
         }
+    }
+
+    private func expandSearch() -> Bool {
+        guard catalog.selectedModel.isMonitoring else { return false }
+        searchExpanded = true
+        searchFocusRequest &+= 1
+        return true
+    }
+
+    private func dismissSearch() -> Bool {
+        let model = catalog.selectedModel
+        guard searchExpanded || !model.query.isEmpty else { return false }
+        searchExpanded = false
+        model.query = ""
+        return true
     }
 
     private var updateBadge: UpdateBadge? {
@@ -100,12 +121,16 @@ private struct UpdateBadge: View {
 
 private struct MainWindowConfiguration: NSViewRepresentable {
     var goToParent: (() -> Void)?
+    var expandSearch: (() -> Bool)?
+    var dismissSearch: (() -> Bool)?
     var updateBadge: UpdateBadge?
 
     func makeNSView(context: Context) -> WindowAttachment { WindowAttachment() }
 
     func updateNSView(_ view: WindowAttachment, context: Context) {
         view.goToParent = goToParent
+        view.expandSearch = expandSearch
+        view.dismissSearch = dismissSearch
         view.updateBadge = updateBadge
     }
 
@@ -115,6 +140,8 @@ private struct MainWindowConfiguration: NSViewRepresentable {
 
     final class WindowAttachment: NSView {
         var goToParent: (() -> Void)?
+        var expandSearch: (() -> Bool)?
+        var dismissSearch: (() -> Bool)?
         var updateBadge: UpdateBadge? { didSet { refreshBadge() } }
 
         private var navigationKeys: Any?
@@ -131,12 +158,29 @@ private struct MainWindowConfiguration: NSViewRepresentable {
             window.collectionBehavior.insert(.fullScreenPrimary)
             window.initialFirstResponder = self
             navigationKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
-                guard let self, event.window === self.window,
-                      modifiers == .command, event.specialKey == .upArrow, let goToParent = self.goToParent else { return event }
-                goToParent()
-                return nil
+                self?.handleKey(event) == true ? nil : event
             }
+        }
+
+        private func handleKey(_ event: NSEvent) -> Bool {
+            guard let window, event.window === window, window.attachedSheet == nil else { return false }
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            let editor = window.firstResponder as? NSTextView
+            if modifiers == .command, event.specialKey == .upArrow, let goToParent {
+                goToParent()
+                return true
+            }
+            if modifiers.isEmpty, event.keyCode == 53, editor?.hasMarkedText() != true {
+                return dismissSearch?() == true
+            }
+            if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "f" {
+                return expandSearch?() == true
+            }
+            // A slash typed into an active field is part of its text, including search paths.
+            if editor == nil, modifiers.subtracting(.shift).isEmpty, event.characters == "/" {
+                return expandSearch?() == true
+            }
+            return false
         }
 
         private func refreshBadge() {

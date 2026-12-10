@@ -47,6 +47,7 @@ private struct StoredMonitoringSettings: Codable {
     var liveDiagnosticsEnabled: Bool?
     var allocationProbes: AllocationProbeSettings?
     var spaceMapMinimumMB: Int?
+    var rapidChangeMinimumMB: Int?
     var searchHistory: [String]?
 }
 
@@ -101,6 +102,9 @@ final class MonitoringCatalog: ObservableObject {
 
     var spaceMapMinimumAllocated: Int64 {
         Int64(min(max(0, spaceMapMinimumMB), 1_000_000_000)) * 1_000_000
+    }
+    @Published var rapidChangeThreshold = RapidChangeThreshold.mb500 {
+        didSet { if oldValue != rapidChangeThreshold { saveSettings() } }
     }
     @Published var dashboardArrangement = DashboardArrangement() {
         didSet { saveSettings() }
@@ -243,6 +247,7 @@ final class MonitoringCatalog: ObservableObject {
             showWindowAtLaunch = stored.showWindowAtLaunch
             spaceMapStyle = stored.spaceMapStyle.flatMap(SpaceMapStyle.init(rawValue:)) ?? .bars
             spaceMapMinimumMB = min(max(0, stored.spaceMapMinimumMB ?? 0), 1_000_000_000)
+            rapidChangeThreshold = stored.rapidChangeMinimumMB.flatMap(RapidChangeThreshold.init(rawValue:)) ?? .mb500
             dashboardArrangement = stored.dashboardArrangement ?? DashboardArrangement()
             appearance = stored.appearance.flatMap(AppAppearance.init(rawValue:)) ?? .system
             interfaceLanguage = stored.interfaceLanguage.flatMap(InterfaceLanguage.init(rawValue:)) ?? .simplifiedChinese
@@ -671,6 +676,7 @@ final class MonitoringCatalog: ObservableObject {
             liveDiagnosticsEnabled: liveDiagnosticsEnabled,
             allocationProbes: allocationProbeSettings,
             spaceMapMinimumMB: spaceMapMinimumMB,
+            rapidChangeMinimumMB: rapidChangeThreshold.rawValue,
             searchHistory: searchHistory.isEmpty ? nil : searchHistory
         )
         do {

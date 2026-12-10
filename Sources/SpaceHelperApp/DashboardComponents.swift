@@ -65,9 +65,6 @@ extension View {
         }
     }
 
-    func dashboardSegments() -> some View {
-        pickerStyle(.segmented).labelsHidden().controlSize(.small).font(.caption)
-    }
 }
 
 struct PanelLinkStyle: ButtonStyle {
@@ -247,8 +244,11 @@ struct SpaceMapView: View {
                     Text(language.text("横条")).tag(SpaceMapStyle.bars)
                     Text(language.text("矩形树图")).tag(SpaceMapStyle.treemap)
                 }
-                .dashboardSegments()
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .controlSize(.small)
                 .fixedSize()
+                .accessibilityIdentifier("space-map-style")
                 .help(language.text("按当前目录的分配量显示空间占比"))
             }
         }) {
@@ -654,10 +654,43 @@ struct DirectoryTableView: View {
     @ObservedObject var volumeHistory: VolumeHistoryModel
     var swipeUpdates = Empty<DirectorySwipeUpdate, Never>().eraseToAnyPublisher()
     var storageScope: Binding<DashboardStorageScope>? = nil
+    var directoryMode: Binding<DirectoryTableMode> = .constant(.contents)
+    var rapidChangeThreshold: Binding<RapidChangeThreshold> = .constant(.mb500)
+    var rapidChangeDirection: Binding<RapidChangeDirection> = .constant(.growth)
+    var rapidChangeSort: Binding<RapidChangeSort> = .constant(RapidChangeSort())
 
-    private func sortButton(_ field: DirectorySort) -> some View {
-        Button(language.text(field.label) + (model.tableSortField == field ? (model.tableAscending ? " ↑" : " ↓") : "")) {
-            model.sort(by: field)
+    private var rapidResults: [SearchResult] {
+        guard !model.isNavigating else { return [] }
+        let minimum = rapidChangeThreshold.wrappedValue.bytes
+        let direction = rapidChangeDirection.wrappedValue
+        let changes = model.directoryChanges.filter { direction.includes($0.value) && $0.value.magnitude >= minimum }
+        guard !changes.isEmpty else { return [] }
+        let rows = model.results.compactMap { result -> (result: SearchResult, magnitude: UInt64)? in
+            guard result.metadata.kind == .directory, let delta = changes[result.id] else { return nil }
+            return (result, delta.magnitude)
+        }
+        let sort = rapidChangeSort.wrappedValue
+        let comparator = sort.field.comparator(ascending: sort.ascending)
+        return rows.sorted { lhs, rhs in
+            if sort.field == .change {
+                if lhs.magnitude == rhs.magnitude { return lhs.result.id < rhs.result.id }
+                return sort.ascending ? lhs.magnitude < rhs.magnitude : lhs.magnitude > rhs.magnitude
+            }
+            let comparison = comparator.compare(lhs.result, rhs.result)
+            return comparison == .orderedSame ? lhs.result.id < rhs.result.id : comparison == .orderedAscending
+        }.map(\.result)
+    }
+
+    private func sortButton(_ field: DirectorySort, showsRapid: Bool) -> some View {
+        let active = showsRapid ? rapidChangeSort.wrappedValue.field : model.tableSortField
+        let ascending = showsRapid ? rapidChangeSort.wrappedValue.ascending : model.tableAscending
+        let arrow = active == field ? (ascending ? " ↑" : " ↓") : ""
+        return Button(language.text(field.label) + arrow) {
+            if showsRapid {
+                rapidChangeSort.wrappedValue.select(field)
+            } else {
+                model.sort(by: field)
+            }
         }
         .buttonStyle(BrowseButtonStyle())
         .help(language.text("按\(language.text(field.label))排序"))
@@ -668,14 +701,28 @@ struct DirectoryTableView: View {
             let compact = geometry.size.width < 480
             let isSearching = storageScope == nil && !model.query.isEmpty
             let showsDisk = storageScope?.wrappedValue == .disk
+            let showsRapid = storageScope?.wrappedValue == .directory && directoryMode.wrappedValue == .rapidChanges
             let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
             DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates,
                                 title: isSearching ? language.text("搜索结果") : language.text("当前目录与变化"),
                                 storageScope: storageScope,
                                 allowsSwipe: !showsDisk, trailing: {
-                if !isSearching && !showsDisk && model.isMonitoring { DirectoryNavigationButtons(model: model) }
-                Text(isSearching ? language.text("\(language.text(model.searchScope.label)) · 最多 100 项") : language.text(model.changeInterval.label))
-                    .font(.caption2).foregroundStyle(.secondary)
+                if storageScope?.wrappedValue == .directory && model.isMonitoring {
+                    DirectoryNavigationButtons(model: model)
+                    Picker(language.text("目录面板模式"), selection: directoryMode) {
+                        Text(language.text("目录列表")).tag(DirectoryTableMode.contents)
+                        Text(language.text("快速变化")).tag(DirectoryTableMode.rapidChanges)
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
+                    .accessibilityIdentifier("directory-table-mode")
+                }
+                if isSearching {
+                    Text(language.text("\(language.text(model.searchScope.label)) · 最多 100 项"))
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
             }) {
                 if showsDisk {
                     if let volume = volumeHistory.reports[model.changeInterval] {
@@ -684,7 +731,14 @@ struct DirectoryTableView: View {
                         Text(language.text("磁盘容量历史积累中")).font(.caption).foregroundStyle(.secondary)
                     }
                 } else if model.isMonitoring {
-                    fileTable(compact: compact, isSearching: isSearching, total: total)
+                    if showsRapid {
+                        VStack(spacing: 4) {
+                            fileTable(compact: compact, isSearching: false, showsRapid: true, total: total)
+                            RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection)
+                        }
+                    } else {
+                        fileTable(compact: compact, isSearching: isSearching, showsRapid: false, total: total)
+                    }
                 } else {
                     DirectoryMonitoringPlaceholder()
                 }
@@ -692,20 +746,21 @@ struct DirectoryTableView: View {
         }
     }
 
-    private func fileTable(compact: Bool, isSearching: Bool, total: Int64) -> some View {
-        VStack(spacing: 0) {
+    private func fileTable(compact: Bool, isSearching: Bool, showsRapid: Bool, total: Int64) -> some View {
+        let results = showsRapid ? rapidResults : model.tableResults
+        return VStack(spacing: 0) {
             HStack {
-                sortButton(.name).frame(maxWidth: .infinity, alignment: .leading)
-                sortButton(.allocated).frame(width: 72, alignment: .trailing)
+                sortButton(.name, showsRapid: showsRapid).frame(maxWidth: .infinity, alignment: .leading)
+                sortButton(.allocated, showsRapid: showsRapid).frame(width: 72, alignment: .trailing)
                 if !compact {
                     Text(isSearching ? language.text("占根目录") : language.text("占比")).frame(width: 46, alignment: .trailing)
-                    sortButton(.logical).frame(width: 65, alignment: .trailing)
-                    sortButton(.files).frame(width: 58, alignment: .trailing)
+                    sortButton(.logical, showsRapid: showsRapid).frame(width: 65, alignment: .trailing)
+                    sortButton(.files, showsRapid: showsRapid).frame(width: 58, alignment: .trailing)
                 }
                 if isSearching {
                     Text(language.text("位置")).frame(width: FileListLayout.searchLocationWidth, alignment: .trailing)
                 } else {
-                    sortButton(.change).frame(width: 68, alignment: .trailing)
+                    sortButton(.change, showsRapid: showsRapid).frame(width: 68, alignment: .trailing)
                 }
             }
             .font(.caption2)
@@ -715,7 +770,7 @@ struct DirectoryTableView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(model.tableResults) { result in
+                        ForEach(results) { result in
                             DirectoryRowView(
                                 result: result, model: model, compact: compact,
                                 share: min(1, Double(result.displayAllocatedSize) / Double(total)),
@@ -731,8 +786,8 @@ struct DirectoryTableView: View {
                     if !loading, let path = model.locatedPath { proxy.scrollTo(path, anchor: .center) }
                 }
                 .overlay(alignment: .topLeading) {
-                    if model.tableResults.isEmpty && !model.isLoading {
-                        Text(isSearching ? language.text("没有匹配的文件") : language.text("当前目录为空"))
+                    if results.isEmpty && !model.isLoading && (!showsRapid || !model.isNavigating) {
+                        Text(language.text(showsRapid ? "没有达到门槛的子目录" : isSearching ? "没有匹配的文件" : "当前目录为空"))
                             .font(.caption).foregroundStyle(.secondary).padding(.top, 5)
                     }
                 }

@@ -2,6 +2,37 @@ import Combine
 import SwiftUI
 import SpaceHelperCore
 
+private struct SearchIconAppearance: ViewModifier {
+    static let height: CGFloat = 22
+    static let width: CGFloat = 23
+
+    func body(content: Content) -> some View {
+        content.font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            .opacity(0.75)
+            .frame(width: Self.width, height: Self.height)
+            .contentShape(Rectangle())
+    }
+}
+
+private struct SearchMenuAppearance: ViewModifier {
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .controlSize(.small)
+            .fixedSize()
+            .opacity(hovering ? 0.85 : 0.58)
+            .frame(width: SearchIconAppearance.width, height: SearchIconAppearance.height)
+            .contentShape(Rectangle())
+            .background(Color.primary.opacity(hovering ? 0.09 : 0),
+                        in: RoundedRectangle(cornerRadius: 5))
+            .onHover { hovering = $0 }
+    }
+}
+
 private struct QueryTimingLabel: View {
     @Environment(\.interfaceLanguage) private var language
     @State private var milliseconds: Double = 0
@@ -41,84 +72,42 @@ struct ContentView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
     let openSettings: () -> Void
+    let searchExpanded: Bool
+    let searchFocusRequest: Int
+    let expandSearch: () -> Void
+    let dismissSearch: () -> Void
     @State private var issueDetail: ScanIssueCategory?
     @State private var probeLocation: MonitorLocation?
     @State private var pendingStop: MonitorLocation?
     @State private var storageScopes: [DashboardPane: DashboardStorageScope] = [:]
+    @State private var directoryMode = DirectoryTableMode.contents
+    @State private var rapidChangeDirection = RapidChangeDirection.growth
+    @State private var rapidChangeSort = RapidChangeSort()
 
     private var model: IndexViewModel { catalog.selectedModel }
+    private var showsSearch: Bool { model.isMonitoring && (searchExpanded || !model.query.isEmpty) }
 
     var body: some View {
         VStack(spacing: 8) {
             HStack(spacing: 6) {
-                monitoringLocation
-                Text(model.rootPath).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle).help(model.rootPath)
-                    .pathContextMenu(model.rootPath, detail: .folder(model))
-                Spacer()
-                if model.isMonitoring {
-                    Button(language.text("停止")) { pendingStop = catalog.selectedLocation }
-                        .disabled(model.isStopping)
+                monitoringLocation.lineLimit(1).help(model.rootPath)
+                if showsSearch {
+                    searchBar
+                } else {
+                    monitoringAddress.frame(maxWidth: .infinity, alignment: .leading)
+                    Button(action: expandSearch) { searchIcon("magnifyingglass") }
+                        .buttonStyle(BrowseButtonStyle(tint: .primary))
+                        .disabled(!model.isMonitoring)
+                        .accessibilityLabel(language.text("搜索"))
+                        .accessibilityIdentifier("show-search")
+                        .help(language.text("搜索 · ⌘F 或 /"))
                 }
+                monitoringButton
                 Button(language.text("设置"), action: openSettings)
             }
             DirectoryBreadcrumb(root: model.rootPath, rootName: catalog.selectedLocation.displayName(in: language),
                                 path: model.isMonitoring ? model.currentDirectoryPath : model.rootPath, trail: model.directoryTrail,
-                                model: model, canBrowse: model.isMonitoring, open: { model.openDirectory($0) })
-                .padding(.horizontal, 4)
-                .frame(height: 28)
-                .dashboardCard()
-            HStack(spacing: 7) {
-                ZStack {
-                    if model.isLoading {
-                        ProgressView().controlSize(.mini)
-                            .accessibilityLabel(language.text("正在读取索引"))
-                    } else {
-                        Image(systemName: "magnifyingglass")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .frame(width: 16, height: 16)
-                WindowSearchField(text: Binding(get: { model.query }, set: { model.query = $0 }),
-                                  enabled: model.isMonitoring, submit: model.refresh, remember: catalog.rememberSearch)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 24)
-                if !model.query.isEmpty {
-                    Button {
-                        model.query = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(language.text("清空搜索"))
-                    .help(language.text("清空搜索"))
-                }
-                searchHistoryMenu
-                Divider().frame(height: 14)
-                searchControls
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 28)
-            .dashboardCard()
-            .disabled(!model.isMonitoring)
-            .onChange(of: model.query) { model.refresh() }
-            .onChange(of: model.fuzzySearch) { if !model.query.isEmpty { model.refresh() } }
-            .onChange(of: model.searchScope) { if !model.query.isEmpty { model.refresh() } }
-
-            if !model.isMonitoring {
-                HStack {
-                    Button(language.text(catalog.selectedLocation.kind == .startupVolume
-                                         ? "监控启动磁盘" : "开始监控当前位置"), action: catalog.toggleSelectedMonitoring)
-                        .disabled(model.isStopping || !catalog.selectedLocation.isEnabled)
-                        .keyboardShortcut(.defaultAction)
-                    Spacer()
-                }
-            }
+                                model: model, canBrowse: model.isMonitoring, compact: true, open: { model.openDirectory($0) })
 
             if !model.isMonitoring || model.query.isEmpty {
                 if model.isMonitoring { directoryMetrics.opacity(model.isNavigating ? 0.62 : 1) }
@@ -132,6 +121,9 @@ struct ContentView: View {
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
+        .onChange(of: model.query) { model.refresh() }
+        .onChange(of: model.fuzzySearch) { if !model.query.isEmpty { model.refresh() } }
+        .onChange(of: model.searchScope) { if !model.query.isEmpty { model.refresh() } }
         .alert(language.text("停止监控？"), isPresented: Binding(get: { pendingStop != nil }, set: {
             if !$0 { pendingStop = nil }
         }), presenting: pendingStop) { location in
@@ -150,6 +142,27 @@ struct ContentView: View {
         }
     }
 
+    private var monitoringAddress: some View {
+        Text(verbatim: model.rootPath)
+            .font(.caption).foregroundStyle(.secondary)
+            .lineLimit(1).truncationMode(.middle)
+            .help(model.rootPath)
+            .pathContextMenu(model.rootPath, detail: .folder(model))
+    }
+
+    @ViewBuilder private var monitoringButton: some View {
+        if model.isMonitoring {
+            Button(language.text("停止")) { pendingStop = catalog.selectedLocation }
+                .disabled(model.isStopping)
+        } else {
+            Button(language.text("开始"), action: catalog.toggleSelectedMonitoring)
+                .help(language.text(catalog.selectedLocation.kind == .startupVolume
+                                    ? "监控启动磁盘" : "开始监控当前位置"))
+                .disabled(model.isStopping || !catalog.selectedLocation.isEnabled)
+                .keyboardShortcut(.defaultAction)
+        }
+    }
+
     private var dashboard: some View {
         DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
             let scope = Binding(get: { storageScopes[pane] ?? (model.isMonitoring ? .directory : .disk) },
@@ -157,7 +170,9 @@ struct ContentView: View {
             switch pane {
             case .directory:
                 DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes,
-                                   storageScope: scope)
+                                   storageScope: scope, directoryMode: $directoryMode,
+                                   rapidChangeThreshold: $catalog.rapidChangeThreshold, rapidChangeDirection: $rapidChangeDirection,
+                                   rapidChangeSort: $rapidChangeSort)
             case .map: SpaceMapView(model: model, volumeHistory: catalog.volumeHistory,
                                     style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
                                     startupModel: catalog.startupVolumeModel,
@@ -167,6 +182,64 @@ struct ContentView: View {
                            scope: scope)
             }
         }
+    }
+
+    private var searchBar: some View {
+        // The box can draw taller without changing the toolbar's layout height.
+        Color.clear
+            .frame(height: SearchIconAppearance.height)
+            .overlay {
+                HStack(spacing: 2) {
+                    Group {
+                        if model.isLoading {
+                            ProgressView().controlSize(.mini)
+                                .accessibilityLabel(language.text("正在读取索引"))
+                        } else {
+                            Image(systemName: "magnifyingglass")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .frame(width: 16)
+                    WindowSearchField(text: Binding(get: { model.query }, set: { model.query = $0 }),
+                                      enabled: model.isMonitoring, focusRequest: searchFocusRequest,
+                                      submit: model.refresh, remember: catalog.rememberSearch)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 24)
+                    if !model.query.isEmpty {
+                        Button {
+                            model.query = ""
+                            expandSearch()
+                        } label: {
+                            searchIcon("xmark.circle.fill")
+                        }
+                        .buttonStyle(BrowseButtonStyle(tint: .primary))
+                        .accessibilityLabel(language.text("清空搜索"))
+                        .accessibilityIdentifier("clear-search")
+                        .help(language.text("清空搜索"))
+                    }
+                    searchHistoryMenu
+                    searchScopeMenu
+                    Button {
+                        model.fuzzySearch.toggle()
+                    } label: {
+                        searchIcon("asterisk")
+                    }
+                    .buttonStyle(BrowseButtonStyle(selected: model.fuzzySearch, tint: .primary))
+                    .accessibilityLabel(language.text("模糊匹配"))
+                    .accessibilityAddTraits(model.fuzzySearch ? .isSelected : [])
+                    .accessibilityIdentifier("fuzzy-search")
+                    .help(language.text("模糊匹配：字符按顺序出现即可。词前加 = 要求连续匹配，例如 =config bak。"))
+                    Button(action: dismissSearch) { searchIcon("chevron.up") }
+                        .buttonStyle(BrowseButtonStyle(tint: .primary))
+                        .accessibilityLabel(language.text("收起搜索"))
+                        .accessibilityIdentifier("hide-search")
+                        .help(language.text("收起搜索 · Esc"))
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .dashboardCard()
+            }
     }
 
     private var searchHistoryMenu: some View {
@@ -187,45 +260,35 @@ struct ContentView: View {
                 Button(language.text("清空搜索历史"), action: catalog.clearSearchHistory)
             }
         } label: {
-            Label(title, systemImage: "clock.arrow.circlepath")
-                .labelStyle(.iconOnly)
+            searchIcon("clock.arrow.circlepath")
         }
-        .menuStyle(.borderlessButton)
-        .controlSize(.small)
-        .fixedSize()
+        .modifier(SearchMenuAppearance())
         .accessibilityLabel(title)
         .accessibilityIdentifier("search-history")
         .help(title)
     }
 
-    private var searchControls: some View {
+    private var searchScopeMenu: some View {
         let scopeName = language.text(model.searchScope.label)
-        return HStack(spacing: 4) {
-            Toggle(
-                language.text("模糊匹配"),
-                isOn: Binding(get: { model.fuzzySearch }, set: { model.fuzzySearch = $0 })
-            )
-            .toggleStyle(.button)
-            .help(language.text("模糊匹配：字符按顺序出现即可。词前加 = 要求连续匹配，例如 =config bak。"))
-            .accessibilityIdentifier("fuzzy-search")
-            Menu {
-                Picker(language.text("搜索范围"), selection: Binding(get: { model.searchScope }, set: { model.searchScope = $0 })) {
-                    ForEach(FileSearchScope.allCases, id: \.self) { scope in
-                        Label(language.text(scope.label), systemImage: scope.symbol).tag(scope)
-                    }
+        return Menu {
+            Picker(language.text("搜索范围"), selection: Binding(get: { model.searchScope }, set: { model.searchScope = $0 })) {
+                ForEach(FileSearchScope.allCases, id: \.self) { scope in
+                    Label(language.text(scope.label), systemImage: scope.symbol).tag(scope)
                 }
-                .labelsHidden()
-            } label: {
-                Image(systemName: model.searchScope.symbol)
             }
-            .menuStyle(.borderlessButton)
-            .accessibilityLabel(language.text("搜索范围"))
-            .accessibilityValue(scopeName)
-            .accessibilityIdentifier("search-scope")
-            .help(language.text("搜索范围：\(scopeName)"))
+            .labelsHidden()
+        } label: {
+            searchIcon("folder")
         }
-        .controlSize(.small)
-        .fixedSize()
+        .modifier(SearchMenuAppearance())
+        .accessibilityLabel(language.text("搜索范围"))
+        .accessibilityValue(scopeName)
+        .accessibilityIdentifier("search-scope")
+        .help(language.text("搜索范围：\(scopeName)"))
+    }
+
+    private func searchIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol).modifier(SearchIconAppearance())
     }
 
     @ViewBuilder private var monitoringLocation: some View {

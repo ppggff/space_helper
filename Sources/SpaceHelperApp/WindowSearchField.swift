@@ -5,6 +5,7 @@ struct WindowSearchField: NSViewRepresentable {
     @Environment(\.interfaceLanguage) private var language
     @Binding var text: String
     let enabled: Bool
+    let focusRequest: Int
     let submit: () -> Void
     let remember: (String) -> Void
 
@@ -28,9 +29,10 @@ struct WindowSearchField: NSViewRepresentable {
             field.stringValue = text
         }
         field.isEnabled = enabled
+        field.focusRequest = focusRequest
         let placeholder = language.text("搜索名称或路径")
         if field.placeholderString != placeholder { field.placeholderString = placeholder }
-        field.toolTip = language.text("/ 进入搜索，Esc 离开。名称和目录可以用空格或 / 组合。")
+        field.toolTip = language.text("⌘F 或 / 展开搜索，Esc 收起。名称和目录可以用空格或 / 组合。")
         field.setAccessibilityLabel(placeholder)
     }
 
@@ -73,39 +75,34 @@ struct WindowSearchField: NSViewRepresentable {
     }
 
     final class SearchField: NSTextField {
-        private var inputMonitor: Any?
+        var focusRequest = 0 { didSet { requestFocus() } }
+        private var appliedFocusRequest = 0
+        private var mouseMonitor: Any?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
-            inputMonitor = nil
+            if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+            mouseMonitor = nil
             guard window != nil else { return }
-            inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
-                guard let self else { return event }
-                return self.handleInput(event)
-            }
-        }
-
-        private func handleInput(_ event: NSEvent) -> NSEvent? {
-            guard let window, event.window === window, isEnabled else { return event }
-            let editor = currentEditor() as? NSTextView
-            if event.type != .keyDown {
-                if editor != nil, !bounds.contains(convert(event.locationInWindow, from: nil)) {
+            requestFocus()
+            mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                if let self, let window = self.window, event.window === window, self.currentEditor() != nil,
+                   !self.bounds.contains(self.convert(event.locationInWindow, from: nil)) {
                     window.makeFirstResponder(nil)
                 }
                 return event
             }
-            if event.keyCode == 53, let editor, !editor.hasMarkedText() {
-                window.makeFirstResponder(nil)
-                return nil
-            }
-            if event.characters == "/", event.modifierFlags.intersection([.command, .control]).isEmpty,
-               (window.firstResponder as? NSTextView) == nil, window.makeFirstResponder(self) {
-                return nil
-            }
-            return event
         }
 
-        deinit { if let inputMonitor { NSEvent.removeMonitor(inputMonitor) } }
+        private func requestFocus() {
+            guard window != nil, isEnabled, focusRequest != appliedFocusRequest else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isEnabled, self.focusRequest != self.appliedFocusRequest,
+                      self.window?.makeFirstResponder(self) == true else { return }
+                self.appliedFocusRequest = self.focusRequest
+            }
+        }
+
+        deinit { if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) } }
     }
 }

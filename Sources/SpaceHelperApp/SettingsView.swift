@@ -129,7 +129,7 @@ struct SettingsView: View {
             let layout = useColumns
                 ? AnyLayout(HStackLayout(alignment: .top, spacing: 12))
                 : AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-            settingsScroll(maxWidth: useColumns ? .infinity : 820) {
+            settingsScroll {
                 layout {
                     firstColumn
                     secondColumn
@@ -139,13 +139,12 @@ struct SettingsView: View {
     }
 
     private func settingsScroll<Content: View>(
-        maxWidth: CGFloat, leading: CGFloat? = nil,
+        leading: CGFloat? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12, content: content)
-                .frame(maxWidth: maxWidth)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, leading ?? pageInset)
                 .padding(.trailing, pageInset)
                 .padding(.bottom, 12)
@@ -281,7 +280,7 @@ struct SettingsView: View {
                 .nativeGroupBackground()
                 .padding(.bottom, 12)
                 if let model = catalog.model(for: location.id) {
-                    settingsScroll(maxWidth: .infinity, leading: 0) {
+                    settingsScroll(leading: 0) {
                         locationDetails(for: location, model: model)
                         if let errorMessage {
                             Text(language.text(errorMessage)).font(.caption).foregroundStyle(.red)
