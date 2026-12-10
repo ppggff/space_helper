@@ -82,29 +82,18 @@ struct PanelLinkStyle: ButtonStyle {
 struct IntervalPicker: View {
     @Environment(\.interfaceLanguage) private var language
     @Binding var interval: ChangeInterval
-    var compact = false
 
-    @ViewBuilder var body: some View {
-        if compact {
-            menu
-        } else {
-            ViewThatFits(in: .horizontal) {
-                picker.dashboardSegments().fixedSize(horizontal: true, vertical: false)
-                menu
-            }
-        }
-    }
-
-    private var menu: some View {
-        picker.pickerStyle(.menu).labelsHidden().controlSize(.small).fixedSize()
-    }
-
-    private var picker: some View {
+    var body: some View {
         Picker(language.text("时间范围"), selection: $interval) {
             ForEach(ChangeInterval.allCases, id: \.self) { interval in
                 Text(language.text(interval.label)).tag(interval)
             }
         }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .controlSize(.small)
+        .fixedSize()
+        .accessibilityIdentifier("change-interval")
     }
 }
 
@@ -552,9 +541,7 @@ struct ChangeView: View {
 
     var body: some View {
         let changes = changes
-        GeometryReader { geometry in
-            panel(changes: changes, compactIntervals: geometry.size.width < 560)
-        }
+        panel(changes: changes)
         .task(id: showsDisk ? [:] : Dictionary(uniqueKeysWithValues: changes)) {
             guard !showsDisk else { return }
             let resolved = await model.activityPaths(changes.map(\.path), includeHistory: false)
@@ -562,12 +549,11 @@ struct ChangeView: View {
         }
     }
 
-    private func panel(changes: [(path: String, delta: Int64)], compactIntervals: Bool) -> some View {
+    private func panel(changes: [(path: String, delta: Int64)]) -> some View {
         DashboardSwipePanel(model: model, mode: .intervals, swipeUpdates: swipeUpdates, title: language.text("实时变化"),
                             storageScope: $scope, trailing: {
             if showsDisk || model.isMonitoring {
-                IntervalPicker(interval: $model.changeInterval, compact: compactIntervals)
-                    .accessibilityIdentifier("change-interval")
+                IntervalPicker(interval: $model.changeInterval)
             }
         }) {
             if !showsDisk && !model.isMonitoring {
@@ -717,7 +703,7 @@ struct DirectoryTableView: View {
                     sortButton(.files).frame(width: 58, alignment: .trailing)
                 }
                 if isSearching {
-                    Text(language.text("位置")).frame(width: 68, alignment: .trailing)
+                    Text(language.text("位置")).frame(width: FileListLayout.searchLocationWidth, alignment: .trailing)
                 } else {
                     sortButton(.change).frame(width: 68, alignment: .trailing)
                 }
@@ -841,9 +827,18 @@ private struct DirectoryRowView: View, Equatable {
                     Text(result.displayFileCount.formatted()).frame(width: 58, alignment: .trailing)
                 }
                 if let searchLocation {
-                    Button(language.text("定位")) { model.open(result) }
-                        .frame(width: 68, alignment: .trailing)
-                        .accessibilityLabel(language.text("定位 \(searchLocation)"))
+                    Button {
+                        model.open(result)
+                    } label: {
+                        Text(language.text("定位"))
+                            .frame(minWidth: 38, minHeight: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PanelLinkStyle())
+                    .frame(width: FileListLayout.searchLocationWidth, alignment: .trailing)
+                    .accessibilityLabel(language.text("定位 \(searchLocation)"))
+                    .accessibilityIdentifier("search-result-locate")
+                    .help(language.text("定位 \(searchLocation)"))
                 } else {
                     Text(language.signedBytes(delta))
                         .foregroundStyle(MetricView.changeTint(delta))

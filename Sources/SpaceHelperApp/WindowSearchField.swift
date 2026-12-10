@@ -6,6 +6,7 @@ struct WindowSearchField: NSViewRepresentable {
     @Binding var text: String
     let enabled: Bool
     let submit: () -> Void
+    let remember: (String) -> Void
 
     func makeNSView(context: Context) -> SearchField {
         let field = SearchField()
@@ -37,17 +38,36 @@ struct WindowSearchField: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: WindowSearchField
+        private var editedQuery: String?
 
         init(parent: WindowSearchField) { self.parent = parent }
 
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSTextField,
                   (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
-            parent.text = field.stringValue
+            let query = field.stringValue
+            editedQuery = query
+            parent.text = query
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            guard let editedQuery else { return }
+            self.editedQuery = nil
+            parent.remember(editedQuery)
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard command == #selector(NSResponder.insertNewline(_:)), !textView.hasMarkedText(),
+                  let field = control as? NSTextField else { return false }
+            submit(field)
+            return true
         }
 
         @objc func submit(_ field: NSTextField) {
+            guard (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+            editedQuery = nil
             parent.text = field.stringValue
+            parent.remember(field.stringValue)
             parent.submit()
         }
     }

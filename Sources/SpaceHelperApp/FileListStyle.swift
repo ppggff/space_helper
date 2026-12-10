@@ -5,6 +5,7 @@ enum FileListLayout {
     static let cellInset: CGFloat = 10
     static let columnSpacing: CGFloat = 6
     static let iconWidth: CGFloat = 16
+    static let searchLocationWidth: CGFloat = 52
 }
 
 struct FileListTable<Columns: View, Rows: View>: View {

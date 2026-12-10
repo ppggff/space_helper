@@ -1950,6 +1950,13 @@ enum SelfTest {
         guard await wait(until: { selectedModel.recordsCount == 3 }) else {
             throw Failure("Diagnostic probe cleanup was not indexed")
         }
+        for number in 1...14 { catalog.rememberSearch("search-\(number)") }
+        catalog.rememberSearch("  search-7  ")
+        catalog.rememberSearch("   ")
+        let expectedSearchHistory = ["search-7"] + (3...14).reversed().filter { $0 != 7 }.map { "search-\($0)" }
+        guard catalog.searchHistory == expectedSearchHistory else {
+            throw Failure("Recent searches did not trim, deduplicate or respect the history limit")
+        }
         catalog.prepareForTermination()
         try? await Task.sleep(for: .milliseconds(100))
         // 这里验证设置与快照恢复，不验证宿主权限，因此同样注入固定结果
@@ -1962,8 +1969,14 @@ enum SelfTest {
         guard restored.locations.count == 3, restored.fullDiskAccessAcknowledged,
               restored.interfaceLanguage == .english, restored.appearance == .dark,
               restored.diagnosticsEnabled,
+              restored.searchHistory == expectedSearchHistory,
               restored.fileEventLatency == .responsive, restored.selectedModel.fseventsLatency == 0.12 else {
             throw Failure("SpaceHelperApp settings restore self-test failed")
+        }
+        restored.clearSearchHistory()
+        let settings = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
+        guard restored.searchHistory.isEmpty, settings?["searchHistory"] == nil else {
+            throw Failure("Clearing recent searches did not clear the saved history")
         }
         restored.diagnosticsEnabled = false
         try await restored.clearDiagnostics()

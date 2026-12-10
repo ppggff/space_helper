@@ -81,7 +81,8 @@ struct ContentView: View {
                     }
                 }
                 .frame(width: 16, height: 16)
-                WindowSearchField(text: Binding(get: { model.query }, set: { model.query = $0 }), enabled: model.isMonitoring, submit: model.refresh)
+                WindowSearchField(text: Binding(get: { model.query }, set: { model.query = $0 }),
+                                  enabled: model.isMonitoring, submit: model.refresh, remember: catalog.rememberSearch)
                     .frame(maxWidth: .infinity)
                     .frame(height: 24)
                 if !model.query.isEmpty {
@@ -97,6 +98,7 @@ struct ContentView: View {
                     .accessibilityLabel(language.text("清空搜索"))
                     .help(language.text("清空搜索"))
                 }
+                searchHistoryMenu
                 Divider().frame(height: 14)
                 searchControls
             }
@@ -165,6 +167,35 @@ struct ContentView: View {
                            scope: scope)
             }
         }
+    }
+
+    private var searchHistoryMenu: some View {
+        let title = language.text("搜索历史")
+        return Menu {
+            if catalog.searchHistory.isEmpty {
+                Text(language.text("暂无搜索历史"))
+            } else {
+                ForEach(catalog.searchHistory, id: \.self) { query in
+                    Button {
+                        catalog.rememberSearch(query)
+                        model.query = query
+                    } label: {
+                        Text(verbatim: query)
+                    }
+                }
+                Divider()
+                Button(language.text("清空搜索历史"), action: catalog.clearSearchHistory)
+            }
+        } label: {
+            Label(title, systemImage: "clock.arrow.circlepath")
+                .labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton)
+        .controlSize(.small)
+        .fixedSize()
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("search-history")
+        .help(title)
     }
 
     private var searchControls: some View {

@@ -47,6 +47,7 @@ private struct StoredMonitoringSettings: Codable {
     var liveDiagnosticsEnabled: Bool?
     var allocationProbes: AllocationProbeSettings?
     var spaceMapMinimumMB: Int?
+    var searchHistory: [String]?
 }
 
 enum MonitorLocationError: LocalizedError {
@@ -71,6 +72,8 @@ enum MonitorLocationError: LocalizedError {
 
 @MainActor
 final class MonitoringCatalog: ObservableObject {
+    private static let searchHistoryLimit = 12
+
     @Published private(set) var locations: [MonitorLocation]
     @Published private(set) var selectedID: UUID {
         didSet {
@@ -147,6 +150,7 @@ final class MonitoringCatalog: ObservableObject {
     }
     @Published private(set) var liveDiagnosticsEnabled = false
     @Published private(set) var liveDiagnosticsError: String.LocalizationValue?
+    @Published private(set) var searchHistory: [String] = []
     private var liveDiagnosticsServer: LiveDiagnosticsServer?
     private var liveDiagnosticsGeneration = UUID()
 
@@ -249,6 +253,7 @@ final class MonitoringCatalog: ObservableObject {
             fullDiskAccessAcknowledged = stored.fullDiskAccessAcknowledged ?? false
             diagnosticsEnabled = stored.diagnosticsEnabled ?? diagnosticArgument
             liveDiagnosticsEnabled = stored.liveDiagnosticsEnabled ?? false
+            searchHistory = Array((stored.searchHistory ?? []).prefix(Self.searchHistoryLimit))
             if let probes = stored.allocationProbes {
                 allocationProbeSettings = AllocationProbeSettings(intervalSeconds: Int(probes.interval), filesPerRound: probes.budget)
             }
@@ -633,6 +638,19 @@ final class MonitoringCatalog: ObservableObject {
         }
     }
 
+    func rememberSearch(_ query: String) {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, searchHistory.first != text else { return }
+        searchHistory = [text] + searchHistory.lazy.filter { $0 != text }.prefix(Self.searchHistoryLimit - 1)
+        saveSettings()
+    }
+
+    func clearSearchHistory() {
+        guard !searchHistory.isEmpty else { return }
+        searchHistory = []
+        saveSettings()
+    }
+
     private func saveSettings() {
         guard !locations.isEmpty else { return }
         let stored = StoredMonitoringSettings(
@@ -652,7 +670,8 @@ final class MonitoringCatalog: ObservableObject {
             diagnosticsEnabled: diagnosticsEnabled,
             liveDiagnosticsEnabled: liveDiagnosticsEnabled,
             allocationProbes: allocationProbeSettings,
-            spaceMapMinimumMB: spaceMapMinimumMB
+            spaceMapMinimumMB: spaceMapMinimumMB,
+            searchHistory: searchHistory.isEmpty ? nil : searchHistory
         )
         do {
             try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)

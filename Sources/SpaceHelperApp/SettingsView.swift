@@ -31,6 +31,7 @@ struct SettingsView: View {
     @State private var editsCustomSpaceMinimum = false
 
     private let spaceMinimumPresets = [0, 1, 10, 100]
+    private let pageInset: CGFloat = 16
 
     init(catalog: MonitoringCatalog, updates: AppUpdates) {
         self.catalog = catalog
@@ -43,7 +44,7 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(spacing: 12) {
             Picker(language.text("设置"), selection: $page) {
                 ForEach(Page.allCases, id: \.self) { option in
                     Text(language.text(option.title)).tag(option)
@@ -52,28 +53,29 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .fixedSize()
+            .padding(.top, 12)
             .accessibilityIdentifier("settings-page")
             switch page {
             case .locations:
                 locationsPage
             case .general:
-                settingsScroll {
+                adaptivePage {
                     generalCard
+                } trailing: {
                     spaceDistributionCard
                 }
             case .advanced:
-                settingsScroll {
+                adaptivePage {
                     fileEventsCard
                     automaticSettingsCard
                     allocationProbeSettingsCard
+                } trailing: {
                     diskAccessCard
                     diagnosticsCard
                 }
             }
         }
-        .padding(12)
-        .frame(maxWidth: 1120)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onChange(of: targetLocation.id) { _, id in
             if targetID != id { targetID = id }
             selectedExclusion = nil
@@ -113,12 +115,40 @@ struct SettingsView: View {
         }
     }
 
-    private func settingsScroll<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+    private func adaptivePage<Leading: View, Trailing: View>(
+        @ViewBuilder leading: () -> Leading, @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        let firstColumn = VStack(alignment: .leading, spacing: 12, content: leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        let secondColumn = VStack(alignment: .leading, spacing: 12, content: trailing)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        return GeometryReader { geometry in
+            let useColumns = geometry.size.width - 2 * pageInset >= 1000
+            let layout = useColumns
+                ? AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+                : AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            settingsScroll(maxWidth: useColumns ? .infinity : 820) {
+                layout {
+                    firstColumn
+                    secondColumn
+                }
+            }
+        }
+    }
+
+    private func settingsScroll<Content: View>(
+        maxWidth: CGFloat, leading: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12, content: content)
-                .frame(maxWidth: 720)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: maxWidth)
+                .frame(maxWidth: .infinity)
+                .padding(.leading, leading ?? pageInset)
+                .padding(.trailing, pageInset)
+                .padding(.bottom, 12)
         }
+        .accessibilityIdentifier("settings-scroll")
     }
 
     private var diagnosticsCard: some View {
@@ -233,7 +263,10 @@ struct SettingsView: View {
     private var locationsPage: some View {
         let location = targetLocation
         return VStack(spacing: 12) {
-            if let warning = diskAccessWarning { diskAccessNotice(warning) }
+            if let warning = diskAccessWarning {
+                diskAccessNotice(warning)
+                    .padding(.horizontal, pageInset)
+            }
             HStack(alignment: .top, spacing: 12) {
                 VStack(spacing: 0) {
                     locationsList
@@ -244,8 +277,9 @@ struct SettingsView: View {
                 }
                 .frame(width: 220)
                 .nativeGroupBackground()
+                .padding(.bottom, 12)
                 if let model = catalog.model(for: location.id) {
-                    settingsScroll {
+                    settingsScroll(maxWidth: .infinity, leading: 0) {
                         locationDetails(for: location, model: model)
                         if let errorMessage {
                             Text(language.text(errorMessage)).font(.caption).foregroundStyle(.red)
@@ -254,6 +288,7 @@ struct SettingsView: View {
                     .id(location.id)
                 }
             }
+            .padding(.leading, pageInset)
         }
     }
 
