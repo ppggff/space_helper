@@ -45,7 +45,6 @@ struct ContentView: View {
     @State private var probeLocation: MonitorLocation?
     @State private var pendingStop: MonitorLocation?
     @State private var storageScopes: [DashboardPane: DashboardStorageScope] = [:]
-    @State private var diskInterval: ChangeInterval = .minute
 
     private var model: IndexViewModel { catalog.selectedModel }
 
@@ -156,14 +155,14 @@ struct ContentView: View {
             switch pane {
             case .directory:
                 DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes,
-                                   storageScope: scope, diskInterval: diskInterval)
+                                   storageScope: scope)
             case .map: SpaceMapView(model: model, volumeHistory: catalog.volumeHistory,
                                     style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
-                                    diskInterval: diskInterval, startupModel: catalog.startupVolumeModel,
+                                    startupModel: catalog.startupVolumeModel,
                                     minimumAllocated: catalog.spaceMapMinimumAllocated)
             case .changes:
                 ChangeView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes,
-                           scope: scope, diskInterval: $diskInterval)
+                           scope: scope)
             }
         }
     }

@@ -70,7 +70,7 @@ struct DashboardSwipeEvent {
 
 enum DashboardSwipePage: Equatable {
     case directory(String)
-    case interval(directory: String, value: ChangeInterval)
+    case interval(directory: String?, value: ChangeInterval)
 }
 
 struct TrendScrollIntent {
@@ -265,7 +265,6 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
     let title: String
     var storageScope: Binding<DashboardStorageScope>? = nil
     var allowsSwipe = true
-    var diskInterval: Binding<ChangeInterval>? = nil
     @ViewBuilder var trailing: Trailing
     @ViewBuilder var content: Content
     @State private var motion = Motion.idle
@@ -404,9 +403,13 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
     private var currentPage: DashboardSwipePage {
         switch mode {
         case .directories: .directory(model.currentDirectoryPath)
-        case .intervals: .interval(directory: diskInterval == nil ? model.currentDirectoryPath : "/",
-                                  value: diskInterval?.wrappedValue ?? model.changeInterval)
+        case .intervals: .interval(directory: showsDiskInterval ? nil : model.currentDirectoryPath,
+                                   value: model.changeInterval)
         }
+    }
+
+    private var showsDiskInterval: Bool {
+        mode == .intervals && storageScope?.wrappedValue == .disk
     }
 
     private var suspendsDirectoryContent: Bool {
@@ -414,7 +417,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
     }
 
     private var visiblePage: DashboardSwipePage? {
-        allowsSwipe && (diskInterval != nil || (model.isMonitoring && !model.isNavigating && model.query.isEmpty))
+        allowsSwipe && (showsDiskInterval || (model.isMonitoring && !model.isNavigating && model.query.isEmpty))
             ? currentPage : nil
     }
 
@@ -437,7 +440,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View>: View {
         case .directory:
             if direction == .back { model.goBack() } else { model.goForward() }
         case let .interval(_, interval):
-            if let diskInterval { diskInterval.wrappedValue = interval } else { model.changeInterval = interval }
+            model.changeInterval = interval
         }
     }
 

@@ -192,7 +192,6 @@ struct SpaceMapView: View {
     @Binding var style: SpaceMapStyle
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     @Binding var scope: DashboardStorageScope
-    let diskInterval: ChangeInterval
     let startupModel: IndexViewModel?
     let minimumAllocated: Int64
     @State private var showsOtherProjects = false
@@ -204,7 +203,7 @@ struct SpaceMapView: View {
     private var showsDisk: Bool { scope == .disk }
 
     private var volume: VolumeCapacityReport? {
-        volumeHistory.reports[diskInterval]
+        volumeHistory.reports[model.changeInterval]
     }
 
     private func items(from summary: SpaceMapSummary) -> [MapItem] {
@@ -311,7 +310,7 @@ struct SpaceMapView: View {
     }
 
     private func startupIndexChange(_ startup: IndexViewModel?, at date: Date) -> Int64? {
-        guard let activity = startup?.historyReport(at: "/", interval: diskInterval, now: date),
+        guard let activity = startup?.historyReport(at: "/", interval: model.changeInterval, now: date),
               activity.complete, !activity.gap else { return nil }
         return activity.net
     }
@@ -510,12 +509,11 @@ struct ChangeView: View {
     @ObservedObject var volumeHistory: VolumeHistoryModel
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     @Binding var scope: DashboardStorageScope
-    @Binding var diskInterval: ChangeInterval
     @State private var showsHistory = false
     @State private var statuses: [String: ActivityPathStatus] = [:]
 
     private var volume: VolumeCapacityReport? {
-        volumeHistory.reports[diskInterval]
+        volumeHistory.reports[model.changeInterval]
     }
 
     private var showsDisk: Bool {
@@ -544,9 +542,9 @@ struct ChangeView: View {
 
     private func panel(changes: [(path: String, delta: Int64)], compactIntervals: Bool) -> some View {
         DashboardSwipePanel(model: model, mode: .intervals, swipeUpdates: swipeUpdates, title: language.text("实时变化"),
-                            storageScope: $scope, diskInterval: showsDisk ? $diskInterval : nil, trailing: {
+                            storageScope: $scope, trailing: {
             if showsDisk || model.isMonitoring {
-                IntervalPicker(interval: showsDisk ? $diskInterval : $model.changeInterval, compact: compactIntervals)
+                IntervalPicker(interval: $model.changeInterval, compact: compactIntervals)
                     .accessibilityIdentifier("change-interval")
             }
         }) {
@@ -560,7 +558,7 @@ struct ChangeView: View {
                             if let volume {
                                 chartAndChanges {
                                     VolumeAvailabilitySection(report: volume, history: volumeHistory, plotHeight: height)
-                                        .id(diskInterval)
+                                        .id(model.changeInterval)
                                 } changes: {
                                     VolumeChangeHighlight(report: volume)
                                 }
@@ -648,7 +646,6 @@ struct DirectoryTableView: View {
     @ObservedObject var volumeHistory: VolumeHistoryModel
     var swipeUpdates = Empty<DirectorySwipeUpdate, Never>().eraseToAnyPublisher()
     var storageScope: Binding<DashboardStorageScope>? = nil
-    var diskInterval = ChangeInterval.minute
 
     private func sortButton(_ field: DirectorySort) -> some View {
         Button(language.text(field.label) + (model.tableSortField == field ? (model.tableAscending ? " ↑" : " ↓") : "")) {
@@ -669,11 +666,11 @@ struct DirectoryTableView: View {
                                 storageScope: storageScope,
                                 allowsSwipe: !showsDisk, trailing: {
                 if !isSearching && !showsDisk && model.isMonitoring { DirectoryNavigationButtons(model: model) }
-                Text(isSearching ? language.text("\(language.text(model.searchScope.label)) · 最多 100 项") : language.text((showsDisk ? diskInterval : model.changeInterval).label))
+                Text(isSearching ? language.text("\(language.text(model.searchScope.label)) · 最多 100 项") : language.text(model.changeInterval.label))
                     .font(.caption2).foregroundStyle(.secondary)
             }) {
                 if showsDisk {
-                    if let volume = volumeHistory.reports[diskInterval] {
+                    if let volume = volumeHistory.reports[model.changeInterval] {
                         VolumeChangeTable(report: volume)
                     } else {
                         Text(language.text("磁盘容量历史积累中")).font(.caption).foregroundStyle(.secondary)
