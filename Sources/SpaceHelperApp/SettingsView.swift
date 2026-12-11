@@ -31,6 +31,7 @@ struct SettingsView: View {
     @State private var editsCustomSpaceMinimum = false
 
     private let spaceMinimumPresets = [0, 1, 10, 100]
+    private let updateCheckIntervals: [TimeInterval] = [1, 6, 12, 24, 48].map { $0 * 3_600 }
     private let pageInset: CGFloat = 16
 
     init(catalog: MonitoringCatalog, updates: AppUpdates) {
@@ -438,7 +439,57 @@ struct SettingsView: View {
                     .toggleStyle(.switch)
                     .accessibilityIdentifier("automatic-app-update-checks")
                 }
+                updateCheckSettings
             }
+        }
+    }
+
+    private var updateCheckSettings: some View {
+        let interval = updates.updateCheckInterval > 0 ? max(updates.updateCheckInterval, 3_600) : 24 * 3_600
+        let intervals = updateCheckIntervals.contains(interval) ? updateCheckIntervals : (updateCheckIntervals + [interval]).sorted()
+        return Group {
+            settingRow("自动检查间隔") {
+                Picker(language.text("自动检查间隔"), selection: Binding(
+                    get: { interval },
+                    set: updates.setUpdateCheckInterval
+                )) {
+                    ForEach(intervals, id: \.self) { option in
+                        Text(Duration.seconds(option).formatted(
+                            .units(allowed: [.hours, .minutes], width: .abbreviated).locale(language.locale)
+                        ))
+                        .tag(option)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
+                .disabled(!updates.automaticallyChecksForUpdates)
+                .accessibilityIdentifier("app-update-check-interval")
+            }
+            settingRow("最近一次检查") {
+                VStack(alignment: .trailing, spacing: 2) {
+                    if let date = updates.lastCheck?.date {
+                        Text(date.formatted(Date.FormatStyle(date: .numeric, time: .shortened, locale: language.locale)))
+                            .monospacedDigit()
+                    }
+                    Text(language.text(updateCheckResult))
+                        .foregroundStyle(.secondary)
+                }
+                .multilineTextAlignment(.trailing)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("last-app-update-check")
+            }
+        }
+    }
+
+    private var updateCheckResult: String.LocalizationValue {
+        guard let check = updates.lastCheck else { return "尚未检查" }
+        switch check.result {
+        case .updateAvailable(let version): return "发现新版本 \(version)"
+        case .noUpdate: return "没有可用更新"
+        case .failed: return "检查失败"
+        case .cancelled: return "检查已取消"
+        case nil: return "结果未记录"
         }
     }
 

@@ -565,7 +565,7 @@ struct ChangeView: View {
                         if showsDisk {
                             if let volume {
                                 chartAndChanges {
-                                    VolumeAvailabilitySection(report: volume, history: volumeHistory, plotHeight: height)
+                                    VolumeUsageSection(report: volume, history: volumeHistory, plotHeight: height)
                                         .id(model.changeInterval)
                                 } changes: {
                                     VolumeChangeHighlight(report: volume)

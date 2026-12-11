@@ -208,28 +208,28 @@ struct VolumeChangeTable: View {
         .padding(.horizontal, 4)
     }
 }
-struct VolumeAvailabilitySection: View {
+struct VolumeUsageSection: View {
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
     let history: VolumeHistoryModel
     let plotHeight: CGFloat
 
     var body: some View {
-        VolumeAvailabilityPlot(report: report, history: history, plotHeight: plotHeight) {
+        VolumeUsagePlot(report: report, history: history, plotHeight: plotHeight) {
             summary
         }
     }
 
     private var summary: some View {
-        let low = report.segments.joined().min { $0.available < $1.available }
-        let change = report.availableChange.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) } ?? "—"
-        let lowest = low.map { language.bytes($0.available) } ?? "—"
-        let notes = [language.text("可用空间变化") + " " + change, language.text("最低可用") + " " + lowest]
+        let peak = report.segments.joined().max { $0.occupiedBytes < $1.occupiedBytes }
+        let change = report.occupiedChange.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) } ?? "—"
+        let highest = peak.map { language.bytes($0.occupiedBytes) } ?? "—"
+        let notes = [language.text("已用空间变化") + " " + change, language.text("峰值占用") + " " + highest]
         return TrendChartSummary(detail: notes.joined(separator: " · "),
-                                 help: (notes + (low.map { [sampleTime($0.date)] } ?? [])).joined(separator: " · ")) {
+                                 help: (notes + (peak.map { [sampleTime($0.date)] } ?? [])).joined(separator: " · ")) {
             HStack(spacing: 5) {
-                Text(language.text("可用")).font(.caption2).foregroundStyle(.secondary)
-                Text(language.bytes(report.latest.available))
+                Text(language.text("已用")).font(.caption2).foregroundStyle(.secondary)
+                Text(report.latestOccupiedBytes.map(language.bytes) ?? "—")
                     .font(.subheadline.monospacedDigit().weight(.semibold))
                     .layoutPriority(1)
             }
@@ -265,7 +265,7 @@ struct VolumeChangeHighlight: View {
     }
 }
 
-struct VolumeAvailabilityScale {
+struct VolumeUsageScale {
     let lower: Double
     let upper: Double
 
@@ -286,7 +286,7 @@ struct VolumeAvailabilityScale {
     }
 }
 
-private struct VolumeAvailabilityPlot<Summary: View>: View {
+private struct VolumeUsagePlot<Summary: View>: View {
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
     let history: VolumeHistoryModel
@@ -350,8 +350,8 @@ private struct VolumeAvailabilityPlot<Summary: View>: View {
             TrendTimeAxis(start: time(range.lowerBound, in: range), end: time(range.upperBound, in: range), detail: detail)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(language.text("磁盘空间趋势"))
-        .accessibilityValue(trend.segments.last?.last.map { language.bytes($0.available) } ?? language.text("此时段无样本"))
+        .accessibilityLabel(language.text("磁盘已用空间趋势"))
+        .accessibilityValue(trend.segments.last?.last.map { language.bytes($0.occupiedBytes) } ?? language.text("此时段无样本"))
         .accessibilityIdentifier("disk-availability-trend")
     }
 
@@ -378,12 +378,12 @@ private struct VolumeAvailabilityPlot<Summary: View>: View {
 
     private func plot(range: ClosedRange<Date>, segments: [[VolumeChartPoint]],
                       selected: VolumeChartPoint?, size: CGSize) -> some View {
-        let values = segments.joined().map(\.available)
-        let scale = VolumeAvailabilityScale(minimum: values.min() ?? 0, maximum: values.max() ?? 0)
+        let values = segments.joined().map(\.occupiedBytes)
+        let scale = VolumeUsageScale(minimum: values.min() ?? 0, maximum: values.max() ?? 0)
         let inset = TrendTimeAxis.plotInset
         func position(_ point: VolumeChartPoint) -> CGPoint {
             CGPoint(x: x(point.date, in: range, width: size.width),
-                    y: inset + max(0, size.height - 2 * inset) * scale.position(of: point.available))
+                    y: inset + max(0, size.height - 2 * inset) * scale.position(of: point.occupiedBytes))
         }
         let marker = selected.map(position)
         return Canvas { context, _ in
@@ -411,7 +411,7 @@ private struct VolumeAvailabilityPlot<Summary: View>: View {
         }
         .overlay {
             if let selected, let marker {
-                TrendPointLabel(text: time(selected.date, in: range) + " · " + language.bytes(selected.available), point: marker)
+                TrendPointLabel(text: time(selected.date, in: range) + " · " + language.bytes(selected.occupiedBytes), point: marker)
             }
         }
     }
