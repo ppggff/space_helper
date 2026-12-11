@@ -14,6 +14,9 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+import zipfile
+
+import public_review
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "ppggff/space_helper"
@@ -24,7 +27,6 @@ BUNDLE_ID = "com.spacehelper.SpaceHelper"
 CERTIFICATE = "fb8c891c649423c4ee5fbdb39ab118f0372a6c79"
 KEY_ACCOUNT = "space-helper-release"
 PUBLIC_KEY = "zBkG83FiwEhF740ilVnOU1jYVkc5OQtoFbrGY3sYO8c="
-PUBLIC_EMAIL = "2892417+ppggff@users.noreply.github.com"
 SPARKLE_URL = "https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-2.10.1.tar.xz"
 SPARKLE_HASH = "1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27"
 XML_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
@@ -160,28 +162,42 @@ def prepared_artifacts(args, commit, notes):
     return destination, sums
 
 
-def check_public_source_and_tag(commit, tag):
-    origin = git("remote", "get-url", "--push", "origin")
+def check_origin():
+    origin = public_review.push_url("origin")
     if origin not in (f"https://github.com/{REPO}.git", f"git@github.com:{REPO}.git"):
         raise ValueError("origin must point to the public Space Helper repository.")
-    run("git", "fetch", "--no-tags", "origin", "refs/heads/main")
-    run("git", "merge-base", "--is-ancestor", commit, "FETCH_HEAD")
+    return origin
+
+
+def publish_source(origin, commit, tag, base):
     ref = f"refs/tags/{tag}"
-    remote = {name: object_id for object_id, name in
-              (line.split() for line in git("ls-remote", "origin", ref, ref + "^{}").splitlines())}
-    published = remote.get(ref + "^{}", remote.get(ref))
-    if published is not None:
-        if published != commit:
-            raise ValueError("The public tag already refers to a different commit.")
-        return
-    if not git("tag", "--list", tag):
-        run("git", "-c", "user.name=ppggff", "-c", f"user.email={PUBLIC_EMAIL}",
-            "tag", "-a", tag, "-m", f"Space Helper {tag[1:]}", commit)
-    if (git("rev-parse", ref + "^{commit}") != commit or
-            git("for-each-ref", "--format=%(taggeremail:trim)", ref) != PUBLIC_EMAIL or
-            git("for-each-ref", "--format=%(contents)", ref) != f"Space Helper {tag[1:]}"):
-        raise ValueError("The existing local tag does not match this release.")
-    run("git", "push", "origin", f"{ref}:{ref}")
+    def remote_refs():
+        return {name: oid for oid, name in
+                (line.split() for line in git("ls-remote", origin, public_review.MAIN, ref, ref + "^{}").splitlines())}
+
+    remote = remote_refs()
+    current = remote.get(public_review.MAIN)
+    if current not in {base, commit}:
+        raise ValueError("Public main moved after review. Inspect the new range before publishing.")
+    published = remote.get(ref + "^{}")
+    if ref in remote and published != commit:
+        raise ValueError("The public tag already exists with different metadata or target.")
+    updates = []
+    if current != commit:
+        run("git", "merge-base", "--is-ancestor", current, commit)
+        updates.append(f"{commit}:{public_review.MAIN}")
+    if published is None:
+        if not git("tag", "--list", tag):
+            run("git", "-c", "user.name=ppggff", "-c", f"user.email={public_review.PUBLIC_EMAIL}",
+                "-c", "tag.gpgSign=false", "tag", "-a", tag, "-m", f"Space Helper {tag[1:]}", commit)
+        public_review.validate_tag(git("rev-parse", ref), tag[1:], commit)
+        updates.append(f"{ref}:{ref}")
+    if updates:
+        run("git", "-c", "push.followTags=false", "push", "--atomic",
+            f"--force-with-lease={public_review.MAIN}:{current}", "origin", *updates)
+    remote = remote_refs()
+    if remote.get(public_review.MAIN) != commit or remote.get(ref + "^{}") != commit:
+        raise ValueError("The public main and tag do not match the reviewed release.")
 
 
 def releases():
@@ -204,11 +220,11 @@ def check_version_order(items, version, build, work):
         raise ValueError("The build number must increase from the last public release.")
 
 
-def publish_release(args, commit, notes, artifacts, sums, work):
+def publish_release(args, origin, base, commit, notes, artifacts, sums, work):
     version = args.version
     tag = "v" + version
     check_version_order(releases(), version, args.build, work)
-    check_public_source_and_tag(commit, tag)
+    publish_source(origin, commit, tag, base)
     release = next((value for value in releases() if value["tag_name"] == tag), None)
     if release is None:
         notes_file = work / "notes.md"
@@ -302,7 +318,7 @@ end
     if git("status", "--porcelain", cwd=tap):
         branch = git("branch", "--show-current", cwd=tap)
         run("git", "add", "--", "Casks/space-helper.rb", "README.md", cwd=tap)
-        run("git", "-c", "user.name=ppggff", "-c", f"user.email={PUBLIC_EMAIL}", "commit",
+        run("git", "-c", "user.name=ppggff", "-c", f"user.email={public_review.PUBLIC_EMAIL}", "commit",
             "-m", f"Release Space Helper {version}", cwd=tap)
         run("git", "push", "origin", f"HEAD:refs/heads/{branch}", cwd=tap)
     print(f"Homebrew cask published: {TAP_COMMAND}", flush=True)
@@ -315,7 +331,9 @@ def main():
     parser.add_argument("--notes", type=Path, required=True)
     parser.add_argument("--commit", default="HEAD")
     parser.add_argument("--out", type=Path, default=ROOT / "build/releases")
-    parser.add_argument("--publish", action="store_true", help="Publish the prepared artifacts, Pages feed and cask")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--record-reviewed", metavar="REVIEW_ID", help="Record a completed public content review")
+    action.add_argument("--publish", action="store_true", help="Publish the reviewed source, artifacts, Pages feed and cask")
     args = parser.parse_args()
     version_tuple(args.version)
     if args.build < 1 or not re.fullmatch(r"[1-9][0-9]{0,3}", str(args.build)):
@@ -330,19 +348,28 @@ def main():
     lock_root.mkdir(exist_ok=True)
     with (lock_root / ".space-helper-release.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        origin = check_origin()
+        if (args.publish or args.record_reviewed) and not (args.out / f"v{args.version}" / "prepared.json").is_file():
+            raise ValueError("Prepare the release and inspect the public review before recording or publishing.")
         artifacts, sums = prepared_artifacts(args, commit, notes)
         print(f"Verified release artifacts: {artifacts}", flush=True)
+        release = {"version": args.version, "build": args.build, "notes_sha256": digest(args.notes), "sha256": sums}
         if args.publish:
+            base = public_review.require_release(origin, commit, release)
             with tempfile.TemporaryDirectory(prefix="publish-", dir=args.out) as parent:
                 work = Path(parent)
-                publish_release(args, commit, notes, artifacts, sums, work)
+                publish_release(args, origin, base, commit, notes, artifacts, sums, work)
                 publish_feed(args.version, sums["appcast.xml"], work)
                 publish_cask(args.version, sums[names(args.version)[0]], work)
+        else:
+            details = public_review.inspect(origin, commit, release, artifacts)
+            if args.record_reviewed:
+                public_review.record(origin, details, args.record_reviewed)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, subprocess.CalledProcessError, ET.ParseError) as error:
+    except (ValueError, KeyError, OSError, RuntimeError, zipfile.BadZipFile, subprocess.CalledProcessError, ET.ParseError) as error:
         print(f"release-macos: {error}", file=sys.stderr)
         sys.exit(1)

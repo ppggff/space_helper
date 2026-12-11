@@ -4,21 +4,40 @@
 
 ## 准备与发布
 
-在 `main` 上提交要发布的源码和 Markdown 更新说明。使用比上一次发行版更高的版本和构建号。下方以首次发行 `0.1.0`（build 41）为例。
+在 `main` 上提交要发布的源码和 Markdown 更新说明。使用比上一次发行版更高的版本和构建号。新克隆在维护者的本机启用一次仓库钩子。
 
 ```sh
-python3 Scripts/release-macos.py --version 0.1.0 --build 41 --notes docs/releases/0.1.0.md
+git config --local core.hooksPath .githooks
 ```
 
-默认只在本机准备产物。脚本从指定 Git 提交构建签名应用，运行自检，从 ZIP 解包复核签名，验证 Sparkle 签名，再写入 `build/releases/v0.1.0/`。同一版本再次运行会核对原提交、更新说明和产物摘要，并复用 ZIP。
-
-推送源码前，核对将公开的提交、分支和标签。只推审过的 `main`。仓库的 Pages 构建来源使用 GitHub Actions。源码就绪后，用相同参数加上 `--publish`。
+以下以发布 `0.1.3`（build 78）为例。准备阶段会读取公开 `main` 的位置，只在本机生成发布产物。
 
 ```sh
-python3 Scripts/release-macos.py --version 0.1.0 --build 41 --notes docs/releases/0.1.0.md --publish
+python3 Scripts/release-macos.py --version 0.1.3 --build 78 --notes docs/releases/0.1.3.md
 ```
 
-脚本验证源码已在公开 `main` 上，推送对应标签，准备 GitHub Release 草稿并校验资产，确认公开下载后才发布 Pages 上的 Sparkle appcast 和 Homebrew cask。Pages 从所选的公开 Release 下载 `appcast.xml`。脚本回读 Pages 的文件确认生效。发布中断后使用相同参数和输出目录继续。若本地 `HEAD` 后来移动，用 `--commit` 指定最初的完整提交 ID。
+脚本从指定 Git 提交构建签名应用，运行自检，从 ZIP 解包复核签名并验证 Sparkle 签名，然后写入 `build/releases/`。同一版本再次运行会核对原提交、更新说明和产物摘要，并复用 ZIP。
+
+公开检查覆盖远端 `main` 以来的每个提交和准备好的发布资产。查看输出的变更清单，核对新增或改动的截图、文档、提交元数据和更新说明。扫描会拦截常见凭据、本机路径和诊断数据，审阅时还要看名称、图片和文字的实际含义。确认可公开后，用输出的 Review ID 记录本次审查。
+
+```sh
+python3 Scripts/release-macos.py --version 0.1.3 --build 78 --notes docs/releases/0.1.3.md --record-reviewed REVIEW_ID
+python3 Scripts/release-macos.py --version 0.1.3 --build 78 --notes docs/releases/0.1.3.md --publish
+```
+
+发布入口复核本机记录、目标提交、版本、构建号、更新说明及各资产的 SHA-256，通过后推送公开 `main` 和相应标签。脚本校验 GitHub Release 的公开下载，再通过 GitHub Actions 部署 Sparkle appcast 并更新 Homebrew cask。
+
+发布中断后用相同参数、提交和输出目录继续。若本地 `HEAD` 已移动，用 `--commit` 指定已审核的完整提交 ID。若远端出现其它提交或待发布内容发生变化，重新生成并审阅 Review ID。记录保存在被 Git 忽略的 `build/public-review/`。
+
+## 仅推送源码
+
+```sh
+python3 Scripts/public_review.py
+python3 Scripts/public_review.py --record-reviewed REVIEW_ID
+git push origin HEAD:refs/heads/main
+```
+
+在记录前按同样标准审阅输出。推送钩子使用 Git 提供的目标引用和远端基线，在本机检查对应记录。发布标签还需要相应版本的发布记录。
 
 ## 验收
 
