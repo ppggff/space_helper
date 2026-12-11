@@ -325,7 +325,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
         case let .moved(distance):
             guard let source = gestureSource, source == model.currentDirectoryPath, !reduceMotion else { return }
             let direction = DirectorySwipeGesture.Direction(displacement: distance)
-            guard distance != 0, let destination = destination(for: direction) else {
+            guard distance != 0, let destination = model.directorySwipeDestination(direction) else {
                 slide = nil
                 return
             }
@@ -338,28 +338,20 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
             let source = gestureSource
             gestureSource = nil
             guard let source, source == model.currentDirectoryPath,
-                  let direction, let destination = destination(for: direction) else {
+                  let direction, let destination = model.directorySwipeDestination(direction) else {
                 if slide?.finishing == false { settle(at: 0) }
                 return
             }
             if slide?.destination == destination, slide?.direction == direction, !reduceMotion {
                 slide?.outgoing = model.directoryPresentation(for: source)
                 slide?.finishing = true
-                navigate(direction)
+                model.openDirectory(destination)
                 settle(at: width * direction.sign)
             } else {
                 slide = nil
-                navigate(direction)
+                model.openDirectory(destination)
             }
         }
-    }
-
-    private func destination(for direction: DirectorySwipeGesture.Direction) -> String? {
-        direction == .back ? model.previousDirectoryPath : model.nextDirectoryPath
-    }
-
-    private func navigate(_ direction: DirectorySwipeGesture.Direction) {
-        if direction == .back { model.goBack() } else { model.goForward() }
     }
 
     private func settle(at distance: CGFloat) {

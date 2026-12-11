@@ -202,6 +202,16 @@ final class IndexViewModel: ObservableObject {
     var nextDirectoryPath: String? { directoryHistory.forward.last }
     var canGoBack: Bool { previousDirectoryPath != nil }
     var canGoForward: Bool { nextDirectoryPath != nil }
+
+    func directorySwipeDestination(_ direction: DirectorySwipeGesture.Direction) -> String? {
+        guard query.isEmpty else { return nil }
+        // Visit history can revisit the root after a leaf. Swipes follow the displayed breadcrumb.
+        let path = directoryTrail.paths(from: rootPath, through: currentDirectoryPath)
+        guard let current = path.firstIndex(of: currentDirectoryPath) else { return nil }
+        let adjacent = current + (direction == .back ? -1 : 1)
+        return path.indices.contains(adjacent) ? path[adjacent] : nil
+    }
+
     @Published private(set) var currentDirectoryPath = NSHomeDirectory() {
         didSet { directoryHistory.trail.visit(currentDirectoryPath) }
     }
@@ -1697,7 +1707,43 @@ enum SelfTest {
         guard reversed == reversedExpected else { throw Failure("Directory sort lost stable ties") }
     }
 
+    private static func verifyDirectorySwipeBoundaries() throws {
+        let root = "/fixture"
+        let parent = root + "/parent"
+        let leaf = parent + "/leaf"
+        let model = IndexViewModel(snapshotURL: URL(fileURLWithPath: root + "/index.shidx"))
+        model.rootPath = root
+        model.openDirectory(parent)
+        model.openDirectory(leaf)
+        model.openDirectory(root)
+        model.goBack()
+        guard model.currentDirectoryPath == leaf, model.nextDirectoryPath == root else {
+            throw Failure("Could not reproduce a visit to the root after the deepest directory")
+        }
+        guard model.directorySwipeDestination(.forward) == nil,
+              model.directorySwipeDestination(.back) == parent else {
+            throw Failure("Swiping beyond the deepest directory offered a jump to the root")
+        }
+        for (direction, expected) in [(DirectorySwipeGesture.Direction.back, parent), (.back, root),
+                                      (.forward, parent), (.forward, leaf)] {
+            guard model.directorySwipeDestination(direction) == expected else {
+                throw Failure("Directory swipe did not target the adjacent breadcrumb")
+            }
+            model.openDirectory(expected)
+            if expected == root {
+                guard model.previousDirectoryPath != nil, model.directorySwipeDestination(.back) == nil else {
+                    throw Failure("Swiping beyond the root offered a previously visited directory")
+                }
+            }
+        }
+        guard model.directorySwipeDestination(.forward) == nil, !model.hasDirectoryContents else {
+            throw Failure("Directory swipes ignored the final level or required loaded contents")
+        }
+        print("DIRECTORY_SWIPE_BOUNDARIES PASS (root, deepest level and repeated visits)")
+    }
+
     static func run() async throws {
+        try verifyDirectorySwipeBoundaries()
         try VolumeHistory.verifyPersistence()
         try AllocationProbes.verifyRoundBudget()
         try SpaceMapSummary.verifyMinimumSize()
