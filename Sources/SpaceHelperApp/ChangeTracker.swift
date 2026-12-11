@@ -30,12 +30,6 @@ enum ChangeInterval: String, CaseIterable, Codable {
     var usesPersistentHistory: Bool {
         (seconds ?? 0) > 3600
     }
-
-    func adjacent(_ offset: Int) -> Self? {
-        let options = Self.allCases
-        guard let index = options.firstIndex(of: self), options.indices.contains(index + offset) else { return nil }
-        return options[index + offset]
-    }
 }
 
 struct ChangeSample: Codable, Sendable {

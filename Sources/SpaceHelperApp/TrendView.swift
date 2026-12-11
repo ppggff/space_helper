@@ -8,6 +8,9 @@ struct TrendView<Summary: View>: View {
     @ViewBuilder var summary: () -> Summary
     @State private var hoverX: CGFloat?
     @State private var viewport = TrendViewport()
+    @State private var requestedHistory: ClosedRange<Date>?
+    @State private var historyTrend: ActivityTrend?
+    @State private var historyTask: Task<Void, Never>?
 
     var body: some View {
         let now = Date()
@@ -16,11 +19,34 @@ struct TrendView<Summary: View>: View {
         let end = current?.through ?? now
         let start = current?.from ?? max(earliest, end - (model.changeInterval.seconds ?? 3600))
         let live = min(start, end - 1)...end
-        let trend = viewport.window(live: live, earliest: earliest)
-            .flatMap { model.historicalTrend(in: $0, now: now) } ?? current
+        let range = viewport.window(live: live, earliest: earliest)
+        let trend = range == nil ? current : historyTrend ?? current
         TrendChartFrame(viewport: $viewport, live: live, earliest: earliest, height: plotHeight, summary: summary) {
             chart(trend)
                 .accessibilityIdentifier("file-activity-trend")
+        }
+        .onChange(of: range, initial: true) { _, range in
+            requestedHistory = range
+            if range == nil { historyTrend = nil }
+            readHistory()
+        }
+        .onDisappear {
+            historyTask?.cancel()
+            historyTask = nil
+            requestedHistory = nil
+            historyTrend = nil
+        }
+    }
+
+    private func readHistory() {
+        guard historyTask == nil, let range = requestedHistory else { return }
+        historyTask = Task {
+            let trend = await model.historicalTrend(in: range, now: Date())
+            guard !Task.isCancelled else { return }
+            historyTask = nil
+            guard let latest = requestedHistory else { return }
+            if let trend { historyTrend = trend }
+            if latest != range { readHistory() }
         }
     }
 

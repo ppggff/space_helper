@@ -174,6 +174,7 @@ final class MonitoringCatalog: ObservableObject {
     private let diskAccessProbe: () -> DiskAccessStatus
     private var models: [UUID: IndexViewModel] = [:]
     private var locationViews: [String: LocationViewPreferences] = [:]
+    private var pendingLocationViewSave: Task<Void, Never>?
     private(set) var windowSection: MainWindowView.Section? = .monitoring
     private var modelUpdateScheduled = false
     let statusItemTitle = CurrentValueSubject<String, Never>("—")
@@ -305,11 +306,8 @@ final class MonitoringCatalog: ObservableObject {
         saveSettings()
     }
 
-    func toggleSelectedMonitoring() {
-        if selectedModel.isMonitoring {
-            selectedModel.stopMonitoring()
-            return
-        }
+    func startSelectedMonitoring() {
+        guard selectedModel.canStartMonitoring else { return }
         guard selectedLocation.isEnabled else {
             if selectedLocation.kind == .startupVolume, selectedLocation.name == nil {
                 selectedModel.reportConfigurationError("请先在设置中启用内置启动磁盘")
@@ -393,6 +391,7 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     func prepareForTermination() {
+        if pendingLocationViewSave != nil { saveSettings() }
         stopLiveDiagnostics()
         allocationProbes.stop()
         volumeDiagnostics.stop()
@@ -404,6 +403,7 @@ final class MonitoringCatalog: ObservableObject {
 
     func beginTermination() -> [@Sendable () async throws -> Void] {
         isTerminating = true
+        if pendingLocationViewSave != nil { saveSettings() }
         stopLiveDiagnostics()
         allocationProbes.stop()
         volumeDiagnostics.stop()
@@ -600,8 +600,12 @@ final class MonitoringCatalog: ObservableObject {
             model.objectWillChange.sink { [weak self] _ in self?.scheduleModelUpdate() },
             model.$viewPreferences.removeDuplicates().dropFirst().sink { [weak self] preferences in
                 guard let self else { return }
-                self.locationViews[key] = preferences
-                self.saveSettings()
+                let previous = self.locationViews.updateValue(preferences, forKey: key) ?? LocationViewPreferences()
+                if previous.directoryPath != preferences.directoryPath || previous.directoryHistory != preferences.directoryHistory {
+                    self.scheduleLocationViewSave()
+                } else {
+                    self.saveSettings()
+                }
             }
         ]
     }
@@ -672,7 +676,19 @@ final class MonitoringCatalog: ObservableObject {
         saveSettings()
     }
 
+    private func scheduleLocationViewSave() {
+        pendingLocationViewSave?.cancel()
+        pendingLocationViewSave = Task { [weak self] in
+            // Rapid navigation updates the in-memory history immediately. Write once when it settles.
+            do { try await Task.sleep(for: .milliseconds(250)) }
+            catch { return }
+            self?.saveSettings()
+        }
+    }
+
     private func saveSettings() {
+        pendingLocationViewSave?.cancel()
+        pendingLocationViewSave = nil
         guard !locations.isEmpty else { return }
         let stored = StoredMonitoringSettings(
             locations: locations,

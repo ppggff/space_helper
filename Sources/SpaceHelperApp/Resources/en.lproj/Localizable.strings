@@ -408,3 +408,9 @@
 "已用空间变化" = "Used Space Change";
 "峰值占用" = "Peak Usage";
 "变化最大的卷" = "Largest Volume Change";
+
+"正在启动…" = "Starting…";
+"正在停止…" = "Stopping…";
+"正在等待监控状态" = "Waiting for Monitoring Status";
+"正在读取目录数据" = "Reading Directory Data";
+"暂无目录数据" = "No Directory Data Available";

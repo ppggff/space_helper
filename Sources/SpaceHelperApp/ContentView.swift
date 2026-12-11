@@ -102,11 +102,11 @@ struct ContentView: View {
                 Button(language.text("设置"), action: openSettings)
             }
             DirectoryBreadcrumb(root: model.rootPath, rootName: catalog.selectedLocation.displayName(in: language),
-                                path: model.isMonitoring ? model.currentDirectoryPath : model.rootPath, trail: model.directoryTrail,
-                                model: model, canBrowse: model.isMonitoring, compact: true, open: { model.openDirectory($0) })
+                                path: model.currentDirectoryPath, trail: model.directoryTrail,
+                                model: model, compact: true, open: { model.openDirectory($0) })
 
             if !model.isMonitoring || model.query.isEmpty {
-                if model.isMonitoring { directoryMetrics.opacity(model.isNavigating ? 0.62 : 1) }
+                if model.isMonitoring { directoryMetrics }
                 dashboard
             } else {
                 DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory)
@@ -147,14 +147,17 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var monitoringButton: some View {
-        if model.isMonitoring {
+        if model.isStopping {
+            Button(language.text("正在停止…")) {}.disabled(true)
+        } else if model.isStarting {
+            Button(language.text("正在启动…")) {}.disabled(true)
+        } else if model.canStopMonitoring {
             Button(language.text("停止")) { pendingStop = catalog.selectedLocation }
-                .disabled(model.isStopping)
         } else {
-            Button(language.text("开始"), action: catalog.toggleSelectedMonitoring)
+            Button(language.text("开始"), action: catalog.startSelectedMonitoring)
                 .help(language.text(catalog.selectedLocation.kind == .startupVolume
                                     ? "监控启动磁盘" : "开始监控当前位置"))
-                .disabled(model.isStopping || !catalog.selectedLocation.isEnabled)
+                .disabled(!model.canStartMonitoring || !catalog.selectedLocation.isEnabled)
                 .keyboardShortcut(.defaultAction)
         }
     }
@@ -177,8 +180,7 @@ struct ContentView: View {
                                     startupModel: catalog.startupVolumeModel,
                                     minimumAllocated: catalog.spaceMapMinimumAllocated)
             case .changes:
-                ChangeView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes,
-                           scope: scope)
+                ChangeView(model: model, volumeHistory: catalog.volumeHistory, scope: scope)
             }
         }
     }
