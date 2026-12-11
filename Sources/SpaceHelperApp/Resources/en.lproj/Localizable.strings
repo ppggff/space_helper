@@ -324,6 +324,8 @@
 "检查更新…" = "Check for Updates…";
 "有可用更新" = "Update Available";
 "版本 %@ 可用，点击检查更新" = "Version %@ is available. Click to check for updates.";
+"软件更新" = "Software Update";
+"立即检查" = "Check Now";
 "自动检查更新" = "Automatically check for updates";
 "自动检查间隔" = "Automatic check interval";
 "最近一次检查" = "Last update check";

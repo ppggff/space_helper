@@ -64,6 +64,9 @@ struct SettingsView: View {
             case .general:
                 adaptivePage {
                     generalCard
+                    if updates.isConfigured {
+                        softwareUpdateCard
+                    }
                 } trailing: {
                     spaceDistributionCard
                 }
@@ -429,25 +432,22 @@ struct SettingsView: View {
                 set: { catalog.setLaunchAtLogin($0) }
             ))
             switchRow("启动时显示主窗口", isOn: $catalog.showWindowAtLaunch)
-            if updates.isConfigured {
-                settingRow("自动检查更新") {
-                    Toggle(language.text("自动检查更新"), isOn: Binding(
-                        get: { updates.automaticallyChecksForUpdates },
-                        set: updates.setAutomaticallyChecksForUpdates
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .accessibilityIdentifier("automatic-app-update-checks")
-                }
-                updateCheckSettings
-            }
         }
     }
 
-    private var updateCheckSettings: some View {
+    private var softwareUpdateCard: some View {
         let interval = updates.updateCheckInterval > 0 ? max(updates.updateCheckInterval, 3_600) : 24 * 3_600
         let intervals = updateCheckIntervals.contains(interval) ? updateCheckIntervals : (updateCheckIntervals + [interval]).sorted()
-        return Group {
+        return settingsSection(language.text("软件更新")) {
+            settingRow("自动检查更新") {
+                Toggle(language.text("自动检查更新"), isOn: Binding(
+                    get: { updates.automaticallyChecksForUpdates },
+                    set: updates.setAutomaticallyChecksForUpdates
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .accessibilityIdentifier("automatic-app-update-checks")
+            }
             settingRow("自动检查间隔") {
                 Picker(language.text("自动检查间隔"), selection: Binding(
                     get: { interval },
@@ -466,20 +466,33 @@ struct SettingsView: View {
                 .disabled(!updates.automaticallyChecksForUpdates)
                 .accessibilityIdentifier("app-update-check-interval")
             }
-            settingRow("最近一次检查") {
-                VStack(alignment: .trailing, spacing: 2) {
-                    if let date = updates.lastCheck?.date {
-                        Text(date.formatted(Date.FormatStyle(date: .numeric, time: .shortened, locale: language.locale)))
-                            .monospacedDigit()
-                    }
-                    Text(language.text(updateCheckResult))
+            Divider()
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(language.text("最近一次检查"))
+                        .font(.caption)
                         .foregroundStyle(.secondary)
+                    Text(lastUpdateCheckSummary)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .multilineTextAlignment(.trailing)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("last-app-update-check")
+                Spacer(minLength: 0)
+                Button(language.text("立即检查"), action: updates.checkForUpdates)
+                    .buttonStyle(.bordered)
+                    .fixedSize()
+                    .disabled(!updates.canCheckForUpdates)
+                    .accessibilityIdentifier("check-app-update-now")
             }
         }
+    }
+
+    private var lastUpdateCheckSummary: String {
+        let result = language.text(updateCheckResult)
+        guard let date = updates.lastCheck?.date else { return result }
+        let time = date.formatted(Date.FormatStyle(date: .numeric, time: .shortened, locale: language.locale))
+        return "\(time) · \(result)"
     }
 
     private var updateCheckResult: String.LocalizationValue {
