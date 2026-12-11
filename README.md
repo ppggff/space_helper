@@ -4,7 +4,7 @@ English · [简体中文](README.zh-CN.md)
 
 Space Helper is a read-only disk space monitor for macOS. It indexes file and folder names on the startup disk or in selected folders, then uses FSEvents to track what grows and shrinks. Browse space usage, search the index, and review changes from a native SwiftUI window.
 
-![Space Helper dashboard showing disk usage, a treemap, and recent changes in a sample workspace](docs/images/dashboard.png)
+![Space Helper dashboard with a treemap, a disk used-space trend, and recent folder changes in a sample workspace](docs/images/dashboard.png)
 
 ## Install and update
 
@@ -18,14 +18,18 @@ For a manual install, download the ZIP from the [latest GitHub release](https://
 
 1. **Open the app for the first time.** Releases are signed with the project's self-signed certificate and are currently distributed without Apple notarization. Download only from the sources above. If macOS reports that it cannot verify the developer, try opening the app first, then choose **Open Anyway** for Space Helper in **System Settings → Privacy & Security**. This grants an exception for the app. You can leave your certificate trust settings as they are. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
 2. **Grant Full Disk Access before starting a monitor.** In **System Settings → Privacy & Security → Full Disk Access**, add and enable `Space Helper.app`. Quit and reopen the app if macOS asks. The **Monitoring Location** settings page shows a link and a recheck button when access needs attention. You can recheck at any time under **Settings → Advanced → Disk Access**.
-3. **Check for updates.** Space Helper checks automatically by default. When an update is available, click **Update Available** at the top of the main window, or choose **Check for Updates…** from the **Space Helper** menu. Sparkle then offers to download, install, and relaunch. Turn off automatic checks under **Settings → General**. If you are upgrading from an older local build that predates the updater, quit it and install the current release at the same location once.
+3. **Check for updates.** Open **Settings → General → Software Update** to see the time and result of the last check or click **Check Now**. Automatic checks are on by default and run every 24 hours. You can change the interval or turn off automatic checks and continue checking manually.
+
+![Software Update settings showing the 24-hour interval, an example check result, and the Check Now button](docs/images/software-update.png)
+
+You can also choose **Check for Updates…** from the **Space Helper** menu or click **Update Available** at the top of the main window when it appears. Follow Sparkle’s prompts to download, install, and relaunch. If your older local build predates the updater, quit it and install the current release at the same location once.
 
 ## Explore the dashboard
 
 - **Browse by size.** Open folders as the first scan discovers them. Switch the space distribution panel between bars and a treemap. Select a file to highlight it, or open a folder to drill down.
 - **Search by name or path.** Press `/` to focus search and `Esc` to leave it. Search the whole location or the current folder and its descendants. Separate words with spaces, use `/` for path components, and put a phrase in quotes to keep its spaces. Enable fuzzy search to match abbreviations such as `shl` for `SpaceHelper`. Prefix a word with `=` to require a contiguous match.
 - **Track what changed.** Open a file or folder from the growth and shrinkage lists. Use **View All Changes** to browse recent or historical changes, including paths that have been removed or moved. The trend shows cumulative net changes over the selected interval.
-- **Compare disk and directory trends.** Switch between disk usage history and indexed directory changes in the dashboard. Both views keep the selected time range. Disk usage comes from filesystem capacity and free-space readings, and directory changes come from the file index.
+- **Compare disk and directory trends.** Switch between **Disk** and **Directory** in **Live Changes** to compare the same time range. The disk chart shows used space from filesystem capacity and free-space readings. The line rises as usage grows and falls as space is freed. The summary shows current usage, the net change, and peak usage.
 - **Keep monitoring in the background.** Add or disable locations in Settings. Closing the main window leaves monitoring running. Click the menu bar item to reopen it, or press `⌘Q` to save and quit. Drag panel titles and dividers to rearrange the dashboard.
 
 ![Space Helper search showing matching files and folders, highlighted names, and their containing folders](docs/images/search.png)
@@ -36,7 +40,7 @@ For a manual install, download the ZIP from the [latest GitHub release](https://
 
 When monitoring resumes from a saved index, **Verifying Startup History** can appear after the local queues have drained. Space Helper is still waiting for or checking the macOS file-event archive before it can advance the saved checkpoint.
 
-**Record Diagnostics** and **Allow Local Diagnostics** under **Settings → Diagnostics** are separate and off by default on a fresh install. Recording keeps rotating logs on this Mac. The connection lets processes running as the same macOS user query the running app and turn recording on or off. See [the diagnostics commands](docs/DEVELOPMENT.md) for details.
+**Record Diagnostics** and **Allow Local Diagnostics** under **Settings → Advanced → Diagnostics** are separate and off by default on a fresh install. Recording keeps rotating logs on this Mac. The connection lets processes running as the same macOS user query the running app and turn recording on or off. See [the diagnostics commands](docs/DEVELOPMENT.md) for details.
 
 ## Build from source
 
