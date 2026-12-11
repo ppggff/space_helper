@@ -274,7 +274,8 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
         PanelView(title: title, storageScope: storageScope, trailing: { trailing }) {
             GeometryReader { geometry in
                 let width = geometry.size.width
-                let distance = min(width, max(-width, slide?.distance ?? 0))
+                let pageTravel = width + DashboardPanelMetrics.inset
+                let distance = min(pageTravel, max(-pageTravel, slide?.distance ?? 0))
                 let committed = slide.map { model.currentDirectoryPath == $0.destination } ?? false
                 ZStack(alignment: .topLeading) {
                     Group {
@@ -282,6 +283,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
                         else { content }
                     }
                     .frame(width: width, height: geometry.size.height, alignment: .topLeading)
+                    .clipped()
                     .offset(x: distance)
                     .allowsHitTesting(!committed)
                     .accessibilityHidden(committed)
@@ -292,13 +294,14 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
                             else { preview(model.directoryPresentation(for: slide.destination)) }
                         }
                         .frame(width: width, height: geometry.size.height, alignment: .topLeading)
-                        .offset(x: distance - slide.direction.sign * width)
+                        .clipped()
+                        .offset(x: distance - slide.direction.sign * pageTravel)
                         .allowsHitTesting(committed)
                         .accessibilityHidden(!committed)
                     }
                 }
                 .clipped()
-                .onReceive(swipeUpdates) { receive($0, width: width) }
+                .onReceive(swipeUpdates) { receive($0, pageTravel: pageTravel) }
             }
         }
         .onChange(of: model.currentDirectoryPath) {
@@ -317,7 +320,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
         slide = nil
     }
 
-    private func receive(_ update: DirectorySwipeUpdate, width: CGFloat) {
+    private func receive(_ update: DirectorySwipeUpdate, pageTravel: CGFloat) {
         switch update {
         case .began:
             slide = nil
@@ -346,7 +349,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
                 slide?.outgoing = model.directoryPresentation(for: source)
                 slide?.finishing = true
                 model.openDirectory(destination)
-                settle(at: width * direction.sign)
+                settle(at: pageTravel * direction.sign)
             } else {
                 slide = nil
                 model.openDirectory(destination)
