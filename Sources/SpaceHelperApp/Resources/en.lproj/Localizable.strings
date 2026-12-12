@@ -472,3 +472,10 @@
 "已停止 · %@" = "Stopped · %@";
 "监控文件夹 · 去重估算" = "Monitored folder · Deduplicated estimate";
 "停止时的读数" = "Reading at stop time";
+"精简分区" = "Compact Treemap";
+"动态容量环" = "Disk Usage Ring";
+"无图标" = "No Icon";
+"一行数字" = "One Line";
+"两行数字" = "Two Lines";
+"菜单栏预览" = "Menu Bar Preview";
+"单击打开主窗口，右键显示菜单" = "Click to open the main window. Right-click for the menu.";

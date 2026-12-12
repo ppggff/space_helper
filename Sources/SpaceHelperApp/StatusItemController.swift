@@ -10,13 +10,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let showSettings: () -> Void
     private let addLocation: () -> Void
     private var subscriptions: Set<AnyCancellable> = []
-    private var presentation: Presentation?
-
-    private struct Presentation: Equatable {
-        let icon: StatusItemPreferences.Icon
-        let metrics: [StatusItemPreferences.Metric]
-        let values: [String]
-    }
+    private var presentation: StatusItemGraphic?
+    private var lastReadings: StatusItemReadings?
+    private var lastLanguage: InterfaceLanguage?
+    private let menu = NSMenu()
 
     init(catalog: MonitoringCatalog, openWindow: @escaping () -> Void, showMonitoring: @escaping () -> Void,
          showSettings: @escaping () -> Void,
@@ -29,10 +26,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
 
-        let menu = NSMenu()
         menu.delegate = self
-        statusItem.menu = menu
-        statusItem.button?.imagePosition = .imageOnly
+        if let button = statusItem.button {
+            button.imagePosition = .imageOnly
+            button.imageScaling = .scaleNone
+            button.target = self
+            button.action = #selector(activateStatusItem(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
         catalog.refreshStatusItemCapacity()
         refresh()
         catalog.statusItemUpdates.sink { [weak self] in self?.refresh() }.store(in: &subscriptions)
@@ -50,6 +51,23 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             self?.catalog.refreshStatusItemCapacity()
             self?.refresh()
         }.store(in: &subscriptions)
+    }
+
+    static func requestsMenu(_ type: NSEvent.EventType?, modifiers: NSEvent.ModifierFlags) -> Bool {
+        type == .rightMouseUp || modifiers.contains(.control)
+    }
+
+    @objc private func activateStatusItem(_ button: NSStatusBarButton) {
+        guard !catalog.isTerminating else { return }
+        let event = NSApp.currentEvent
+        if Self.requestsMenu(event?.type, modifiers: event?.modifierFlags ?? []) {
+            button.highlight(true)
+            defer { button.highlight(false) }
+            let edge = button.isFlipped ? button.bounds.maxY : button.bounds.minY
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: edge), in: button)
+        } else {
+            openMonitoring()
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -71,67 +89,23 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private func refresh() {
         guard let button = statusItem.button else { return }
-        let preferences = catalog.statusItemPreferences
-        let metrics = catalog.locations.isEmpty ? [] : preferences.metrics
-        let values = metrics.map { catalog.statusItemValue($0, preferences: preferences) }
-        let next = Presentation(icon: preferences.icon, metrics: metrics, values: values)
+        let readings = catalog.statusItemReadings
+        let next = StatusItemGraphic(preferences: catalog.statusItemPreferences, readings: readings)
         if next != presentation {
-            let graphic = Self.graphic(for: next)
-            // The metric's format determines the column width. Reading a longer
-            // value or temporarily showing a dash never moves the status item.
-            statusItem.length = ceil(graphic.size.width) + 12
+            let graphic = next.image()
+            let length = StatusItemGraphic.buttonWidth(for: graphic)
+            if statusItem.length != length { statusItem.length = length }
             button.image = graphic
             presentation = next
         }
         let language = catalog.interfaceLanguage
-        let readings = zip(metrics, values).map { "\(language.text($0.title)) \($1)" }
-        let label = ([language.text("Space Helper 菜单栏菜单")] + readings).joined(separator: " · ")
-        button.toolTip = label
-        button.setAccessibilityLabel(label)
-    }
-
-    private static func graphic(for presentation: Presentation) -> NSImage {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: presentation.metrics.count == 2 ? 9 : 12, weight: .medium)
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
-        let valueWidth = presentation.metrics.flatMap(\.widthSamples).map {
-            ceil(($0 as NSString).size(withAttributes: attributes).width)
-        }.max() ?? 0
-        let iconWidth: CGFloat = 20
-        let height: CGFloat = 22
-        let width = iconWidth + (valueWidth > 0 ? 4 + valueWidth : 0)
-        let icon: NSImage?
-        if presentation.icon == .treemap,
-           let url = AppResources.bundle.url(forResource: "MenuTreemap", withExtension: "pdf"),
-           let custom = NSImage(contentsOf: url) {
-            icon = custom
-        } else {
-            icon = NSImage(systemSymbolName: "internaldrive", accessibilityDescription: nil)
+        if lastReadings != readings || lastLanguage != language {
+            let label = readings.summary(in: language)
+            button.toolTip = label + "\n" + language.text("单击打开主窗口，右键显示菜单")
+            button.setAccessibilityLabel(language.text("打开 Space Helper 主窗口") + " · " + label)
+            lastReadings = readings
+            lastLanguage = language
         }
-        let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
-            icon?.draw(in: NSRect(x: 0, y: 2, width: iconWidth, height: 18))
-            for (row, value) in presentation.values.enumerated() {
-                let text = value as NSString
-                let size = text.size(withAttributes: attributes)
-                let middle = presentation.values.count == 1 ? height / 2 : height - (CGFloat(row) + 0.5) * 11
-                text.draw(at: NSPoint(x: width - size.width, y: middle - size.height / 2), withAttributes: attributes)
-            }
-            return true
-        }
-        image.isTemplate = true
-        return image
-    }
-
-    static func checkNumberWidths() throws {
-        for metric in StatusItemPreferences.Metric.allCases {
-            let compact = StatusItemPreferences.Metric.compactBytes(-12_400_000, rate: true)
-            let first = graphic(for: Presentation(icon: .treemap, metrics: [.diskUsage, metric], values: ["9%", "—"]))
-            let last = graphic(for: Presentation(icon: .treemap, metrics: [.diskUsage, metric],
-                                                 values: ["100%", metric == .locationRate ? compact : metric.widthSamples[0]]))
-            guard first.size == last.size else {
-                throw SelfTest.Failure("Status item width changed when a reading changed")
-            }
-        }
-        print("STATUS_ITEM_LAYOUT PASS (fixed width with two independently configured readings)")
     }
 
     @objc func openMainWindow() {

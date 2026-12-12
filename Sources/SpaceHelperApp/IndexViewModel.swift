@@ -2304,8 +2304,18 @@ enum SelfTest {
         guard catalog.selectedID == automaticDiskID else {
             throw Failure("The monitoring location selector accepted a disk")
         }
+        catalog.statusItemPreferences.selectedIcon = .ring
+        catalog.statusItemPreferences.display = .iconOnly
+        catalog.statusItemPreferences.diskID = removable.location.id
+        guard catalog.statusItemReadings.usage != nil else {
+            throw Failure("The ring did not read the selected mounted disk")
+        }
         mounted.removeLast()
         catalog.refreshMountedDisks()
+        guard catalog.statusItemReadings.usage == nil else {
+            throw Failure("An unmounted disk was silently replaced by startup disk readings")
+        }
+        catalog.statusItemPreferences = StatusItemPreferences()
         guard catalog.selectedID == automaticDiskID, catalog.model(for: removable.location.id) == nil else {
             throw Failure("Removing a discovered disk did not restore the startup disk selection")
         }

@@ -2,12 +2,15 @@ import AppKit
 
 struct StatusItemPreferences: Codable, Equatable {
     enum Icon: String, Codable, CaseIterable {
-        case treemap, disk
+        case treemap, compact, disk, ring, hidden
 
         var title: String.LocalizationValue {
             switch self {
             case .treemap: "空间分布"
+            case .compact: "精简分区"
             case .disk: "磁盘"
+            case .ring: "动态容量环"
+            case .hidden: "无图标"
             }
         }
     }
@@ -18,8 +21,8 @@ struct StatusItemPreferences: Codable, Equatable {
         var title: String.LocalizationValue {
             switch self {
             case .iconOnly: "仅图标"
-            case .oneLine: "图标和一行数字"
-            case .twoLines: "图标和两行数字"
+            case .oneLine: "一行数字"
+            case .twoLines: "两行数字"
             }
         }
     }
@@ -44,35 +47,66 @@ struct StatusItemPreferences: Codable, Equatable {
             }
         }
 
-        var widthSamples: [String] {
+        var units: [String] {
             switch self {
-            case .diskUsage: ["100%"]
-            case .diskAvailable, .diskUsed, .locationSize: ["999 MB", "9.9 MB", "999 EB"]
-            case .locationRate: ["−999 MB/s", "+999 MB/s", "−9.9 MB/s", "−999 EB/s"]
+            case .diskUsage: ["%"]
+            case .locationRate: Self.byteUnits.map { $0 + "/s" }
+            default: Self.byteUnits
             }
         }
 
-        static func compactBytes(_ number: Double, rate: Bool = false) -> String {
-            guard number.isFinite else { return "—" }
-            let units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"]
+        private static let byteUnits = ["B", "KB", "MB", "GB", "TB", "PB", "EB"]
+
+        static func compactBytes(_ number: Double, rate: Bool = false) -> Reading {
+            guard number.isFinite else { return .unavailable }
             var magnitude = abs(number)
             var unit = 0
-            while magnitude >= 999.5, unit < units.count - 1 {
+            while magnitude >= 999.5, unit < byteUnits.count - 1 {
                 magnitude /= 1_000
                 unit += 1
             }
             let value = String(format: unit > 0 && magnitude < 9.95 ? "%.1f" : "%.0f", min(magnitude, 999))
             let sign = rate && abs(number) >= 0.5 ? (number < 0 ? "−" : "+") : ""
-            return "\(sign)\(value) \(units[unit])\(rate ? "/s" : "")"
+            return Reading(number: sign + value, unit: byteUnits[unit] + (rate ? "/s" : ""))
         }
     }
 
-    var icon: Icon = .treemap
-    var display: Display = .oneLine
+    struct Reading: Equatable {
+        let number: String
+        let unit: String
+        static let unavailable = Reading(number: "—", unit: "")
+    }
+
+    // Keep the original icon and display fields readable by older builds.
+    private var icon: Icon = .treemap
+    private var iconStyle: Icon?
+    var selectedIcon: Icon {
+        get { iconStyle ?? icon }
+        set {
+            switch newValue {
+            case .treemap, .disk:
+                icon = newValue
+                iconStyle = nil
+            case .hidden:
+                if display == .iconOnly { display = .oneLine }
+                iconStyle = newValue
+            case .ring, .compact:
+                iconStyle = newValue
+            }
+        }
+    }
+
+    var display: Display = .oneLine {
+        didSet {
+            if display == .iconOnly && selectedIcon == .hidden { iconStyle = nil }
+        }
+    }
     var first: Metric = .diskUsage
     var second: Metric = .locationRate
     var diskID: UUID?
     var locationID: UUID?
+
+    var usesDisk: Bool { selectedIcon == .ring || metrics.contains(where: \.showsDisk) }
 
     var metrics: [Metric] {
         switch display {

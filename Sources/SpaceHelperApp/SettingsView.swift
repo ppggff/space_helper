@@ -452,10 +452,22 @@ struct SettingsView: View {
     }
 
     private var statusItemCard: some View {
-        let metrics = catalog.statusItemPreferences.metrics
-        return settingsSection(language.text("菜单栏")) {
+        let preferences = catalog.statusItemPreferences
+        let metrics = preferences.metrics
+        let readings = catalog.statusItemReadings
+        return settingsSection(header: {
+            HStack {
+                Text(language.text("菜单栏")).font(zoom.headline)
+                Spacer()
+                StatusItemPreview(graphic: StatusItemGraphic(preferences: preferences, readings: readings))
+                    .equatable()
+                    .accessibilityLabel(language.text("菜单栏预览"))
+                    .accessibilityValue(readings.summary(in: language))
+                    .accessibilityIdentifier("status-item-preview")
+            }
+        }) {
             settingRow("图标") {
-                Picker(language.text("图标"), selection: $catalog.statusItemPreferences.icon) {
+                Picker(language.text("图标"), selection: $catalog.statusItemPreferences.selectedIcon) {
                     ForEach(StatusItemPreferences.Icon.allCases, id: \.self) { icon in
                         Text(language.text(icon.title)).tag(icon)
                     }
@@ -477,7 +489,7 @@ struct SettingsView: View {
                 statusMetricPicker("第二行", selection: $catalog.statusItemPreferences.second)
             }
             let disks = catalog.locations.filter(\.isDisk)
-            if metrics.contains(where: \.showsDisk), !disks.isEmpty {
+            if preferences.usesDisk && (!disks.isEmpty || preferences.diskID != nil) {
                 settingRow("磁盘数据来自") {
                     Picker(language.text("磁盘数据来自"), selection: $catalog.statusItemPreferences.diskID) {
                         Text(language.text("自动")).tag(UUID?.none)
@@ -502,6 +514,7 @@ struct SettingsView: View {
                     .labelsHidden()
                 }
             }
+            Text(language.text("单击打开主窗口，右键显示菜单")).font(zoom.caption).foregroundStyle(.secondary)
         }
     }
 

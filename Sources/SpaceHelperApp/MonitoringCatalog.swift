@@ -328,7 +328,7 @@ final class MonitoringCatalog: ObservableObject {
             currentModel?.updateVolumeCapacity()
         }
         let preference = statusItemPreferences
-        if preference.metrics.contains(where: \.showsDisk) {
+        if preference.usesDisk {
             let id = statusDiskID(for: preference)
             if (id != selectedID || locations.first(where: { $0.id == id })?.isDisk == false),
                locations.first(where: { $0.id == id })?.isMounted == true { models[id]?.updateVolumeCapacity() }
@@ -341,30 +341,31 @@ final class MonitoringCatalog: ObservableObject {
         return mountedDiskLocations.first(where: { $0.kind == .startupVolume })?.id ?? selectedID
     }
 
-    func statusItemValue(_ metric: StatusItemPreferences.Metric, preferences: StatusItemPreferences) -> String {
-        if !metric.showsDisk {
-            let id = preferences.locationID ?? (enabledFileLocations.contains(where: { $0.id == selectedID })
-                ? selectedID : enabledFileLocations.first?.id)
-            guard let id, let model = models[id], model.recordsCount > 0 else { return "—" }
-            if metric == .locationRate && !model.isMonitoring { return "—" }
-            return metric == .locationSize
-                ? StatusItemPreferences.Metric.compactBytes(Double(model.totals.uniqueAllocatedSize))
-                : StatusItemPreferences.Metric.compactBytes(model.changeRatePerSecond, rate: true)
+    var statusItemReadings: StatusItemReadings {
+        let preferences = statusItemPreferences
+        let diskID = statusDiskID(for: preferences)
+        let folderID = preferences.locationID ?? (enabledFileLocations.contains(where: { $0.id == selectedID })
+            ? selectedID : enabledFileLocations.first?.id)
+        var readings = StatusItemReadings()
+        if activeCapacityIDs.contains(diskID), let disk = locations.first(where: { $0.id == diskID }) {
+            readings.diskName = disk.displayName(in: interfaceLanguage)
+            let model = models[diskID]
+            if let model, model.totalCapacity > 0 {
+                readings.total = model.totalCapacity
+                readings.free = model.availableCapacity
+            } else if let sample = (diskHistory[diskID]?.model ?? volumeHistory).reports[.hour]?.latest {
+                readings.total = sample.capacity
+                readings.free = sample.available
+            }
         }
-        let id = statusDiskID(for: preferences)
-        guard locations.first(where: { $0.id == id })?.isMounted == true else { return "—" }
-        let disk = models[id]
-        let sample = (diskHistory[id]?.model ?? volumeHistory).reports[.hour]?.latest
-        let total = disk?.totalCapacity ?? sample?.capacity ?? 0
-        let free = disk?.availableCapacity ?? sample?.available ?? 0
-        guard total > 0 else { return "—" }
-        let used = max(0, total - free)
-        switch metric {
-        case .diskUsage: return UIFormat.percent(min(1, Double(used) / Double(total)))
-        case .diskAvailable: return StatusItemPreferences.Metric.compactBytes(Double(free))
-        case .diskUsed: return StatusItemPreferences.Metric.compactBytes(Double(used))
-        case .locationSize, .locationRate: return "—"
+        if let folderID, let folder = locations.first(where: { $0.id == folderID && !$0.isDisk }) {
+            readings.folderName = folder.displayName(in: interfaceLanguage)
+            if let model = models[folderID], model.recordsCount > 0 {
+                readings.size = model.totals.uniqueAllocatedSize
+                if model.isMonitoring { readings.rate = model.changeRatePerSecond }
+            }
         }
+        return readings
     }
 
     static var defaultSettingsURL: URL {
