@@ -272,6 +272,60 @@ final class ValidationTests: XCTestCase {
         XCTAssertNotNil(store.record(at: newDirectory.appendingPathComponent("file.bin").path))
     }
 
+    func testParentHintCleansOnlyRemovedCoverageAndKeepsMovedIdentities() throws {
+        let files = FileManager.default
+        let folder = temporaryDirectory.appendingPathComponent("工作区")
+        let outside = temporaryDirectory.appendingPathComponent("source")
+        let gone = folder.appendingPathComponent("gone")
+        let other = folder.appendingPathComponent("gone-too")
+        for dir in [gone, other] { try files.createDirectory(at: dir, withIntermediateDirectories: true) }
+        try Data(repeating: 1, count: 4096).write(to: outside)
+        let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        let original = try XCTUnwrap(store.identity(atPath: outside.path))
+        let retained = other.path + "/restricted"
+        store.recordScanCoverage(excludedPaths: [], issues: [
+            ScanIssue(path: gone.path + "/restricted", code: EPERM),
+            ScanIssue(path: retained, code: EACCES)
+        ], since: 1)
+        let controller = IndexController(rootPath: temporaryDirectory.path, store: store)
+        try files.removeItem(at: gone)
+        let target = folder.appendingPathComponent("moved")
+        try files.moveItem(at: outside, to: target)
+        for i in 0..<32 {
+            try Data([UInt8(i)]).write(to: folder.appendingPathComponent("条目-\(i)"))
+        }
+        controller.process([FileSystemEvent(path: folder.path + "/./", flags: 0, eventID: 91)])
+        XCTAssertEqual(controller.coverageIssues().map(\.path), [retained])
+        controller.withStore {
+            XCTAssertNil($0.identity(atPath: outside.path))
+            XCTAssertEqual($0.identity(atPath: target.path), original)
+            XCTAssertEqual($0.lastEventID, 91)
+        }
+        try assertFreshAndPersisted(controller)
+    }
+
+    func testRepeatedSiblingEventsResolveCurrentParentsAfterReplacement() throws {
+        let files = FileManager.default
+        let parent = temporaryDirectory.appendingPathComponent("深/一/二")
+        try files.createDirectory(at: parent, withIntermediateDirectories: true)
+        let rows = (0..<48).map { parent.appendingPathComponent("entry-\($0)") }
+        for url in rows { try Data([0]).write(to: url) }
+        let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
+        let controller = IndexController(rootPath: temporaryDirectory.path, store: store)
+        let moved = temporaryDirectory.appendingPathComponent("relocated")
+        try files.moveItem(at: parent, to: moved)
+        try files.createDirectory(at: parent, withIntermediateDirectories: true)
+        for url in rows { try Data([1, 2]).write(to: url) }
+        let flags = UInt32(kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemIsDir)
+        controller.process([FileSystemEvent(path: moved.path, flags: flags, eventID: 2),
+                            FileSystemEvent(path: parent.path, flags: flags, eventID: 3)])
+        controller.process(rows.enumerated().map {
+            FileSystemEvent(path: $0.element.path, flags: UInt32(kFSEventStreamEventFlagItemModified), eventID: UInt64(4 + $0.offset))
+        })
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 51)
+        try assertFreshAndPersisted(controller)
+    }
+
     func testChildLookupCacheTracksInsertDeleteAndMove() throws {
         let first = temporaryDirectory.appendingPathComponent("first.txt")
         try Data("first".utf8).write(to: first)

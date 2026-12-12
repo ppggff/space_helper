@@ -469,8 +469,7 @@ public final class IndexController: @unchecked Sendable {
             guard hasBrowsableAncestors(path) else { return }
             let directory: FileMetadata?
             do { directory = try scanner.metadata(at: path) } catch { return }
-            let indexed = store.record(at: path)
-            if indexed?.identity != directory?.identity {
+            if store.identity(atPath: path) != directory?.identity {
                 // The observed vnode may have been moved and replaced at the same path.
                 // A monitored root has its own recovery protocol on the primary stream.
                 guard path != store.rootPath else { return }
@@ -516,7 +515,7 @@ public final class IndexController: @unchecked Sendable {
         while child != store.rootPath {
             guard let parent = PathRules.parent(of: child),
                   let current = try? scanner.metadata(at: parent), current.kind == .directory,
-                  current.identity == store.record(at: parent)?.identity,
+                  current.identity == store.identity(atPath: parent),
                   scanner.canDescend(into: current, from: store.rootPath) else { return false }
             child = parent
         }
@@ -527,7 +526,7 @@ public final class IndexController: @unchecked Sendable {
         let path = observation.path
         guard browsedDirectory === observation, !rebuildInProgress,
               let current = try? scanner.metadata(at: path), current.kind == .directory,
-              current.identity == observation.identity, current.identity == store.record(at: path)?.identity,
+              current.identity == observation.identity, current.identity == store.identity(atPath: path),
               let names = store.changedChildNames(at: path, listing: listing, limit: 128) else { return false }
         guard names.isEmpty || hasBrowsableAncestors(path) else { return false }
         let paths = names.compactMap { name -> String? in
@@ -535,9 +534,9 @@ public final class IndexController: @unchecked Sendable {
             guard !scanner.isExcluded(child) else { return nil }
             // At mount points and firmlinks readdir may report the parent
             // filesystem inode while the index stores the target identity.
-            if let known = store.record(at: child),
+            if let known = store.identity(atPath: child),
                let current = try? scanner.metadata(at: child),
-               current.identity == known.identity { return nil }
+               current.identity == known { return nil }
             return child
         }
         reconcileBrowsedNames(paths)
@@ -1632,6 +1631,17 @@ public final class IndexController: @unchecked Sendable {
         }.first
     }
 
+    private func clearIssuesForRemovals(_ paths: [String]) {
+        guard !paths.isEmpty, !store.coverage.retryPaths.isEmpty else { return }
+        let deleted = Set(paths)
+        let cleared = store.coverage.retryPaths.keys.filter { ReconciliationPlanner.covers($0, roots: deleted) }
+        guard !cleared.isEmpty else { return }
+        var remaining = store.coverage.retryPaths
+        for path in cleared { remaining.removeValue(forKey: path) }
+        store.coverage.retryPaths = remaining
+        publishCoverage()
+    }
+
     private func replaceIssues(under path: String, with issues: [ScanIssue] = []) {
         guard !store.coverage.retryPaths.isEmpty || !issues.isEmpty else { return }
         var remaining = store.coverage.retryPaths.filter { !PathRules.contains($0.key, under: path) }
@@ -1750,6 +1760,9 @@ public final class IndexController: @unchecked Sendable {
         var estimatedDeepRecordCount = 0
         var plannedDirectPathCount = 0
 
+        // The planning pass does not install rows. Share successful ancestor
+        // lookups among siblings only until this batch starts mutating the store.
+        var knownDirectories = Set<String>()
         eventLoop: for event in events {
             maximumEventID = max(maximumEventID, event.eventID)
             latestReceivedEventID = max(latestReceivedEventID, event.eventID)
@@ -1776,15 +1789,19 @@ public final class IndexController: @unchecked Sendable {
             // Start at the first missing component so that the replacement can attach.
             var missingAncestors: [String] = []
             var child = path
-            while child != store.rootPath, let parent = PathRules.parent(of: child), parent != store.rootPath,
-                  PathRules.contains(parent, under: store.rootPath), store.kind(at: parent) != .directory {
+            while child != store.rootPath, let parent = PathRules.parentOfNormalizedPath(child), parent != store.rootPath,
+                  PathRules.contains(parent, under: store.rootPath), !knownDirectories.contains(parent) {
+                if store.kind(at: parent) == .directory {
+                    if events.count > 1 { knownDirectories.insert(parent) }
+                    break
+                }
                 missingAncestors.append(parent)
                 child = parent
             }
             if let highest = missingAncestors.last {
                 do {
                     for ancestor in missingAncestors.reversed() {
-                        let metadata = try scanner.metadata(at: ancestor)
+                        let metadata = try scanner.metadata(atNormalizedPath: ancestor)
                         directMetadata[ancestor] = .some(metadata)
                         guard let metadata, metadata.kind == .directory,
                               scanner.canDescend(into: metadata, from: store.rootPath) else { continue eventLoop }
@@ -1798,7 +1815,7 @@ public final class IndexController: @unchecked Sendable {
             }
             if event.flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
                 do {
-                    let metadata = try scanner.metadata(at: path)
+                    let metadata = try scanner.metadata(atNormalizedPath: path)
                     directMetadata[path] = .some(metadata)
                     if metadata?.kind == .directory {
                         deepPaths.insert(path)
@@ -1811,7 +1828,7 @@ public final class IndexController: @unchecked Sendable {
             }
             let structural = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed)
             if allowDeferral, event.flags & structural == 0,
-               let parent = PathRules.parent(of: path),
+               let parent = PathRules.parentOfNormalizedPath(path),
                let last = recentDirectoryWork[parent],
                Date().timeIntervalSince(last) < 1 {
                 deferEventLocked(event, at: path)
@@ -1819,7 +1836,7 @@ public final class IndexController: @unchecked Sendable {
                 continue
             }
             do {
-                let metadata = try scanner.metadata(at: path)
+                let metadata = try scanner.metadata(atNormalizedPath: path)
                 directMetadata[path] = .some(metadata)
                 // A file-event batch can report only some of the children changed by
                 // a rename/delete burst. Re-read the affected custom directory once
@@ -1827,7 +1844,7 @@ public final class IndexController: @unchecked Sendable {
                 if !comparedDirectoryListing, store.rootPath != "/", path != store.rootPath, event.flags & structural != 0,
                    event.flags & UInt32(kFSEventStreamEventFlagItemIsDir) == 0,
                    (metadata?.kind ?? store.kind(at: path)) != .directory,
-                   let parent = PathRules.parent(of: path) {
+                   let parent = PathRules.parentOfNormalizedPath(path) {
                     if allowDeferral {
                         if deferredEvents[parent] == nil {
                             deferEventLocked(FileSystemEvent(path: parent, flags: 0, eventID: event.eventID), at: parent)
@@ -1838,7 +1855,7 @@ public final class IndexController: @unchecked Sendable {
                     }
                 }
                 if let metadata, metadata.kind == .directory {
-                    let isNew = store.record(at: path)?.identity != metadata.identity
+                    let isNew = store.identity(atPath: path) != metadata.identity
                     if store.coverage.retryPaths[path] != nil {
                         deepPaths.insert(path)
                     } else if isNew {
@@ -1906,16 +1923,17 @@ public final class IndexController: @unchecked Sendable {
         var removedPaths: [String] = []
         // Install reported descendants even when their larger background scope
         // is waiting or has inaccessible siblings. Parents must attach first.
-        let ordered = directMetadata.map { (path: $0.key, metadata: $0.value, length: $0.key.count) }
+        let ordered = directMetadata.map { (path: $0.key, metadata: $0.value, length: $0.key.utf8.count) }
             .sorted { $0.length < $1.length }
+        let installedAt = Date()
         for (path, metadata, _) in ordered {
-            if let parent = PathRules.parent(of: path) {
+            if let parent = PathRules.parentOfNormalizedPath(path) {
                 parentPaths.insert(parent)
-                recentDirectoryWork[parent] = Date()
+                recentDirectoryWork[parent] = installedAt
             }
             if let metadata {
                 if !store.apply(metadata) {
-                    deepPaths.insert(PathRules.parent(of: path) ?? store.rootPath)
+                    deepPaths.insert(PathRules.parentOfNormalizedPath(path) ?? store.rootPath)
                 } else if metadata.kind != .directory, store.coverage.retryPaths[path] != nil {
                     replaceIssues(under: path)
                 }
@@ -1930,18 +1948,9 @@ public final class IndexController: @unchecked Sendable {
             }
         }
         for path in removedPaths { store.remove(at: path) }
-        if !removedPaths.isEmpty, !store.coverage.retryPaths.isEmpty {
-            let deleted = Set(removedPaths)
-            let cleared = store.coverage.retryPaths.keys.filter { ReconciliationPlanner.covers($0, roots: deleted) }
-            if !cleared.isEmpty {
-                var remaining = store.coverage.retryPaths
-                for path in cleared { remaining.removeValue(forKey: path) }
-                store.coverage.retryPaths = remaining
-                publishCoverage()
-            }
-        }
+        clearIssuesForRemovals(removedPaths)
         for path in parentPaths where !ReconciliationPlanner.covers(path, roots: deepPaths) {
-            if let metadata = try? scanner.metadata(at: path) {
+            if let metadata = try? scanner.metadata(atNormalizedPath: path) {
                 _ = store.apply(metadata)
             }
         }
@@ -2054,7 +2063,7 @@ public final class IndexController: @unchecked Sendable {
             guard estimate >= 4096, estimate <= remaining,
                   !scanner.isExcluded(path), hasBrowsableAncestors(path),
                   let info = try? scanner.metadata(at: path), info.kind == .directory,
-                  info.identity == store.record(at: path)?.identity,
+                  info.identity == store.identity(atPath: path),
                   scanner.canDescend(into: info, from: store.rootPath) else { continue }
             // Nested inputs can update a listed child inside this same batch.
             guard !hasNestedDeferredInput(at: path) else { continue }
@@ -2424,12 +2433,13 @@ public final class IndexController: @unchecked Sendable {
             _ = store.apply(directory)
             return
         }
-        if !deep, let previous = store.record(at: path), previous.identity != directory.identity {
+        let previous = store.identity(atPath: path)
+        if !deep, let previous, previous != directory.identity {
             enqueueDeepWorkLocked(path)
             return
         }
-        if store.record(at: path) == nil, path != store.rootPath {
-            if let parent = PathRules.parent(of: path), store.record(at: parent) == nil {
+        if previous == nil, path != store.rootPath {
+            if let parent = PathRules.parent(of: path), store.identity(atPath: parent) == nil {
                 try reconcileLocked(path: parent, deep: false)
             }
         }
@@ -2458,7 +2468,7 @@ public final class IndexController: @unchecked Sendable {
             return
         }
 
-        guard store.apply(directory) || store.record(at: path) != nil else {
+        guard store.apply(directory) || store.identity(atPath: path) != nil else {
             throw ScanError.posix(operation: "insert directory", path: path, code: ENOENT)
         }
         let readStart = diagnostics.map { _ in ProcessInfo.processInfo.systemUptime }
@@ -2476,9 +2486,15 @@ public final class IndexController: @unchecked Sendable {
             }
         }
         let diffStart = diagnostics.map { _ in ProcessInfo.processInfo.systemUptime }
-        try store.reconcileChildren(of: path, with: current,
-                                    didRemove: { replaceIssues(under: $0) },
-                                    needsDeepScan: { enqueueDeepWorkLocked($0) })
+        // A single parent hint can uncover thousands of removed children.
+        // Keep coverage consistent even if a later insertion fails.
+        do {
+            var removed: [String] = []
+            defer { clearIssuesForRemovals(removed) }
+            try store.reconcileChildren(of: path, with: current,
+                                        didRemove: { removed.append($0) },
+                                        needsDeepScan: { enqueueDeepWorkLocked($0) })
+        }
         if let diagnostics, let readStart, let diffStart {
             let end = ProcessInfo.processInfo.systemUptime
             var event = DiagnosticsEvent(category: "shallow_reconcile")

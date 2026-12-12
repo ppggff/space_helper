@@ -629,7 +629,7 @@ public final class IndexStore {
             let existing = childID(named: record.name, parent: parent)
             let scan = record.kind == .directory &&
                 (existing.map { identity(at: $0) } != record.identity || coverage.retryPaths[record.path] != nil)
-            guard existing.map({ apply(record, at: $0) }) ?? apply(record) else {
+            guard existing.map({ apply(record, at: $0) }) ?? applyMissing(record, parent: parent) else {
                 throw ScanError.posix(operation: "insert child", path: record.path, code: ENOENT)
             }
             if scan { needsDeepScan(record.path) }
@@ -754,6 +754,11 @@ public final class IndexStore {
             if !applied { return reconcile(.applyFailed) }
         }
         return true
+    }
+
+    // Identity checks do not need the name, allocation, flags or timestamp columns.
+    func identity(atPath path: String) -> FileIdentity? {
+        id(for: path).map { identity(at: $0) }
     }
 
     func kind(at path: String) -> ItemKind? {
@@ -1397,12 +1402,23 @@ public final class IndexStore {
             return apply(metadata, at: id)
         }
 
+        return applyMissing(metadata, parent: nil)
+    }
+
+    // A complete listing has already resolved its parent and checked the live
+    // child lookup. Still honor identity moves before appending a missing row.
+    private func applyMissing(_ metadata: FileMetadata, parent: UInt32?) -> Bool {
         let previousID = existingMoveSource(for: metadata)
         if let previousID, isLive(previousID) {
             let previousPath = path(of: previousID)
             if previousPath != metadata.path {
                 return move(from: previousPath, to: metadata.path, metadata: metadata)
             }
+        }
+        if let parent {
+            let parentID = Int32(parent)
+            propagate(appendInsertion(metadata, parent: parentID, knownNew: previousID == nil), including: parentID)
+            return true
         }
         return insert(metadata, knownNew: previousID == nil)
     }
@@ -2346,10 +2362,11 @@ public final class IndexStore {
         let normalized = PathRules.normalize(path)
         guard PathRules.contains(normalized, under: rootPath) else { return nil }
         if normalized == rootPath { return isLive(root) ? root : nil }
-        let prefixLength = rootPath == "/" ? 1 : rootPath.count + 1
+        let relative = normalized.dropFirst(rootPath == "/" ? 0 : rootPath.count)
         var current = root
-        for component in normalized.dropFirst(prefixLength).split(separator: "/") {
-            guard let next = childID(named: String(component), parent: current) else { return nil }
+        // Slash is a byte delimiter even when the next scalar is a combining mark.
+        for component in relative.utf8.split(separator: 47) {
+            guard let next = childID(named: String(decoding: component, as: UTF8.self), parent: current) else { return nil }
             current = next
         }
         return isLive(current) ? current : nil

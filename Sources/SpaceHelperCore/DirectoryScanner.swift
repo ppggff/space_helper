@@ -336,14 +336,18 @@ public struct DirectoryScanner {
     }
 
     public func metadata(at path: String) throws -> FileMetadata? {
-        let normalized = PathRules.normalize(path)
+        try metadata(atNormalizedPath: PathRules.normalize(path))
+    }
+
+    // IndexController has already normalized and scoped each event before enqueueing.
+    func metadata(atNormalizedPath normalized: String) throws -> FileMetadata? {
         var entry = SHEntry()
         let result = normalized.withCString { SHReadMetadata($0, &entry) }
         if result == ENOENT || result == ENOTDIR { return nil }
         guard result == 0 else {
             throw ScanError.posix(operation: "metadata", path: normalized, code: result)
         }
-        return FileMetadata(entry: entry, path: normalized, name: PathRules.name(of: normalized))
+        return FileMetadata(entry: entry, path: normalized)
     }
 
     /// A child can disappear after its parent's entries were read. Keep the

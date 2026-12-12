@@ -89,7 +89,7 @@ public struct FileMetadata: Codable, Equatable, Sendable {
         return bytes.suffix(from: bytes.index(after: slash))
     }
 
-    public init(entry: SHEntry, path: String, name: String) {
+    public init(entry: SHEntry, path: String, name: String = "") {
         let kind = ItemKind(objectType: entry.objectType)
         self.init(
             path: path,
