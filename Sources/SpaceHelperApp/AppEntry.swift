@@ -33,6 +33,7 @@ enum AppEntry {
         } else if CommandLine.arguments.contains("--check-settings-layout") {
             await runDiagnostic {
                 try InterfaceScale.checkZoom()
+                try TitleBarDrag.checkPlacement()
                 try SettingsView.checkGeneralPickerWidths()
                 try AddMonitoringLocationButton.checkSheetSizing()
                 try StatusItemGraphic.checkLayout()
