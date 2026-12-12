@@ -2139,6 +2139,7 @@ enum SelfTest {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("space-helper-scopes-\(UUID())")
             .resolvingSymlinksInPath()
         let settings = folder.appendingPathComponent("state/settings.json")
+        let legacySettings = folder.appendingPathComponent("legacy/settings.json")
         let parent = folder.appendingPathComponent("project")
         let child = parent.appendingPathComponent("ui")
         let second = folder.appendingPathComponent("notes")
@@ -2147,6 +2148,26 @@ enum SelfTest {
         for directory in [child, second, outside] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try Data("example".utf8).write(to: directory.appendingPathComponent("file"))
+        }
+        try FileManager.default.createDirectory(at: legacySettings.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let rootID = UUID()
+        let oldSettings: [String: Any] = [
+            "locations": [
+                ["id": rootID.uuidString, "path": "/", "kind": "startupVolume", "isEnabled": true, "excludedPaths": []],
+                ["id": UUID().uuidString, "path": outside.path, "kind": "customDirectory", "isEnabled": true, "excludedPaths": []]
+            ],
+            "selectedID": rootID.uuidString, "activeIDs": [rootID.uuidString],
+            "showWindowAtLaunch": true, "calibrationMinutes": 4320, "historyRetentionDays": 7
+        ]
+        try JSONSerialization.data(withJSONObject: oldSettings).write(to: legacySettings)
+        let legacy = MonitoringCatalog(settingsURL: legacySettings, migrateLegacyDefaults: false,
+                                       diskAccessProbe: { .denied }, mountedDisks: { [.startup] })
+        defer { legacy.prepareForTermination() }
+        guard legacy.fileMonitoringRequested, legacy.enabledFileLocations.map(\.id) == [rootID],
+              legacy.selectedID == rootID, legacy.selectedModel.rootPath == "/",
+              legacy.mountedDiskLocations.map(\.id) == [MountedDisk.startup.location.id],
+              legacy.fileLocations.count == 2 else {
+            throw Failure("Legacy monitoring lost the root index identity or enabled an idle location")
         }
         var probes = 0
         var mounted = [MountedDisk.startup]

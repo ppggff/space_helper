@@ -39,7 +39,9 @@ struct MonitorLocation: Codable, Identifiable, Equatable {
     }
 
     func displayName(in language: InterfaceLanguage) -> String {
-        name ?? (kind == .startupVolume ? language.text("内置启动磁盘") : PathRules.name(of: path))
+        if let name { return name }
+        if kind == .startupVolume { return language.text("内置启动磁盘") }
+        return path == "/" ? language.text("根目录") : PathRules.name(of: path)
     }
 }
 
@@ -108,6 +110,27 @@ private struct StoredMonitoringSettings: Codable {
     var locationViews: [String: LocationViewPreferences]?
     var interfaceScale: InterfaceScale?
     var statusItem: StatusItemPreferences?
+
+    mutating func migrateLegacyMonitoring(in directory: URL) {
+        guard fileMonitoringRequested == nil else { return }
+        let running = activeIDs.intersection(locations.filter(\.isEnabled).map(\.id))
+        for index in locations.indices {
+            let location = locations[index]
+            let wasRunning = running.contains(location.id)
+            if location.kind == .startupVolume, location.path == "/" {
+                // Keep the old index ID. Automatic capacity sampling uses a separate ID.
+                let snapshot = directory.appendingPathComponent("locations/\(location.id.uuidString).shidx")
+                if wasRunning || FileManager.default.fileExists(atPath: snapshot.path) {
+                    locations[index].kind = .customDirectory
+                }
+            }
+            // The global start must not silently start other, previously idle folders.
+            if !running.isEmpty && !wasRunning && !locations[index].isDisk {
+                locations[index].isEnabled = false
+            }
+        }
+        fileMonitoringRequested = !running.isEmpty
+    }
 }
 
 enum MonitorLocationError: LocalizedError {
@@ -371,7 +394,8 @@ final class MonitoringCatalog: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
         let diagnosticArgument = CommandLine.arguments.contains("--record-diagnostics")
 
-        if let stored = Self.loadSettings(from: self.settingsURL) {
+        if var stored = Self.loadSettings(from: self.settingsURL) {
+            stored.migrateLegacyMonitoring(in: dataDirectory)
             var replacements: [UUID: UUID] = [:]
             archivedFolderGroups = (stored.archivedFolderGroups ?? []) + stored.locations.filter {
                 !$0.isDisk && $0.groupedPaths?.isEmpty == false
@@ -396,9 +420,7 @@ final class MonitoringCatalog: ObservableObject {
                 return folders
             }
             selectedID = replacements[stored.selectedID] ?? stored.selectedID
-            fileMonitoringRequested = stored.fileMonitoringRequested ?? stored.locations.contains {
-                !$0.isDisk && $0.isEnabled && stored.activeIDs.contains($0.id)
-            }
+            fileMonitoringRequested = stored.fileMonitoringRequested ?? false
             showWindowAtLaunch = stored.showWindowAtLaunch
             spaceMapStyle = stored.spaceMapStyle.flatMap(SpaceMapStyle.init(rawValue:)) ?? .bars
             spaceMapMinimumMB = min(max(0, stored.spaceMapMinimumMB ?? 0), 1_000_000_000)

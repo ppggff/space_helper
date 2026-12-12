@@ -207,6 +207,7 @@
 "暂停" = "Pause";
 "开始" = "Start";
 "内置启动磁盘" = "Internal Startup Disk";
+"根目录" = "Root Folder";
 "请选择启动磁盘上存在的目录" = "Choose an existing folder on the startup disk";
 "不支持外置盘、网络卷或其他挂载位置" = "External drives, network volumes and other mounts are unsupported";
 "该目录已被现有监控位置覆盖" = "An existing monitoring location already covers this folder";
