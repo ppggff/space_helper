@@ -3,6 +3,7 @@ import Combine
 import SwiftUI
 
 struct MainWindowView: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
     @ObservedObject var updates: AppUpdates
@@ -29,13 +30,13 @@ struct MainWindowView: View {
                 }
             } else {
                 VStack(spacing: 0) {
-                    HStack(spacing: 6) {
-                        Text(language.text("设置")).font(.headline)
+                    HStack(spacing: zoom.points(6)) {
+                        Text(language.text("设置")).font(zoom.headline)
                         Spacer()
                         Button(language.text("返回")) { selectedSection = .monitoring }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.top, 10)
+                    .padding(.horizontal, zoom.points(10))
+                    .padding(.top, zoom.points(10))
                     SettingsView(catalog: catalog, updates: updates)
                 }
             }
@@ -76,10 +77,10 @@ struct MainWindowView: View {
                 Spacer()
                 Button(language.text("设置")) { selectedSection = .settings }
             }
-            .padding(10)
+            .padding(zoom.points(10))
             Spacer()
-            VStack(spacing: 10) {
-                Text(language.text("添加第一个监控位置")).font(.title2.weight(.semibold))
+            VStack(spacing: zoom.points(10)) {
+                Text(language.text("添加第一个监控位置")).font(zoom.title2.weight(.semibold))
                 Text(language.text("选择一个文件夹，查看文件占用和变化。"))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -87,7 +88,7 @@ struct MainWindowView: View {
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("add-first-monitoring-location")
             }
-            .frame(maxWidth: 430)
+            .frame(maxWidth: zoom.points(430))
             .padding()
             Spacer()
         }

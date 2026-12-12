@@ -252,8 +252,7 @@ private struct DashboardDropZone: Equatable {
         }
     }
 
-    init(at point: CGPoint, in size: CGSize) {
-        let header = DashboardPanelMetrics.headerHeight
+    init(at point: CGPoint, in size: CGSize, header: CGFloat) {
         guard point.y > header, size.width > 0, size.height > header else { return }
         let x = point.x / size.width
         let y = (point.y - header) / (size.height - header)
@@ -263,6 +262,7 @@ private struct DashboardDropZone: Equatable {
 }
 
 private struct DashboardDropPane<Content: View>: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let dragSource: DashboardPane?
     let proposal: (DashboardPane, DashboardDropZone) -> DashboardArrangement?
@@ -276,7 +276,7 @@ private struct DashboardDropPane<Content: View>: View {
             content
                 .background {
                     DashboardDropPointer(active: targeted && dragSource != nil) { point in
-                        let zone = DashboardDropZone(at: point, in: geometry.size)
+                        let zone = DashboardDropZone(at: point, in: geometry.size, header: zoom.points(DashboardPanelMetrics.headerHeight))
                         if previewZone != zone { previewZone = zone }
                     }
                 }
@@ -288,7 +288,7 @@ private struct DashboardDropPane<Content: View>: View {
                 }
                 .dropDestination(for: DashboardPane.self) { items, point in
                     guard let source = items.first else { return false }
-                    return perform(proposal(source, DashboardDropZone(at: point, in: geometry.size)))
+                    return perform(proposal(source, DashboardDropZone(at: point, in: geometry.size, header: zoom.points(DashboardPanelMetrics.headerHeight))))
                 } isTargeted: { hovering in
                     targeted = hovering
                     if !hovering { previewZone = nil }
@@ -297,7 +297,7 @@ private struct DashboardDropPane<Content: View>: View {
     }
 
     private func preview(_ zone: DashboardDropZone, size: CGSize) -> some View {
-        let height = max(0, size.height - DashboardPanelMetrics.headerHeight)
+        let height = max(0, size.height - zoom.points(DashboardPanelMetrics.headerHeight))
         let horizontal = zone.placement?.axis == .horizontal
         let vertical = zone.placement?.axis == .vertical
         return RoundedRectangle(cornerRadius: 6)
@@ -306,8 +306,8 @@ private struct DashboardDropPane<Content: View>: View {
                 RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor.opacity(0.7), lineWidth: 2)
             }
             .overlay {
-                Text(language.text(zone.title)).font(.caption.weight(.semibold))
-                    .padding(.horizontal, 6).padding(.vertical, 4)
+                Text(language.text(zone.title)).font(zoom.caption.weight(.semibold))
+                    .padding(.horizontal, zoom.points(6)).padding(.vertical, zoom.points(4))
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
             }
             .frame(width: size.width * (horizontal ? 0.42 : 1),
@@ -382,13 +382,14 @@ private struct DashboardSplit<First: View, Second: View>: View {
     @State private var dragStart: Double?
     @State private var dragFraction: Double?
     @State private var hovering = false
-    private let spacing: CGFloat = 8
+    @Environment(\.interfaceScale) private var zoom
+    private var spacing: CGFloat { zoom.points(8) }
 
     var body: some View {
         GeometryReader { geometry in
             let horizontal = axis == .horizontal
             let available = max(0, (horizontal ? geometry.size.width : geometry.size.height) - spacing)
-            let minShare = Double(min(0.45, (horizontal ? 210 : 148) / max(1, available)))
+            let minShare = Double(min(0.45, zoom.points(horizontal ? 210 : 148) / max(1, available)))
             let clamped = min(1 - minShare, max(minShare, dragFraction ?? fraction))
             // At fractional split positions, text and symbols can round to different pixel rows.
             let firstLength = min(available, (available * clamped * displayScale).rounded() / displayScale)
@@ -400,7 +401,7 @@ private struct DashboardSplit<First: View, Second: View>: View {
                 Rectangle().fill(.clear)
                     .overlay {
                         Capsule().fill(hovering || dragStart != nil ? Color.accentColor.opacity(0.55) : Color.secondary.opacity(0.34))
-                            .frame(width: horizontal ? 2 : 26, height: horizontal ? 26 : 2)
+                            .frame(width: horizontal ? 2 : zoom.points(26), height: horizontal ? zoom.points(26) : 2)
                     }
                     .frame(width: horizontal ? spacing : nil, height: horizontal ? nil : spacing)
                     .frame(maxWidth: horizontal ? nil : .infinity, maxHeight: horizontal ? .infinity : nil)
@@ -481,6 +482,7 @@ struct DirectoryTrail: Codable, Equatable {
 }
 
 struct DirectoryBreadcrumb: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let root: String
     let rootName: String
@@ -493,7 +495,7 @@ struct DirectoryBreadcrumb: View {
 
     var body: some View {
         let items = trail.paths(from: root, through: path)
-        HStack(spacing: 5) {
+        HStack(spacing: zoom.points(5)) {
             if !compact {
                 Menu {
                     ForEach(items, id: \.self) { item in
@@ -511,9 +513,9 @@ struct DirectoryBreadcrumb: View {
             }
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: zoom.points(4)) {
                         ForEach(items, id: \.self) { item in
-                            if item != items.first { Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary) }
+                            if item != items.first { Image(systemName: "chevron.right").font(zoom.caption2).foregroundStyle(.secondary) }
                             crumb(item)
                                 .contentShape(Rectangle())
                                 .help(item)
@@ -529,8 +531,8 @@ struct DirectoryBreadcrumb: View {
                 }
             }
         }
-        .font(.caption)
-        .frame(height: compact ? 21 : 25)
+        .font(zoom.caption)
+        .frame(height: zoom.points(compact ? 21 : 25))
         .help(path)
     }
 
@@ -539,7 +541,7 @@ struct DirectoryBreadcrumb: View {
         if item == path {
             Text(label).fontWeight(.semibold)
                 .foregroundStyle(Color.accentColor)
-                .padding(.horizontal, 6).padding(.vertical, 3)
+                .padding(.horizontal, zoom.points(6)).padding(.vertical, zoom.points(3))
                 .background(Color.accentColor.opacity(0.19), in: RoundedRectangle(cornerRadius: 5))
                 .accessibilityAddTraits(.isSelected)
         } else {
@@ -549,7 +551,7 @@ struct DirectoryBreadcrumb: View {
                     Text(label).fontWeight(.semibold).hidden()
                     Text(label).foregroundStyle(compact || isForward ? .secondary : .primary)
                 }
-                .padding(.horizontal, 6).padding(.vertical, 3)
+                .padding(.horizontal, zoom.points(6)).padding(.vertical, zoom.points(3))
             }
             .buttonStyle(BrowseButtonStyle())
             .disabled(!canBrowse)

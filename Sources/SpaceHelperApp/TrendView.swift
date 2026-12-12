@@ -2,6 +2,7 @@ import SwiftUI
 import SpaceHelperCore
 
 struct TrendView<Summary: View>: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
     let plotHeight: CGFloat
@@ -37,7 +38,7 @@ struct TrendView<Summary: View>: View {
 
     @ViewBuilder private func chart(_ trend: ActivityTrend?, scale: ClosedRange<Double>?) -> some View {
         if let trend {
-            VStack(spacing: 2) {
+            VStack(spacing: zoom.points(2)) {
                 GeometryReader { geometry in
                     plot(trend, scale: scale, size: geometry.size)
                 }
@@ -50,14 +51,14 @@ struct TrendView<Summary: View>: View {
             } ?? language.text(trend.gaps.isEmpty ? "此时段暂无净变化" : "区间含监控中断"))
         } else {
             Text(language.text("此时段暂无净变化"))
-                .font(.caption2)
+                .font(zoom.caption2)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
     private func plot(_ trend: ActivityTrend, scale: ClosedRange<Double>?, size: CGSize) -> some View {
-        let inset = TrendTimeAxis.plotInset
+        let inset = zoom.points(TrendTimeAxis.plotInset)
         let plotWidth = max(0, size.width - 2 * inset)
         let plotHeight = max(0, size.height - 2 * inset)
         let duration = max(1, trend.through.timeIntervalSince(trend.from))
@@ -91,19 +92,19 @@ struct TrendView<Summary: View>: View {
                 for sign in [Int64(0), -1, 1] {
                     guard let path = paths[sign] else { continue }
                     context.stroke(path, with: .color(MetricView.changeTint(sign)),
-                                   style: StrokeStyle(lineWidth: 1.4, lineJoin: .round))
+                                   style: StrokeStyle(lineWidth: zoom.points(1.4), lineJoin: .round))
                 }
             }
             if let selected, let marker {
                 Circle().fill(MetricView.changeTint(selected.deltaBytes))
-                    .frame(width: 6, height: 6)
+                    .frame(width: zoom.points(6), height: zoom.points(6))
                     .position(marker)
             }
             if trend.points.isEmpty {
                 Text(language.text(trend.gaps.isEmpty ? "此时段暂无净变化" : "区间含监控中断"))
-                    .font(.caption2)
+                    .font(zoom.caption2)
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, zoom.points(4))
                     .background(.background.opacity(0.9), in: RoundedRectangle(cornerRadius: 3))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }

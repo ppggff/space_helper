@@ -42,13 +42,14 @@ struct TrendViewport {
 }
 
 struct TrendNavigation: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @Binding var viewport: TrendViewport
     let live: ClosedRange<Date>
     let earliest: Date
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: zoom.points(5)) {
             zoomButton("缩短时间范围", icon: "plus", factor: 2)
             zoomButton("扩大时间范围", icon: "minus", factor: 0.5)
             if viewport.historical != nil {
@@ -57,7 +58,7 @@ struct TrendNavigation: View {
                     .accessibilityIdentifier("trend-back-to-live")
             }
         }
-        .font(.caption2)
+        .font(zoom.caption2)
         .fixedSize(horizontal: true, vertical: false)
     }
 
@@ -68,7 +69,7 @@ struct TrendNavigation: View {
         return Button {
             viewport.zoom(by: factor, anchor: 0.5, live: live, earliest: earliest)
         } label: {
-            Image(systemName: icon).frame(width: 16, height: 14).contentShape(Rectangle())
+            Image(systemName: icon).frame(width: zoom.points(16), height: zoom.points(14)).contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .disabled(next.historical == viewport.historical)
@@ -78,6 +79,7 @@ struct TrendNavigation: View {
 }
 
 struct TrendChartFrame<Summary: View, Plot: View>: View {
+    @Environment(\.interfaceScale) private var zoom
     @Binding var viewport: TrendViewport
     let live: ClosedRange<Date>
     let earliest: Date
@@ -86,8 +88,8 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
     @ViewBuilder var plot: () -> Plot
 
     var body: some View {
-        VStack(spacing: 2) {
-            HStack(alignment: .top, spacing: 6) {
+        VStack(spacing: zoom.points(2)) {
+            HStack(alignment: .top, spacing: zoom.points(6)) {
                 summary()
                     .frame(maxWidth: .infinity, alignment: .leading)
                 TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
@@ -100,15 +102,16 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
 }
 
 struct TrendChartSummary<Content: View>: View {
+    @Environment(\.interfaceScale) private var zoom
     let detail: String?
     let help: String
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: zoom.points(1)) {
             content()
             Text(detail ?? " ")
-                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                .font(zoom.caption2).foregroundStyle(.secondary).lineLimit(1)
                 .help(help)
                 .accessibilityHidden(detail == nil)
         }
@@ -116,6 +119,7 @@ struct TrendChartSummary<Content: View>: View {
 }
 
 struct TrendTimeAxis: View {
+    @Environment(\.interfaceScale) private var zoom
     let start: String
     let end: String
     var detail: String? = nil
@@ -123,17 +127,17 @@ struct TrendTimeAxis: View {
     static let plotInset: CGFloat = 4
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: zoom.points(4)) {
             Text(start).layoutPriority(1)
-            Spacer(minLength: 2)
+            Spacer(minLength: zoom.points(2))
             if let detail { Text(detail).help(detail) }
-            Spacer(minLength: 2)
+            Spacer(minLength: zoom.points(2))
             Text(end).layoutPriority(1)
         }
-        .font(.caption2.monospacedDigit())
+        .font(zoom.caption2.monospacedDigit())
         .foregroundStyle(.secondary)
         .lineLimit(1)
-        .padding(.horizontal, Self.plotInset)
+        .padding(.horizontal, zoom.points(Self.plotInset))
     }
 
     static func label(_ date: Date, in range: ClosedRange<Date>, historical: Bool, precise: Bool,

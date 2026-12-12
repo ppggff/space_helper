@@ -27,6 +27,7 @@ enum ScanIssueCategory: String, Identifiable {
 }
 
 struct ScanIssueDetailsView: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
     let category: ScanIssueCategory
@@ -34,19 +35,19 @@ struct ScanIssueDetailsView: View {
     @State private var issues: [ScanIssue]?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: zoom.points(8)) {
             HStack {
-                Text(category == .permissions ? language.text("访问受限的路径") : language.text("扫描与索引错误")).font(.headline)
+                Text(category == .permissions ? language.text("访问受限的路径") : language.text("扫描与索引错误")).font(zoom.headline)
                 Spacer()
                 Button(language.text("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
             if category == .errors, let message = model.errorText {
-                Text(language.text(message)).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                Text(language.text(message)).font(zoom.caption).foregroundStyle(.red).textSelection(.enabled)
             }
             FileListSectionHeading(title: language.text("路径"), count: issues.map { language.text("\($0.count) 项") })
             if let issues {
                 if issues.isEmpty {
-                    Text(language.text("暂无待处理路径")).font(.caption).foregroundStyle(.secondary)
+                    Text(language.text("暂无待处理路径")).font(zoom.caption).foregroundStyle(.secondary)
                 } else {
                     FileListTable(title: language.text("路径"), columns: {
                         FileListCell(value: language.text("原因"), width: 172, tint: .secondary)
@@ -62,11 +63,11 @@ struct ScanIssueDetailsView: View {
                     }
                 }
             } else {
-                ProgressView().controlSize(.small)
+                ProgressView().controlSize(zoom.smallControl)
             }
         }
-        .padding(FileListLayout.containerInset)
-        .frame(minWidth: 520, idealWidth: 650, minHeight: 320, idealHeight: 410, alignment: .topLeading)
+        .padding(zoom.points(FileListLayout.containerInset))
+        .frame(minWidth: zoom.points(520), idealWidth: zoom.points(650), minHeight: zoom.points(320), idealHeight: zoom.points(410), alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
         .task(id: model.coverageRevision) {
             let allIssues = await model.coverageIssues()

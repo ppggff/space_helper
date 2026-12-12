@@ -37,6 +37,7 @@ struct DiskAvailabilityMetric: View {
 }
 
 struct DiskMetrics: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var history: VolumeHistoryModel
     let interval: ChangeInterval
@@ -56,7 +57,7 @@ struct DiskMetrics: View {
         let amount = delta.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) }
         let coverage = delta == nil ? language.text("历史不足")
             : report?.complete == false ? language.text("部分记录") : nil
-        HStack(spacing: 7) {
+        HStack(spacing: zoom.points(7)) {
             MetricView(title: language.text("磁盘已用"), value: valid ? language.bytes(used) : "—",
                        detail: percent.map { language.text("已用 \($0)") } ?? "")
             MetricView(title: language.text("磁盘可用"), value: valid ? language.bytes(available) : "—",
@@ -115,6 +116,7 @@ private struct VolumeDisplayRow: Identifiable {
 }
 
 struct DiskSpaceDistribution: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
     @State private var expandsData = false
@@ -123,7 +125,7 @@ struct DiskSpaceDistribution: View {
         let rows = VolumeDisplayRow.rows(for: report, includesAvailable: true)
         let total = max(1, rows.reduce(0) { $0 + Double($1.bytes) })
         ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: zoom.points(8)) {
                 GeometryReader { geometry in
                     HStack(spacing: 0) {
                         ForEach(rows) { row in
@@ -133,7 +135,7 @@ struct DiskSpaceDistribution: View {
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
-                .frame(height: 12)
+                .frame(height: zoom.points(12))
                 .accessibilityHidden(true)
 
                 ForEach(rows) { row in
@@ -152,39 +154,40 @@ struct DiskSpaceDistribution: View {
                     }
                 }
                 Text(language.text("各卷共用容器的可用空间。"))
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(zoom.caption2).foregroundStyle(.secondary)
             }
-            .font(.caption)
-            .padding(2)
+            .font(zoom.caption)
+            .padding(zoom.points(2))
         }
     }
 
     private var dataDetails: some View {
         Text(language.text("系统保护路径的占用计入卷统计。"))
             .foregroundStyle(.secondary)
-            .font(.caption2)
+            .font(zoom.caption2)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 29)
+            .padding(.leading, zoom.points(29))
     }
 
     private func rowLabel(_ row: VolumeDisplayRow) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: zoom.points(6)) {
             Image(systemName: expandsData ? "chevron.down" : "chevron.right")
-                .font(.caption2.weight(.semibold))
+                .font(zoom.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
-                .frame(width: 10)
+                .frame(width: zoom.points(10))
                 .opacity(row.id == VolumeCapacitySample.dataMount ? 1 : 0)
                 .accessibilityHidden(true)
-            Circle().fill(row.color.opacity(0.68)).frame(width: 7, height: 7)
+            Circle().fill(row.color.opacity(0.68)).frame(width: zoom.points(7), height: zoom.points(7))
                 .accessibilityHidden(true)
             Text(language.text(row.name)).lineLimit(1)
-            Spacer(minLength: 4)
+            Spacer(minLength: zoom.points(4))
             Text(language.bytes(row.bytes)).monospacedDigit().lineLimit(1)
         }
     }
 }
 
 struct VolumeChangeTable: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
 
@@ -192,10 +195,10 @@ struct VolumeChangeTable: View {
         VStack(alignment: .leading, spacing: 0) {
             row(language.text("卷"), used: language.text("已用"), change: language.text("变化"))
                 .foregroundStyle(.secondary)
-                .frame(height: 24)
+                .frame(height: zoom.points(24))
                 .background(.quaternary.opacity(0.12))
             ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: zoom.points(6)) {
                     ForEach(VolumeDisplayRow.rows(for: report, includesAvailable: false)) { volume in
                         row(language.text(volume.name), used: language.bytes(volume.bytes),
                             change: volume.change.map(language.signedBytes) ?? "—",
@@ -204,28 +207,29 @@ struct VolumeChangeTable: View {
                     if !report.complete {
                         Text(language.text("卷历史未覆盖完整区间"))
                             .foregroundStyle(.secondary)
-                            .padding(.top, 3)
+                            .padding(.top, zoom.points(3))
                     }
                 }
-                .padding(.top, 5)
+                .padding(.top, zoom.points(5))
             }
         }
-        .font(.caption)
+        .font(zoom.caption)
         .accessibilityIdentifier("volume-change-table")
     }
 
     private func row(_ name: String, used: String, change: String, tint: Color = .secondary) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: zoom.points(8)) {
             Text(name).lineLimit(1)
-            Spacer(minLength: 4)
-            Text(used).lineLimit(1).frame(width: 70, alignment: .trailing)
-            Text(change).lineLimit(1).foregroundStyle(tint).frame(width: 68, alignment: .trailing)
+            Spacer(minLength: zoom.points(4))
+            Text(used).lineLimit(1).frame(width: zoom.points(70), alignment: .trailing)
+            Text(change).lineLimit(1).foregroundStyle(tint).frame(width: zoom.points(68), alignment: .trailing)
         }
         .monospacedDigit()
-        .padding(.horizontal, 4)
+        .padding(.horizontal, zoom.points(4))
     }
 }
 struct VolumeUsageSection: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
     let history: VolumeHistoryModel
@@ -245,10 +249,10 @@ struct VolumeUsageSection: View {
         let notes = [language.text("已用空间变化") + " " + change, language.text("峰值占用") + " " + highest]
         return TrendChartSummary(detail: notes.joined(separator: " · "),
                                  help: (notes + (peak.map { [sampleTime($0.date)] } ?? [])).joined(separator: " · ")) {
-            HStack(spacing: 5) {
-                Text(language.text("已用")).font(.caption2).foregroundStyle(.secondary)
+            HStack(spacing: zoom.points(5)) {
+                Text(language.text("已用")).font(zoom.caption2).foregroundStyle(.secondary)
                 Text(report.latestOccupiedBytes.map(language.bytes) ?? "—")
-                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .font(zoom.subheadline.monospacedDigit().weight(.semibold))
                     .layoutPriority(1)
             }
             .lineLimit(1)
@@ -262,15 +266,16 @@ struct VolumeUsageSection: View {
 }
 
 struct VolumeChangeHighlight: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
 
     var body: some View {
         let volume = VolumeDisplayRow.rows(for: report, includesAvailable: false)
             .max { ($0.change?.magnitude ?? 0) < ($1.change?.magnitude ?? 0) }
-        HStack(spacing: 6) {
+        HStack(spacing: zoom.points(6)) {
             Text(language.text("变化最大的卷")).foregroundStyle(.secondary)
-            Spacer(minLength: 4)
+            Spacer(minLength: zoom.points(4))
             if let volume, let change = volume.change, change != 0 {
                 Text(language.text(volume.name)).lineLimit(1)
                 Text(language.signedBytes(change)).monospacedDigit()
@@ -279,7 +284,7 @@ struct VolumeChangeHighlight: View {
                 Text("—").foregroundStyle(.secondary)
             }
         }
-        .font(.caption2)
+        .font(zoom.caption2)
     }
 }
 
@@ -305,6 +310,7 @@ struct VolumeUsageScale {
 }
 
 private struct VolumeUsagePlot<Summary: View>: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
     let history: VolumeHistoryModel
@@ -345,7 +351,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
         let detail = isLoading ? language.text("正在载入历史")
             : trend.segments.isEmpty ? language.text("此时段无样本")
             : trend.complete ? nil : language.text("部分区间无样本")
-        return VStack(spacing: 2) {
+        return VStack(spacing: zoom.points(2)) {
             GeometryReader { geometry in
                 let selected = selectedPoint(in: trend, width: geometry.size.width)
                 plot(range: range, segments: trend.segments, selected: selected, size: geometry.size)
@@ -371,7 +377,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
     }
 
     private func x(_ date: Date, in range: ClosedRange<Date>, width: CGFloat) -> CGFloat {
-        let inset = TrendTimeAxis.plotInset
+        let inset = zoom.points(TrendTimeAxis.plotInset)
         let duration = max(1, range.upperBound.timeIntervalSince(range.lowerBound))
         let fraction = min(1, max(0, date.timeIntervalSince(range.lowerBound) / duration))
         return inset + max(0, width - 2 * inset) * fraction
@@ -391,7 +397,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
                       selected: VolumeChartPoint?, size: CGSize) -> some View {
         let values = segments.joined().map(\.occupiedBytes)
         let scale = VolumeUsageScale(minimum: values.min() ?? 0, maximum: values.max() ?? 0)
-        let inset = TrendTimeAxis.plotInset
+        let inset = zoom.points(TrendTimeAxis.plotInset)
         func position(_ point: VolumeChartPoint) -> CGPoint {
             CGPoint(x: x(point.date, in: range, width: size.width),
                     y: inset + max(0, size.height - 2 * inset) * scale.position(of: point.occupiedBytes))
@@ -412,7 +418,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
                                  with: .color(.blue))
                 } else {
                     let line = Path { $0.addLines(positions) }
-                    context.stroke(line, with: .color(.blue), style: StrokeStyle(lineWidth: 1.4, lineJoin: .round))
+                    context.stroke(line, with: .color(.blue), style: StrokeStyle(lineWidth: zoom.points(1.4), lineJoin: .round))
                 }
             }
             if let point = marker {

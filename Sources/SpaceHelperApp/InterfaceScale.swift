@@ -1,19 +1,42 @@
 import SwiftUI
 
 enum InterfaceScale: Int, CaseIterable, Codable {
-    case smaller = 90
-    case actual = 100
-    case larger = 110
-    case large = 125
-    case largest = 150
+    case smaller = 90, percent95 = 95, actual = 100
+    case percent105 = 105, percent110 = 110, percent115 = 115, percent120 = 120
+    case percent125 = 125, percent130 = 130, percent135 = 135, percent140 = 140
+    case percent145 = 145, largest = 150
 
     var factor: CGFloat { CGFloat(rawValue) / 100 }
     var label: String { "\(rawValue)%" }
 
     func stepped(by amount: Int) -> Self {
-        let index = Self.allCases.firstIndex(of: self) ?? 1
+        guard let index = Self.allCases.firstIndex(of: self) else { return self }
         return Self.allCases[min(max(0, index + amount), Self.allCases.count - 1)]
     }
+
+    // Scale the layout and the font before drawing. A transform on the whole
+    // window magnifies already rasterized text, symbols and chart layers.
+    func points(_ value: CGFloat) -> CGFloat { value * factor }
+
+    var body: Font { font(.body, fallback: .body) }
+    var caption: Font { font(.caption, fallback: .caption1) }
+    var caption2: Font { font(.caption2, fallback: .caption2) }
+    var callout: Font { font(.callout, fallback: .callout) }
+    var headline: Font { font(.headline, fallback: .headline) }
+    var subheadline: Font { font(.subheadline, fallback: .subheadline) }
+    var title2: Font { font(.title2, fallback: .title2) }
+
+    private func font(_ base: Font, fallback: NSFont.TextStyle) -> Font {
+        guard self != .actual else { return base }
+        if #available(macOS 26, *) { return base.scaled(by: factor) }
+        let native = NSFont.preferredFont(forTextStyle: fallback)
+        return Font(NSFontManager.shared.convert(native, toSize: points(native.pointSize)))
+    }
+
+    // AppKit-backed controls have discrete intrinsic sizes.
+    var regularControl: ControlSize { rawValue >= 125 ? .large : .regular }
+    var smallControl: ControlSize { rawValue >= 115 ? .regular : .small }
+    var miniControl: ControlSize { rawValue >= 115 ? .small : .mini }
 }
 
 private struct InterfaceScaleKey: EnvironmentKey {
@@ -28,36 +51,16 @@ extension EnvironmentValues {
 }
 
 extension View {
-    func scaleAppSheet() -> some View { modifier(ScaledSheet()) }
+    func scaleAppSheet() -> some View { modifier(InterfaceDefaults()) }
 }
 
-private struct ScaledSheet: ViewModifier {
+private struct InterfaceDefaults: ViewModifier {
     @Environment(\.interfaceScale) private var scale
 
     func body(content: Content) -> some View {
-        if scale == .actual {
-            content
-        } else {
-            IntrinsicZoom(factor: scale.factor) {
-                content.scaleEffect(scale.factor, anchor: .topLeading)
-            }
-        }
-    }
-}
-
-private struct IntrinsicZoom: Layout {
-    let factor: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let content = subviews.first else { return .zero }
-        let logical = ProposedViewSize(width: proposal.width.map { $0 / factor }, height: proposal.height.map { $0 / factor })
-        let size = content.sizeThatFits(logical)
-        return CGSize(width: size.width * factor, height: size.height * factor)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews.first?.place(at: bounds.origin, anchor: .topLeading,
-                              proposal: ProposedViewSize(width: bounds.width / factor, height: bounds.height / factor))
+        content
+            .font(scale == .actual ? nil : scale.body)
+            .controlSize(scale.regularControl)
     }
 }
 
@@ -67,29 +70,44 @@ struct ScaledWindowContent<Content: View>: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let factor = scale.factor
-            let width = max(740, geometry.size.width / factor)
-            let height = max(560, geometry.size.height / factor)
-            let scaledWidth = width * factor
-            let scaledHeight = height * factor
+            let width = max(scale.points(740), geometry.size.width)
+            let height = max(scale.points(560), geometry.size.height)
             let axes: Axis.Set = [
-                scaledWidth > geometry.size.width + 0.5 ? .horizontal : [],
-                scaledHeight > geometry.size.height + 0.5 ? .vertical : []
+                width > geometry.size.width + 0.5 ? .horizontal : [],
+                height > geometry.size.height + 0.5 ? .vertical : []
             ]
-            if axes.isEmpty {
-                fittedContent(width: width, height: height, factor: factor)
-            } else {
-                ScrollView(axes) {
-                    fittedContent(width: width, height: height, factor: factor)
-                }
+            ScrollView(axes) {
+                content()
+                    .modifier(InterfaceDefaults())
+                    .frame(width: width, height: height)
             }
+            .defaultScrollAnchor(.topLeading)
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
+            .clipped()
         }
+        .environment(\.interfaceScale, scale)
     }
+}
 
-    private func fittedContent(width: CGFloat, height: CGFloat, factor: CGFloat) -> some View {
-        content()
-            .frame(width: width, height: height)
-            .scaleEffect(factor, anchor: .topLeading)
-            .frame(width: width * factor, height: height * factor, alignment: .topLeading)
+extension InterfaceScale {
+    @MainActor static func checkZoom() throws {
+        let levels = Self.allCases
+        guard levels.map(\.rawValue) == Array(stride(from: 90, through: 150, by: 5)),
+              smaller.stepped(by: -1) == .smaller, largest.stepped(by: 1) == .largest else {
+            throw SelfTest.Failure("Unexpected interface zoom range")
+        }
+        var previousWidth: CGFloat = 0
+        for (index, level) in levels.enumerated() {
+            let persisted = try JSONDecoder().decode(Self.self, from: Data(String(level.rawValue).utf8))
+            let width = NSHostingView(rootView: Text("当前目录与变化 Space Helper 123456")
+                .font(level.caption2).fixedSize()).fittingSize.width
+            guard persisted == level, level.stepped(by: -1) == levels[max(0, index - 1)],
+                  level.stepped(by: 1) == levels[min(levels.count - 1, index + 1)],
+                  width > previousWidth else {
+                throw SelfTest.Failure("Interface zoom or native text measurement failed at \(level.label): \(previousWidth) -> \(width)")
+            }
+            previousWidth = width
+        }
+        print("INTERFACE_ZOOM PASS (90–150%, 5% steps, persisted settings and native text sizes)")
     }
 }

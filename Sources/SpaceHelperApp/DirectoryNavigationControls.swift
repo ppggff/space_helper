@@ -3,15 +3,16 @@ import Combine
 import SwiftUI
 
 struct DirectoryNavigationButtons: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: zoom.points(2)) {
             button("后退", icon: "chevron.left", enabled: model.canGoBack, action: model.goBack)
             button("前进", icon: "chevron.right", enabled: model.canGoForward, action: model.goForward)
         }
-        .controlSize(.mini)
+        .controlSize(zoom.miniControl)
         .fixedSize()
     }
 
@@ -19,8 +20,8 @@ struct DirectoryNavigationButtons: View {
                         action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.caption2.weight(.semibold))
-                .frame(width: 16, height: 18)
+                .font(zoom.caption2.weight(.semibold))
+                .frame(width: zoom.points(16), height: zoom.points(18))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
@@ -287,6 +288,7 @@ private struct SwipeOffset: ViewModifier {
 }
 
 struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: IndexViewModel
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
@@ -316,7 +318,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
         PanelView(title: title, storageScope: storageScope, trailing: { trailing }) {
             GeometryReader { geometry in
                 let width = geometry.size.width
-                let pageTravel = width + DashboardPanelMetrics.inset
+                let pageTravel = width + zoom.points(DashboardPanelMetrics.inset)
                 ZStack(alignment: .topLeading) {
                     content
                         .frame(width: width, height: geometry.size.height, alignment: .topLeading)

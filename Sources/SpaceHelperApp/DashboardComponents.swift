@@ -3,6 +3,7 @@ import SwiftUI
 import SpaceHelperCore
 
 struct MetricView: View {
+    @Environment(\.interfaceScale) private var zoom
     let title: String
     let value: String
     let detail: Text
@@ -27,22 +28,22 @@ struct MetricView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: zoom.points(2)) {
             if let badge {
-                HStack(spacing: 4) {
+                HStack(spacing: zoom.points(4)) {
                     Text(title)
                     Spacer(minLength: 0)
                     Text(badge).monospacedDigit().fixedSize()
                 }
-                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                .font(zoom.caption2).foregroundStyle(.secondary).lineLimit(1)
             } else {
-                Text(title).font(.caption2).foregroundStyle(.secondary)
+                Text(title).font(zoom.caption2).foregroundStyle(.secondary)
             }
-            Text(value).font(.headline).foregroundStyle(tint).lineLimit(1)
-            detail.font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            Text(value).font(zoom.headline).foregroundStyle(tint).lineLimit(1)
+            detail.font(zoom.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(7)
+        .padding(zoom.points(7))
         .nativeGroupBackground()
     }
 }
@@ -68,15 +69,17 @@ extension View {
 }
 
 struct PanelLinkStyle: ButtonStyle {
+    @Environment(\.interfaceScale) private var zoom
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.caption.weight(.medium))
+            .font(zoom.caption.weight(.medium))
             .foregroundStyle(Color.accentColor)
             .opacity(configuration.isPressed ? 0.65 : 1)
     }
 }
 
 struct IntervalPicker: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @Binding var interval: ChangeInterval
 
@@ -88,7 +91,7 @@ struct IntervalPicker: View {
         }
         .pickerStyle(.menu)
         .labelsHidden()
-        .controlSize(.small)
+        .controlSize(zoom.smallControl)
         .fixedSize()
         .accessibilityIdentifier("change-interval")
     }
@@ -104,6 +107,7 @@ enum DashboardStorageScope: String, Codable {
 }
 
 struct PanelView<Trailing: View, Content: View>: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @Environment(\.dashboardDragHandle) private var dashboardDragHandle
     let title: String
@@ -113,7 +117,7 @@ struct PanelView<Trailing: View, Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: zoom.points(6)) {
                 panelTitle
                 if let storageScope {
                     storageScopeButton(storageScope)
@@ -121,16 +125,16 @@ struct PanelView<Trailing: View, Content: View>: View {
                 }
                 trailing.lineLimit(1)
             }
-            .padding(.horizontal, DashboardPanelMetrics.inset)
-            .frame(height: DashboardPanelMetrics.headerHeight)
+            .padding(.horizontal, zoom.points(DashboardPanelMetrics.inset))
+            .frame(height: zoom.points(DashboardPanelMetrics.headerHeight))
             .overlay(alignment: .bottom) {
                 Divider()
-                    .padding(.horizontal, DashboardPanelMetrics.inset)
+                    .padding(.horizontal, zoom.points(DashboardPanelMetrics.inset))
                     .allowsHitTesting(false)
             }
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(DashboardPanelMetrics.inset)
+                .padding(zoom.points(DashboardPanelMetrics.inset))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .nativeGroupBackground()
@@ -143,10 +147,10 @@ struct PanelView<Trailing: View, Content: View>: View {
             scope.wrappedValue = showsDisk ? .directory : .disk
         } label: {
             Image(systemName: showsDisk ? "internaldrive" : "folder")
-                .font(.caption2.weight(.semibold))
+                .font(zoom.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .opacity(0.6)
-                .frame(width: 22, height: 22)
+                .frame(width: zoom.points(22), height: zoom.points(22))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -161,7 +165,7 @@ struct PanelView<Trailing: View, Content: View>: View {
         if let dashboardDragHandle {
             Label(title, systemImage: "line.3.horizontal")
                 .labelStyle(.titleAndIcon)
-                .font(.callout.weight(.semibold))
+                .font(zoom.callout.weight(.semibold))
                 .lineLimit(1)
                 .frame(maxWidth: storageScope == nil ? .infinity : nil, maxHeight: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -169,7 +173,7 @@ struct PanelView<Trailing: View, Content: View>: View {
                 .help(language.text("拖到另一张卡的标题交换位置，拖到内容区边缘把两张卡排在一起。"))
                 .accessibilityHint(language.text("拖动可重新排列面板"))
         } else {
-            Text(title).font(.callout.weight(.semibold)).lineLimit(1)
+            Text(title).font(zoom.callout.weight(.semibold)).lineLimit(1)
                 .frame(maxWidth: storageScope == nil ? .infinity : nil, alignment: .leading)
         }
     }
@@ -196,6 +200,7 @@ private struct MapItem: Identifiable {
 // Previews never scroll or receive input. Build only the rows that can
 // intersect the panel instead of installing another interactive scroll view.
 private struct SwipePreviewRows<Row: View>: View {
+    @Environment(\.interfaceScale) private var zoom
     let rows: [SearchResult]
     let minimumHeight: CGFloat
     let spacing: CGFloat
@@ -203,8 +208,8 @@ private struct SwipePreviewRows<Row: View>: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let count = max(1, Int(ceil(geometry.size.height / minimumHeight)))
-            VStack(spacing: spacing) {
+            let count = max(1, Int(ceil(geometry.size.height / zoom.points(minimumHeight))))
+            VStack(spacing: zoom.points(spacing)) {
                 ForEach(rows.prefix(count)) { item in row(item) }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -215,6 +220,7 @@ private struct SwipePreviewRows<Row: View>: View {
 }
 
 private struct SpaceBarLabel: View, Equatable {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let name: String
     let bytes: Int64
@@ -226,24 +232,25 @@ private struct SpaceBarLabel: View, Equatable {
     }
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: zoom.points(5)) {
             Text(name).lineLimit(1).truncationMode(.middle)
-                .frame(minWidth: 36, idealWidth: 78, maxWidth: 78, alignment: .leading)
+                .frame(minWidth: zoom.points(36), idealWidth: zoom.points(78), maxWidth: zoom.points(78), alignment: .leading)
             GeometryReader { geometry in
                 Capsule().fill(.quaternary.opacity(0.3))
                 Capsule().fill(color).frame(width: geometry.size.width * min(1, share))
             }
-            .frame(height: 7)
+            .frame(height: zoom.points(7))
             Text(language.bytes(bytes)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.8)
-                .frame(width: 64, alignment: .trailing)
-            Text(UIFormat.percent(share)).monospacedDigit().frame(width: 40, alignment: .trailing)
+                .frame(width: zoom.points(64), alignment: .trailing)
+            Text(UIFormat.percent(share)).monospacedDigit().frame(width: zoom.points(40), alignment: .trailing)
         }
-        .font(.caption2)
+        .font(zoom.caption2)
     }
 }
 
 struct SpaceMapView: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
     @ObservedObject var volumeHistory: VolumeHistoryModel
@@ -295,7 +302,7 @@ struct SpaceMapView: View {
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
-                .controlSize(.small)
+                .controlSize(zoom.smallControl)
                 .fixedSize()
                 .accessibilityIdentifier("space-map-style")
                 .help(language.text("按当前目录的分配量显示空间占比"))
@@ -305,7 +312,7 @@ struct SpaceMapView: View {
                 if let volume, showsDisk {
                     DiskSpaceDistribution(report: volume)
                 } else if showsDisk {
-                    Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                    Text(language.text("磁盘容量历史积累中")).font(zoom.caption2).foregroundStyle(.secondary)
                 } else if showsOtherProjects && summaryPath == model.currentDirectoryPath {
                     detailsView(isSheet: false)
                 } else {
@@ -319,8 +326,8 @@ struct SpaceMapView: View {
         }
         .sheet(isPresented: $showsProjectSheet) {
             detailsView(isSheet: true)
-                .padding(FileListLayout.containerInset)
-                .frame(minWidth: 420, idealWidth: 530, minHeight: 300, idealHeight: 420)
+                .padding(zoom.points(FileListLayout.containerInset))
+                .frame(minWidth: zoom.points(420), idealWidth: zoom.points(530), minHeight: zoom.points(300), idealHeight: zoom.points(420))
                 .scaleAppSheet()
                 .environment(\.dashboardDragHandle, nil)
         }
@@ -362,16 +369,16 @@ struct SpaceMapView: View {
         if let content {
             if content.rows.isEmpty {
                 Text(language.text(content.totals == nil ? "暂无目录数据" : "当前目录为空"))
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(zoom.caption2).foregroundStyle(.secondary)
             } else {
                 let summary = cachedSummary ?? SpaceMapSummary(rows: content.rows, minimumAllocated: minimumAllocated)
                 let total = max(1, content.totals?.allocatedSize ?? 0)
                 let changes = content.interval == model.changeInterval ? content.changes : [:]
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: zoom.points(7)) {
                     if style == .bars {
                         if summary.visible.isEmpty && summary.hiddenCount > 0 {
                             Text(language.text("没有符合显示门槛的项目"))
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(zoom.caption).foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             bars(summary, total: total, isPreview: isPreview)
@@ -380,7 +387,7 @@ struct SpaceMapView: View {
                         treemap(items(from: summary), total: total, changes: changes, isPreview: isPreview)
                     }
                     if isPreview {
-                        Color.clear.frame(height: 16)
+                        Color.clear.frame(height: zoom.points(16))
                     } else {
                         projectsFooter
                     }
@@ -407,7 +414,7 @@ struct SpaceMapView: View {
     }
 
     private var projectsFooter: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: zoom.points(8)) {
             Button(language.text("查看全部项目")) {
                 showsAllDetailItems = false
                 showsProjectSheet = true
@@ -417,33 +424,33 @@ struct SpaceMapView: View {
             Spacer(minLength: 0)
             if let item = footerItem {
                 let size = language.bytes(item.bytes)
-                HStack(spacing: 4) {
+                HStack(spacing: zoom.points(4)) {
                     Text(item.name).truncationMode(.middle).minimumScaleFactor(0.8)
                     Text("·")
                     Text(size).monospacedDigit().fixedSize()
                 }
-                .font(.caption2).lineLimit(1)
+                .font(zoom.caption2).lineLimit(1)
                 .foregroundStyle(.secondary)
                 .help(item.name + " · " + size)
                 .pathContextMenu(for: item.result?.metadata, model: model)
             } else if summary.hiddenCount > 0 {
                 Text(language.text("已隐藏 \(summary.hiddenCount) 项 · 共 \(language.bytes(summary.hiddenAllocated))"))
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    .font(zoom.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
         }
-        .frame(height: 16)
+        .frame(height: zoom.points(16))
     }
 
     @ViewBuilder private func hiddenItemsFooter(_ showsAll: Binding<Bool>) -> some View {
         if summary.hiddenCount > 0 {
-            HStack(spacing: 5) {
+            HStack(spacing: zoom.points(5)) {
                 Text(language.text(showsAll.wrappedValue ? "已显示全部项目" : "已隐藏 \(summary.hiddenCount) 项 · 共 \(language.bytes(summary.hiddenAllocated))"))
                     .foregroundStyle(.secondary).lineLimit(1)
                 Button(language.text(showsAll.wrappedValue ? "使用门槛" : "显示全部")) { showsAll.wrappedValue.toggle() }
                     .buttonStyle(PanelLinkStyle())
                     .fixedSize()
             }
-            .font(.caption2)
+            .font(zoom.caption2)
         }
     }
 
@@ -460,7 +467,7 @@ struct SpaceMapView: View {
                 SwipePreviewRows(rows: summary.visible, minimumHeight: 14, spacing: 4, row: label)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 4) {
+                    LazyVStack(spacing: zoom.points(4)) {
                         ForEach(summary.visible) { result in
                             Button {
                                 if startsBrowseClick() { model.select(result.metadata) }
@@ -483,7 +490,7 @@ struct SpaceMapView: View {
         let visible = items.filter { $0.allocated > 0 }
         if visible.isEmpty {
             Text(language.text("当前目录没有已分配空间"))
-                .font(.caption2).foregroundStyle(.secondary)
+                .font(zoom.caption2).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else {
             GeometryReader { geometry in
@@ -526,18 +533,18 @@ struct SpaceMapView: View {
                 else if delta != 0 { shape.strokeBorder(tint, lineWidth: 2) }
             }
             .overlay(alignment: .bottomLeading) {
-                if size.width >= 36 && size.height >= 21 {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.name).font(.caption.weight(.semibold)).truncationMode(.middle)
-                        if size.height >= 39 {
-                            Text(allocated).font(.caption2)
+                if size.width >= zoom.points(36) && size.height >= zoom.points(21) {
+                    VStack(alignment: .leading, spacing: zoom.points(2)) {
+                        Text(item.name).font(zoom.caption.weight(.semibold)).truncationMode(.middle)
+                        if size.height >= zoom.points(39) {
+                            Text(allocated).font(zoom.caption2)
                         }
-                        if delta != 0 && size.height >= 54 {
-                            Text(language.signedBytes(delta)).font(.caption2.weight(.semibold)).foregroundStyle(tint)
+                        if delta != 0 && size.height >= zoom.points(54) {
+                            Text(language.signedBytes(delta)).font(zoom.caption2.weight(.semibold)).foregroundStyle(tint)
                         }
                     }
                     .lineLimit(1)
-                    .padding(5)
+                    .padding(zoom.points(5))
                 }
             }
             .clipped()
@@ -555,18 +562,19 @@ struct SpaceMapView: View {
         let title = language.text(isSheet ? "项目明细" : "其他项目")
         let rows = isSheet ? (showsAllDetailItems ? summary.ordered : summary.visible)
             : summary.otherRows(includesHidden: showsAllDetailItems)
-        return VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: zoom.points(5)) {
             SpaceMapDetailsView(title: title, rows: rows, model: model, isSheet: isSheet,
                                 hasFilteredItems: !showsAllDetailItems && summary.hiddenCount > 0,
                                 close: resetProjectDetails)
             hiddenItemsFooter($showsAllDetailItems)
         }
-        .padding(.horizontal, isSheet ? 0 : FileListLayout.containerInset - DashboardPanelMetrics.inset)
+        .padding(.horizontal, isSheet ? 0 : zoom.points(FileListLayout.containerInset - DashboardPanelMetrics.inset))
     }
 
 }
 
 private struct DirectoryMonitoringPlaceholder: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     var isMonitoring = false
     var didReadDirectory = false
@@ -578,12 +586,13 @@ private struct DirectoryMonitoringPlaceholder: View {
 
     var body: some View {
         Text(language.text(message))
-            .font(.caption).foregroundStyle(.secondary)
+            .font(zoom.caption).foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
 struct ChangeView: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
     @ObservedObject var volumeHistory: VolumeHistoryModel
@@ -627,7 +636,7 @@ struct ChangeView: View {
                 DirectoryMonitoringPlaceholder()
             } else {
                 GeometryReader { geometry in
-                    let height = min(300, max(108, geometry.size.height * 0.58))
+                    let height = min(zoom.points(300), max(zoom.points(108), geometry.size.height * 0.58))
                     ScrollView {
                         if showsDisk {
                             if let volume {
@@ -638,7 +647,7 @@ struct ChangeView: View {
                                     VolumeChangeHighlight(report: volume)
                                 }
                             } else {
-                                Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                                Text(language.text("磁盘容量历史积累中")).font(zoom.caption2).foregroundStyle(.secondary)
                             }
                         } else {
                             chartAndChanges {
@@ -661,9 +670,9 @@ struct ChangeView: View {
 
     private func chartAndChanges<Chart: View, Changes: View>(@ViewBuilder chart: () -> Chart,
                                                             @ViewBuilder changes: () -> Changes) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: zoom.points(5)) {
             chart()
-            Divider().padding(.vertical, 4)
+            Divider().padding(.vertical, zoom.points(4))
                 .accessibilityIdentifier("change-chart-divider")
             changes()
         }
@@ -683,14 +692,14 @@ struct ChangeView: View {
         let help = (notes + (probed == 0 ? [] : [language.text("复测差额计入发现时刻，实际变化可能发生在两次读取之间。")])
                     + Array(model.uncoveredPaths.prefix(20))).joined(separator: "\n")
         return TrendChartSummary(detail: detail, help: help) {
-            HStack(spacing: 5) {
-                Text(language.text("净变化")).font(.caption2).foregroundStyle(.secondary)
+            HStack(spacing: zoom.points(5)) {
+                Text(language.text("净变化")).font(zoom.caption2).foregroundStyle(.secondary)
                 Text(language.signedBytes(model.intervalChangeBytes))
-                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .font(zoom.subheadline.monospacedDigit().weight(.semibold))
                     .foregroundStyle(MetricView.changeTint(model.intervalChangeBytes))
                     .layoutPriority(1)
                 if !model.hasFullChangeHistory {
-                    Text(language.text("历史积累中")).font(.caption2).foregroundStyle(.secondary)
+                    Text(language.text("历史积累中")).font(zoom.caption2).foregroundStyle(.secondary)
                 }
             }
             .lineLimit(1)
@@ -699,13 +708,13 @@ struct ChangeView: View {
 
     @ViewBuilder private func fileChanges(_ changes: [(path: String, delta: Int64)]) -> some View {
         HStack {
-            Text(language.text("增长与缩小")).font(.caption2).foregroundStyle(.secondary)
+            Text(language.text("增长与缩小")).font(zoom.caption2).foregroundStyle(.secondary)
             Spacer()
             Button(language.text("查看全部变化")) { showsHistory = true }
                 .buttonStyle(PanelLinkStyle())
         }
         if changes.isEmpty {
-            Text(language.text("此区间暂无空间变化")).font(.caption2).foregroundStyle(.secondary)
+            Text(language.text("此区间暂无空间变化")).font(zoom.caption2).foregroundStyle(.secondary)
         } else {
             ForEach(changes, id: \.path) { path, delta in
                 ActivityPathRow(path: path, delta: delta, status: statuses[path], model: model,
@@ -717,6 +726,7 @@ struct ChangeView: View {
 }
 
 struct DirectoryTableView: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
     @ObservedObject var volumeHistory: VolumeHistoryModel
@@ -765,7 +775,7 @@ struct DirectoryTableView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let compact = geometry.size.width < 480
+            let compact = geometry.size.width < zoom.points(480)
             let isSearching = storageScope == nil && !model.query.isEmpty
             let showsDisk = !isSearching && storageScope?.wrappedValue != .directory
             let showsRapid = storageScope?.wrappedValue == .directory && directoryMode.wrappedValue == .rapidChanges
@@ -783,20 +793,20 @@ struct DirectoryTableView: View {
                     }
                     .pickerStyle(.menu)
                     .labelsHidden()
-                    .controlSize(.small)
+                    .controlSize(zoom.smallControl)
                     .fixedSize()
                     .accessibilityIdentifier("directory-table-mode")
                 }
                 if isSearching {
                     Text(language.text("\(language.text(model.searchScope.label)) · 最多 100 项"))
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(zoom.caption2).foregroundStyle(.secondary)
                 }
             }) {
                 if showsDisk {
                     if let volume = volumeHistory.reports[model.changeInterval] {
                         VolumeChangeTable(report: volume)
                     } else {
-                        Text(language.text("磁盘容量历史积累中")).font(.caption).foregroundStyle(.secondary)
+                        Text(language.text("磁盘容量历史积累中")).font(zoom.caption).foregroundStyle(.secondary)
                     }
                 } else if isSearching || model.hasDirectoryContents && model.currentDirectoryTotals != nil {
                     let changes = isSearching ? [:] : model.directoryChanges
@@ -823,7 +833,7 @@ struct DirectoryTableView: View {
 
     private func directoryList(_ rows: [SearchResult], changes: [String: Int64], compact: Bool,
                                isSearching: Bool, showsRapid: Bool, total: Int64, isPreview: Bool) -> some View {
-        VStack(spacing: 4) {
+        VStack(spacing: zoom.points(4)) {
             fileTable(rows, changes: changes, compact: compact, isSearching: isSearching,
                       showsRapid: showsRapid, total: total, isPreview: isPreview)
             if showsRapid {
@@ -837,21 +847,21 @@ struct DirectoryTableView: View {
         return VStack(spacing: 0) {
             HStack {
                 sortButton(.name, showsRapid: showsRapid).frame(maxWidth: .infinity, alignment: .leading)
-                sortButton(.allocated, showsRapid: showsRapid).frame(width: 72, alignment: .trailing)
+                sortButton(.allocated, showsRapid: showsRapid).frame(width: zoom.points(72), alignment: .trailing)
                 if !compact {
-                    Text(isSearching ? language.text("占根目录") : language.text("占比")).frame(width: 46, alignment: .trailing)
-                    sortButton(.logical, showsRapid: showsRapid).frame(width: 65, alignment: .trailing)
-                    sortButton(.files, showsRapid: showsRapid).frame(width: 58, alignment: .trailing)
+                    Text(isSearching ? language.text("占根目录") : language.text("占比")).frame(width: zoom.points(46), alignment: .trailing)
+                    sortButton(.logical, showsRapid: showsRapid).frame(width: zoom.points(65), alignment: .trailing)
+                    sortButton(.files, showsRapid: showsRapid).frame(width: zoom.points(58), alignment: .trailing)
                 }
                 if isSearching {
-                    Text(language.text("位置")).frame(width: FileListLayout.searchLocationWidth, alignment: .trailing)
+                    Text(language.text("位置")).frame(width: zoom.points(FileListLayout.searchLocationWidth), alignment: .trailing)
                 } else {
-                    sortButton(.change, showsRapid: showsRapid).frame(width: 68, alignment: .trailing)
+                    sortButton(.change, showsRapid: showsRapid).frame(width: zoom.points(68), alignment: .trailing)
                 }
             }
-            .font(.caption2)
+            .font(zoom.caption2)
             .foregroundStyle(.secondary)
-            .frame(height: 24)
+            .frame(height: zoom.points(24))
             .background(.quaternary.opacity(0.12))
             Group {
                 if isPreview {
@@ -886,15 +896,16 @@ struct DirectoryTableView: View {
             .overlay(alignment: .topLeading) {
                 if results.isEmpty && (isPreview || !isSearching || !model.isLoading) {
                     Text(language.text(showsRapid ? "没有达到门槛的子目录" : isSearching ? "没有匹配的文件" : "当前目录为空"))
-                        .font(.caption).foregroundStyle(.secondary).padding(.top, 5)
+                        .font(zoom.caption).foregroundStyle(.secondary).padding(.top, zoom.points(5))
                 }
             }
-            .frame(minHeight: 80, maxHeight: .infinity)
+            .frame(minHeight: zoom.points(80), maxHeight: .infinity)
         }
     }
 }
 
 private struct DirectoryRowView: View, Equatable {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let result: SearchResult
     let model: IndexViewModel
@@ -926,9 +937,9 @@ private struct DirectoryRowView: View, Equatable {
             Text(result.metadata.name).lineLimit(1).truncationMode(.middle)
         } else {
             let hit = searchHighlight
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: zoom.points(1)) {
                 highlighted(result.metadata.name, segments: hit?.nameSegments ?? [])
-                    .font(.caption.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                    .font(zoom.caption.weight(.medium)).lineLimit(1).truncationMode(.middle)
                 if let path = hit?.parentPath, !path.isEmpty {
                     highlighted(path, segments: hit?.parentSegments ?? [])
                         .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -967,38 +978,38 @@ private struct DirectoryRowView: View, Equatable {
 
     var body: some View {
         let allocated = language.bytes(result.displayAllocatedSize)
-        let row = VStack(spacing: 2) {
+        let row = VStack(spacing: zoom.points(2)) {
             HStack {
                 Image(systemName: result.metadata.kind == .directory ? "folder.fill" : "doc")
                     .foregroundStyle(result.metadata.kind == .directory ? .yellow : .secondary)
-                    .frame(width: 14)
+                    .frame(width: zoom.points(14))
                 rowName.frame(maxWidth: .infinity, alignment: .leading)
-                Text(allocated).frame(width: 72, alignment: .trailing)
+                Text(allocated).frame(width: zoom.points(72), alignment: .trailing)
                 if !compact {
-                    Text(UIFormat.percent(share)).frame(width: 46, alignment: .trailing)
-                    Text(language.bytes(result.displayLogicalSize)).frame(width: 65, alignment: .trailing)
-                    Text(result.displayFileCount.formatted()).frame(width: 58, alignment: .trailing)
+                    Text(UIFormat.percent(share)).frame(width: zoom.points(46), alignment: .trailing)
+                    Text(language.bytes(result.displayLogicalSize)).frame(width: zoom.points(65), alignment: .trailing)
+                    Text(result.displayFileCount.formatted()).frame(width: zoom.points(58), alignment: .trailing)
                 }
                 if let searchLocation {
                     Button {
                         model.open(result)
                     } label: {
                         Text(language.text("定位"))
-                            .frame(minWidth: 38, minHeight: 20)
+                            .frame(minWidth: zoom.points(38), minHeight: zoom.points(20))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(PanelLinkStyle())
-                    .frame(width: FileListLayout.searchLocationWidth, alignment: .trailing)
+                    .frame(width: zoom.points(FileListLayout.searchLocationWidth), alignment: .trailing)
                     .accessibilityLabel(language.text("定位 \(searchLocation)"))
                     .accessibilityIdentifier("search-result-locate")
                     .help(language.text("定位 \(searchLocation)"))
                 } else {
                     Text(language.signedBytes(delta))
                         .foregroundStyle(MetricView.changeTint(delta))
-                        .frame(width: 68, alignment: .trailing)
+                        .frame(width: zoom.points(68), alignment: .trailing)
                 }
             }
-            .font(.caption2)
+            .font(zoom.caption2)
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 2).fill(.quaternary.opacity(0.2))
@@ -1013,9 +1024,9 @@ private struct DirectoryRowView: View, Equatable {
                     }
                 }
             }
-            .frame(height: 3)
+            .frame(height: zoom.points(3))
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, zoom.points(4))
         if isPreview {
             row
         } else {
@@ -1033,6 +1044,7 @@ private struct DirectoryRowView: View, Equatable {
 }
 
 struct FileSpaceDetailView: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let record: FileMetadata
     @State private var detail: FileSpaceDetail?
@@ -1041,15 +1053,15 @@ struct FileSpaceDetailView: View {
     @State private var isReading = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(record.name).font(.headline)
+        VStack(alignment: .leading, spacing: zoom.points(8)) {
+            Text(record.name).font(zoom.headline)
             if let detail {
                 Text(language.text("按路径分配 \(language.bytes(Int64(clamping: detail.allocated)))"))
                 Text(language.text("文件独占 \(language.bytes(Int64(clamping: detail.privateBytes)))"))
                 Text(language.text("删除此路径预计可释放 \(language.bytes(Int64(clamping: detail.freeable)))"))
                 if detail.links > 1 { Text(language.text("硬链接数 \(detail.links)")) }
             } else if let error {
-                Text(language.text("无法复核：\(error)")).font(.caption)
+                Text(language.text("无法复核：\(error)")).font(zoom.caption)
             } else { readingIndicator }
             HStack {
                 Button(language.text("重新读取")) {
@@ -1059,9 +1071,9 @@ struct FileSpaceDetailView: View {
                 .disabled(isReading)
                 if isReading && (detail != nil || error != nil) { readingIndicator }
             }
-            .controlSize(.small)
+            .controlSize(zoom.smallControl)
         }
-        .padding().frame(minWidth: 235, alignment: .leading)
+        .padding().frame(minWidth: zoom.points(235), alignment: .leading)
         .task(id: refresh) {
             isReading = true
             let measured = await Task.detached { Result { try FileSpaceDetail.read(record) } }.value
@@ -1075,7 +1087,7 @@ struct FileSpaceDetailView: View {
     }
 
     private var readingIndicator: some View {
-        ProgressView().controlSize(.small)
+        ProgressView().controlSize(zoom.smallControl)
             .accessibilityLabel(language.text("正在读取文件空间详情"))
     }
 }

@@ -8,6 +8,7 @@ enum ActivityPathStatus: Sendable {
 }
 
 struct ActivityPathRow: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let path: String
     let delta: Int64
@@ -68,15 +69,15 @@ struct ActivityPathRow: View {
             }
             .help(path)
         } else {
-            HStack(spacing: 6) {
+            HStack(spacing: zoom.points(6)) {
                 Text(PathRules.name(of: path)).lineLimit(1).truncationMode(.middle)
                 if let status { Text(status).foregroundStyle(.secondary) }
                 Spacer()
                 Text(language.signedBytes(delta)).monospacedDigit().foregroundStyle(delta > 0 ? .orange : .green)
                 if let icon { Image(systemName: icon).accessibilityHidden(true) }
             }
-            .font(.caption2)
-            .padding(.horizontal, 3).padding(.vertical, 2)
+            .font(zoom.caption2)
+            .padding(.horizontal, zoom.points(3)).padding(.vertical, zoom.points(2))
             .contentShape(Rectangle())
             .help(path)
         }
@@ -92,6 +93,7 @@ struct ActivityPathRow: View {
 }
 
 struct ActivityBrowser: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
     @State var directory: String
@@ -111,13 +113,13 @@ struct ActivityBrowser: View {
         let rows = changes.sorted {
             $0.value.magnitude == $1.value.magnitude ? $0.key < $1.key : $0.value.magnitude > $1.value.magnitude
         }
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: zoom.points(8)) {
             HStack {
-                Text(language.text("全部变化")).font(.headline).fixedSize()
-                Spacer(minLength: 6)
+                Text(language.text("全部变化")).font(zoom.headline).fixedSize()
+                Spacer(minLength: zoom.points(6))
                 IntervalPicker(interval: $model.changeInterval)
                 Button(language.text("完成")) { dismiss() }
-                    .controlSize(.small)
+                    .controlSize(zoom.smallControl)
                     .keyboardShortcut(.cancelAction)
                     .fixedSize()
             }
@@ -125,7 +127,7 @@ struct ActivityBrowser: View {
                                 path: directory, trail: trail, model: model, open: browseDirectory)
                 .dashboardCard()
             if let report {
-                HStack(spacing: 8) {
+                HStack(spacing: zoom.points(8)) {
                     MetricView(title: language.text("净变化"), value: language.signedBytes(report.net),
                                detail: language.text(model.changeInterval.label), tint: MetricView.changeTint(report.net))
                     MetricView(title: language.text("净速率"), value: language.rate(report.directoryRate), detail: language.text("最近 60 秒"))
@@ -133,22 +135,22 @@ struct ActivityBrowser: View {
                 if report.resolution > 1 {
                     let from = report.from.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: language.locale))
                     Text(language.text("统计起点 \(from)") + (report.resolution == 3600 ? language.text(" · 按小时汇总") : language.text(" · 按分钟汇总")))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(zoom.caption).foregroundStyle(.secondary)
                 }
                 if !report.complete {
                     Text([report.gap ? language.text("含监控中断") : nil, report.incompleteCoverage ? language.text("含未覆盖路径") : nil,
                           report.limited ? language.text("部分路径只保留上级汇总") : nil, language.text("仅显示已记录时段")].compactMap { $0 }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(zoom.caption).foregroundStyle(.secondary)
                 }
                 ForEach(report.sources.keys.sorted(), id: \.self) { source in
                     let labels = ["coverage": language.text("权限补读"), "replay": language.text("启动补放"), "calibration": language.text("校准"), "recovery": language.text("恢复重扫")]
                     Text((labels[source] ?? source) + " " + language.signedBytes(report.sources[source] ?? 0))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(zoom.caption).foregroundStyle(.secondary)
                 }
             }
             FileListSectionHeading(title: language.text("增长与缩小"), count: language.text("\(rows.count) 项"))
             if rows.isEmpty {
-                Text(language.text("没有已记录的子项变化")).font(.caption).foregroundStyle(.secondary)
+                Text(language.text("没有已记录的子项变化")).font(zoom.caption).foregroundStyle(.secondary)
             } else {
                 FileListTable(title: language.text("名称"), columns: {
                     FileListCell(value: language.text("净变化"), width: 90, tint: .secondary)
@@ -163,8 +165,8 @@ struct ActivityBrowser: View {
                 }
             }
         }
-        .padding(FileListLayout.containerInset)
-        .frame(minWidth: 520, idealWidth: 640, minHeight: 380, idealHeight: 480, alignment: .topLeading)
+        .padding(zoom.points(FileListLayout.containerInset))
+        .frame(minWidth: zoom.points(520), idealWidth: zoom.points(640), minHeight: zoom.points(380), idealHeight: zoom.points(480), alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
         .task(id: HistorySelection(directory: directory, interval: model.changeInterval, changes: changes)) {
             let resolved = await model.activityPaths(rows.map(\.key), includeHistory: true)

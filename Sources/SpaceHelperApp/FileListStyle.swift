@@ -9,6 +9,7 @@ enum FileListLayout {
 }
 
 struct FileListTable<Columns: View, Rows: View>: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.displayScale) private var displayScale
     let title: String
     @ViewBuilder var columns: Columns
@@ -17,16 +18,16 @@ struct FileListTable<Columns: View, Rows: View>: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 8)
         VStack(spacing: 0) {
-            HStack(spacing: FileListLayout.columnSpacing) {
+            HStack(spacing: zoom.points(FileListLayout.columnSpacing)) {
                 Text(title)
-                    .padding(.leading, FileListLayout.iconWidth + FileListLayout.columnSpacing)
+                    .padding(.leading, zoom.points(FileListLayout.iconWidth + FileListLayout.columnSpacing))
                     .frame(maxWidth: .infinity, alignment: .leading)
                 columns
             }
-            .font(.caption2)
+            .font(zoom.caption2)
             .foregroundStyle(.secondary)
-            .padding(.horizontal, FileListLayout.cellInset)
-            .frame(height: 26)
+            .padding(.horizontal, zoom.points(FileListLayout.cellInset))
+            .frame(height: zoom.points(26))
             .background(.primary.opacity(0.06))
             Divider()
             ScrollView {
@@ -44,51 +45,54 @@ struct FileListTable<Columns: View, Rows: View>: View {
 }
 
 struct FileListSectionHeading: View {
+    @Environment(\.interfaceScale) private var zoom
     let title: String
     var count: String? = nil
 
     var body: some View {
         HStack {
-            Text(title).font(.callout.weight(.semibold))
-            Spacer(minLength: 6)
-            if let count { Text(count).font(.caption).foregroundStyle(.secondary) }
+            Text(title).font(zoom.callout.weight(.semibold))
+            Spacer(minLength: zoom.points(6))
+            if let count { Text(count).font(zoom.caption).foregroundStyle(.secondary) }
         }
     }
 }
 
 struct FileListRow<Columns: View>: View {
+    @Environment(\.interfaceScale) private var zoom
     let name: String
     var detail: String? = nil
     var symbol = "doc"
     @ViewBuilder var columns: Columns
 
     var body: some View {
-        HStack(spacing: FileListLayout.columnSpacing) {
+        HStack(spacing: zoom.points(FileListLayout.columnSpacing)) {
             Image(systemName: symbol)
-                .font(.caption)
+                .font(zoom.caption)
                 .foregroundStyle(.secondary)
-                .frame(width: FileListLayout.iconWidth)
+                .frame(width: zoom.points(FileListLayout.iconWidth))
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(.caption.weight(.medium))
+            VStack(alignment: .leading, spacing: zoom.points(2)) {
+                Text(name).font(zoom.caption.weight(.medium))
                 if let detail, !detail.isEmpty {
-                    Text(detail).font(.caption2).foregroundStyle(.secondary)
+                    Text(detail).font(zoom.caption2).foregroundStyle(.secondary)
                 }
             }
             .lineLimit(1)
             .truncationMode(.middle)
             .frame(maxWidth: .infinity, alignment: .leading)
-            columns.font(.caption2)
+            columns.font(zoom.caption2)
         }
-        .padding(.horizontal, FileListLayout.cellInset)
-        .padding(.vertical, 4)
-        .frame(minHeight: 27)
-        .background(alignment: .bottom) { Divider().padding(.horizontal, FileListLayout.cellInset) }
+        .padding(.horizontal, zoom.points(FileListLayout.cellInset))
+        .padding(.vertical, zoom.points(4))
+        .frame(minHeight: zoom.points(27))
+        .background(alignment: .bottom) { Divider().padding(.horizontal, zoom.points(FileListLayout.cellInset)) }
         .contentShape(Rectangle())
     }
 }
 
 struct FileListCell: View {
+    @Environment(\.interfaceScale) private var zoom
     let value: String
     let width: CGFloat
     var tint: Color = .primary
@@ -99,6 +103,6 @@ struct FileListCell: View {
             .truncationMode(.middle)
             .monospacedDigit()
             .foregroundStyle(tint)
-            .frame(width: width, alignment: .trailing)
+            .frame(width: zoom.points(width), alignment: .trailing)
     }
 }

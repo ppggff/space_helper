@@ -3,6 +3,7 @@ import SpaceHelperCore
 import SwiftUI
 
 struct AddMonitoringLocationButton: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let catalog: MonitoringCatalog
     var selectAfterAdding = true
@@ -14,8 +15,8 @@ struct AddMonitoringLocationButton: View {
         } label: {
             Label(language.text("添加自定义位置…"), systemImage: "plus")
                 .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.horizontal, zoom.points(10))
+                .padding(.vertical, zoom.points(6))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(BrowseButtonStyle())
@@ -35,29 +36,31 @@ struct AddMonitoringLocationButton: View {
             "/Users/example/Projects/" + String(repeating: "Long folder name ", count: 12)
         ]
         for language in InterfaceLanguage.allCases {
-            let sizes = paths.map { path in
-                NSHostingView(rootView: AddMonitoringLocationView(catalog: catalog, selectAfterAdding: true, path: path)
-                    .environment(\.interfaceLanguage, language)).fittingSize
-            }
-            let initial = sizes[0]
-            guard (459...461).contains(initial.width),
-                  sizes.allSatisfy({ abs($0.width - initial.width) < 0.5 && abs($0.height - initial.height) < 0.5 }) else {
-                throw SelfTest.Failure("Adding a monitoring location changes sheet size (\(language.rawValue): \(sizes))")
-            }
-            let enlarged = NSHostingView(rootView: AddMonitoringLocationView(catalog: catalog, selectAfterAdding: true)
-                .scaleAppSheet()
-                .environment(\.interfaceScale, .largest)
-                .environment(\.interfaceLanguage, language)).fittingSize
-            guard abs(enlarged.width - initial.width * 1.5) < 1,
-                  abs(enlarged.height - initial.height * 1.5) < 1 else {
-                throw SelfTest.Failure("Monitoring location sheet did not respect the chosen interface scale")
+            var previousHeight: CGFloat = 0
+            for scale in InterfaceScale.allCases {
+                let sizes = paths.map { path in
+                    NSHostingView(rootView: AddMonitoringLocationView(catalog: catalog, selectAfterAdding: true, path: path)
+                        .scaleAppSheet()
+                        .environment(\.interfaceScale, scale)
+                        .environment(\.interfaceLanguage, language)).fittingSize
+                }
+                let initial = sizes[0]
+                // Native fields and button heights change at discrete control
+                // sizes. Let them fit naturally while checking every zoom level.
+                guard abs(initial.width - scale.points(460)) < 1,
+                      initial.height >= previousHeight,
+                      sizes.allSatisfy({ abs($0.width - initial.width) < 0.5 && abs($0.height - initial.height) < 0.5 }) else {
+                    throw SelfTest.Failure("Monitoring location sheet layout (\(language.rawValue), \(scale.label)): \(sizes)")
+                }
+                previousHeight = initial.height
             }
         }
-        print("LOCATION_SHEET_LAYOUT PASS (empty, startup disk, home folder, long path and 150% zoom)")
+        print("LOCATION_SHEET_LAYOUT PASS (empty, startup disk, home folder, long path at every zoom level)")
     }
 }
 
 struct AddMonitoringLocationView: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.dismiss) private var dismiss
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
@@ -105,16 +108,16 @@ struct AddMonitoringLocationView: View {
 
     var body: some View {
         let isExisting = existingLocation != nil
-        VStack(alignment: .leading, spacing: 16) {
-            Text(language.text("添加自定义位置")).font(.headline)
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+        VStack(alignment: .leading, spacing: zoom.points(16)) {
+            Text(language.text("添加自定义位置")).font(zoom.headline)
+            Grid(alignment: .leading, horizontalSpacing: zoom.points(16), verticalSpacing: zoom.points(10)) {
                 GridRow(alignment: .top) {
-                    Text(language.text("监控位置")).padding(.top, 4)
-                    VStack(alignment: .leading, spacing: 4) {
+                    Text(language.text("监控位置")).padding(.top, zoom.points(4))
+                    VStack(alignment: .leading, spacing: zoom.points(4)) {
                         locationMenu
-                            .frame(height: 24)
+                            .frame(height: zoom.points(24))
                         Text(verbatim: path ?? "/")
-                            .font(.caption)
+                            .font(zoom.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -131,32 +134,32 @@ struct AddMonitoringLocationView: View {
                         .disabled(path == nil)
                 }
             }
-            HStack(spacing: 12) {
+            HStack(spacing: zoom.points(12)) {
                 Text(language.text("此位置已存在，保存时会保留已有索引和历史。"))
-                    .font(.caption)
+                    .font(zoom.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .opacity(isExisting ? 1 : 0)
                     .accessibilityHidden(!isExisting)
-                HStack(spacing: 8) {
+                HStack(spacing: zoom.points(8)) {
                     Button(language.text("取消")) { dismiss() }
                         .keyboardShortcut(.cancelAction)
                     Button {
                         addLocation()
                     } label: {
                         Text(language.text(isExisting ? "保存" : "添加"))
-                            .frame(minWidth: 44)
+                            .frame(minWidth: zoom.points(44))
                     }
                     .keyboardShortcut(.defaultAction)
                     .disabled(path == nil)
                 }
                 .fixedSize()
             }
-            .frame(height: 34)
+            .frame(height: zoom.points(34))
         }
-        .padding(20)
-        .frame(width: 460)
+        .padding(zoom.points(20))
+        .frame(width: zoom.points(460))
         .alert(language.text("无法保存监控位置"), isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }

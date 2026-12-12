@@ -1,16 +1,17 @@
 import SwiftUI
 
 struct TrendPointLabel: View {
+    @Environment(\.interfaceScale) private var zoom
     let text: String
     let point: CGPoint
 
     var body: some View {
         TrendPointLabelLayout(point: point) {
             Text(text)
-                .font(.caption2.monospacedDigit().weight(.medium))
+                .font(zoom.caption2.monospacedDigit().weight(.medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-                .padding(.horizontal, 4).padding(.vertical, 2)
+                .padding(.horizontal, zoom.points(4)).padding(.vertical, zoom.points(2))
                 .background(.background.opacity(0.94), in: RoundedRectangle(cornerRadius: 3))
         }
         .allowsHitTesting(false)

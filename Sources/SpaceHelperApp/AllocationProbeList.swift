@@ -2,6 +2,7 @@ import SwiftUI
 import SpaceHelperCore
 
 struct AllocationProbeList: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.dismiss) private var dismiss
     @Environment(\.interfaceLanguage) private var language
     let location: MonitorLocation
@@ -16,11 +17,11 @@ struct AllocationProbeList: View {
         let rows = filter.isEmpty ? allRows : allRows.filter { $0.path.localizedStandardContains(filter) }
         let lastPage = max(0, (rows.count - 1) / pageSize)
         let visiblePage = min(page, lastPage)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: zoom.points(10)) {
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(language.text("复测文件")).font(.headline)
-                    Text(location.displayName(in: language)).font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: zoom.points(3)) {
+                    Text(language.text("复测文件")).font(zoom.headline)
+                    Text(location.displayName(in: language)).font(zoom.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button(language.text("完成")) { dismiss() }
@@ -34,7 +35,7 @@ struct AllocationProbeList: View {
                         Text(language.text("预计轮完") + " " + time(estimate))
                     }
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .font(zoom.caption).foregroundStyle(.secondary)
                 TextField(language.text("筛选路径"), text: $filter)
                 if rows.isEmpty {
                     Text(language.text(allRows.isEmpty ? "未发现需要复测的大型稀疏文件" : "没有匹配的文件"))
@@ -62,7 +63,7 @@ struct AllocationProbeList: View {
                             .disabled(visiblePage == lastPage)
                             .accessibilityLabel(language.text("下一页"))
                     }
-                    .controlSize(.small)
+                    .controlSize(zoom.smallControl)
                 }
             } else if model.isMonitoring {
                 ProgressView(language.text("正在发现复测文件"))
@@ -73,8 +74,8 @@ struct AllocationProbeList: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .padding(FileListLayout.containerInset)
-        .frame(minWidth: 730, idealWidth: 850, minHeight: 340, idealHeight: 450)
+        .padding(zoom.points(FileListLayout.containerInset))
+        .frame(minWidth: zoom.points(730), idealWidth: zoom.points(850), minHeight: zoom.points(340), idealHeight: zoom.points(450))
         .onChange(of: filter) { page = 0 }
         .onChange(of: lastPage) { _, limit in page = min(page, limit) }
     }

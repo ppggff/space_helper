@@ -3,29 +3,31 @@ import SwiftUI
 import SpaceHelperCore
 
 private struct SearchIconAppearance: ViewModifier {
+    @Environment(\.interfaceScale) private var zoom
     static let height: CGFloat = 22
     static let width: CGFloat = 23
 
     func body(content: Content) -> some View {
-        content.font(.caption2.weight(.medium))
+        content.font(zoom.caption2.weight(.medium))
             .foregroundStyle(.secondary)
             .opacity(0.75)
-            .frame(width: Self.width, height: Self.height)
+            .frame(width: zoom.points(Self.width), height: zoom.points(Self.height))
             .contentShape(Rectangle())
     }
 }
 
 private struct SearchMenuAppearance: ViewModifier {
+    @Environment(\.interfaceScale) private var zoom
     @State private var hovering = false
 
     func body(content: Content) -> some View {
         content
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .controlSize(.small)
+            .controlSize(zoom.smallControl)
             .fixedSize()
             .opacity(hovering ? 0.85 : 0.58)
-            .frame(width: SearchIconAppearance.width, height: SearchIconAppearance.height)
+            .frame(width: zoom.points(SearchIconAppearance.width), height: zoom.points(SearchIconAppearance.height))
             .contentShape(Rectangle())
             .background(Color.primary.opacity(hovering ? 0.09 : 0),
                         in: RoundedRectangle(cornerRadius: 5))
@@ -34,6 +36,7 @@ private struct SearchMenuAppearance: ViewModifier {
 }
 
 private struct QueryTimingLabel: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @State private var milliseconds: Double = 0
     let updates: AnyPublisher<Double, Never>
@@ -41,12 +44,13 @@ private struct QueryTimingLabel: View {
     var body: some View {
         let duration = milliseconds > 0 ? UIFormat.milliseconds(milliseconds) : "—"
         let title = language.text("查询 \(duration)")
-        Text(title).lineLimit(1).frame(width: 72, alignment: .leading).help(title)
+        Text(title).lineLimit(1).frame(width: zoom.points(72), alignment: .leading).help(title)
             .onReceive(updates) { if milliseconds != $0 { milliseconds = $0 } }
     }
 }
 
 private struct AllocationProbeCountButton: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var probes: AllocationProbes
     let locationID: UUID
@@ -64,11 +68,12 @@ private struct AllocationProbeCountButton: View {
         .buttonStyle(BrowseButtonStyle())
         .help(language.text("查看复测文件清单"))
         .accessibilityIdentifier("allocation-probe-count")
-        .frame(width: 104, alignment: .leading)
+        .frame(width: zoom.points(104), alignment: .leading)
     }
 }
 
 struct ContentView: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
     let openSettings: () -> Void
@@ -85,8 +90,8 @@ struct ContentView: View {
     private var showsSearch: Bool { model.canBrowseIndex && (searchExpanded || !model.query.isEmpty) }
 
     var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(spacing: zoom.points(8)) {
+            HStack(spacing: zoom.points(6)) {
                 monitoringLocation.lineLimit(1).help(model.rootPath)
                 if showsSearch {
                     searchBar
@@ -130,7 +135,7 @@ struct ContentView: View {
 
             footer
         }
-        .padding(10)
+        .padding(zoom.points(10))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
         .onChange(of: model.query) { model.refresh() }
@@ -155,7 +160,7 @@ struct ContentView: View {
 
     private var monitoringAddress: some View {
         Text(verbatim: model.rootPath)
-            .font(.caption).foregroundStyle(.secondary)
+            .font(zoom.caption).foregroundStyle(.secondary)
             .lineLimit(1).truncationMode(.middle)
             .help(model.rootPath)
             .pathContextMenu(model.rootPath, detail: catalog.selectedLocation.isDisk ? nil : .folder(model))
@@ -205,25 +210,25 @@ struct ContentView: View {
     private var searchBar: some View {
         // The box can draw taller without changing the toolbar's layout height.
         Color.clear
-            .frame(height: SearchIconAppearance.height)
+            .frame(height: zoom.points(SearchIconAppearance.height))
             .overlay {
-                HStack(spacing: 2) {
+                HStack(spacing: zoom.points(2)) {
                     Group {
                         if model.isLoading {
-                            ProgressView().controlSize(.mini)
+                            ProgressView().controlSize(zoom.miniControl)
                                 .accessibilityLabel(language.text("正在读取索引"))
                         } else {
                             Image(systemName: "magnifyingglass")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(zoom.caption).foregroundStyle(.secondary)
                                 .accessibilityHidden(true)
                         }
                     }
-                    .frame(width: 16)
+                    .frame(width: zoom.points(16))
                     WindowSearchField(text: Binding(get: { model.query }, set: { model.query = $0 }),
                                       enabled: model.canBrowseIndex, focusRequest: searchFocusRequest,
                                       submit: model.refresh, remember: catalog.rememberSearch)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 24)
+                        .frame(height: zoom.points(24))
                     if !model.query.isEmpty {
                         Button {
                             model.query = ""
@@ -254,8 +259,8 @@ struct ContentView: View {
                         .accessibilityIdentifier("hide-search")
                         .help(language.text("收起搜索 · Esc"))
                 }
-                .padding(.horizontal, 8)
-                .frame(height: 28)
+                .padding(.horizontal, zoom.points(8))
+                .frame(height: zoom.points(28))
                 .dashboardCard()
             }
     }
@@ -324,8 +329,8 @@ struct ContentView: View {
                     }
                 }
             } label: {
-                Text(title).font(.headline).truncationMode(.middle)
-                    .frame(maxWidth: 240, alignment: .leading)
+                Text(title).font(zoom.headline).truncationMode(.middle)
+                    .frame(maxWidth: zoom.points(240), alignment: .leading)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -334,21 +339,21 @@ struct ContentView: View {
             .accessibilityIdentifier("monitoring-location")
             .pathContextMenu(model.rootPath, detail: .folder(model))
         } else {
-            Text(title).font(.headline).truncationMode(.middle)
+            Text(title).font(zoom.headline).truncationMode(.middle)
                 .pathContextMenu(model.rootPath, detail: catalog.selectedLocation.isDisk ? nil : .folder(model))
         }
     }
 
     @ViewBuilder private var footer: some View {
         if catalog.selectedLocation.isDisk {
-            HStack(spacing: 6) {
+            HStack(spacing: zoom.points(6)) {
                 Text(language.text(catalog.selectedLocation.isMounted ? "正在监控磁盘容量" : "磁盘未挂载"))
                 Spacer(minLength: 0)
                 Text(language.text("只读"))
             }
-            .font(.caption2)
+            .font(zoom.caption2)
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 2)
+            .padding(.horizontal, zoom.points(2))
         } else {
             folderFooter
         }
@@ -358,7 +363,7 @@ struct ContentView: View {
         let errors = max(model.issueCount - model.permissionIssueCount, model.errorText == nil ? 0 : 1)
         let calibrationTime = model.lastCalibrationDurationMilliseconds > 0 ? UIFormat.milliseconds(model.lastCalibrationDurationMilliseconds) : "—"
         let stopTime = model.stoppedAt?.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale))
-        return HStack(spacing: 6) {
+        return HStack(spacing: zoom.points(6)) {
             if let stopTime, !model.isStopping {
                 footerValue(language.text("已停止 · \(stopTime)"), width: 160)
             } else {
@@ -376,13 +381,13 @@ struct ContentView: View {
             Spacer(minLength: 0)
             Text(language.text("只读"))
         }
-        .font(.caption2.monospacedDigit())
+        .font(zoom.caption2.monospacedDigit())
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 2)
+        .padding(.horizontal, zoom.points(2))
     }
 
     private func footerValue(_ value: String, width: CGFloat) -> some View {
-        Text(value).lineLimit(1).frame(width: width, alignment: .leading).help(value)
+        Text(value).lineLimit(1).frame(width: zoom.points(width), alignment: .leading).help(value)
     }
 
     private func issueButton(_ category: ScanIssueCategory, count: Int, width: CGFloat, tint: Color) -> some View {
@@ -396,12 +401,12 @@ struct ContentView: View {
         .buttonStyle(BrowseButtonStyle(tint: tint))
         .disabled(count == 0)
         .help(category == .permissions ? language.text("查看访问受限的路径") : language.text("查看错误路径"))
-        .frame(width: width, alignment: .leading)
+        .frame(width: zoom.points(width), alignment: .leading)
     }
 
     private var directoryMetrics: some View {
         let totals = model.currentDirectoryTotals
-        return HStack(spacing: 7) {
+        return HStack(spacing: zoom.points(7)) {
             MetricView(
                 title: language.text("当前目录占用"),
                 value: totals.map { language.bytes($0.uniqueAllocatedSize) } ?? "—",

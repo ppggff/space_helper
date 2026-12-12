@@ -32,6 +32,7 @@ enum AppEntry {
             print("DISK_ACCESS \(label)")
         } else if CommandLine.arguments.contains("--check-settings-layout") {
             await runDiagnostic {
+                try InterfaceScale.checkZoom()
                 try SettingsView.checkGeneralPickerWidths()
                 try AddMonitoringLocationButton.checkSheetSizing()
                 try StatusItemController.checkNumberWidths()

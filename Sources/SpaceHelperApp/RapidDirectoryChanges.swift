@@ -41,13 +41,14 @@ enum RapidChangeDirection: String, CaseIterable, Codable {
 }
 
 struct RapidChangeFilters: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
     @Binding var threshold: RapidChangeThreshold
     @Binding var direction: RapidChangeDirection
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: zoom.points(6)) {
             Text(language.text("门槛"))
             Picker(language.text("净变化门槛"), selection: $threshold) {
                 ForEach(RapidChangeThreshold.allCases, id: \.self) { threshold in
@@ -56,9 +57,9 @@ struct RapidChangeFilters: View {
             }
             .pickerStyle(.menu)
             .labelsHidden()
-            .controlSize(.small)
+            .controlSize(zoom.smallControl)
             .accessibilityIdentifier("rapid-change-threshold")
-            HStack(spacing: 3) {
+            HStack(spacing: zoom.points(3)) {
                 ForEach(RapidChangeDirection.allCases, id: \.self) { choice in
                     let selected = direction == choice
                     Button {
@@ -66,8 +67,8 @@ struct RapidChangeFilters: View {
                     } label: {
                         Text(language.text(choice.label))
                             .foregroundStyle(selected ? Color.primary : Color.secondary)
-                            .padding(.horizontal, 6)
-                            .frame(minHeight: 20)
+                            .padding(.horizontal, zoom.points(6))
+                            .frame(minHeight: zoom.points(20))
                             .background(Color.primary.opacity(selected ? 0.08 : 0),
                                         in: RoundedRectangle(cornerRadius: 5))
                     }
@@ -80,9 +81,9 @@ struct RapidChangeFilters: View {
                 Text(language.text("部分记录"))
             }
         }
-        .font(.caption2)
+        .font(zoom.caption2)
         .foregroundStyle(.secondary)
         .lineLimit(1)
-        .padding(.vertical, 2)
+        .padding(.vertical, zoom.points(2))
     }
 }

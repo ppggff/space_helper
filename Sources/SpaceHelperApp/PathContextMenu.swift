@@ -80,6 +80,7 @@ private struct PathContextMenu: ViewModifier {
 }
 
 private struct FolderSpaceDetailView: View {
+    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @State private var totals: DirectoryTotals?
     @State private var isReading = true
@@ -87,21 +88,21 @@ private struct FolderSpaceDetailView: View {
     let model: IndexViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(PathRules.name(of: path)).font(.headline)
+        VStack(alignment: .leading, spacing: zoom.points(8)) {
+            Text(PathRules.name(of: path)).font(zoom.headline)
             if isReading {
-                ProgressView().controlSize(.small)
+                ProgressView().controlSize(zoom.smallControl)
                     .accessibilityLabel(language.text("正在读取文件夹空间详情"))
             } else if let totals {
                 Text(language.text("按路径分配 \(language.bytes(totals.allocatedSize))"))
                 Text(language.text("去重后占用 \(language.bytes(totals.uniqueAllocatedSize))"))
                 Text(language.text("预计可释放 \(language.bytes(totals.freeableSize))"))
-                Text(language.text("根据已索引文件估算")).font(.caption).foregroundStyle(.secondary)
+                Text(language.text("根据已索引文件估算")).font(zoom.caption).foregroundStyle(.secondary)
             } else {
-                Text(language.text("索引中没有此文件夹的空间统计")).font(.caption).foregroundStyle(.secondary)
+                Text(language.text("索引中没有此文件夹的空间统计")).font(zoom.caption).foregroundStyle(.secondary)
             }
         }
-        .padding().frame(minWidth: 235, alignment: .leading)
+        .padding().frame(minWidth: zoom.points(235), alignment: .leading)
         .task(id: path) {
             isReading = true
             let current = await model.indexedDirectoryTotals(at: path)
