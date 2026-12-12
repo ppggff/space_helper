@@ -76,6 +76,7 @@ struct ContentView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
+    @ObservedObject var model: IndexViewModel
     let openSettings: () -> Void
     let addCustomLocation: () -> Void
     let searchExpanded: Bool
@@ -86,7 +87,6 @@ struct ContentView: View {
     @State private var probeLocation: MonitorLocation?
     @State private var needsDiskAccess = false
 
-    private var model: IndexViewModel { catalog.selectedModel }
     private var showsSearch: Bool { model.canBrowseIndex && (searchExpanded || !model.query.isEmpty) }
 
     var body: some View {

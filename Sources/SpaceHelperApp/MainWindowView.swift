@@ -20,8 +20,8 @@ struct MainWindowView: View {
     var body: some View {
         ScaledWindowContent(scale: catalog.interfaceScale) {
             if selectedSection == .monitoring {
-                if catalog.currentModel != nil {
-                    ContentView(catalog: catalog, openSettings: { selectedSection = .settings },
+                if let model = catalog.currentModel {
+                    ContentView(catalog: catalog, model: model, openSettings: { selectedSection = .settings },
                                 addCustomLocation: { showsAddLocation = true },
                                 searchExpanded: searchExpanded, searchFocusRequest: searchFocusRequest,
                                 expandSearch: { _ = expandSearch() }, dismissSearch: { _ = dismissSearch() })

@@ -268,6 +268,7 @@ final class MonitoringCatalog: ObservableObject {
     private var pendingLocationViewSave: Task<Void, Never>?
     private(set) var windowSection: MainWindowView.Section? = .monitoring
     private var modelUpdateScheduled = false
+    private var lastStoppingFiles = false
     let statusItemUpdates = PassthroughSubject<Void, Never>()
 
     func setWindowSection(_ section: MainWindowView.Section?) {
@@ -890,6 +891,7 @@ final class MonitoringCatalog: ObservableObject {
             viewPreferences: locationViews[location.id.uuidString] ?? LocationViewPreferences()
         )
         model.rootPath = location.path
+        if !location.isDisk { model.capacityHistory = volumeHistory }
         if location.kind == .disk {
             let directory = dataDirectory.appendingPathComponent("DiskHistory/\(location.id.uuidString)")
             let diagnostics = VolumeDiagnostics(url: diagnosticsDirectory.appendingPathComponent("disk-\(location.id.uuidString).jsonl"),
@@ -959,7 +961,14 @@ final class MonitoringCatalog: ObservableObject {
             startQueuedFolders()
             syncActivity()
             statusItemUpdates.send(())
-            if windowSection != nil { objectWillChange.send() }
+            // ContentView observes its selected model directly. Only the global
+            // stop button depends on other models. Settings covers all locations.
+            let stopping = stoppingFiles
+            let stoppingChanged = stopping != lastStoppingFiles
+            lastStoppingFiles = stopping
+            if windowSection == .settings || (windowSection == .monitoring && stoppingChanged) {
+                objectWillChange.send()
+            }
         }
     }
 

@@ -249,11 +249,23 @@ private struct SpaceBarLabel: View, Equatable {
     }
 }
 
+// Only disk content needs the capacity sampler. Keeping the observation here
+// prevents a volume sample from invalidating all three folder panels.
+private struct DiskReportContent<Content: View>: View {
+    @ObservedObject var history: VolumeHistoryModel
+    let interval: ChangeInterval
+    @ViewBuilder var content: (VolumeCapacityReport?) -> Content
+
+    var body: some View {
+        content(history.reports[interval])
+    }
+}
+
 struct SpaceMapView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
-    @ObservedObject var volumeHistory: VolumeHistoryModel
+    let volumeHistory: VolumeHistoryModel
     @Binding var style: SpaceMapStyle
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     let scope: Binding<DashboardStorageScope>?
@@ -268,10 +280,6 @@ struct SpaceMapView: View {
     @State private var summaryPath: String?
 
     private var showsDisk: Bool { scope?.wrappedValue != .directory }
-
-    private var volume: VolumeCapacityReport? {
-        volumeHistory.reports[model.changeInterval]
-    }
 
     private func items(from summary: SpaceMapSummary) -> [MapItem] {
         var result = summary.leading.enumerated().map { index, result in
@@ -311,10 +319,14 @@ struct SpaceMapView: View {
             }
         }) {
             Group {
-                if let volume, showsDisk {
-                    DiskSpaceDistribution(report: volume)
-                } else if showsDisk {
-                    Text(language.text("磁盘容量历史积累中")).font(zoom.caption2).foregroundStyle(.secondary)
+                if showsDisk {
+                    DiskReportContent(history: volumeHistory, interval: model.changeInterval) { volume in
+                        if let volume {
+                            DiskSpaceDistribution(report: volume)
+                        } else {
+                            Text(language.text("磁盘容量历史积累中")).font(zoom.caption2).foregroundStyle(.secondary)
+                        }
+                    }
                 } else if showsOtherProjects && summaryPath == model.currentDirectoryPath {
                     detailsView(isSheet: false)
                 } else {
@@ -604,14 +616,10 @@ struct ChangeView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
-    @ObservedObject var volumeHistory: VolumeHistoryModel
+    let volumeHistory: VolumeHistoryModel
     let scope: Binding<DashboardStorageScope>?
     @State private var showsHistory = false
     @State private var statuses: [String: ActivityPathStatus] = [:]
-
-    private var volume: VolumeCapacityReport? {
-        volumeHistory.reports[model.changeInterval]
-    }
 
     private var showsDisk: Bool {
         scope?.wrappedValue != .directory
@@ -660,15 +668,17 @@ struct ChangeView: View {
                     let height = min(zoom.points(300), max(zoom.points(108), geometry.size.height * 0.58))
                     ScrollView {
                         if showsDisk {
-                            if let volume {
-                                chartAndChanges {
-                                    VolumeUsageSection(report: volume, history: volumeHistory, plotHeight: height)
-                                        .id(model.changeInterval)
-                                } changes: {
-                                    VolumeChangeHighlight(report: volume)
+                            DiskReportContent(history: volumeHistory, interval: model.changeInterval) { volume in
+                                if let volume {
+                                    chartAndChanges {
+                                        VolumeUsageSection(report: volume, history: volumeHistory, plotHeight: height)
+                                            .id(model.changeInterval)
+                                    } changes: {
+                                        VolumeChangeHighlight(report: volume)
+                                    }
+                                } else {
+                                    Text(language.text("磁盘容量历史积累中")).font(zoom.caption2).foregroundStyle(.secondary)
                                 }
-                            } else {
-                                Text(language.text("磁盘容量历史积累中")).font(zoom.caption2).foregroundStyle(.secondary)
                             }
                         } else {
                             chartAndChanges {
@@ -752,7 +762,7 @@ struct DirectoryTableView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
-    @ObservedObject var volumeHistory: VolumeHistoryModel
+    let volumeHistory: VolumeHistoryModel
     var swipeUpdates = Empty<DirectorySwipeUpdate, Never>().eraseToAnyPublisher()
     var storageScope: Binding<DashboardStorageScope>? = nil
     var directoryMode: Binding<DirectoryTableMode> = .constant(.contents)
@@ -826,10 +836,12 @@ struct DirectoryTableView: View {
                 }
             }) {
                 if showsDisk {
-                    if let volume = volumeHistory.reports[model.changeInterval] {
-                        VolumeChangeTable(report: volume)
-                    } else {
-                        Text(language.text("磁盘容量历史积累中")).font(zoom.caption).foregroundStyle(.secondary)
+                    DiskReportContent(history: volumeHistory, interval: model.changeInterval) { volume in
+                        if let volume {
+                            VolumeChangeTable(report: volume)
+                        } else {
+                            Text(language.text("磁盘容量历史积累中")).font(zoom.caption).foregroundStyle(.secondary)
+                        }
                     }
                 } else if isSearching || model.hasDirectoryContents && model.currentDirectoryTotals != nil {
                     let changes = isSearching ? [:] : model.directoryChanges

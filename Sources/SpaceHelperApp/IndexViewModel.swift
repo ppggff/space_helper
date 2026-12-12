@@ -199,6 +199,9 @@ final class IndexViewModel: ObservableObject {
             updateChangeMetrics()
         }
     }
+    // Folder dashboards already display the shared volume sample. Keep a local
+    // fallback for startup, missing capacity and standalone model clients.
+    weak var capacityHistory: VolumeHistoryModel?
     @Published private(set) var availableCapacity: Int64 = 0
     @Published private(set) var totalCapacity: Int64 = 0
     @Published private(set) var sessionChangeBytes: Int64 = 0
@@ -1681,7 +1684,9 @@ final class IndexViewModel: ObservableObject {
                              "uptime": String(ProcessInfo.processInfo.systemUptime)]
             diagnostics.record(event)
         }
-        if windowVisible { updateVolumeCapacity() }
+        if windowVisible, capacityHistory?.reports[changeInterval]?.latest.capacity == nil {
+            updateVolumeCapacity()
+        }
         updateChangeMetrics()
         if historyRevision > observedHistoryRevision {
             historyIsDirty = true
@@ -2530,7 +2535,7 @@ enum SelfTest {
         print("MONITORING_LOCATIONS PASS (automatic capacity, global file controls, disabled folders and persisted stopped results)")
     }
 
-    private static func checkCatalogPresentation(_ catalog: MonitoringCatalog) async throws {
+    private static func checkCatalogPresentation(_ catalog: MonitoringCatalog, backgroundID: UUID) async throws {
         catalog.setWindowSection(nil)
         var publications = 0
         let subscription = catalog.objectWillChange.sink { publications += 1 }
@@ -2549,10 +2554,37 @@ enum SelfTest {
         guard !catalog.selectedModel.windowVisible else { throw Failure("Settings requested the monitoring presentation") }
         catalog.setWindowSection(.monitoring)
         publications = 0
+        var selectedUpdates = 0
+        let selected = catalog.selectedModel.objectWillChange.sink { selectedUpdates += 1 }
+        defer { selected.cancel() }
         catalog.selectedModel.reportConfigurationError("reopened")
-        guard catalog.selectedModel.windowVisible, await wait(until: { publications > 0 }) else {
+        guard catalog.selectedModel.windowVisible, selectedUpdates == 1 else {
             throw Failure("Reopened monitoring window missed a model update")
         }
+        guard let background = catalog.model(for: backgroundID), backgroundID != catalog.selectedID else {
+            throw Failure("Missing second location for presentation test")
+        }
+        var statusUpdates = 0
+        let status = catalog.statusItemUpdates.sink { statusUpdates += 1 }
+        defer { status.cancel() }
+        publications = 0
+        background.reportConfigurationError("background only")
+        guard await wait(until: { statusUpdates > 0 }), selectedUpdates == 1, publications == 0 else {
+            throw Failure("Background location refreshed the folder window or missed the menu bar")
+        }
+        statusUpdates = 0
+        background.reportConfigurationError("background first")
+        catalog.selectedModel.reportConfigurationError("selected next")
+        guard await wait(until: { statusUpdates > 0 }), selectedUpdates == 2, publications == 0 else {
+            throw Failure("Selected folder updates were lost or sent through the catalog twice")
+        }
+        catalog.setWindowSection(.settings)
+        publications = 0
+        background.reportConfigurationError("background settings")
+        guard await wait(until: { publications > 0 }) else {
+            throw Failure("Settings missed a background model update")
+        }
+        catalog.setWindowSection(.monitoring)
     }
 
     private static func runCatalogTest(firstRoot: URL) async throws {
@@ -2588,9 +2620,9 @@ enum SelfTest {
         }
         do {
             try catalog.addLocation(path: firstRoot.path, name: "  工作目录  ")
-            try await checkCatalogPresentation(catalog)
             let selected = catalog.selectedID
-            try catalog.addLocation(path: secondRoot.path, selectAfterAdding: false)
+            let backgroundID = try catalog.addLocation(path: secondRoot.path, selectAfterAdding: false)
+            try await checkCatalogPresentation(catalog, backgroundID: backgroundID)
             guard catalog.selectedID == selected,
                   catalog.selectedLocation.displayName(in: .simplifiedChinese) == "工作目录" else {
                 throw Failure("Adding a named location did not preserve the dashboard selection or trim the name")
