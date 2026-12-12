@@ -6,6 +6,11 @@ enum InterfaceScale: Int, CaseIterable, Codable {
     case percent125 = 125, percent130 = 130, percent135 = 135, percent140 = 140
     case percent145 = 145, largest = 150
 
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        self = (try? value.decode(Int.self)).flatMap(Self.init(rawValue:)) ?? .actual
+    }
+
     var factor: CGFloat { CGFloat(rawValue) / 100 }
     var label: String { "\(rawValue)%" }
 

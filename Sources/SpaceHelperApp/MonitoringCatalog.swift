@@ -90,6 +90,7 @@ private struct StoredMonitoringSettings: Codable {
     var activeIDs: Set<UUID>
     var fileMonitoringRequested: Bool?
     var archivedFolderGroups: [MonitorLocation]?
+    var pendingRemovalIDs: Set<UUID>?
     var showWindowAtLaunch: Bool
     var calibrationMinutes: Double
     var historyRetentionDays: Int
@@ -247,6 +248,7 @@ final class MonitoringCatalog: ObservableObject {
     private var liveDiagnosticsServer: LiveDiagnosticsServer?
     private var liveDiagnosticsGeneration = UUID()
 
+    private(set) var settingsReadFailed = false
     private let settingsURL: URL
     private let dataDirectory: URL
     private let volumeDiagnostics: VolumeDiagnostics
@@ -256,6 +258,7 @@ final class MonitoringCatalog: ObservableObject {
     private var diagnosticRecorders: [UUID: DiagnosticsRecorder] = [:]
     var diagnosticsDirectory: URL { dataDirectory.appendingPathComponent("Diagnostics", isDirectory: true) }
     /// 完全磁盘访问探测。生产使用真实探测，自检注入固定结果，避免测试依赖宿主 TCC 状态。
+    private var hasCheckedAccess = false
     private let diskAccessProbe: () -> DiskAccessStatus
     private let mountedDisks: () -> [MountedDisk]
     private var automaticDiskIDs: Set<UUID> = []
@@ -279,7 +282,7 @@ final class MonitoringCatalog: ObservableObject {
             model.setWindowVisible(windowSection == .monitoring && id == selectedID)
             if windowSection == .monitoring, id == selectedID,
                fileLocations.contains(where: { $0.id == id }),
-               !fileMonitoringRequested || model.errorText != nil {
+               !fileMonitoringRequested || (hasCheckedAccess && !diskAccessStatus.isGranted) || model.errorText != nil {
                 model.loadSavedResults()
             }
         }
@@ -289,6 +292,7 @@ final class MonitoringCatalog: ObservableObject {
     private var activeIDs: Set<UUID> = []
     private var pendingFolderStarts: Set<UUID> = []
     private var archivedFolderGroups: [MonitorLocation] = []
+    private var pendingRemovalIDs = Set<UUID>()
     private var ruleRestarts: [UUID: Task<Void, Never>] = [:]
 
     var selectedModel: IndexViewModel {
@@ -370,7 +374,7 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     static func savedInterfaceLanguage(at url: URL) -> InterfaceLanguage {
-        loadSettings(from: url)?.interfaceLanguage.flatMap(InterfaceLanguage.init(rawValue:)) ?? .simplifiedChinese
+        (try? loadSettings(from: url))?.interfaceLanguage.flatMap(InterfaceLanguage.init(rawValue:)) ?? .simplifiedChinese
     }
 
     init(
@@ -392,8 +396,17 @@ final class MonitoringCatalog: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
         let diagnosticArgument = CommandLine.arguments.contains("--record-diagnostics")
 
-        if var stored = Self.loadSettings(from: self.settingsURL) {
+        let loaded: StoredMonitoringSettings?
+        do {
+            loaded = try Self.loadSettings(from: self.settingsURL)
+        } catch {
+            // Never overwrite a newer, unreadable or damaged catalog with first-run defaults.
+            settingsReadFailed = true
+            loaded = nil
+        }
+        if var stored = loaded {
             stored.migrateLegacyMonitoring(in: dataDirectory)
+            pendingRemovalIDs = stored.pendingRemovalIDs ?? []
             var replacements: [UUID: UUID] = [:]
             archivedFolderGroups = (stored.archivedFolderGroups ?? []) + stored.locations.filter {
                 !$0.isDisk && $0.groupedPaths?.isEmpty == false
@@ -446,7 +459,7 @@ final class MonitoringCatalog: ObservableObject {
             selectedID = UUID()
             diagnosticsEnabled = diagnosticArgument
             let restoreLegacy = UserDefaults.standard.bool(forKey: "restoreMonitoring")
-            if migrateLegacyDefaults,
+            if !settingsReadFailed, migrateLegacyDefaults,
                let legacyRoot = UserDefaults.standard.string(forKey: "rootPath"), legacyRoot != "/" {
                 let location = MonitorLocation(id: UUID(), path: legacyRoot,
                                                kind: .customDirectory,
@@ -461,6 +474,9 @@ final class MonitoringCatalog: ObservableObject {
         }
         refreshMountedDisks()
         updatePresentation()
+        // A quit during stop/cleanup leaves the durable request for the next launch.
+        pendingRemovalIDs.subtract((locations + archivedFolderGroups).map(\.id))
+        for id in pendingRemovalIDs { finishRemoval(id: id, waitingFor: nil) }
         let notifications = NSWorkspace.shared.notificationCenter
         diskNotifications = Publishers.Merge3(notifications.publisher(for: NSWorkspace.didMountNotification),
                                                notifications.publisher(for: NSWorkspace.didUnmountNotification),
@@ -561,6 +577,11 @@ final class MonitoringCatalog: ObservableObject {
 
     func stopFolderMonitoring() {
         fileMonitoringRequested = false
+        pauseFolders()
+        saveSettings()
+    }
+
+    private func pauseFolders() {
         pendingFolderStarts.removeAll()
         for task in ruleRestarts.values { task.cancel() }
         ruleRestarts.removeAll()
@@ -568,11 +589,10 @@ final class MonitoringCatalog: ObservableObject {
         for location in fileLocations {
             models[location.id]?.stopMonitoring(keepingResults: true, at: stoppedAt)
         }
-        saveSettings()
     }
 
     private func startQueuedFolders() {
-        guard fileMonitoringRequested, !isTerminating, !pendingFolderStarts.isEmpty else { return }
+        guard fileMonitoringRequested, diskAccessStatus.isGranted, !isTerminating, !pendingFolderStarts.isEmpty else { return }
         var slots = 2 - fileLocations.filter { models[$0.id]?.isStarting == true }.count
         for location in enabledFileLocations where pendingFolderStarts.contains(location.id) {
             guard let model = models[location.id] else { continue }
@@ -590,10 +610,18 @@ final class MonitoringCatalog: ObservableObject {
     @discardableResult
     func verifyDiskAccess() -> DiskAccessStatus {
         let status = diskAccessProbe()
+        hasCheckedAccess = true
+        let wasGranted = diskAccessStatus.isGranted
         diskAccessStatus = status
         fullDiskAccessAcknowledged = status.isGranted
-        if !status.isGranted, fileMonitoringRequested {
-            stopFolderMonitoring()
+        if fileMonitoringRequested && !isTerminating {
+            if !status.isGranted {
+                pauseFolders()
+                updatePresentation()
+            } else if !wasGranted {
+                pendingFolderStarts.formUnion(enabledFileLocations.map(\.id))
+                startQueuedFolders()
+            }
         }
         saveSettings()
         return status
@@ -605,7 +633,7 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     func restoreMonitoring() {
-        if fileMonitoringRequested { _ = startFolderMonitoring() }
+        if fileMonitoringRequested { _ = verifyDiskAccess() }
     }
 
     func restoreLiveDiagnostics() {
@@ -715,7 +743,7 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     func removeLocation(_ id: UUID) throws {
-        guard let location = fileLocations.first(where: { $0.id == id }), let model = models[id] else { return }
+        guard fileLocations.contains(where: { $0.id == id }), let model = models[id] else { return }
         ruleRestarts.removeValue(forKey: id)?.cancel()
         pendingFolderStarts.remove(id)
         model.stopMonitoring()
@@ -732,18 +760,34 @@ final class MonitoringCatalog: ObservableObject {
         if statusPreferences.diskID == id { statusPreferences.diskID = nil }
         if statusPreferences.locationID == id { statusPreferences.locationID = nil }
         if statusPreferences != statusItemPreferences { statusItemPreferences = statusPreferences }
-        saveSettings()
-        Task { @MainActor in
-            while model.isStopping {
-                try? await Task.sleep(for: .milliseconds(10))
+        pendingRemovalIDs.insert(id)
+        if saveSettings() { finishRemoval(id: id, waitingFor: model) }
+    }
+
+    private func finishRemoval(id: UUID, waitingFor model: IndexViewModel?) {
+        Task { @MainActor [weak self] in
+            while model?.isStopping == true {
+                guard self?.isTerminating == false else { return }
+                try? await Task.sleep(for: .milliseconds(20))
             }
-            let snapshot = snapshotURL(for: location.id)
-            try? FileManager.default.removeItem(at: snapshot)
-            try? FileManager.default.removeItem(at: SnapshotStore.deltaURL(for: snapshot))
-            try? FileManager.default.removeItem(at: ChangeHistoryStore.legacyURL(for: snapshot))
-            try? FileManager.default.removeItem(at: ChangeHistoryStore.activityURL(for: snapshot))
-            let calibration = snapshot.deletingPathExtension().appendingPathExtension("calibration.json")
-            try? FileManager.default.removeItem(at: calibration)
+            guard let self, !isTerminating, pendingRemovalIDs.contains(id), models[id] == nil else { return }
+            let snapshot = snapshotURL(for: id)
+            let history = ChangeHistoryStore.activityURL(for: snapshot)
+            let files = [snapshot, SnapshotStore.deltaURL(for: snapshot), history,
+                         ChangeHistoryStore.recentURL(for: history), ChangeHistoryStore.legacyURL(for: snapshot),
+                         snapshot.deletingPathExtension().appendingPathExtension("calibration.json")]
+            do {
+                try await Task.detached(priority: .utility) {
+                    for file in files {
+                        // Only remove named index files, never a directory or a monitored path.
+                        if unlink(file.path) != 0, errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                    }
+                }.value
+                pendingRemovalIDs.remove(id)
+                saveSettings()
+            } catch {
+                currentModel?.reportConfigurationError("索引清理失败，将在下次启动时重试")
+            }
         }
     }
 
@@ -957,7 +1001,9 @@ final class MonitoringCatalog: ObservableObject {
         }
     }
 
-    private func saveSettings() {
+    @discardableResult
+    private func saveSettings() -> Bool {
+        guard !settingsReadFailed else { return false }
         pendingLocationViewSave?.cancel()
         pendingLocationViewSave = nil
         let stored = StoredMonitoringSettings(
@@ -966,6 +1012,7 @@ final class MonitoringCatalog: ObservableObject {
             activeIDs: activeIDs,
             fileMonitoringRequested: fileMonitoringRequested,
             archivedFolderGroups: archivedFolderGroups.isEmpty ? nil : archivedFolderGroups,
+            pendingRemovalIDs: pendingRemovalIDs.isEmpty ? nil : pendingRemovalIDs,
             showWindowAtLaunch: showWindowAtLaunch,
             calibrationMinutes: calibrationMinutes,
             historyRetentionDays: historyRetentionDays,
@@ -990,14 +1037,18 @@ final class MonitoringCatalog: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
             try JSONEncoder().encode(stored).write(to: settingsURL, options: .atomic)
+            return true
         } catch {
             currentModel?.reportConfigurationError("设置保存失败：\(error.localizedDescription)")
+            return false
         }
     }
 
-    private static func loadSettings(from url: URL) -> StoredMonitoringSettings? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(StoredMonitoringSettings.self, from: data)
+    private static func loadSettings(from url: URL) throws -> StoredMonitoringSettings? {
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        return try JSONDecoder().decode(StoredMonitoringSettings.self, from: data)
     }
 }
 

@@ -653,10 +653,11 @@ public final class IndexController: @unchecked Sendable {
         }
     }
 
-    public func rebuild(at path: String? = nil, directoryDelay: TimeInterval = 0) throws {
+    @discardableResult
+    public func rebuild(at path: String? = nil, directoryDelay: TimeInterval = 0) throws -> Bool {
         let rebuildStarted = Date()
         let targetPath = path.map(PathRules.normalize) ?? store.rootPath
-        guard PathRules.contains(targetPath, under: store.rootPath), !scanner.isExcluded(targetPath) else { return }
+        guard PathRules.contains(targetPath, under: store.rootPath), !scanner.isExcluded(targetPath) else { return false }
         var revisionAtStart: UInt64 = 0
         let didStart = queue.sync { () -> Bool in
             guard !isTerminating, !rebuildInProgress else { return false }
@@ -667,13 +668,13 @@ public final class IndexController: @unchecked Sendable {
             saveInProgress = false
             return true
         }
-        guard didStart else { return }
+        guard didStart else { return false }
         do {
             let (replacement, progress) = try scanner.buildReplacementIndex(root: targetPath, directoryDelay: directoryDelay)
             let issues = progress.issues
             let installStarted = Date()
-            try queue.sync {
-                guard !isTerminating else { return }
+            return try queue.sync {
+                guard !isTerminating else { return false }
                 let activityBatch = store.beginActivityBatch(source: .calibration)
                 defer { store.finishActivityBatch(activityBatch) }
                 for issue in issues where issue.code != ENOENT && issue.code != ENOTDIR {
@@ -711,7 +712,8 @@ public final class IndexController: @unchecked Sendable {
                 if !recoveryRequested, !pendingEvents.isEmpty {
                     let pruned = pendingEvents.didPrune
                     let batch = pendingEvents.drain()
-                    processLocked(batch.events, filteredThrough: batch.filteredThrough, allowFullRebuild: !pruned)
+                    processLocked(batch.events, filteredThrough: batch.filteredThrough, earlierSliceFailed: batch.earlierSliceFailed,
+                                  allowFullRebuild: !pruned)
                     didReconcile = true
                 }
                 var event = DiagnosticsEvent(category: "calibration")
@@ -739,6 +741,7 @@ public final class IndexController: @unchecked Sendable {
                     processingScheduled = true
                     queue.async { self.processPendingLocked() }
                 }
+                return true
             }
         } catch {
             queue.sync { rebuildInProgress = false }
@@ -873,9 +876,10 @@ public final class IndexController: @unchecked Sendable {
             processingScheduled = false
             return
         }
-        let pruned = pendingEvents.didPrune
-        let batch = pendingEvents.drain()
-        processLocked(batch.events, filteredThrough: batch.filteredThrough, allowFullRebuild: !pruned)
+        let pruned = pendingEvents.didPrune || pendingEvents.slicingRemovals
+        let batch = pendingEvents.drainLive()
+        processLocked(batch.events, filteredThrough: batch.filteredThrough, earlierSliceFailed: batch.earlierSliceFailed,
+                      allowFullRebuild: !pruned)
         processingScheduled = false
         if !pendingEvents.isEmpty, activeRecoveryGeneration == nil, !rebuildInProgress {
             processingScheduled = true
@@ -920,7 +924,22 @@ public final class IndexController: @unchecked Sendable {
     }
 
     public func calibrationCandidates() -> [(metadata: FileMetadata, allocatedSize: Int64)] {
-        withStore { $0.calibrationCandidates() }
+        withStore { $0.calibrationCandidates(in: 0..<$0.count) }
+    }
+
+    // Do not enumerate millions of mapped records on the serial queue every 15 minutes.
+    private var calibrationCursor = 0
+    public func nextCalibrationCandidates(priority: [String]) -> [(metadata: FileMetadata, allocatedSize: Int64)] {
+        withStore { store in
+            if calibrationCursor >= store.count { calibrationCursor = 0 }
+            let end = min(store.count, calibrationCursor + 4096)
+            defer { calibrationCursor = end }
+            let recent = priority.compactMap { path -> (metadata: FileMetadata, allocatedSize: Int64)? in
+                guard let totals = store.totals(at: path), let metadata = store.record(at: path) else { return nil }
+                return (metadata, totals.allocatedSize)
+            }
+            return recent + store.calibrationCandidates(in: calibrationCursor..<end)
+        }
     }
 
     public func discoverAllocationProbeRows() -> Bool {
@@ -1113,7 +1132,8 @@ public final class IndexController: @unchecked Sendable {
         guard !isTerminating, let snapshotURL, !saveInProgress, !rebuildInProgress else { return }
         let fileMissing = !FileManager.default.fileExists(atPath: snapshotURL.path)
         let overlayExceeded = store.overlayMutationCount >= persistenceOptions.overlayLimit
-        guard fileMissing || overlayExceeded || store.revision != lastSavedRevision else {
+        guard fileMissing || overlayExceeded || store.revision != lastSavedRevision ||
+                store.lastEventID != lastSavedEventID else {
             pendingSave = false
             return
         }
@@ -1128,11 +1148,13 @@ public final class IndexController: @unchecked Sendable {
                 : max(0, lastSaveTime.addingTimeInterval(persistenceOptions.interval).timeIntervalSinceNow)
         let delay = max(requestedDelay, compactionRetryDate.timeIntervalSinceNow)
         pendingSave = true
-        guard !saveTimerScheduled else { return }
-        nextSaveDate = Date().addingTimeInterval(delay)
+        let deadline = Date().addingTimeInterval(delay)
+        // A cursor-only checkpoint must not postpone an urgent overlay flush.
+        guard !saveTimerScheduled || deadline < nextSaveDate.addingTimeInterval(-0.001) else { return }
+        nextSaveDate = deadline
         saveTimerScheduled = true
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
+            guard let self, self.nextSaveDate == deadline else { return }
             self.saveTimerScheduled = false
             self.startDueSaveIfPossible()
         }
@@ -1144,7 +1166,8 @@ public final class IndexController: @unchecked Sendable {
         let overlayExceeded = store.overlayMutationCount >= persistenceOptions.overlayLimit
         guard !hasUnsettledEventWork || overlayExceeded else { return }
         let fileMissing = !FileManager.default.fileExists(atPath: snapshotURL.path)
-        guard fileMissing || overlayExceeded || store.revision != lastSavedRevision else {
+        guard fileMissing || overlayExceeded || store.revision != lastSavedRevision ||
+                store.lastEventID != lastSavedEventID else {
             pendingSave = false
             return
         }
@@ -1342,7 +1365,8 @@ public final class IndexController: @unchecked Sendable {
             guard pendingEvents.append(contentsOf: events, filteredThrough: filteredThrough) else { return }
             liveBatch = nil
         } else {
-            guard let batch = pendingEvents.appendLive(contentsOf: events, filteredThrough: filteredThrough) else { return }
+            guard let batch = pendingEvents.appendLive(contentsOf: events, filteredThrough: filteredThrough,
+                                                        allowRemovalSlices: !awaitingHistory && !deepWorkInProgress) else { return }
             liveBatch = batch
         }
         eventOverflowCount += 1
@@ -1355,9 +1379,9 @@ public final class IndexController: @unchecked Sendable {
             diagnostics.record(event)
         }
         if let liveBatch {
-            // Consume the batch on this serial queue before accepting another
-            // callback. Explicit stream loss still goes through full recovery.
-            processLocked(liveBatch.events, filteredThrough: liveBatch.filteredThrough, allowFullRebuild: false)
+            // Remaining removal slices go through the normal pending-work queue.
+            processLocked(liveBatch.events, filteredThrough: liveBatch.filteredThrough,
+                          earlierSliceFailed: liveBatch.earlierSliceFailed, allowFullRebuild: false)
         }
     }
 
@@ -1391,7 +1415,9 @@ public final class IndexController: @unchecked Sendable {
             recoveryRequested = true
             return
         }
-        bufferPendingEventsLocked(events, filteredThrough: filteredThrough)
+        // Recovery will consume the journal. Draining a live overflow here would
+        // re-enter processLocked with the same loss flag and start recovery twice.
+        pendingEvents.append(contentsOf: events, filteredThrough: filteredThrough)
         if rebuildInProgress {
             recoveryRequested = true
             return
@@ -1672,6 +1698,7 @@ public final class IndexController: @unchecked Sendable {
     private func processLocked(
         _ events: [FileSystemEvent],
         filteredThrough: UInt64 = 0,
+        earlierSliceFailed: Bool = false,
         allowDeferral: Bool = true,
         allowFullRebuild: Bool = true,
         isRecoveryReplay: Bool = false,
@@ -1682,6 +1709,7 @@ public final class IndexController: @unchecked Sendable {
         guard !events.isEmpty else {
             if filteredThrough > 0, finishEventCursorLocked(through: filteredThrough) {
                 store.activity?.caughtUp()
+                scheduleSaveLocked()
             }
             return
         }
@@ -1716,7 +1744,7 @@ public final class IndexController: @unchecked Sendable {
         var delayableDeepPaths = Set<String>()
         var shallowPaths = Set<String>()
         var directMetadata: [String: FileMetadata?] = [:]
-        var processingFailed = false
+        var processingFailed = earlierSliceFailed
         var uncertaintyFlags: UInt32 = 0
         var plannedDeepRootCount = 0
         var estimatedDeepRecordCount = 0
@@ -1901,9 +1929,16 @@ public final class IndexController: @unchecked Sendable {
                 recentDirectoryWork.removeValue(forKey: path)
             }
         }
-        for path in removedPaths {
-            store.remove(at: path)
-            replaceIssues(under: path)
+        for path in removedPaths { store.remove(at: path) }
+        if !removedPaths.isEmpty, !store.coverage.retryPaths.isEmpty {
+            let deleted = Set(removedPaths)
+            let cleared = store.coverage.retryPaths.keys.filter { ReconciliationPlanner.covers($0, roots: deleted) }
+            if !cleared.isEmpty {
+                var remaining = store.coverage.retryPaths
+                for path in cleared { remaining.removeValue(forKey: path) }
+                store.coverage.retryPaths = remaining
+                publishCoverage()
+            }
         }
         for path in parentPaths where !ReconciliationPlanner.covers(path, roots: deepPaths) {
             if let metadata = try? scanner.metadata(at: path) {
@@ -1926,6 +1961,7 @@ public final class IndexController: @unchecked Sendable {
             }
         }
         scheduleDeepWork()
+        if processingFailed && pendingEvents.slicingRemovals { pendingEvents.earlierSliceFailed = true }
         finishEventCursorLocked(through: maximumEventID, processingFailed: processingFailed)
         if let recorder {
             updateQueueMetricsLocked()

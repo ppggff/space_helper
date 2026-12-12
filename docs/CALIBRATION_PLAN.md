@@ -36,10 +36,10 @@
 目录的有效校准时间为：
 
 ```text
-effectiveCalibrationTime = max(globalFullWatermark, sparseLocalCalibrationTime)
+effectiveCalibrationTime = max(globalFullWatermark, lastPartialCalibrationDate, sparseLocalCalibrationTime)
 ```
 
-没有局部记录的目录使用全局水位线。完整校准成功时不逐目录写入记录。记录数量有界，优先保留最近和高风险目录；淘汰只影响调度精度，不影响索引内容。
+调度时排除与未覆盖路径重叠的候选。部分扫描时间只用于安排可读目录的下一次核对，不代表完整校准成功。完整校准成功时不逐目录写入记录。记录数量有界，优先保留最近和高风险目录；淘汰只影响调度精度，不影响索引内容。
 
 ## 局部选择与优先级
 
@@ -64,7 +64,7 @@ effectiveCalibrationTime = max(globalFullWatermark, sparseLocalCalibrationTime)
 - 其他情况保持基准间隔。
 - 自适应不能突破 1–7 天边界；用户修改基准后重新计算下一次时间。
 
-完整校准只有成功完成才能推进全局水位线。权限拒绝、无效路径或中断不能被视为完整覆盖；已有旧子树保留策略继续适用。
+完整校准只有成功完成才能推进全局水位线。权限拒绝、无效路径或中断时仍然保留旧子树。自动调度检查事件队列追平、待处理事件、深扫及保存状态。即使有长期不可读的目录，可读部分仍按计划核对。部分成功按基准间隔再试，未能安装时等待一小时再试。
 
 ## IO 控制与暂停
 

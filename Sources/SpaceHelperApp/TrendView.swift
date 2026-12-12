@@ -72,7 +72,16 @@ struct TrendView<Summary: View>: View {
             inset + plotHeight * (maximum - Double(value)) / span
         }
         let selected = hoverX.flatMap { position in
-            trend.points.min { abs(x($0.date) - position) < abs(x($1.date) - position) }
+            let points = trend.points
+            guard !points.isEmpty else { return nil as ActivityTrendPoint? }
+            var low = 0, high = points.count
+            while low < high {
+                let mid = (low + high) / 2
+                if x(points[mid].date) < position { low = mid + 1 } else { high = mid }
+            }
+            if low == 0 { return points.first }
+            if low == points.count { return points.last }
+            return position - x(points[low - 1].date) <= x(points[low].date) - position ? points[low - 1] : points[low]
         } ?? (trend.points.count == 1 ? trend.points.first : nil)
         let marker = selected.map { CGPoint(x: x($0.date), y: y($0.netBytes)) }
         return ZStack(alignment: .topLeading) {

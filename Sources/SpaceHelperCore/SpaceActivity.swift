@@ -78,6 +78,13 @@ struct MonitoringGap: Codable, Sendable {
     var end: Date
 }
 
+private struct StoppedActivity: Codable, Sendable {
+    var started: Date
+    var seconds: [Int: ActivityBucket]
+    var session: ActivityBucket
+    var startMinute: ActivityBucket?
+}
+
 public struct ActivityArchive: Codable, Sendable {
     var root: String
     var scope: [String]
@@ -91,6 +98,26 @@ public struct ActivityArchive: Codable, Sendable {
     var eventID: UInt64
     var records: Int
     var allocated: Int64
+    fileprivate var stopped: StoppedActivity?
+
+    public var hour: Int { Int(saved.timeIntervalSince1970) / 3600 }
+    public var hasClosedHours: Bool { hours.keys.contains { $0 < hour } }
+
+    // The app only appends live observations to the current hour. A retention
+    // change, clear, import or new session invalidates this optimization.
+    public func recentOnly() -> Self {
+        var recent = self
+        recent.hours = hours.filter { $0.key >= hour }
+        return recent
+    }
+
+    public func addingClosedHours(from base: Self) -> Self? {
+        guard base.root == root, base.scope == scope, base.fileSystemVolumeUUID == fileSystemVolumeUUID,
+              base.began == began, base.saved <= saved, base.hour == hour else { return nil }
+        var merged = self
+        for (key, value) in base.hours where key < hour { merged.hours[key] = value }
+        return merged
+    }
 }
 
 public struct ActivityTrendPoint: Equatable, Sendable {
@@ -204,6 +231,10 @@ public final class SpaceActivity: @unchecked Sendable {
     private var began: Date
     private var retentionDays = 7
     private var skipStartupCorrections = false
+    private var hasShortHistory = true
+    private var revision: UInt64 = 0
+    public var persistenceRevision: UInt64 { lock.withLock { revision } }
+    public var shortHistoryAvailable: Bool { lock.withLock { hasShortHistory } }
 
     func establishBaseline(now: Date = Date()) {
         lock.withLock {
@@ -215,7 +246,9 @@ public final class SpaceActivity: @unchecked Sendable {
 
     public func setRetention(days: Int) {
         lock.withLock {
-            retentionDays = min(365, max(1, days))
+            let next = min(365, max(1, days))
+            if next != retentionDays { revision &+= 1 }
+            retentionDays = next
             prune(at: Int(Date().timeIntervalSince1970))
         }
     }
@@ -232,6 +265,7 @@ public final class SpaceActivity: @unchecked Sendable {
         lock.withLock {
             let hour = Int(now.timeIntervalSince1970) / 3600
             retainIssues(through: hour)
+            if currentIssues != paths { revision &+= 1 }
             currentIssues = paths
             issuesSince = hour
         }
@@ -248,20 +282,23 @@ public final class SpaceActivity: @unchecked Sendable {
     }
 
     public func archive(scope: [String], fileSystemVolumeUUID: String? = nil, eventID: UInt64,
-                        records: Int, allocated: Int64, now: Date = Date()) -> ActivityArchive {
+                        records: Int, allocated: Int64, now: Date = Date(), stopped: Bool = false) -> ActivityArchive {
         lock.withLock {
             let second = Int(now.timeIntervalSince1970)
             retainIssues(through: second / 3600)
             prune(at: second)
             return ActivityArchive(root: root, scope: scope, fileSystemVolumeUUID: fileSystemVolumeUUID, began: began, saved: now,
                                    hours: hours, minutes: minutes, gaps: gaps, unavailable: unavailable,
-                                   eventID: eventID, records: records, allocated: allocated)
+                                   eventID: eventID, records: records, allocated: allocated,
+                                   stopped: stopped ? StoppedActivity(started: started, seconds: seconds,
+                                                                      session: session, startMinute: archivedStartMinute) : nil)
         }
     }
 
     public func restore(_ archive: ActivityArchive, scope: [String], fileSystemVolumeUUID: String? = nil,
-                        eventID: UInt64, records: Int, allocated: Int64) {
+                        eventID: UInt64, records: Int, allocated: Int64, stopped: Bool = false) {
         lock.withLock {
+            hasShortHistory = !stopped
             guard archive.root == root, archive.began <= archive.saved else { return }
             let sameJournalScope = archive.scope == scope
             if let savedVolumeUUID = archive.fileSystemVolumeUUID, let fileSystemVolumeUUID {
@@ -287,6 +324,16 @@ public final class SpaceActivity: @unchecked Sendable {
             skipStartupCorrections = !sameJournalScope || archive.eventID != eventID
                 || archive.records != records || archive.allocated != allocated
             prune(at: Int(started.timeIntervalSince1970))
+            // A normal launch starts a new live session. Only a matching, frozen
+            // index may rehydrate the previous session and its second buckets.
+            if stopped, !skipStartupCorrections, let frozen = archive.stopped,
+               archive.saved == started, frozen.started <= archive.saved {
+                started = frozen.started
+                seconds = frozen.seconds
+                session = frozen.session
+                archivedStartMinute = frozen.startMinute
+                hasShortHistory = true
+            }
         }
     }
 
@@ -294,6 +341,7 @@ public final class SpaceActivity: @unchecked Sendable {
 
     public func clear(now: Date = Date()) {
         lock.withLock {
+            revision &+= 1
             began = now
             started = now
             session = ActivityBucket()
@@ -310,6 +358,7 @@ public final class SpaceActivity: @unchecked Sendable {
             guard date <= started, started.timeIntervalSince(date) <= Double(retentionDays * 86400),
                   PathRules.contains(path, under: root) else { return }
             let hour = Int(date.timeIntervalSince1970) / 3600
+            revision &+= 1
             began = min(began, date)
             hours[hour, default: ActivityBucket()].add(path, bytes: delta, source: .live)
             hours[hour]?.compact(root: root, limit: 1024)
@@ -317,8 +366,9 @@ public final class SpaceActivity: @unchecked Sendable {
         }
     }
 
-    public init(root: String, now: Date = Date()) {
+    public init(root: String, now: Date = Date(), stopped: Bool = false) {
         self.root = root
+        hasShortHistory = !stopped
         started = now
         began = now
     }
@@ -347,6 +397,7 @@ public final class SpaceActivity: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if skipStartupCorrections && (source == .replay || source == .recovery) { return }
+        revision &+= 1
         if lastSecond / 3600 != second / 3600 { prune(at: second) }
         if lastSecond != second {
             seconds = seconds.filter { $0.key > second - 60 }

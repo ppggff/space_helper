@@ -1,4 +1,8 @@
 /* Simplified Chinese source strings and their English translations. */
+"索引清理失败，将在下次启动时重试" = "Index cleanup failed. It will be retried on the next launch.";
+"此区间无历史读数" = "No saved readings for this interval";
+"校准未覆盖全部路径" = "Calibration could not cover all paths";
+"无法读取原设置，已暂停保存。请检查设置文件并重新启动。" = "Could not read settings. Saving is paused. Check the settings file and restart.";
 "已删除或移走" = "Deleted or moved";
 "当前未纳入索引" = "Currently unindexed";
 "全部变化" = "All Changes";

@@ -13,6 +13,8 @@ struct CalibrationJournal: Codable, Sendable {
     var version = 1
     var volumeUUID: String?
     var lastFullCalibrationDate: Date?
+    // Basis for readable subtrees only. Never promote partial success to a full watermark.
+    var lastPartialCalibrationDate: Date?
     var nextFullCalibrationDate: Date?
     var lastFullAllocatedBytes: Int64 = 0
     var lastFullDeviationBytes: Int64 = 0
@@ -20,7 +22,18 @@ struct CalibrationJournal: Codable, Sendable {
 
     func effectiveDate(for metadata: FileMetadata) -> Date {
         let local = localRecords[String(metadata.identity.fileID)].map { $0.date } ?? .distantPast
-        return max(lastFullCalibrationDate ?? .distantPast, local)
+        return max(lastFullCalibrationDate ?? .distantPast, lastPartialCalibrationDate ?? .distantPast, local)
+    }
+
+    mutating func recordPartial(date: Date, baseDays: Int) {
+        lastPartialCalibrationDate = date
+        nextFullCalibrationDate = date.addingTimeInterval(Double(min(7, max(1, baseDays))) * 86_400)
+    }
+
+    func fullDue(at date: Date, interval: TimeInterval) -> Bool {
+        guard interval.isFinite else { return false }
+        if let nextFullCalibrationDate { return date >= nextFullCalibrationDate }
+        return lastFullCalibrationDate.map { date.timeIntervalSince($0) >= interval } ?? true
     }
 
     func isRisky(_ metadata: FileMetadata) -> Bool {
@@ -63,6 +76,7 @@ struct CalibrationJournal: Codable, Sendable {
             }
         }
         lastFullCalibrationDate = date
+        lastPartialCalibrationDate = nil
         nextFullCalibrationDate = date.addingTimeInterval(TimeInterval(days * 86400))
         lastFullAllocatedBytes = currentAllocated
         lastFullDeviationBytes = deviation

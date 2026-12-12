@@ -2,6 +2,18 @@ import XCTest
 @testable import SpaceHelperCore
 
 final class IdentityIndexTests: XCTestCase {
+    func testDeletionChurnCompactsWithoutGrowingTheTable() {
+        let table = IdentityIndex()
+        func key(_ row: UInt32) -> FileIdentity { FileIdentity(deviceID: 1, fileID: UInt64(row) + 1) }
+        let capacity = table.capacity
+        for i: UInt32 in 0..<100_000 {
+            table.set(i, for: key(i), identityAt: key)
+            table.removeValue(forKey: key(i), identityAt: key)
+        }
+        XCTAssertEqual(table.count, 0)
+        XCTAssertEqual(table.capacity, capacity)
+    }
+
     func testMappedIdentityTagsPreserveHardLinksAndWideRowIDs() throws {
         let fixture = FileManager.default.temporaryDirectory.appendingPathComponent("space-helper-identity-\(UUID())")
         try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)

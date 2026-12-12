@@ -617,16 +617,28 @@ struct ChangeView: View {
         scope?.wrappedValue != .directory
     }
 
-    private var changes: [(path: String, delta: Int64)] {
-        let sorted = model.directoryChanges.sorted {
-            $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+    static func highlights(_ changes: [String: Int64]) -> [(path: String, delta: Int64)] {
+        typealias Entry = (path: String, delta: Int64)
+        var growth: [Entry] = [], shrinkage: [Entry] = []
+        func insert(_ entry: Entry, into list: inout [Entry]) {
+            func precedes(_ other: Entry) -> Bool {
+                if entry.delta != other.delta { return entry.delta.magnitude > other.delta.magnitude }
+                return entry.delta > 0 ? entry.path < other.path : entry.path > other.path
+            }
+            if list.count == 2 && !precedes(list[1]) { return }
+            if list.count == 2 { list.removeLast() }
+            if let first = list.first, precedes(first) { list.insert(entry, at: 0) }
+            else { list.append(entry) }
         }
-        return (Array(sorted.prefix(while: { $0.value > 0 }).prefix(2)) +
-                Array(sorted.reversed().prefix(while: { $0.value < 0 }).prefix(2))).map { ($0.key, $0.value) }
+        for (path, delta) in changes where delta != 0 {
+            if delta > 0 { insert((path, delta), into: &growth) }
+            else { insert((path, delta), into: &shrinkage) }
+        }
+        return growth + shrinkage
     }
 
     var body: some View {
-        let changes = changes
+        let changes = showsDisk ? [] : Self.highlights(model.directoryChanges)
         panel(changes: changes)
         .task(id: showsDisk ? [:] : Dictionary(uniqueKeysWithValues: changes)) {
             guard !showsDisk else { return }
@@ -703,7 +715,7 @@ struct ChangeView: View {
         return TrendChartSummary(detail: detail, help: help) {
             HStack(spacing: zoom.points(5)) {
                 Text(language.text("净变化")).font(zoom.caption2).foregroundStyle(.secondary)
-                Text(language.signedBytes(model.intervalChangeBytes))
+                Text(model.intervalAvailable ? language.signedBytes(model.intervalChangeBytes) : "—")
                     .font(zoom.subheadline.monospacedDigit().weight(.semibold))
                     .foregroundStyle(MetricView.changeTint(model.intervalChangeBytes))
                     .layoutPriority(1)
@@ -722,7 +734,9 @@ struct ChangeView: View {
             Button(language.text("查看全部变化")) { showsHistory = true }
                 .buttonStyle(PanelLinkStyle())
         }
-        if changes.isEmpty {
+        if !model.intervalAvailable {
+            Text(language.text("此区间无历史读数")).font(zoom.caption2).foregroundStyle(.secondary)
+        } else if changes.isEmpty {
             Text(language.text("此区间暂无空间变化")).font(zoom.caption2).foregroundStyle(.secondary)
         } else {
             ForEach(changes, id: \.path) { path, delta in
@@ -819,7 +833,11 @@ struct DirectoryTableView: View {
                     }
                 } else if isSearching || model.hasDirectoryContents && model.currentDirectoryTotals != nil {
                     let changes = isSearching ? [:] : model.directoryChanges
-                    let rows = showsRapid ? rapidResults(from: model.results, changes: changes) : model.tableResults
+                    let rows = showsRapid ? model.rapidRows(threshold: rapidChangeThreshold.wrappedValue,
+                                                           direction: rapidChangeDirection.wrappedValue,
+                                                           sort: rapidChangeSort.wrappedValue) {
+                        rapidResults(from: model.results, changes: changes)
+                    } : model.tableResults
                     directoryList(rows, changes: changes, compact: compact, isSearching: isSearching,
                                   showsRapid: showsRapid, total: total, isPreview: false)
                         .id(model.currentDirectoryPath)

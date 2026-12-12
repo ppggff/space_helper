@@ -1468,6 +1468,65 @@ final class RecoveryTransactionTests: XCTestCase {
         controller.stop()
     }
 
+    func testLargeLossNotificationStartsOneRecovery() throws {
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: DirectoryScanner(), factory: factory)
+        try controller.start()
+        defer { controller.stop() }
+        XCTAssertTrue(waitUntil { controller.currentStatus().eventQueueCaughtUp })
+        var events = (0...EventJournal.defaultLimit).map {
+            FileSystemEvent(path: temporaryDirectory.path + "/gone-\($0)",
+                            flags: UInt32(kFSEventStreamEventFlagItemRemoved), eventID: UInt64($0 + 2))
+        }
+        events.append(FileSystemEvent(path: temporaryDirectory.path,
+                                      flags: UInt32(kFSEventStreamEventFlagUserDropped), eventID: 6000))
+        controller.process(events)
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
+        XCTAssertEqual(factory.watchers.count, 2)
+    }
+
+    func testDeletionSlicesYieldToReadersBeforeCommittingTheirCursor() throws {
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: DirectoryScanner(), factory: factory)
+        try controller.start()
+        defer { controller.stop() }
+        XCTAssertTrue(waitUntil { controller.currentStatus().eventQueueCaughtUp })
+        let root = temporaryDirectory.path
+        let flags = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemIsDir)
+        let issues = (0..<347).map { ScanIssue(path: root + "/restricted-\($0)", code: EACCES) }
+        controller.withStore { $0.recordScanCoverage(excludedPaths: [], issues: issues, since: 1) }
+        var cursor: UInt64 = 1
+        for size in [4097, 15000, 30000] {
+            let events = (1...size).map { FileSystemEvent(path: root + "/gone-\($0)", flags: flags, eventID: cursor + UInt64($0)) }
+            let start = ProcessInfo.processInfo.systemUptime
+            factory.watchers[0].emit(events)
+            let firstCursor = controller.withStore { $0.lastEventID }
+            let read = ProcessInfo.processInfo.systemUptime
+            XCTAssertEqual(firstCursor, cursor)
+            cursor += UInt64(size)
+            XCTAssertTrue(waitUntil { controller.withStore { $0.lastEventID } == cursor })
+            XCTAssertTrue(controller.currentStatus().eventQueueCaughtUp)
+            XCTAssertEqual(controller.coverageIssues().count, issues.count)
+            print("LIVE_DELETE count=\(size) firstReadMs=\((read - start) * 1000) totalMs=\((ProcessInfo.processInfo.systemUptime - start) * 1000)")
+        }
+    }
+
+    func testBatchRemovalOnlyClearsIssuesUnderDeletedSubtrees() throws {
+        let root = temporaryDirectory.path
+        let store = IndexStore(rootPath: root, records: try DirectoryScanner().scan(root: root).records)
+        let flags = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemIsDir)
+        let events = (0..<5000).map { FileSystemEvent(path: root + "/gone-\($0)", flags: flags, eventID: UInt64($0 + 2)) }
+        let other = (0..<347).map { ScanIssue(path: root + "/gone-0-extra-\($0)", code: EACCES) }
+        store.recordScanCoverage(excludedPaths: [], issues: other + [ScanIssue(path: root + "/gone-1/child", code: EPERM),
+                                                                    ScanIssue(path: root + "/gone-0", code: EACCES)], since: 1)
+        let controller = IndexController(rootPath: root, store: store)
+        let start = ProcessInfo.processInfo.systemUptime
+        controller.process(events)
+        print("DELETE_BATCH count=5000 remaining=347 ms=\((ProcessInfo.processInfo.systemUptime - start) * 1000)")
+        XCTAssertEqual(Set(controller.coverageIssues().map(\.path)), Set(other.map(\.path)))
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 5001)
+    }
+
     func testExcludedBurstAdvancesCheckpointWithoutIndexWork() throws {
         let root = temporaryDirectory.appendingPathComponent("root")
         let excluded = root.appendingPathComponent("excluded")
@@ -1489,6 +1548,7 @@ final class RecoveryTransactionTests: XCTestCase {
         try controller.saveSnapshot(to: checkpoint)
         let revision = controller.withStore { $0.revision }
 
+        controller.configurePersistence(at: checkpoint, options: PersistenceOptions(interval: 0.1))
         let first = 100, last = 5_099
         let flags = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile)
         factory.watchers[0].emit((first...last).map {
@@ -1497,7 +1557,7 @@ final class RecoveryTransactionTests: XCTestCase {
         })
         XCTAssertTrue(waitUntil { controller.currentStatus().processedEventID == UInt64(last) })
         XCTAssertEqual(controller.withStore { $0.revision }, revision)
-        try controller.flushCheckpoint()
+        XCTAssertTrue(waitUntil { controller.currentStatus().checkpointEventID == UInt64(last) })
         let snapshots = SnapshotStore()
         let restored = try snapshots.store(from: snapshots.load(from: checkpoint))
         XCTAssertEqual(restored.lastEventID, UInt64(last))

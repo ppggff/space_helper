@@ -91,6 +91,10 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: zoom.points(8)) {
+            if catalog.settingsReadFailed {
+                Text(language.text("无法读取原设置，已暂停保存。请检查设置文件并重新启动。"))
+                    .foregroundStyle(.orange)
+            }
             HStack(spacing: zoom.points(6)) {
                 monitoringLocation.lineLimit(1).help(model.rootPath)
                 if showsSearch {
@@ -170,6 +174,10 @@ struct ContentView: View {
         if catalog.stoppingFiles && !catalog.fileMonitoringRequested {
             Button(language.text("正在停止…")) {}.disabled(true)
         } else if catalog.fileMonitoringRequested {
+            if let warning = catalog.diskAccessStatus.failureMessage {
+                Button(language.text("重新验证")) { _ = catalog.verifyDiskAccess() }
+                    .help(language.text(warning))
+            }
             Button(language.text("停止"), action: catalog.stopFolderMonitoring)
                 .help(language.text("停止监控所有文件夹"))
                 .accessibilityIdentifier("stop-all-folders")
@@ -417,13 +425,13 @@ struct ContentView: View {
                                    availableCapacity: model.availableCapacity, totalCapacity: model.totalCapacity)
             MetricView(
                 title: language.text("当前目录净变化"),
-                value: model.recordsCount > 0 ? language.signedBytes(model.intervalChangeBytes) : "—",
+                value: model.recordsCount > 0 && model.intervalAvailable ? language.signedBytes(model.intervalChangeBytes) : "—",
                 detail: language.text(model.changeInterval.label),
                 tint: MetricView.changeTint(model.intervalChangeBytes)
             )
             MetricView(
                 title: language.text("当前目录净速率"),
-                value: model.recordsCount > 0 ? language.rate(model.directoryRatePerSecond) : "—",
+                value: model.recordsCount > 0 && model.shortHistoryAvailable ? language.rate(model.directoryRatePerSecond) : "—",
                 detail: language.text(model.stoppedAt == nil ? "最近 60 秒 · 实时变化" : "停止时的读数"),
                 tint: MetricView.changeTint(Int64(model.directoryRatePerSecond.rounded()))
             )

@@ -1025,8 +1025,8 @@ public final class IndexStore {
             || (logical > allocated && logical - allocated >= 256 * 1024 * 1024)
     }
 
-    func calibrationCandidates() -> [(metadata: FileMetadata, allocatedSize: Int64)] {
-        (0..<count).compactMap { id in
+    func calibrationCandidates(in range: Range<Int>) -> [(metadata: FileMetadata, allocatedSize: Int64)] {
+        range.compactMap { id in
             let id = UInt32(id)
             guard isLive(id), value(.kinds, id, as: UInt8.self) == ItemKind.directory.rawValue else { return nil }
             return (metadata(id), totals(of: id).allocatedSize)

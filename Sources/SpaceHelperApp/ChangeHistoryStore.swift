@@ -4,6 +4,7 @@ import SpaceHelperCore
 struct StoredChangeHistory: Codable, Sendable {
     var version = 1
     var activity: ActivityArchive?
+    var baseID: UUID?
     var rootSamples: [ChangeSample] = []
     var directorySamples: [String: [ChangeSample]] = [:]
 }
@@ -11,6 +12,10 @@ struct StoredChangeHistory: Codable, Sendable {
 enum ChangeHistoryStore {
     static func activityURL(for snapshot: URL) -> URL {
         snapshot.deletingPathExtension().appendingPathExtension("activity.json")
+    }
+
+    static func recentURL(for history: URL) -> URL {
+        history.appendingPathExtension("recent")
     }
 
     static func legacyURL(for snapshot: URL) -> URL {
@@ -43,11 +48,43 @@ enum ChangeHistoryStore {
 
     private static let writeQueue = DispatchQueue(label: "com.spacehelper.change-history")
 
-    static func load(from url: URL) -> StoredChangeHistory? {
+    private static func read(_ url: URL) -> StoredChangeHistory? {
         guard let data = try? Data(contentsOf: url),
               let history = try? JSONDecoder().decode(StoredChangeHistory.self, from: data),
               history.version == 1 else { return nil }
         return history
+    }
+
+    static func load(from url: URL) -> StoredChangeHistory? {
+        writeQueue.sync {
+            guard var base = read(url) else { return nil }
+            if let id = base.baseID, let original = base.activity,
+               let recent = read(recentURL(for: url)), recent.baseID == id,
+               let merged = recent.activity?.addingClosedHours(from: original) {
+                base.activity = merged
+            }
+            return base
+        }
+    }
+
+    // Only accessed on writeQueue. A new session always establishes its own base.
+    final class Writer: @unchecked Sendable {
+        private var base: (id: UUID, hour: Int)?
+
+        func save(_ archive: ActivityArchive, to url: URL, periodic: Bool) throws {
+            try writeQueue.sync {
+                let recent = recentURL(for: url)
+                if periodic, let base, archive.hour == base.hour, FileManager.default.fileExists(atPath: url.path) {
+                    try write(StoredChangeHistory(activity: archive.recentOnly(), baseID: base.id), to: recent)
+                    return
+                }
+                let id = periodic && archive.hasClosedHours ? UUID() : nil
+                try write(StoredChangeHistory(activity: archive, baseID: id), to: url)
+                base = id.map { ($0, archive.hour) }
+                // A crash before cleanup is safe. The new base cannot match the old sidecar.
+                try? FileManager.default.removeItem(at: recent)
+            }
+        }
     }
 
     static func saveSync(_ history: StoredChangeHistory, to url: URL) throws {
@@ -59,6 +96,7 @@ enum ChangeHistoryStore {
     static func delete(at url: URL) {
         writeQueue.sync {
             try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: recentURL(for: url))
         }
     }
 

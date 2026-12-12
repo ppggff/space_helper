@@ -31,11 +31,7 @@ final class IdentityIndex {
     }
 
     func set(_ recordID: UInt32, for identity: FileIdentity, identityAt: (UInt32) -> FileIdentity) {
-        let capacity = (count + tombstones + 1) * 10 >= recordIDs.count * 7 ? recordIDs.count * 2 : recordIDs.count
-        let widen = recordID > rowMask
-        if capacity != recordIDs.count || widen {
-            rehash(capacity, identityAt: identityAt, widen: widen)
-        }
+        prepareInsert(1, widen: recordID > rowMask, identityAt: identityAt)
         let mask = rowMask
         let inserted = recordIDs.withUnsafeMutableBufferPointer {
             Self.insert(recordID, for: identity, into: $0, rowMask: mask, identityAt: identityAt)
@@ -43,12 +39,19 @@ final class IdentityIndex {
         if inserted { count += 1 }
     }
 
-    func set(_ rows: Range<UInt32>, identityAt: (UInt32) -> FileIdentity) {
-        let possibleCount = count + tombstones + rows.count
+    private func prepareInsert(_ incoming: Int, widen: Bool, identityAt: (UInt32) -> FileIdentity) {
+        let live = count + incoming
         var capacity = recordIDs.count
-        while possibleCount * 10 >= capacity * 7 { capacity *= 2 }
-        let widen = !rows.isEmpty && rows.upperBound - 1 > rowMask
-        if capacity > recordIDs.count || widen { rehash(capacity, identityAt: identityAt, widen: widen) }
+        guard widen || (live + tombstones) * 10 >= capacity * 7 else { return }
+        // Keep headroom after rebuilding, but never grow just to store deleted entries.
+        while live * 10 >= capacity * 7 { capacity *= 2 }
+        if !widen && capacity == recordIDs.count && live * 10 > capacity * 6 { capacity *= 2 }
+        rehash(capacity, identityAt: identityAt, widen: widen)
+    }
+
+    func set(_ rows: Range<UInt32>, identityAt: (UInt32) -> FileIdentity) {
+        guard !rows.isEmpty else { return }
+        prepareInsert(rows.count, widen: rows.upperBound - 1 > rowMask, identityAt: identityAt)
 
         var added = 0
         let mask = rowMask

@@ -463,10 +463,15 @@ extension SelfTest {
         host.frame = NSRect(x: 0, y: 0, width: 500, height: 300)
         host.layoutSubtreeIfNeeded()
         updates.send(.began)
+        var layoutMS: [Double] = []
         for position in 1...120 {
+            let started = ProcessInfo.processInfo.systemUptime
             updates.send(.moved(CGFloat(position)))
             host.layoutSubtreeIfNeeded()
+            layoutMS.append((ProcessInfo.processInfo.systemUptime - started) * 1000)
         }
+        layoutMS.sort()
+        print("SWIPE_LAYOUT samples=120 p50_ms=\(layoutMS[59]) p95_ms=\(layoutMS[113]) max_ms=\(layoutMS[119])")
         guard previews <= 1 else { throw Failure("Rebuilt the directory preview during a swipe") }
         updates.send(.ended(.back))
         host.layoutSubtreeIfNeeded()

@@ -4,6 +4,26 @@ import XCTest
 @testable import SpaceHelperCore
 
 final class ActivityTests: XCTestCase {
+    func testStoppedReadingsAreBoundToCheckpointAndNeverBecomeNewLiveSession() throws {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let now = start + 7
+        let live = SpaceActivity(root: "/r", now: start)
+        live.record(["/r/d/a": 65536], source: .live, now: start + 1)
+        let saved = live.archive(scope: ["vol"], eventID: 8, records: 3, allocated: 65536, now: now, stopped: true)
+        let archive = try JSONDecoder().decode(ActivityArchive.self, from: JSONEncoder().encode(saved))
+        for (stopped, id) in [(true, UInt64(8)), (false, 8), (true, 9)] {
+            let copy = SpaceActivity(root: "/r", now: now)
+            copy.restore(archive, scope: ["vol"], eventID: id, records: 3, allocated: 65536, stopped: stopped)
+            let report = copy.report(directory: "/r/d", interval: 60, now: now)
+            let expected: Int64 = stopped && id == 8 ? 65536 : 0
+            XCTAssertEqual(report.net, expected)
+            XCTAssertEqual(report.directoryRate, Double(expected) / 7)
+            XCTAssertEqual(report.rootSession, expected)
+            XCTAssertEqual(copy.shortHistoryAvailable, !stopped || id == 8)
+            XCTAssertEqual(copy.report(directory: "/r", interval: 3600, now: now).net, 65536)
+        }
+    }
+
     func testPanKeepsRecentStepsAndCountsPartialBucketsOnce() {
         let start = Date(timeIntervalSince1970: 360_000)
         let activity = SpaceActivity(root: "/r", now: start)

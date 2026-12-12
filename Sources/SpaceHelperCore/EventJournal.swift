@@ -8,12 +8,15 @@ struct EventJournal {
         var events: [FileSystemEvent] = []
         // Filtered events advance the stream without triggering path reconciliation.
         var filteredThrough: UInt64 = 0
+        var earlierSliceFailed = false
     }
 
     private let rootPath: String
     private let rootPrefix: String?
     private let limit: Int
     private var eventsByPath: [String: FileSystemEvent] = [:]
+    private(set) var slicingRemovals = false
+    var earlierSliceFailed = false
     private var uncertaintyEvent: FileSystemEvent?
     private var historyDoneEvent: FileSystemEvent?
     private var oldestEventDate: Date?
@@ -71,14 +74,30 @@ struct EventJournal {
         return true
     }
 
-    // On the live index queue we can consume a full batch immediately. Never
-    // turn known directory events into a recursive scan of their common parent.
-    // Keep an entire callback together, including its history and cursor fences.
-    mutating func appendLive(contentsOf incoming: [FileSystemEvent], filteredThrough: UInt64) -> Batch? {
+    // Keep mixed callbacks, stream loss and history fences atomic. Only pure
+    // removals can yield between slices without separating the two sides of a move.
+    mutating func appendLive(contentsOf incoming: [FileSystemEvent], filteredThrough: UInt64,
+                             allowRemovalSlices: Bool = false) -> Batch? {
         merge(incoming, filteredThrough: filteredThrough)
         guard eventsByPath.count > limit else { return nil }
         if containsUncertainty { eventsByPath.removeAll(keepingCapacity: true) }
-        return drain()
+        let removed = UInt32(kFSEventStreamEventFlagItemRemoved)
+        let allowed = removed | UInt32(kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemIsFile |
+                                        kFSEventStreamEventFlagItemIsSymlink | kFSEventStreamEventFlagOwnEvent)
+        // Under sustained pressure drain the backlog before accepting a second
+        // oversized callback, rather than growing an unbounded queue.
+        slicingRemovals = allowRemovalSlices && !slicingRemovals && historyDoneEvent == nil && !containsUncertainty
+            && eventsByPath.values.allSatisfy { $0.flags & removed != 0 && $0.flags & ~allowed == 0 }
+        return drainLive()
+    }
+
+    mutating func drainLive() -> Batch {
+        guard slicingRemovals, eventsByPath.count > 512 else { return drain() }
+        // Retaining work in this journal keeps the existing cursor, save and
+        // recovery fences active. Only the final drain carries filteredThrough.
+        let slice = Array(eventsByPath.values.prefix(512))
+        for event in slice { eventsByPath.removeValue(forKey: event.path) }
+        return Batch(events: slice, earlierSliceFailed: earlierSliceFailed)
     }
 
     private mutating func merge(_ incoming: [FileSystemEvent], filteredThrough: UInt64) {
@@ -174,7 +193,7 @@ struct EventJournal {
     }
 
     mutating func drain() -> Batch {
-        let result = Batch(events: events, filteredThrough: filteredThrough)
+        let result = Batch(events: events, filteredThrough: filteredThrough, earlierSliceFailed: earlierSliceFailed)
         removeAll()
         return result
     }
@@ -187,6 +206,8 @@ struct EventJournal {
         latestEventID = 0
         filteredThrough = 0
         didPrune = false
+        slicingRemovals = false
+        earlierSliceFailed = false
     }
 
 }

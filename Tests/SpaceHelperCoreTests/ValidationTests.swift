@@ -563,6 +563,25 @@ final class ValidationTests: XCTestCase {
         XCTAssertTrue(journal.isEmpty)
     }
 
+    func testSlicedRemovalsKeepFailureAndFilteredFenceUntilLastDrain() throws {
+        var journal = EventJournal(rootPath: "/")
+        let flags = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemIsDir)
+        let events = (1...5000).map { FileSystemEvent(path: "/gone-\($0)", flags: flags, eventID: UInt64($0)) }
+        let first = try XCTUnwrap(journal.appendLive(contentsOf: events, filteredThrough: 6010, allowRemovalSlices: true))
+        XCTAssertEqual(first.filteredThrough, 0)
+        XCTAssertEqual(first.events.count, 512)
+        journal.earlierSliceFailed = true
+        var paths = Set(first.events.map(\.path))
+        while !journal.isEmpty {
+            let next = journal.drainLive()
+            XCTAssertTrue(next.earlierSliceFailed)
+            paths.formUnion(next.events.map(\.path))
+            XCTAssertEqual(next.filteredThrough, journal.isEmpty ? 6010 : 0)
+        }
+        XCTAssertEqual(paths, Set(events.map(\.path)))
+        XCTAssertFalse(journal.earlierSliceFailed)
+    }
+
     func testLiveBurstDrainsExactPathsAndPreservesFences() throws {
         var journal = EventJournal(rootPath: "/", limit: 2)
         let mustScan = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
