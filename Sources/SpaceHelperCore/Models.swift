@@ -284,6 +284,15 @@ public enum PathRules {
         return normalized.isEmpty ? "." : normalized
     }
 
+    static func parentOfNormalizedPath(_ path: String) -> String? {
+        // The caller has already normalized the path. Keep parent keys in
+        // native UTF-8 so lookups do not repeatedly bridge through NSString.
+        guard path != "/" else { return nil }
+        let bytes = path.utf8
+        guard let separator = bytes.lastIndex(of: 47), separator != bytes.startIndex else { return "/" }
+        return String(decoding: bytes[..<separator], as: UTF8.self)
+    }
+
     public static func parent(of path: String) -> String? {
         guard path != "/" else { return nil }
         let parent = NSString(string: path).deletingLastPathComponent

@@ -234,6 +234,26 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(activity.report(directory: "/r", interval: 60, now: now).rootRate, 0)
     }
 
+    func testCompactionPreservesPriorityAncestorsAndCorrections() throws {
+        let root = "/资料"
+        var bucket = ActivityBucket()
+        let entries: [String: Int64] = [
+            root: 10, root + "/甲": 1, root + "/乙": -1, root + "/甲/目录": 2,
+            root + "/甲/目录/大": .min, root + "/乙/a": -99, root + "/乙/b": 99
+        ]
+        for (path, bytes) in entries { bucket.add(path, bytes: bytes, source: .replay) }
+        for i in 0..<20 { bucket.add(root + "/甲/小-\(i)", bytes: 3, source: .live) }
+        let encoded = try JSONEncoder().encode(bucket)
+        bucket = try JSONDecoder().decode(ActivityBucket.self, from: encoded)
+        bucket.compact(root: root, limit: 6)
+        let expected = entries.filter { $0.key != root + "/乙/b" }
+        XCTAssertEqual(bucket.paths, expected)
+        XCTAssertEqual(bucket.sources[ActivitySource.replay.rawValue], expected)
+        XCTAssertEqual(bucket.children(of: root + "/甲"), [root + "/甲/目录"])
+        XCTAssertEqual(bucket.children(of: root + "/乙"), [root + "/乙/a"])
+        XCTAssertTrue(bucket.limited)
+    }
+
     func testSparseOverflowKeepsRootAndLargeBranchesWithoutInventingDeletions() {
         let now = Date()
         let activity = SpaceActivity(root: "/r", now: now)

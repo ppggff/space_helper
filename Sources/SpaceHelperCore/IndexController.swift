@@ -93,6 +93,19 @@ struct UncheckedTransfer<Value>: @unchecked Sendable {
 }
 
 enum ReconciliationPlanner {
+    // For wide bursts, walk a path's ancestors instead of comparing every
+    // pair of siblings. Inputs are normalized, absolute index keys.
+    static func covers(_ path: String, roots: Set<String>) -> Bool {
+        if roots.isEmpty { return false }
+        if roots.count == 1, let root = roots.first { return PathRules.contains(path, under: root) }
+        var current = path
+        while !roots.contains(current) {
+            guard let parent = PathRules.parentOfNormalizedPath(current) else { return false }
+            current = parent
+        }
+        return true
+    }
+
     static func shouldRebuildAll(recordCount: Int, directPathCount: Int, deepRootCount: Int, estimatedDeepRecords: Int) -> Bool {
         // Many new directories can be cheap compared with the rest of a startup
         // volume. Count their known minimum cost against the size of the index.
@@ -1324,15 +1337,27 @@ public final class IndexController: @unchecked Sendable {
     }
 
     private func bufferPendingEventsLocked(_ events: [FileSystemEvent], filteredThrough: UInt64 = 0) {
-        if pendingEvents.append(contentsOf: events, filteredThrough: filteredThrough) {
-            eventOverflowCount += 1
-            if let diagnostics {
-                var event = DiagnosticsEvent(category: "event_overflow")
-                event.events = pendingEvents.count
-                event.eventID = pendingEvents.latestEventID
-                event.details = ["limit": String(EventJournal.defaultLimit), "incoming": String(events.count), "scope": "live"]
-                diagnostics.record(event)
-            }
+        let liveBatch: EventJournal.Batch?
+        if rebuildInProgress {
+            guard pendingEvents.append(contentsOf: events, filteredThrough: filteredThrough) else { return }
+            liveBatch = nil
+        } else {
+            guard let batch = pendingEvents.appendLive(contentsOf: events, filteredThrough: filteredThrough) else { return }
+            liveBatch = batch
+        }
+        eventOverflowCount += 1
+        if let diagnostics {
+            var event = DiagnosticsEvent(category: "event_overflow")
+            event.events = liveBatch?.events.count ?? pendingEvents.count
+            event.eventID = liveBatch?.events.lazy.map(\.eventID).max() ?? pendingEvents.latestEventID
+            event.details = ["limit": String(EventJournal.defaultLimit), "incoming": String(events.count),
+                             "scope": "live", "action": liveBatch == nil ? "compact" : "drain"]
+            diagnostics.record(event)
+        }
+        if let liveBatch {
+            // Consume the batch on this serial queue before accepting another
+            // callback. Explicit stream loss still goes through full recovery.
+            processLocked(liveBatch.events, filteredThrough: liveBatch.filteredThrough, allowFullRebuild: false)
         }
     }
 
@@ -1816,15 +1841,15 @@ public final class IndexController: @unchecked Sendable {
         }
         plannedDirectPathCount = directMetadata.count
         if !deepPaths.isEmpty {
-            var uniqueRoots: [String] = []
-            for path in deepPaths.sorted(by: { $0.count < $1.count }) {
-                if !uniqueRoots.contains(where: { PathRules.contains(path, under: $0) }) {
-                    uniqueRoots.append(path)
+            if deepPaths.count > 1 {
+                let roots = deepPaths
+                deepPaths = roots.filter { path in
+                    guard let parent = PathRules.parentOfNormalizedPath(path) else { return true }
+                    return !ReconciliationPlanner.covers(parent, roots: roots)
                 }
             }
-            deepPaths = Set(uniqueRoots)
-            plannedDeepRootCount = uniqueRoots.count
-            estimatedDeepRecordCount = uniqueRoots.reduce(0) { result, path in
+            plannedDeepRootCount = deepPaths.count
+            estimatedDeepRecordCount = deepPaths.reduce(0) { result, path in
                 let totals = store.totals(at: path)
                 return result + Int(totals?.fileCount ?? 0) + Int(totals?.directoryCount ?? 0)
             }
@@ -1853,7 +1878,9 @@ public final class IndexController: @unchecked Sendable {
         var removedPaths: [String] = []
         // Install reported descendants even when their larger background scope
         // is waiting or has inaccessible siblings. Parents must attach first.
-        for (path, metadata) in directMetadata.sorted(by: { $0.key.count < $1.key.count }) {
+        let ordered = directMetadata.map { (path: $0.key, metadata: $0.value, length: $0.key.count) }
+            .sorted { $0.length < $1.length }
+        for (path, metadata, _) in ordered {
             if let parent = PathRules.parent(of: path) {
                 parentPaths.insert(parent)
                 recentDirectoryWork[parent] = Date()
@@ -1878,18 +1905,18 @@ public final class IndexController: @unchecked Sendable {
             store.remove(at: path)
             replaceIssues(under: path)
         }
-        for path in parentPaths where !deepPaths.contains(where: { PathRules.contains(path, under: $0) }) {
+        for path in parentPaths where !ReconciliationPlanner.covers(path, roots: deepPaths) {
             if let metadata = try? scanner.metadata(at: path) {
                 _ = store.apply(metadata)
             }
         }
 
-        for path in deepPaths.sorted(by: { $0.count < $1.count }) {
-            if store.activity != nil, source != .live { activityDeepSources[path] = source }
-            enqueueDeepWorkLocked(path, allowInitialDelay: delayableDeepPaths.contains(path))
+        if store.activity != nil, source != .live {
+            for path in deepPaths { activityDeepSources[path] = source }
         }
+        enqueueDeepWorkLocked(deepPaths, delayable: delayableDeepPaths)
         scheduleDeepWork()
-        for path in shallowPaths where !deepPaths.contains(where: { PathRules.contains(path, under: $0) }) {
+        for path in shallowPaths where !ReconciliationPlanner.covers(path, roots: deepPaths) {
             do {
                 try reconcileLocked(path: path, deep: false, prepared: preparedListings[path])
                 recentDirectoryWork[path] = Date()
@@ -2061,26 +2088,38 @@ public final class IndexController: @unchecked Sendable {
         if let started { diagnostics?.recordStage("deferred_batch", since: started) }
     }
 
-    private func enqueueDeepWorkLocked(_ path: String, allowInitialDelay: Bool = false) {
-        guard !deepWorkQueue.contains(where: { PathRules.contains(path, under: $0) }) else { return }
-        if let directory = try? scanner.metadata(at: path), directory.kind == .directory,
-           !scanner.canDescend(into: directory, from: store.rootPath) { return }
-        if allowInitialDelay {
-            if !deepWorkInProgress, deepWorkReadyAt == .distantPast {
-                deepWorkReadyAt = Date().addingTimeInterval(0.2)
-            }
-        } else {
+    private func enqueueDeepWorkLocked(_ path: String) {
+        enqueueDeepWorkLocked([path], delayable: [])
+    }
+
+    private func enqueueDeepWorkLocked(_ paths: Set<String>, delayable: Set<String>) {
+        guard !paths.isEmpty else { return }
+        let queued = Set(deepWorkQueue)
+        var additions = Set<String>()
+        // Applying metadata can add new ancestors after the first planning pass.
+        let ordered = paths.map { (path: $0, length: $0.count) }.sorted { $0.length < $1.length }
+        for (path, _) in ordered {
+            guard !ReconciliationPlanner.covers(path, roots: queued),
+                  !ReconciliationPlanner.covers(path, roots: additions) else { continue }
+            if let directory = try? scanner.metadata(at: path), directory.kind == .directory,
+               !scanner.canDescend(into: directory, from: store.rootPath) { continue }
+            additions.insert(path)
+        }
+        guard !additions.isEmpty else { return }
+        if !additions.isSubset(of: delayable) {
             deepWorkReadyAt = .distantPast
+        } else if !deepWorkInProgress, deepWorkReadyAt == .distantPast {
+            deepWorkReadyAt = Date().addingTimeInterval(0.2)
         }
         let activeCount = deepWorkInProgress ? 1 : 0
-        if activeCount == 1, let activePath = deepWorkQueue.first,
-           PathRules.contains(activePath, under: path) {
+        if deepWorkInProgress, let activePath = deepWorkQueue.first,
+           ReconciliationPlanner.covers(activePath, roots: additions) {
             deepWorkCancellation?.cancel()
         }
         let active = deepWorkQueue.prefix(activeCount)
-        let waiting = deepWorkQueue.dropFirst(activeCount).filter { !PathRules.contains($0, under: path) }
+        let waiting = deepWorkQueue.dropFirst(activeCount).filter { !ReconciliationPlanner.covers($0, roots: additions) }
         deepWorkQueue = Array(active) + waiting
-        deepWorkQueue.append(path)
+        for (path, _) in ordered where additions.contains(path) { deepWorkQueue.append(path) }
     }
 
     private func scheduleDeepWork() {

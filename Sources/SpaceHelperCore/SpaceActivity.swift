@@ -25,7 +25,7 @@ public struct ActivityBucket: Codable, Sendable {
     private mutating func rebuildChildIndex() {
         childrenByParent.removeAll(keepingCapacity: true)
         for path in paths.keys {
-            if let parent = PathRules.parent(of: path) { childrenByParent[parent, default: []].append(path) }
+            if let parent = PathRules.parentOfNormalizedPath(path) { childrenByParent[parent, default: []].append(path) }
         }
     }
 
@@ -34,7 +34,7 @@ public struct ActivityBucket: Codable, Sendable {
     func correction(_ path: String) -> Int64 { sources.values.reduce(0) { $0 + ($1[path] ?? 0) } }
 
     mutating func add(_ path: String, bytes: Int64, source: ActivitySource) {
-        if paths[path] == nil, let parent = PathRules.parent(of: path) {
+        if paths[path] == nil, let parent = PathRules.parentOfNormalizedPath(path) {
             childrenByParent[parent, default: []].append(path)
         }
         paths[path, default: 0] += bytes
@@ -43,20 +43,25 @@ public struct ActivityBucket: Codable, Sendable {
 
     mutating func compact(root: String, limit: Int) {
         guard paths.count > limit * 2 else { return }
-        let top = paths.keys.sorted {
-            let lhs = $0 == root || PathRules.parent(of: $0) == root
-            let rhs = $1 == root || PathRules.parent(of: $1) == root
-            if lhs != rhs { return lhs }
-            let l = paths[$0]!.magnitude, r = paths[$1]!.magnitude
-            return l == r ? $0 < $1 : l > r
+        // Rank once per entry. Sorting must not derive parents or look up
+        // dictionary values on every comparison.
+        let direct = Set(children(of: root))
+        var ranked = paths.map { path, bytes in
+            (path: path, top: path == root || direct.contains(path), magnitude: bytes.magnitude)
+        }
+        ranked.sort {
+            if $0.top != $1.top { return $0.top }
+            return $0.magnitude == $1.magnitude ? $0.path < $1.path : $0.magnitude > $1.magnitude
         }
         var kept: Set<String> = [root]
-        for path in top where kept.count < limit {
-            var parents: [String] = []
-            var item = path
+        var parents: [String] = []
+        for entry in ranked {
+            if kept.count == limit { break }
+            parents.removeAll(keepingCapacity: true)
+            var item = entry.path
             while !kept.contains(item) {
                 parents.append(item)
-                guard item != root, let parent = PathRules.parent(of: item) else { break }
+                guard kept.count + parents.count <= limit, item != root, let parent = PathRules.parentOfNormalizedPath(item) else { break }
                 item = parent
             }
             if kept.count + parents.count <= limit { kept.formUnion(parents) }
@@ -332,7 +337,7 @@ public final class SpaceActivity: @unchecked Sendable {
             var current = path
             while true {
                 totals[current, default: 0] += bytes
-                guard current != root, let parent = PathRules.parent(of: current) else { break }
+                guard current != root, let parent = PathRules.parentOfNormalizedPath(current) else { break }
                 current = parent
             }
         }

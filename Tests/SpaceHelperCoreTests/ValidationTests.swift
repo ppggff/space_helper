@@ -563,6 +563,43 @@ final class ValidationTests: XCTestCase {
         XCTAssertTrue(journal.isEmpty)
     }
 
+    func testLiveBurstDrainsExactPathsAndPreservesFences() throws {
+        var journal = EventJournal(rootPath: "/", limit: 2)
+        let mustScan = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
+        let done = FileSystemEvent(path: "/", flags: UInt32(kFSEventStreamEventFlagHistoryDone), eventID: 4)
+        XCTAssertNil(journal.appendLive(contentsOf: [
+            FileSystemEvent(path: "/a/x", flags: mustScan, eventID: 1),
+            FileSystemEvent(path: "/a/y", flags: 0, eventID: 2),
+            done
+        ], filteredThrough: 5))
+        let result = try XCTUnwrap(journal.appendLive(contentsOf: [
+            FileSystemEvent(path: "/a/x", flags: 0, eventID: 6),
+            FileSystemEvent(path: "/a/z", flags: 0, eventID: 7)
+        ], filteredThrough: 0))
+        XCTAssertEqual(result.events.map(\.path), ["/a/x", "/a/y", "/a/z", "/"])
+        XCTAssertEqual(result.events.first?.flags, mustScan)
+        XCTAssertEqual(result.events.first?.eventID, 6)
+        XCTAssertEqual(result.events.last, done)
+        XCTAssertEqual(result.filteredThrough, 5)
+        XCTAssertTrue(journal.isEmpty)
+        XCTAssertEqual(journal.latestEventID, 0)
+    }
+
+    func testLiveBurstWithDroppedEventsStillRequestsRecovery() throws {
+        var journal = EventJournal(rootPath: "/", limit: 1)
+        let dropped = UInt32(kFSEventStreamEventFlagKernelDropped)
+        let result = try XCTUnwrap(journal.appendLive(contentsOf: [
+            FileSystemEvent(path: "/", flags: dropped, eventID: 1),
+            FileSystemEvent(path: "/a", flags: 0, eventID: 2),
+            FileSystemEvent(path: "/b", flags: 0, eventID: 3)
+        ], filteredThrough: 4))
+        XCTAssertEqual(result.events.count, 1)
+        XCTAssertEqual(result.events.first?.uncertaintyFlags, dropped)
+        XCTAssertEqual(result.events.first?.eventID, 3)
+        XCTAssertEqual(result.filteredThrough, 4)
+        XCTAssertTrue(journal.isEmpty)
+    }
+
     func testEventJournalPrunesKnownPathsToImmediateParent() {
         var journal = EventJournal(rootPath: "/")
         let incoming = (1...5_000).map {

@@ -805,6 +805,55 @@ final class RecoveryTransactionTests: XCTestCase {
         controller.stop()
     }
 
+    func testLiveBurstKeepsScansLocalAndCursorWaitsForNewDirectory() throws {
+        let factory = FakeWatcherFactory()
+        let busy = temporaryDirectory.appendingPathComponent("busy")
+        let old = busy.appendingPathComponent("gone-0")
+        let fresh = busy.appendingPathComponent("fresh")
+        let file = fresh.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        try Data([1]).write(to: old.appendingPathComponent("old"))
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            started.signal()
+            _ = resume.wait(timeout: .now() + 5)
+        }
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        defer { controller.stop() }
+        XCTAssertTrue(waitUntil { controller.currentStatus().eventQueueCaughtUp })
+        try FileManager.default.removeItem(at: old)
+        try FileManager.default.createDirectory(at: fresh, withIntermediateDirectories: true)
+        try Data([1, 2, 3]).write(to: file)
+        var events = (0..<EventJournal.defaultLimit).map { index in
+            FileSystemEvent(path: busy.path + "/gone-\(index)",
+                            flags: UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemIsDir),
+                            eventID: UInt64(index + 2))
+        }
+        events.append(FileSystemEvent(path: fresh.path, flags: UInt32(kFSEventStreamEventFlagItemCreated |
+            kFSEventStreamEventFlagItemIsDir), eventID: 5000))
+        events.append(FileSystemEvent(path: temporaryDirectory.path + "-outside", flags: 0, eventID: 5001))
+        factory.watchers[0].emit(events)
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+        // A parent scan would leave the old subtree in place until installation.
+        controller.withStore { store in
+            XCTAssertNil(store.record(at: old.path))
+            XCTAssertNotNil(store.record(at: fresh.path))
+            XCTAssertEqual(store.lastEventID, 1)
+        }
+        XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
+        resume.signal()
+        XCTAssertTrue(waitUntil { controller.withStore { $0.lastEventID == 5001 } })
+        let expected = try DirectoryScanner().scan(root: temporaryDirectory.path).records
+        controller.withStore { store in
+            XCTAssertEqual(store.recordCount, expected.count)
+            for item in expected { XCTAssertEqual(store.record(at: item.path)?.identity, item.identity) }
+        }
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 0)
+    }
+
     func testRecoveryInboxOverflowUsesKnownSubtreeWithoutAnotherFullRecovery() throws {
         let factory = FakeWatcherFactory()
         let lock = NSLock()

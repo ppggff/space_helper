@@ -60,7 +60,28 @@ struct EventJournal {
     // A subtree journal can still receive paths outside its own root.
     @discardableResult
     mutating func append(contentsOf incoming: [FileSystemEvent], filteredThrough: UInt64 = 0) -> Bool {
-        var prunedNow = false
+        merge(incoming, filteredThrough: filteredThrough)
+        guard eventsByPath.count > limit else { return false }
+        if containsUncertainty {
+            eventsByPath.removeAll(keepingCapacity: true)
+        } else {
+            compactToLimit()
+        }
+        didPrune = true
+        return true
+    }
+
+    // On the live index queue we can consume a full batch immediately. Never
+    // turn known directory events into a recursive scan of their common parent.
+    // Keep an entire callback together, including its history and cursor fences.
+    mutating func appendLive(contentsOf incoming: [FileSystemEvent], filteredThrough: UInt64) -> Batch? {
+        merge(incoming, filteredThrough: filteredThrough)
+        guard eventsByPath.count > limit else { return nil }
+        if containsUncertainty { eventsByPath.removeAll(keepingCapacity: true) }
+        return drain()
+    }
+
+    private mutating func merge(_ incoming: [FileSystemEvent], filteredThrough: UInt64) {
         self.filteredThrough = max(self.filteredThrough, filteredThrough)
         if !incoming.isEmpty || filteredThrough > 0 {
             let now = Date()
@@ -94,18 +115,6 @@ struct EventJournal {
                 eventsByPath[path] = FileSystemEvent(path: path, flags: event.flags, eventID: event.eventID)
             }
         }
-        if uncertaintyEvent != nil, !eventsByPath.isEmpty, eventsByPath.count > limit {
-            eventsByPath.removeAll(keepingCapacity: true)
-            didPrune = true
-            prunedNow = true
-        } else {
-            if eventsByPath.count > limit {
-                compactToLimit()
-                didPrune = true
-                prunedNow = true
-            }
-        }
-        return prunedNow
     }
 
     private mutating func compactToLimit() {
@@ -116,13 +125,13 @@ struct EventJournal {
             var coverageByParent: [String: Bool] = [:]
             func isCovered(_ path: String) -> Bool {
                 if let cached = coverageByParent[path] { return cached }
-                let result = covered.contains(path) || (path != rootPath && Self.parent(of: path).map(isCovered) == true)
+                let result = covered.contains(path) || (path != rootPath && PathRules.parentOfNormalizedPath(path).map(isCovered) == true)
                 coverageByParent[path] = result
                 return result
             }
             var groups: [String: [FileSystemEvent]] = [:]
             for event in eventsByPath.values where event.path != rootPath {
-                let parent = Self.parent(of: event.path) ?? rootPath
+                let parent = PathRules.parentOfNormalizedPath(event.path) ?? rootPath
                 if !covered.isEmpty && isCovered(parent) {
                     eventsByPath.removeValue(forKey: event.path)
                 } else {
@@ -162,15 +171,6 @@ struct EventJournal {
                     eventID: max(eventsByPath[event.path]?.eventID ?? 0, event.eventID))
             }
         }
-    }
-
-    private static func parent(of path: String) -> String? {
-        // Journal keys are lexically normalized. Keep their parent keys in
-        // native UTF-8 so lookups do not repeatedly bridge through NSString.
-        guard path != "/" else { return nil }
-        let bytes = path.utf8
-        guard let separator = bytes.lastIndex(of: 47), separator != bytes.startIndex else { return "/" }
-        return String(decoding: bytes[..<separator], as: UTF8.self)
     }
 
     mutating func drain() -> Batch {
