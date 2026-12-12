@@ -193,6 +193,56 @@ private struct MapItem: Identifiable {
     let colorIndex: Int
 }
 
+// Previews never scroll or receive input. Build only the rows that can
+// intersect the panel instead of installing another interactive scroll view.
+private struct SwipePreviewRows<Row: View>: View {
+    let rows: [SearchResult]
+    let minimumHeight: CGFloat
+    let spacing: CGFloat
+    @ViewBuilder let row: (SearchResult) -> Row
+
+    var body: some View {
+        GeometryReader { geometry in
+            let count = max(1, Int(ceil(geometry.size.height / minimumHeight)))
+            VStack(spacing: spacing) {
+                ForEach(rows.prefix(count)) { item in row(item) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .clipped()
+        .drawingGroup()
+    }
+}
+
+private struct SpaceBarLabel: View, Equatable {
+    @Environment(\.interfaceLanguage) private var language
+    let name: String
+    let bytes: Int64
+    let share: Double
+    let color: Color
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.name == rhs.name && lhs.bytes == rhs.bytes && lhs.share == rhs.share && lhs.color == rhs.color
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(name).lineLimit(1).truncationMode(.middle)
+                .frame(minWidth: 36, idealWidth: 78, maxWidth: 78, alignment: .leading)
+            GeometryReader { geometry in
+                Capsule().fill(.quaternary.opacity(0.3))
+                Capsule().fill(color).frame(width: geometry.size.width * min(1, share))
+            }
+            .frame(height: 7)
+            Text(language.bytes(bytes)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(width: 64, alignment: .trailing)
+            Text(UIFormat.percent(share)).monospacedDigit().frame(width: 40, alignment: .trailing)
+        }
+        .font(.caption2)
+    }
+}
+
 struct SpaceMapView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
@@ -324,7 +374,7 @@ struct SpaceMapView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
-                            ScrollView { bars(summary, total: total, isPreview: isPreview) }
+                            bars(summary, total: total, isPreview: isPreview)
                         }
                     } else {
                         treemap(items(from: summary), total: total, changes: changes, isPreview: isPreview)
@@ -399,32 +449,31 @@ struct SpaceMapView: View {
 
     private func bars(_ summary: SpaceMapSummary, total: Int64, isPreview: Bool) -> some View {
         let leadingColors = Dictionary(uniqueKeysWithValues: summary.leading.enumerated().map { ($0.element.id, $0.offset) })
-        return LazyVStack(spacing: 4) {
-            ForEach(summary.visible) { result in
-                let share = Double(result.displayAllocatedSize) / Double(total)
-                Button {
-                    if startsBrowseClick() { model.select(result.metadata) }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(result.metadata.name).lineLimit(1).truncationMode(.middle)
-                            .frame(minWidth: 36, idealWidth: 78, maxWidth: 78, alignment: .leading)
-                        GeometryReader { geometry in
-                            Capsule().fill(.quaternary.opacity(0.3))
-                            Capsule().fill(colors[leadingColors[result.id] ?? colors.count - 1])
-                                .frame(width: geometry.size.width * min(1, share))
+        let palette = colors
+        func label(_ result: SearchResult) -> some View {
+            SpaceBarLabel(name: result.metadata.name, bytes: result.displayAllocatedSize,
+                          share: Double(result.displayAllocatedSize) / Double(total),
+                          color: palette[leadingColors[result.id] ?? palette.count - 1]).equatable()
+        }
+        return Group {
+            if isPreview {
+                SwipePreviewRows(rows: summary.visible, minimumHeight: 14, spacing: 4, row: label)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach(summary.visible) { result in
+                            Button {
+                                if startsBrowseClick() { model.select(result.metadata) }
+                            } label: {
+                                label(result)
+                            }
+                            .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == result.id))
+                            .onHover { trackHover(result.id, hovering: $0) }
+                            .pathContextMenu(for: result.metadata, model: model)
+                            .accessibilityIdentifier("space-map-bar")
                         }
-                        .frame(height: 7)
-                        Text(language.bytes(result.displayAllocatedSize)).monospacedDigit()
-                            .lineLimit(1).minimumScaleFactor(0.8)
-                            .frame(width: 64, alignment: .trailing)
-                        Text(UIFormat.percent(share)).monospacedDigit().frame(width: 40, alignment: .trailing)
                     }
                 }
-                .font(.caption2)
-                .buttonStyle(BrowseButtonStyle(selected: !isPreview && model.locatedPath == result.id))
-                .onHover { if !isPreview { trackHover(result.id, hovering: $0) } }
-                .pathContextMenu(for: result.metadata, model: model)
-                .accessibilityIdentifier("space-map-bar")
             }
         }
     }
@@ -594,7 +643,7 @@ struct ChangeView: View {
                         } else {
                             chartAndChanges {
                                 TrendView(model: model, plotHeight: height) { fileSummary }
-                                    .id([model.rootPath, model.currentDirectoryPath, model.changeInterval.rawValue])
+                                    .id(model.trendIdentity)
                             } changes: {
                                 fileChanges(changes)
                             }
@@ -804,29 +853,40 @@ struct DirectoryTableView: View {
             .foregroundStyle(.secondary)
             .frame(height: 24)
             .background(.quaternary.opacity(0.12))
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(results) { result in
-                            DirectoryRowView(
-                                result: result, model: model, compact: compact,
-                                share: min(1, Double(result.displayAllocatedSize) / Double(total)),
-                                delta: changes[result.id] ?? 0,
-                                isSelected: !isPreview && model.locatedPath == result.id,
-                                searchLocation: isSearching ? model.relativePath(result.id) : nil,
-                                searchHighlight: isSearching ? model.searchHighlights[result.id] : nil
-                            ).equatable()
+            Group {
+                if isPreview {
+                    SwipePreviewRows(rows: results, minimumHeight: 21, spacing: 0) { result in
+                        DirectoryRowView(result: result, model: model, compact: compact,
+                                         share: min(1, Double(result.displayAllocatedSize) / Double(total)),
+                                         delta: changes[result.id] ?? 0, isSelected: false,
+                                         searchLocation: nil, searchHighlight: nil, isPreview: true)
+                    }
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 0) {
+                                ForEach(results) { result in
+                                    DirectoryRowView(
+                                        result: result, model: model, compact: compact,
+                                        share: min(1, Double(result.displayAllocatedSize) / Double(total)),
+                                        delta: changes[result.id] ?? 0,
+                                        isSelected: model.locatedPath == result.id,
+                                        searchLocation: isSearching ? model.relativePath(result.id) : nil,
+                                        searchHighlight: isSearching ? model.searchHighlights[result.id] : nil
+                                    ).equatable()
+                                }
+                            }
+                        }
+                        .onChange(of: model.isLoading, initial: true) { _, loading in
+                            if !loading, let path = model.locatedPath { proxy.scrollTo(path, anchor: .center) }
                         }
                     }
                 }
-                .onChange(of: model.isLoading, initial: true) { _, loading in
-                    if !isPreview, !loading, let path = model.locatedPath { proxy.scrollTo(path, anchor: .center) }
-                }
-                .overlay(alignment: .topLeading) {
-                    if results.isEmpty && (isPreview || !isSearching || !model.isLoading) {
-                        Text(language.text(showsRapid ? "没有达到门槛的子目录" : isSearching ? "没有匹配的文件" : "当前目录为空"))
-                            .font(.caption).foregroundStyle(.secondary).padding(.top, 5)
-                    }
+            }
+            .overlay(alignment: .topLeading) {
+                if results.isEmpty && (isPreview || !isSearching || !model.isLoading) {
+                    Text(language.text(showsRapid ? "没有达到门槛的子目录" : isSearching ? "没有匹配的文件" : "当前目录为空"))
+                        .font(.caption).foregroundStyle(.secondary).padding(.top, 5)
                 }
             }
             .frame(minHeight: 80, maxHeight: .infinity)
@@ -844,12 +904,13 @@ private struct DirectoryRowView: View, Equatable {
     let isSelected: Bool
     let searchLocation: String?
     let searchHighlight: FileSearchHighlight?
+    var isPreview = false
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.result == rhs.result && lhs.model === rhs.model && lhs.compact == rhs.compact
+        lhs.result == rhs.result && lhs.model === rhs.model && lhs.compact == rhs.compact && lhs.isPreview == rhs.isPreview
             && lhs.share == rhs.share && lhs.delta == rhs.delta && lhs.isSelected == rhs.isSelected
             && lhs.searchLocation == rhs.searchLocation && lhs.searchHighlight == rhs.searchHighlight
     }
@@ -906,7 +967,7 @@ private struct DirectoryRowView: View, Equatable {
 
     var body: some View {
         let allocated = language.bytes(result.displayAllocatedSize)
-        VStack(spacing: 2) {
+        let row = VStack(spacing: 2) {
             HStack {
                 Image(systemName: result.metadata.kind == .directory ? "folder.fill" : "doc")
                     .foregroundStyle(result.metadata.kind == .directory ? .yellow : .secondary)
@@ -955,14 +1016,19 @@ private struct DirectoryRowView: View, Equatable {
             .frame(height: 3)
         }
         .padding(.vertical, 4)
-        .background(Color.accentColor.opacity(isSelected ? 0.19 : hovering ? 0.10 : 0))
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .help(dedupTooltip(allocated: allocated))
-        .onTapGesture { if startsBrowseClick() { model.select(result.metadata) } }
-        .accessibilityAction { model.select(result.metadata) }
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .pathContextMenu(for: result.metadata, model: model)
+        if isPreview {
+            row
+        } else {
+            row
+                .background(Color.accentColor.opacity(isSelected ? 0.19 : hovering ? 0.10 : 0))
+                .contentShape(Rectangle())
+                .onHover { hovering = $0 }
+                .help(dedupTooltip(allocated: allocated))
+                .onTapGesture { if startsBrowseClick() { model.select(result.metadata) } }
+                .accessibilityAction { model.select(result.metadata) }
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .pathContextMenu(for: result.metadata, model: model)
+        }
     }
 }
 

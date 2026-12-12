@@ -35,6 +35,7 @@ enum AppEntry {
                 try SettingsView.checkGeneralPickerWidths()
                 try AddMonitoringLocationButton.checkSheetSizing()
                 try StatusItemController.checkNumberWidths()
+                try SelfTest.verifySwipeRendering()
             }
         } else if CommandLine.arguments.contains("--self-test") {
             await runDiagnostic { try await SelfTest.run() }

@@ -102,6 +102,69 @@ public struct ActivityTrend: Equatable, Sendable {
     public let gaps: [Range<Date>]
 }
 
+/// Immutable, single-directory data for one trip through the history chart.
+public struct ActivityTrendHistory: Sendable {
+    public let earliest: Date
+    public let through: Date
+    let secondsFrom: Date
+    let minutesFrom: Date
+    let points: [ActivityTrendPoint]
+    let gaps: [Range<Date>]
+
+    private func firstPoint(after date: Date) -> Int {
+        var low = 0
+        var high = points.count
+        while low < high {
+            let middle = (low + high) / 2
+            if points[middle].date <= date { low = middle + 1 }
+            else { high = middle }
+        }
+        return low
+    }
+
+    public func window(_ range: ClosedRange<Date>) -> (trend: ActivityTrend, scale: ClosedRange<Double>) {
+        let start = range.lowerBound
+        let end = range.upperBound
+        let first = start <= earliest ? 0 : firstPoint(after: start)
+        let last = firstPoint(after: end)
+        let baseline = first == 0 ? 0 : points[first - 1].netBytes
+        let visible = points[first..<last].map {
+            ActivityTrendPoint(date: $0.date, deltaBytes: $0.deltaBytes, netBytes: $0.netBytes - baseline)
+        }
+        let interruptions = gaps.compactMap { gap -> Range<Date>? in
+            let lower = max(start, gap.lowerBound)
+            let upper = min(end, gap.upperBound)
+            return lower < upper ? lower..<upper : nil
+        }
+        let resolution = start >= secondsFrom ? 1 : start >= minutesFrom ? 60 : 3600
+        let trend = ActivityTrend(from: start, through: end, resolution: resolution,
+                                  points: visible, gaps: interruptions)
+
+        // Fade extrema into the scale before they enter the plot. A step's
+        // previous level ends at its date, its new level starts there.
+        let margin = max(1, end.timeIntervalSince(start) * 0.25)
+        var low = 0.0
+        var high = 0.0
+        func include(_ level: Int64, weight: Double = 1) {
+            let value = Double(level - baseline) * weight
+            low = min(low, value)
+            high = max(high, value)
+        }
+        for point in points[first..<last] { include(point.netBytes) }
+        for index in points.indices[..<first].reversed() {
+            let distance = start.timeIntervalSince(points[index].date)
+            guard distance < margin else { break }
+            include(index == 0 ? 0 : points[index - 1].netBytes, weight: 1 - distance / margin)
+        }
+        for point in points[last...] {
+            let distance = point.date.timeIntervalSince(end)
+            guard distance < margin else { break }
+            include(point.netBytes, weight: 1 - distance / margin)
+        }
+        return (trend, low...high)
+    }
+}
+
 public struct ActivityReport: Sendable {
     public var net: Int64 = 0
     public var sources: [String: Int64] = [:]
@@ -314,6 +377,48 @@ public final class SpaceActivity: @unchecked Sendable {
 
     private func trendHistoryStart(atHour hour: Int) -> Date {
         max(began, Date(timeIntervalSince1970: Double((hour - retentionDays * 24) * 3600)))
+    }
+
+    public func chartHistory(directory: String, now: Date = Date()) -> ActivityTrendHistory {
+        let second = Int(now.timeIntervalSince1970)
+        let (hours, minutes, seconds, gaps, earliest, started) = lock.withLock {
+            (self.hours, self.minutes, self.seconds, self.gaps, trendHistoryStart(atHour: second / 3600), self.started)
+        }
+        let secondStart = max(second - 59, Int(started.timeIntervalSince1970))
+        let minuteStart = (second / 60 - 60) * 60
+        var points: [ActivityTrendPoint] = []
+        var level: Int64 = 0
+        func append(_ time: Int, _ delta: Int64) {
+            guard delta != 0 else { return }
+            level += delta
+            let date = max(earliest, Date(timeIntervalSince1970: Double(time)))
+            points.append(ActivityTrendPoint(date: date, deltaBytes: delta, netBytes: level))
+        }
+        // At each precision boundary only the older part of the shared bucket
+        // belongs to the coarse series. The newer part is drawn in finer detail.
+        func appendCoarse(_ buckets: [Int: ActivityBucket], unit: Int, from: Int, until: Int,
+                          finer: [Int: ActivityBucket], finerUnit: Int) {
+            for key in buckets.keys.sorted() where key * unit >= from && key * unit < until {
+                guard var delta = buckets[key]?.paths[directory] else { continue }
+                let end = (key + 1) * unit
+                if end > until {
+                    for (fineKey, bucket) in finer where fineKey * finerUnit >= until && fineKey * finerUnit < end {
+                        delta -= bucket.paths[directory] ?? 0
+                    }
+                }
+                append(key * unit, delta)
+            }
+        }
+        appendCoarse(hours, unit: 3600, from: Int(earliest.timeIntervalSince1970) / 3600 * 3600,
+                     until: minuteStart, finer: minutes, finerUnit: 60)
+        appendCoarse(minutes, unit: 60, from: minuteStart, until: secondStart, finer: seconds, finerUnit: 1)
+        for key in seconds.keys.sorted() where key >= secondStart && key <= second {
+            append(key, seconds[key]?.paths[directory] ?? 0)
+        }
+        return ActivityTrendHistory(earliest: earliest, through: now,
+                                    secondsFrom: max(started, Date(timeIntervalSince1970: Double(second - 60))),
+                                    minutesFrom: Date(timeIntervalSince1970: Double(minuteStart)),
+                                    points: points, gaps: gaps.map { $0.start..<$0.end })
     }
 
     public func historicalTrend(directory: String, in range: ClosedRange<Date>, now: Date = Date()) -> ActivityTrend {

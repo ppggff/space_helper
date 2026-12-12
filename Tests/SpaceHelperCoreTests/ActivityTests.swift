@@ -4,6 +4,46 @@ import XCTest
 @testable import SpaceHelperCore
 
 final class ActivityTests: XCTestCase {
+    func testPanKeepsRecentStepsAndCountsPartialBucketsOnce() {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let activity = SpaceActivity(root: "/r", now: start)
+        let now = start + 7_235
+        for (offset, bytes) in [(1, 100), (3_603, 50), (7_146, 25), (7_185, 8), (7_207, -3), (7_234, 2)] {
+            activity.record(["/r/log": Int64(bytes)], source: .live, now: start + Double(offset))
+        }
+        let history = activity.chartHistory(directory: "/r", now: now)
+        let all = history.window(start...now).trend
+        XCTAssertEqual(all.points.map(\.deltaBytes), [100, 50, 25, 8, -3, 2])
+        XCTAssertEqual(all.points.last?.netBytes, 182)
+        let live = history.window((now - 60)...now).trend
+        XCTAssertEqual(live.points, activity.report(directory: "/r", interval: 60, now: now).trend?.points)
+        let shifted = history.window((now - 60.5)...(now - 0.5)).trend
+        XCTAssertEqual(shifted.points, live.points)
+        XCTAssertEqual(history.window((now - 30)...now).trend.points.map(\.netBytes), [-3, -1])
+        activity.clear(now: now)
+        XCTAssertEqual(history.window(start...now).trend, all)
+        XCTAssertTrue(activity.chartHistory(directory: "/r", now: now).window(start...now).trend.points.isEmpty)
+    }
+
+    func testChartKeepsGapsAndFadesTheScaleAcrossAnEdge() {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let original = SpaceActivity(root: "/r", now: start)
+        original.record(["/r/log": 100], source: .live, now: start + 2)
+        let saved = original.archive(scope: ["disk"], eventID: 1, records: 1, allocated: 100, now: start + 8)
+        let resumed = SpaceActivity(root: "/r", now: start + 15)
+        resumed.restore(saved, scope: ["disk"], eventID: 1, records: 1, allocated: 100)
+        resumed.record(["/r/log": 500], source: .live, now: start + 25)
+        let history = resumed.chartHistory(directory: "/r", now: start + 40)
+        let all = history.window(start...(start + 40)).trend
+        XCTAssertEqual(all.points.map(\.netBytes), [100, 600])
+        XCTAssertEqual(all.gaps, [(start + 8)..<(start + 15)])
+        let before = history.window((start + 4.999)...(start + 24.999))
+        let after = history.window((start + 5)...(start + 25))
+        XCTAssertEqual(before.scale.upperBound, after.scale.upperBound, accuracy: 1)
+        XCTAssertTrue(before.trend.points.isEmpty)
+        XCTAssertEqual(after.trend.points.first?.netBytes, 500)
+    }
+
     func testHistoricalTrendUsesRetainedResolutionAndClipsToWindow() {
         let hour = Date(timeIntervalSince1970: 360_000)
         let start = hour + 12

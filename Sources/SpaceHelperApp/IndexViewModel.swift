@@ -123,12 +123,20 @@ struct LocationViewPreferences: Codable, Equatable {
     var stoppedAt: Date?
 }
 
-struct DirectoryPresentation {
+struct DirectoryPresentation: Sendable {
     let rows: [SearchResult]
     let totals: DirectoryTotals?
     let uncoveredPaths: [String]
     let changes: [String: Int64]
     let interval: ChangeInterval
+}
+
+struct SwipeDestination: Sendable {
+    let path: String
+    let content: DirectoryPresentation
+    let report: ActivityReport
+    fileprivate let sourceIdentity: [String]
+    fileprivate let order: DirectoryRowOrder
 }
 
 @MainActor
@@ -309,6 +317,9 @@ final class IndexViewModel: ObservableObject {
     // queue may wait for the index, so callers from the window only enqueue.
     private let historyQueue = DispatchQueue(label: "com.spacehelper.location-history", qos: .utility)
     private var historyGeneration: UInt64 = 0
+    var trendIdentity: [String] {
+        [rootPath, currentDirectoryPath, changeInterval.rawValue, String(generation), String(historyGeneration)]
+    }
     private var historyIsDirty = false
     private var historySaveInProgress = false
     private var lastHistorySave = Date.distantPast
@@ -852,6 +863,14 @@ final class IndexViewModel: ObservableObject {
         }
     }
 
+    private var directoryOrder: DirectoryRowOrder {
+        let field = sortField == .change ? DirectorySort.allocated : sortField
+        let ascending = sortField != .change && self.ascending
+        return DirectoryRowOrder(comparators: [
+            field.comparator(ascending: ascending), KeyPathComparator<SearchResult>(\.metadata.path)
+        ])
+    }
+
     private func refreshContent(userInitiated: Bool) {
         updateBrowsedDirectory()
         guard let controller, startupTask == nil || isPresentingPreviousIndex else {
@@ -867,15 +886,12 @@ final class IndexViewModel: ObservableObject {
         let query = query
         let fuzzy = fuzzySearch
         let searchDirectory = searchScope == .directory ? directory : nil
-        let indexSort = sortField == .change ? DirectorySort.allocated : sortField
-        let indexAscending = sortField != .change && ascending
-        let rootOrdered = query.isEmpty && directory == root && indexSort == .allocated && !indexAscending
-        let sortOrder = [indexSort.comparator(ascending: indexAscending), KeyPathComparator<SearchResult>(\.metadata.path)]
+        let rootOrdered = query.isEmpty && directory == root && (sortField == .change || sortField == .allocated && !ascending)
+        let order = directoryOrder
         let window = windowVisible
         let sampleDirectory = query.isEmpty && window
         let previous = window && query.isEmpty && DirectoryRowOrder.eligibleCounts.contains(results.count) ? results : []
         let priorOrder = displayedRowOrder
-        let order = DirectoryRowOrder(comparators: sortOrder)
         let trackRows = window && query.isEmpty && (directory != root || rootOrdered)
         let token = trackRows && !userInitiated && priorOrder == order ? displayedPage : nil
         let recorder = diagnostics
@@ -953,7 +969,7 @@ final class IndexViewModel: ObservableObject {
                         snapshot.strictRowOrder = order.sort(&snapshot.results, previous: previous, priorOrder: priorOrder)
                     }
                 } else {
-                    snapshot.results.sort(using: sortOrder)
+                    snapshot.results.sort(using: order.comparators)
                     if let fileQuery {
                         for result in snapshot.results {
                             guard !Task.isCancelled else { return }
@@ -987,7 +1003,57 @@ final class IndexViewModel: ObservableObject {
         else { locatedPath = record.path }
     }
 
+    // Prepare the destination without changing the visible directory or its live index subscription.
+    func prepareSwipe(to path: String) async -> SwipeDestination? {
+        guard let controller, let activity, windowVisible, query.isEmpty,
+              PathRules.contains(path, under: rootPath) else { return nil }
+        let identity = trendIdentity
+        let interval = changeInterval
+        let order = directoryOrder
+        let cached = directoryPresentation(for: path)
+        let referenceDate = stoppedAt
+        let job = Task.detached(priority: .userInitiated) { () -> SwipeDestination? in
+            guard !Task.isCancelled else { return nil }
+            let rows: [SearchResult]
+            let totals: DirectoryTotals?
+            let coverage: [String]
+            if let cached {
+                rows = cached.rows
+                totals = cached.totals
+                coverage = cached.uncoveredPaths
+            } else {
+                let snapshot = controller.withPresentationStore { store -> ([SearchResult], DirectoryTotals?, [String])? in
+                    guard !Task.isCancelled else { return nil }
+                    return (store.directoryContents(at: path), store.totals(at: path), store.uncoveredPaths(under: path))
+                }
+                guard let snapshot, !Task.isCancelled else { return nil }
+                rows = snapshot.0.sorted(using: order.comparators)
+                totals = snapshot.1
+                coverage = snapshot.2
+            }
+            guard !Task.isCancelled else { return nil }
+            let report = activity.report(directory: path, interval: interval.seconds, now: referenceDate ?? Date())
+            let content = DirectoryPresentation(rows: rows, totals: totals, uncoveredPaths: coverage,
+                                                changes: report.children, interval: interval)
+            return SwipeDestination(path: path, content: content, report: report, sourceIdentity: identity, order: order)
+        }
+        let destination = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+        guard !Task.isCancelled, self.controller === controller, self.activity === activity,
+              identity == trendIdentity, order == directoryOrder, windowVisible, query.isEmpty else { return nil }
+        return destination
+    }
+
     func openDirectory(_ path: String, locating item: String? = nil) {
+        navigate(to: path, locating: item, prepared: nil)
+    }
+
+    func openPreparedDirectory(_ destination: SwipeDestination) {
+        guard windowVisible, query.isEmpty, destination.sourceIdentity == trendIdentity,
+              destination.order == directoryOrder else { return }
+        navigate(to: destination.path, locating: nil, prepared: destination)
+    }
+
+    private func navigate(to path: String, locating item: String?, prepared: SwipeDestination?) {
         guard PathRules.contains(path, under: rootPath) else { return }
         guard !query.isEmpty || currentDirectoryPath != path || item != nil else { return }
         if currentDirectoryPath != path {
@@ -995,7 +1061,7 @@ final class IndexViewModel: ObservableObject {
             if directoryHistory.back.count > DirectoryNavigationHistory.limit { directoryHistory.back.removeFirst() }
             directoryHistory.forward.removeAll()
         }
-        showDirectory(path, locating: item)
+        showDirectory(path, locating: item, prepared: prepared)
     }
 
     func goBack() {
@@ -1010,14 +1076,19 @@ final class IndexViewModel: ObservableObject {
         showDirectory(path)
     }
 
-    private func showDirectory(_ path: String, locating item: String? = nil) {
+    private func showDirectory(_ path: String, locating item: String? = nil, prepared: SwipeDestination? = nil) {
         let source = currentDirectoryPath
         let outgoing = source != path && query.isEmpty ? visibleDirectoryPresentation : nil
         if source != path {
             invalidateContentRequest()
-            resetDirectoryChangeTracking()
             currentDirectoryPath = path
-            if query.isEmpty { presentDirectory(path) }
+            if let prepared {
+                applyChangeMetrics(prepared.report)
+                presentDirectory(path, prepared: prepared.content)
+            } else {
+                resetDirectoryChangeTracking()
+                if query.isEmpty { presentDirectory(path) }
+            }
             var preferences = viewPreferences
             preferences.directoryPath = path == rootPath ? nil : path
             preferences.directoryHistory = directoryHistory
@@ -1041,13 +1112,15 @@ final class IndexViewModel: ObservableObject {
         return directoryCache.first(where: { $0.path == path })?.content
     }
 
-    private func presentDirectory(_ path: String) {
-        let content = directoryCache.first(where: { $0.path == path })?.content
+    private func presentDirectory(_ path: String, prepared: DirectoryPresentation? = nil) {
+        let content = prepared ?? directoryCache.first(where: { $0.path == path })?.content
         hasDirectoryContents = content != nil
         currentDirectoryTotals = content?.totals
         uncoveredPaths = content?.uncoveredPaths ?? []
         searchHighlights = [:]
-        if let content, content.interval == changeInterval { directoryChanges = content.changes }
+        if let content, content.interval == changeInterval {
+            publishIfChanged(content.changes, at: \.directoryChanges)
+        }
         results = content?.rows ?? []
         isLoading = isMonitoring
     }
@@ -1344,13 +1417,13 @@ final class IndexViewModel: ObservableObject {
         activity?.trendHistoryStart(now: stoppedAt ?? now)
     }
 
-    func historicalTrend(in range: ClosedRange<Date>, now: Date) async -> ActivityTrend? {
+    func chartHistory(now: Date) async -> ActivityTrendHistory? {
         guard let activity else { return nil }
         let directory = currentDirectoryPath
         let referenceDate = stoppedAt ?? now
         let job = Task.detached(priority: .userInitiated) {
-            guard !Task.isCancelled else { return nil as ActivityTrend? }
-            return activity.historicalTrend(directory: directory, in: range, now: referenceDate)
+            guard !Task.isCancelled else { return nil as ActivityTrendHistory? }
+            return activity.chartHistory(directory: directory, now: referenceDate)
         }
         return await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
     }
@@ -1845,9 +1918,15 @@ enum SelfTest {
         guard forward.direction == .forward else { throw Failure("Swipe direction depended on natural scrolling") }
         var vertical = DirectorySwipeGesture()
         vertical.add(horizontal: 28, vertical: 35, naturalScrolling: true)
-        vertical.add(horizontal: 9, vertical: -12, naturalScrolling: true)
+        vertical.add(horizontal: 90, vertical: -12, naturalScrolling: true)
         guard vertical.displacement == 0, vertical.direction == nil else {
             throw Failure("Vertical scrolling moved the directory panel")
+        }
+        var diagonal = DirectorySwipeGesture()
+        diagonal.add(horizontal: 35, vertical: 1, naturalScrolling: true)
+        diagonal.add(horizontal: 3, vertical: 50, naturalScrolling: true)
+        guard diagonal.displacement == 38, diagonal.direction == .back else {
+            throw Failure("A vertical drift cancelled a horizontal swipe")
         }
         let frames: [DashboardPane: CGRect] = [
             .map: CGRect(x: 0, y: 0, width: 300, height: 420),
@@ -1872,10 +1951,17 @@ enum SelfTest {
         router.route(phase: .changed, startingIn: .map, horizontal: 40, vertical: 0, naturalScrolling: true)
         router.route(phase: .ended, startingIn: .directory, horizontal: 0, vertical: 0, naturalScrolling: true)
         guard routed.isEmpty else { throw Failure("Chart swipes entered directory navigation") }
+        let verticalStart = router.route(phase: .began, startingIn: .directory, horizontal: 0, vertical: 12, naturalScrolling: true)
+        let verticalDrift = router.route(phase: .changed, startingIn: .directory, horizontal: 36, vertical: 1, naturalScrolling: true)
+        router.route(phase: .ended, startingIn: nil, horizontal: 0, vertical: 0, naturalScrolling: true)
+        guard !verticalStart, !verticalDrift, routed.isEmpty else {
+            throw Failure("Vertical scrolling activated a page preview")
+        }
         router.route(phase: .began, startingIn: .map, horizontal: 2, vertical: 0, naturalScrolling: true)
-        router.route(phase: .changed, startingIn: .changes, horizontal: 40, vertical: 0, naturalScrolling: true)
-        router.route(phase: .ended, startingIn: .directory, horizontal: 0, vertical: 0, naturalScrolling: true)
-        guard routed.allSatisfy({ $0.pane == .map }),
+        let claimed = router.route(phase: .changed, startingIn: .changes, horizontal: 40, vertical: 0, naturalScrolling: true)
+        let finished = router.route(phase: .ended, startingIn: .directory, horizontal: 0, vertical: 0, naturalScrolling: true)
+        guard claimed, finished, routed.count == 3, case .began? = routed.first?.update,
+              routed.allSatisfy({ $0.pane == .map }),
               routed.contains(where: { if case .moved(42) = $0.update { true } else { false } }),
               case .ended(.back)? = routed.last?.update else {
             throw Failure("A swipe stopped belonging to the panel where it began")
@@ -1994,6 +2080,12 @@ enum SelfTest {
             throw Failure("SpaceHelperApp directory listing self-test failed")
         }
         try verifyDirectoryOrdering(directory: folder.metadata)
+        guard let upcoming = await model.prepareSwipe(to: folder.id),
+              upcoming.content.rows.map(\.metadata.name) == ["beta.bin"],
+              model.currentDirectoryPath == root.path, model.results.contains(folder),
+              model.directoryPresentation(for: folder.id) == nil else {
+            throw Failure("Preparing an uncached swipe changed the current directory")
+        }
         model.open(folder)
         guard model.currentDirectoryPath == folder.id, model.canGoBack, model.results.isEmpty,
               !model.hasDirectoryContents else {
@@ -2042,6 +2134,24 @@ enum SelfTest {
             throw Failure("SpaceHelperApp change tracking self-test failed: records=\(model.recordsCount) session=\(model.sessionChangeBytes) changes=\(model.directoryChanges) trend=\(model.directoryTrend?.points.count ?? 0) capacity=\(model.availableCapacity)")
         }
 
+        model.openDirectory(folder.id)
+        guard let destination = await model.prepareSwipe(to: root.path), destination.report.trend != nil else {
+            throw Failure("Missing trend for prepared parent page")
+        }
+        var clearedTrend = false
+        var clearedRows = false
+        let trendUpdates = model.$directoryTrend.dropFirst().sink { if $0 == nil { clearedTrend = true } }
+        let rowUpdates = model.$results.dropFirst().sink { if $0.isEmpty { clearedRows = true } }
+        model.openPreparedDirectory(destination)
+        trendUpdates.cancel()
+        rowUpdates.cancel()
+        guard !clearedTrend, !clearedRows, model.directoryTrend == destination.report.trend,
+              model.currentDirectoryPath == root.path, model.results.count == 3,
+              model.currentDirectoryTotals == destination.content.totals,
+              model.directoryChanges == destination.report.children else {
+            throw Failure("Swipe published a blank or mismatched dashboard before the destination was ready")
+        }
+        print("SWIPE_PRESENTATION PASS (uncached preparation, rows and trend committed together)")
         for query in ["missing", "beta", "alpha"] {
             model.query = query
             model.refresh()

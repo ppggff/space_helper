@@ -38,17 +38,18 @@ struct DirectorySwipeGesture {
         var sign: CGFloat { self == .back ? 1 : -1 }
     }
 
-    private var horizontalTravel: CGFloat = 0
-    private var verticalTravel: CGFloat = 0
+    private var intent = TrendScrollIntent()
+    private var travel: CGFloat = 0
+    var isHorizontal: Bool { intent.isHorizontal }
+
+    // Drop the preview when the fingers return to the starting position.
+    var displacement: CGFloat { abs(travel) <= 8 ? 0 : travel }
 
     mutating func add(horizontal: CGFloat, vertical: CGFloat, naturalScrolling: Bool) {
-        horizontalTravel += naturalScrolling ? horizontal : -horizontal
-        verticalTravel += abs(vertical)
-    }
-
-    var displacement: CGFloat {
-        let distance = abs(horizontalTravel)
-        return distance >= 6 && distance >= verticalTravel * 1.2 ? horizontalTravel : 0
+        let movement = naturalScrolling ? horizontal : -horizontal
+        if let delta = intent.advance(horizontal: movement, vertical: vertical) {
+            travel += delta
+        }
     }
 
     var direction: Direction? {
@@ -123,6 +124,7 @@ struct DashboardSwipeInput: NSViewRepresentable {
         private weak var scrollChart: TrendChartGestureRegion.Region?
         private var chartScrollIntent: TrendScrollIntent?
         private var chartMomentum = false
+        private var directoryMomentum = false
 
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -138,6 +140,7 @@ struct DashboardSwipeInput: NSViewRepresentable {
             gesture = nil
             chartScrollIntent = nil
             chartMomentum = false
+            directoryMomentum = false
             scrollChart = nil
         }
 
@@ -164,10 +167,17 @@ struct DashboardSwipeInput: NSViewRepresentable {
                 finishGesture(nil)
                 chartScrollIntent = nil
                 chartMomentum = false
+                directoryMomentum = false
                 scrollChart = nil
                 return event
             }
             if !event.momentumPhase.isEmpty {
+                if directoryMomentum {
+                    if event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+                        directoryMomentum = false
+                    }
+                    return nil
+                }
                 guard chartMomentum else { return event }
                 if event.momentumPhase == .ended || event.momentumPhase == .cancelled {
                     chartMomentum = false
@@ -178,6 +188,7 @@ struct DashboardSwipeInput: NSViewRepresentable {
                 return nil
             }
             if event.phase == .began {
+                directoryMomentum = false
                 scrollChart = chart(at: event)
                 chartScrollIntent = scrollChart == nil ? nil : TrendScrollIntent()
                 chartMomentum = false
@@ -211,39 +222,67 @@ struct DashboardSwipeInput: NSViewRepresentable {
             } else {
                 pane = nil
             }
-            route(phase: event.phase, startingIn: pane, horizontal: event.scrollingDeltaX,
-                  vertical: event.scrollingDeltaY, naturalScrolling: event.isDirectionInvertedFromDevice)
-            return event
+            let horizontal = route(phase: event.phase, startingIn: pane, horizontal: event.scrollingDeltaX,
+                                   vertical: event.scrollingDeltaY, naturalScrolling: event.isDirectionInvertedFromDevice)
+            // Do not let the embedded vertical scroll views move during a page turn.
+            if event.phase == .ended { directoryMomentum = horizontal }
+            return horizontal ? nil : event
         }
 
+        @discardableResult
         func route(phase: NSEvent.Phase, startingIn pane: DashboardPane?, horizontal: CGFloat,
-                   vertical: CGFloat, naturalScrolling: Bool) {
+                   vertical: CGFloat, naturalScrolling: Bool) -> Bool {
             switch phase {
             case .began:
                 finishGesture(nil)
-                guard let pane, pane != .changes else { return }
+                guard let pane, pane != .changes else { return false }
                 gesture = (pane, DirectorySwipeGesture())
-                report?(DashboardSwipeEvent(pane: pane, update: .began))
             case .changed, .ended: break
             case .cancelled:
+                let claimed = gesture?.movement.isHorizontal == true
                 finishGesture(nil)
-                return
-            default: return
+                return claimed
+            default: return false
             }
 
-            gesture?.movement.add(horizontal: horizontal, vertical: vertical, naturalScrolling: naturalScrolling)
-            if phase == .ended {
-                finishGesture(gesture?.movement.direction)
-            } else if let gesture {
-                report?(DashboardSwipeEvent(pane: gesture.pane, update: .moved(gesture.movement.displacement)))
+            guard var active = gesture else { return false }
+            let wasHorizontal = active.movement.isHorizontal
+            active.movement.add(horizontal: horizontal, vertical: vertical, naturalScrolling: naturalScrolling)
+            gesture = active
+            if !wasHorizontal && active.movement.isHorizontal {
+                report?(DashboardSwipeEvent(pane: active.pane, update: .began))
             }
+            if phase == .ended {
+                finishGesture(active.movement.direction)
+            } else if active.movement.isHorizontal {
+                report?(DashboardSwipeEvent(pane: active.pane, update: .moved(active.movement.displacement)))
+            }
+            return active.movement.isHorizontal
         }
 
         private func finishGesture(_ direction: DirectorySwipeGesture.Direction?) {
             guard let active = gesture else { return }
             gesture = nil
-            report?(DashboardSwipeEvent(pane: active.pane, update: .ended(direction)))
+            if active.movement.isHorizontal {
+                report?(DashboardSwipeEvent(pane: active.pane, update: .ended(direction)))
+            }
         }
+    }
+}
+
+// Only the offset depends on every trackpad event. Keep directory sorting,
+// map layout and preview construction outside that update path.
+private final class SwipeTranslation: ObservableObject {
+    @Published var distance: CGFloat = 0
+}
+
+private struct SwipeOffset: ViewModifier {
+    @ObservedObject var translation: SwipeTranslation
+    let pageTravel: CGFloat
+    var origin: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content.offset(x: origin + min(pageTravel, max(-pageTravel, translation.distance)))
     }
 }
 
@@ -262,11 +301,14 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
         let id = UUID()
         let destination: String
         let direction: DirectorySwipeGesture.Direction
-        var distance: CGFloat
-        var finishing = false
-        var outgoing: DirectoryPresentation?
+        var incoming: Preview
+        var preparing: Bool
+        var prepared: SwipeDestination?
+        var commitsNavigation = false
+        var animationFinished = false
     }
 
+    @State private var translation = SwipeTranslation()
     @State private var slide: Slide?
     @State private var gestureSource: String?
 
@@ -275,38 +317,41 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
             GeometryReader { geometry in
                 let width = geometry.size.width
                 let pageTravel = width + DashboardPanelMetrics.inset
-                let distance = min(pageTravel, max(-pageTravel, slide?.distance ?? 0))
-                let committed = slide.map { model.currentDirectoryPath == $0.destination } ?? false
                 ZStack(alignment: .topLeading) {
-                    Group {
-                        if committed { preview(slide?.outgoing) }
-                        else { content }
-                    }
-                    .frame(width: width, height: geometry.size.height, alignment: .topLeading)
-                    .clipped()
-                    .offset(x: distance)
-                    .allowsHitTesting(!committed)
-                    .accessibilityHidden(committed)
-
-                    if let slide {
-                        Group {
-                            if committed { content }
-                            else { preview(model.directoryPresentation(for: slide.destination)) }
-                        }
+                    content
                         .frame(width: width, height: geometry.size.height, alignment: .topLeading)
                         .clipped()
-                        .offset(x: distance - slide.direction.sign * pageTravel)
-                        .allowsHitTesting(committed)
-                        .accessibilityHidden(!committed)
+                        .modifier(SwipeOffset(translation: translation, pageTravel: pageTravel))
+                        .allowsHitTesting(slide == nil)
+
+                    if let slide {
+                        slide.incoming
+                            .frame(width: width, height: geometry.size.height, alignment: .topLeading)
+                            .clipped()
+                            .modifier(SwipeOffset(translation: translation, pageTravel: pageTravel,
+                                                  origin: -slide.direction.sign * pageTravel))
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
                 .clipped()
                 .onReceive(swipeUpdates) { receive($0, pageTravel: pageTravel) }
             }
         }
+        .task(id: slide?.id) {
+            guard let page = slide, page.preparing else { return }
+            let prepared = await model.prepareSwipe(to: page.destination)
+            guard !Task.isCancelled, slide?.id == page.id else { return }
+            slide?.preparing = false
+            slide?.prepared = prepared
+            if slide?.animationFinished == true {
+                finishSlide()
+            } else if let prepared, model.directoryPresentation(for: page.destination) == nil {
+                slide?.incoming = preview(prepared.content)
+            }
+        }
         .onChange(of: model.currentDirectoryPath) {
-            gestureSource = nil
-            if slide?.finishing != true || slide?.destination != model.currentDirectoryPath { slide = nil }
+            if let gestureSource, gestureSource != model.currentDirectoryPath { reset() }
         }
         .onChange(of: ObjectIdentifier(model)) { reset() }
         .onChange(of: model.query.isEmpty) { reset() }
@@ -318,52 +363,117 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
     private func reset() {
         gestureSource = nil
         slide = nil
+        if translation.distance != 0 { translation.distance = 0 }
     }
 
     private func receive(_ update: DirectorySwipeUpdate, pageTravel: CGFloat) {
         switch update {
         case .began:
-            slide = nil
+            finishSlide()
             gestureSource = allowsSwipe && model.query.isEmpty ? model.currentDirectoryPath : nil
         case let .moved(distance):
             guard let source = gestureSource, source == model.currentDirectoryPath, !reduceMotion else { return }
             let direction = DirectorySwipeGesture.Direction(displacement: distance)
-            guard distance != 0, let destination = model.directorySwipeDestination(direction) else {
-                slide = nil
-                return
+            if distance == 0 || slide?.direction != direction {
+                guard distance != 0, let destination = model.directorySwipeDestination(direction) else {
+                    if slide != nil {
+                        slide = nil
+                        translation.distance = 0
+                    }
+                    return
+                }
+                slide = Slide(destination: destination, direction: direction,
+                              incoming: preview(model.directoryPresentation(for: destination)),
+                              preparing: model.canBrowseIndex)
             }
-            if slide?.destination != destination || slide?.direction != direction {
-                slide = Slide(destination: destination, direction: direction, distance: distance)
-            } else {
-                slide?.distance = distance
-            }
+            let offset = min(pageTravel, max(-pageTravel, distance))
+            if translation.distance != offset { translation.distance = offset }
         case let .ended(direction):
-            let source = gestureSource
-            gestureSource = nil
-            guard let source, source == model.currentDirectoryPath,
-                  let direction, let destination = model.directorySwipeDestination(direction) else {
-                if slide?.finishing == false { settle(at: 0) }
+            guard let source = gestureSource, source == model.currentDirectoryPath else { return }
+            guard let direction, let destination = model.directorySwipeDestination(direction) else {
+                settle(at: 0, pageTravel: pageTravel)
                 return
             }
-            if slide?.destination == destination, slide?.direction == direction, !reduceMotion {
-                slide?.outgoing = model.directoryPresentation(for: source)
-                slide?.finishing = true
+            guard slide?.destination == destination, slide?.direction == direction, !reduceMotion else {
+                reset()
                 model.openDirectory(destination)
-                settle(at: pageTravel * direction.sign)
+                return
+            }
+            slide?.commitsNavigation = true
+            settle(at: pageTravel * direction.sign, pageTravel: pageTravel)
+        }
+    }
+
+    // Keep both pages mounted through the animation. Updating the directory
+    // also rebuilds the other panels and must not interrupt the slide.
+    private func finishSlide() {
+        let page = slide
+        let shouldNavigate = gestureSource == model.currentDirectoryPath
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            reset()
+            guard let page, page.commitsNavigation, shouldNavigate else { return }
+            if let prepared = page.prepared {
+                model.openPreparedDirectory(prepared)
             } else {
-                slide = nil
-                model.openDirectory(destination)
+                model.openDirectory(page.destination)
             }
         }
     }
 
-    private func settle(at distance: CGFloat) {
-        guard let id = slide?.id else { return }
-        slide?.finishing = true
-        withAnimation(.easeOut(duration: 0.16), completionCriteria: .logicallyComplete) {
-            slide?.distance = distance
-        } completion: {
-            if slide?.id == id { slide = nil }
+    private func didSettle() {
+        if slide?.commitsNavigation == true && slide?.preparing == true {
+            slide?.animationFinished = true
+        } else {
+            finishSlide()
         }
+    }
+
+    private func settle(at distance: CGFloat, pageTravel: CGFloat) {
+        guard let id = slide?.id, translation.distance != distance else {
+            didSettle()
+            return
+        }
+        let remaining = abs(distance - translation.distance) / pageTravel
+        let duration = 0.10 + 0.14 * remaining
+        withAnimation(.timingCurve(0.22, 0.4, 0.3, 1, duration: duration), completionCriteria: .logicallyComplete) {
+            translation.distance = distance
+        } completion: {
+            if slide?.id == id { didSettle() }
+        }
+    }
+}
+
+extension SelfTest {
+    @MainActor static func verifySwipeRendering() throws {
+        let model = IndexViewModel(snapshotURL: URL(fileURLWithPath: "/fixture/index.shidx"))
+        model.rootPath = "/fixture"
+        model.openDirectory("/fixture/child")
+        let updates = PassthroughSubject<DirectorySwipeUpdate, Never>()
+        var previews = 0
+        let panel = DashboardSwipePanel(model: model, swipeUpdates: updates.eraseToAnyPublisher(),
+                                        title: "Test", trailing: { EmptyView() }, content: { Text("Current") }) { _ in
+            let _ = previews += 1
+            Text("Previous")
+        }
+        let host = NSHostingView(rootView: panel.frame(width: 500, height: 300))
+        host.frame = NSRect(x: 0, y: 0, width: 500, height: 300)
+        host.layoutSubtreeIfNeeded()
+        updates.send(.began)
+        for position in 1...120 {
+            updates.send(.moved(CGFloat(position)))
+            host.layoutSubtreeIfNeeded()
+        }
+        guard previews <= 1 else { throw Failure("Rebuilt the directory preview during a swipe") }
+        updates.send(.ended(.back))
+        host.layoutSubtreeIfNeeded()
+        // A second gesture must finish the pending navigation exactly once.
+        updates.send(.began)
+        host.layoutSubtreeIfNeeded()
+        guard previews <= 1, model.currentDirectoryPath == model.rootPath else {
+            throw Failure("The hosted panel did not navigate to the previous directory")
+        }
+        print("SWIPE_RENDERING PASS (120 updates, \(previews) preview builds including release)")
     }
 }

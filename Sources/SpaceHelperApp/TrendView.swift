@@ -8,53 +8,38 @@ struct TrendView<Summary: View>: View {
     @ViewBuilder var summary: () -> Summary
     @State private var hoverX: CGFloat?
     @State private var viewport = TrendViewport()
-    @State private var requestedHistory: ClosedRange<Date>?
-    @State private var historyTrend: ActivityTrend?
-    @State private var historyTask: Task<Void, Never>?
+    @State private var history: ActivityTrendHistory?
 
     var body: some View {
         let now = model.changeReferenceDate ?? Date()
-        let earliest = model.trendHistoryStart(now: now) ?? now
         let current = model.directoryTrend
-        let end = current?.through ?? now
+        let browsing = viewport.historical != nil
+        let snapshot = browsing ? history : nil
+        let earliest = snapshot?.earliest ?? model.trendHistoryStart(now: now) ?? now
+        let end = snapshot?.through ?? current?.through ?? now
         let start = current?.from ?? max(earliest, end - (model.changeInterval.seconds ?? 3600))
         let live = min(start, end - 1)...end
-        let range = viewport.window(live: live, earliest: earliest)
-        let trend = range == nil ? current : historyTrend ?? current
+        let window = viewport.window(live: live, earliest: earliest)
+        let visible = window.flatMap { snapshot?.window($0) }
         TrendChartFrame(viewport: $viewport, live: live, earliest: earliest, height: plotHeight, summary: summary) {
-            chart(trend)
+            chart(visible?.trend ?? current, scale: visible?.scale)
                 .accessibilityIdentifier("file-activity-trend")
         }
-        .onChange(of: range, initial: true) { _, range in
-            requestedHistory = range
-            if range == nil { historyTrend = nil }
-            readHistory()
-        }
-        .onDisappear {
-            historyTask?.cancel()
-            historyTask = nil
-            requestedHistory = nil
-            historyTrend = nil
+        .task(id: browsing) {
+            guard browsing else {
+                history = nil
+                return
+            }
+            let result = await model.chartHistory(now: now)
+            if !Task.isCancelled { history = result }
         }
     }
 
-    private func readHistory() {
-        guard historyTask == nil, let range = requestedHistory else { return }
-        historyTask = Task {
-            let trend = await model.historicalTrend(in: range, now: Date())
-            guard !Task.isCancelled else { return }
-            historyTask = nil
-            guard let latest = requestedHistory else { return }
-            if let trend { historyTrend = trend }
-            if latest != range { readHistory() }
-        }
-    }
-
-    @ViewBuilder private func chart(_ trend: ActivityTrend?) -> some View {
+    @ViewBuilder private func chart(_ trend: ActivityTrend?, scale: ClosedRange<Double>?) -> some View {
         if let trend {
             VStack(spacing: 2) {
                 GeometryReader { geometry in
-                    plot(trend, size: geometry.size)
+                    plot(trend, scale: scale, size: geometry.size)
                 }
                 TrendTimeAxis(start: time(trend.from, in: trend), end: time(trend.through, in: trend),
                               detail: trend.resolution > 1 ? language.text(trend.resolution == 60 ? "按分钟" : "按小时") : nil)
@@ -71,14 +56,13 @@ struct TrendView<Summary: View>: View {
         }
     }
 
-    private func plot(_ trend: ActivityTrend, size: CGSize) -> some View {
+    private func plot(_ trend: ActivityTrend, scale: ClosedRange<Double>?, size: CGSize) -> some View {
         let inset = TrendTimeAxis.plotInset
         let plotWidth = max(0, size.width - 2 * inset)
         let plotHeight = max(0, size.height - 2 * inset)
         let duration = max(1, trend.through.timeIntervalSince(trend.from))
-        let values = trend.points.map(\.netBytes)
-        let minimum = Double(min(0, values.min() ?? 0))
-        let maximum = Double(max(0, values.max() ?? 0))
+        let minimum = scale?.lowerBound ?? Double(trend.points.reduce(Int64(0)) { min($0, $1.netBytes) })
+        let maximum = scale?.upperBound ?? Double(trend.points.reduce(Int64(0)) { max($0, $1.netBytes) })
         let span = max(1, maximum - minimum)
         func x(_ date: Date) -> CGFloat {
             inset + plotWidth * min(1, max(0, date.timeIntervalSince(trend.from) / duration))
@@ -172,6 +156,7 @@ struct TrendView<Summary: View>: View {
 
     private func time(_ date: Date, in trend: ActivityTrend) -> String {
         TrendTimeAxis.label(date, in: trend.from...trend.through, historical: viewport.historical != nil,
-                            precise: trend.resolution == 1, language: language)
+                            precise: trend.resolution == 1 || trend.through.timeIntervalSince(trend.from) <= 120,
+                            language: language)
     }
 }

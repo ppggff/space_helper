@@ -313,7 +313,6 @@ private struct VolumeUsagePlot<Summary: View>: View {
     @State private var hover: CGFloat?
     @State private var viewport = TrendViewport()
     @State private var historicalTrend: VolumeCapacityTrend?
-    @State private var displayedTrend: VolumeCapacityTrend?
 
     var body: some View {
         let end = report.latest.date
@@ -321,30 +320,23 @@ private struct VolumeUsagePlot<Summary: View>: View {
         let earliest = history.historyStart ?? live.lowerBound
         let liveTrend = VolumeCapacityTrend(range: live, segments: report.segments, complete: report.complete)
         let window = viewport.window(live: live, earliest: earliest)
-        let request = window.flatMap { window in
-            historicalTrend?.covers(window) == true ? nil : VolumeCapacityTrend.bufferedRange(
-                around: window, within: min(earliest, live.lowerBound)...live.upperBound
-            )
+        // Start the next read while the current buffer still spans the viewport.
+        let request = window.map {
+            VolumeCapacityTrend.bufferedRange(around: $0, within: min(earliest, live.lowerBound)...live.upperBound)
         }
-        // Keep the previous plotted window while a new range is loading.
-        let displayed = window == nil ? liveTrend : displayedTrend ?? liveTrend
+        let source = historicalTrend ?? liveTrend
+        let displayed = window.map { source.showing($0) } ?? liveTrend
+        let loading = window.map { !source.covers($0) } ?? false
         TrendChartFrame(viewport: $viewport, live: live, earliest: earliest, height: plotHeight, summary: summary) {
-            chart(displayed, isLoading: request != nil)
+            chart(displayed, isLoading: loading)
         }
-        .onChange(of: window, initial: true) { updateDisplayedTrend(for: window) }
         .task(id: request) {
-            guard let request else { return }
+            guard let request else {
+                historicalTrend = nil
+                return
+            }
             guard let result = await history.trend(in: request), !Task.isCancelled else { return }
             historicalTrend = result
-            updateDisplayedTrend(for: viewport.window(live: live, earliest: earliest))
-        }
-    }
-
-    private func updateDisplayedTrend(for window: ClosedRange<Date>?) {
-        if let window, let historicalTrend, historicalTrend.covers(window) {
-            displayedTrend = historicalTrend.showing(window)
-        } else if window == nil {
-            displayedTrend = nil
         }
     }
 
