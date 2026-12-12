@@ -6,15 +6,19 @@ final class VolumeDiagnostics: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.spacehelper.volume-diagnostics", qos: .utility)
     private let recorder: DiagnosticsRecorder
     private let historyDirectory: URL
+    private let mountPath: String
+    private let volumeUUID: String?
     private var history: VolumeHistory?
     private var timer: DispatchSourceTimer?
     private var previousAvailable: Int64?
     private var lastPublishedUptime: TimeInterval?
     private var diagnosticsEnabled = false
 
-    init(url: URL, historyDirectory: URL) {
+    init(url: URL, historyDirectory: URL, mountPath: String = "/", volumeUUID: String? = nil) {
         recorder = DiagnosticsRecorder(rotatingAt: url, limitBytes: 16 * 1024 * 1024, enabled: false)
         self.historyDirectory = historyDirectory
+        self.mountPath = mountPath
+        self.volumeUUID = volumeUUID
     }
 
     var logURLs: [URL] { [recorder.url, recorder.previousURL] }
@@ -24,6 +28,7 @@ final class VolumeDiagnostics: @unchecked Sendable {
         queue.async { [self] in
             guard timer == nil else { return }
             self.diagnosticsEnabled = diagnosticsEnabled
+            lastPublishedUptime = nil
             recorder.setEnabled(diagnosticsEnabled)
             let history = VolumeHistory(directory: historyDirectory, retentionDays: retentionDays)
             history.restore(diagnostics: logURLs.reversed())
@@ -90,7 +95,7 @@ final class VolumeDiagnostics: @unchecked Sendable {
 
     private func sample(uptime: TimeInterval,
                         publish: ([ChangeInterval: VolumeCapacityReport], Date?, Bool) -> Void) {
-        guard let capture = VolumeCapacitySample.capture(), let history else { return }
+        guard let capture = VolumeCapacitySample.capture(at: mountPath, volumeUUID: volumeUUID), let history else { return }
         let sample = capture.sample
         let delta = previousAvailable.map { sample.available - $0 }
         previousAvailable = sample.available

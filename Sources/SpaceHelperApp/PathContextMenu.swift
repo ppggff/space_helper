@@ -69,8 +69,8 @@ private struct PathContextMenu: ViewModifier {
                 }
                 .popover(item: $presentedDetail) { item in
                     switch item.detail {
-                    case .file(let record): FileSpaceDetailView(record: record)
-                    case .folder(let model): FolderSpaceDetailView(path: item.path, model: model)
+                    case .file(let record): FileSpaceDetailView(record: record).scaleAppSheet()
+                    case .folder(let model): FolderSpaceDetailView(path: item.path, model: model).scaleAppSheet()
                     }
                 }
         } else {

@@ -67,10 +67,19 @@ enum DashboardSide: String, Codable, CaseIterable, Identifiable {
 }
 
 struct DashboardViewPreferences: Codable, Equatable {
-    var storageScopes: [DashboardPane: DashboardStorageScope] = [:]
     var directoryMode = DirectoryTableMode.contents
     var rapidChangeDirection = RapidChangeDirection.growth
     var rapidChangeSort = RapidChangeSort()
+    // Some saved layouts predate the individual panel controls.
+    private var storageScopes: [DashboardPane: DashboardStorageScope]?
+
+    subscript(pane: DashboardPane) -> DashboardStorageScope {
+        get { storageScopes?[pane] ?? (pane == .changes ? .disk : .directory) }
+        set {
+            if storageScopes == nil { storageScopes = [:] }
+            storageScopes?[pane] = newValue
+        }
+    }
 }
 
 struct DashboardArrangement: Codable, Equatable {

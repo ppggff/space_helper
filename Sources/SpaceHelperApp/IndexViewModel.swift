@@ -120,6 +120,7 @@ struct LocationViewPreferences: Codable, Equatable {
     var directoryHistory: DirectoryNavigationHistory?
     var fuzzySearch = false
     var searchScope = FileSearchScope.location
+    var stoppedAt: Date?
 }
 
 struct DirectoryPresentation {
@@ -230,6 +231,9 @@ final class IndexViewModel: ObservableObject {
     @Published private(set) var totals = DirectoryTotals.zero
     @Published private(set) var statusMessage: String.LocalizationValue = "未启动"
     @Published private(set) var isMonitoring = false
+    var stoppedAt: Date? { isMonitoring ? nil : viewPreferences.stoppedAt }
+    var canBrowseIndex: Bool { isMonitoring || controller != nil && recordsCount > 0 }
+    var changeReferenceDate: Date? { stoppedAt }
     @Published private(set) var isStarting = false
     var canStartMonitoring: Bool { !isMonitoring && !isStarting && !isStopping }
     var canStopMonitoring: Bool { isMonitoring && !isStarting && !isStopping }
@@ -269,6 +273,7 @@ final class IndexViewModel: ObservableObject {
     private var replacementStatusMessage: String.LocalizationValue?
     private var contentTask: Task<Void, Never>?
     private var stoppingTask: Task<MonitoringStatus?, Never>?
+    private var savedResultsTask: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var queryGeneration: UInt64 = 0
     private var displayedPage: IndexStore.DirectoryPageToken?
@@ -427,6 +432,9 @@ final class IndexViewModel: ObservableObject {
 
     func startMonitoring(restoringDirectory: Bool = false) {
         guard canStartMonitoring else { return }
+        savedResultsTask?.cancel()
+        savedResultsTask = nil
+        controller = nil
         isStarting = true
         statusMessage = "正在初始化索引"
         cachedMonitoringStatus = nil
@@ -653,12 +661,13 @@ final class IndexViewModel: ObservableObject {
     func terminationWork() -> @Sendable () async throws -> Void {
         generation &+= 1
         startupTask?.cancel()
+        savedResultsTask?.cancel()
         contentTask?.cancel()
         refreshTimer?.invalidate()
 
         let stopping = stoppingTask
         let controller = controller
-        let history = startupTask == nil ? historyCheckpoint(controller: controller) : nil
+        let history = isMonitoring && startupTask == nil ? historyCheckpoint(controller: controller) : nil
         let historyQueue = historyQueue
         let journalURL = calibrationJournalURL
         let journal = calibrationJournal
@@ -672,8 +681,8 @@ final class IndexViewModel: ObservableObject {
         }
     }
 
-    func stopMonitoring() {
-        guard !isStopping, isMonitoring || controller != nil else { return }
+    func stopMonitoring(keepingResults: Bool = false, at stopDate: Date = Date()) {
+        guard !isStopping, isMonitoring || isStarting || !keepingResults && controller != nil else { return }
         isStopping = true
         isStarting = false
         statusMessage = "正在停止并保存"
@@ -699,21 +708,25 @@ final class IndexViewModel: ObservableObject {
         contentTask = nil
         isMonitoring = false
         isLoading = false
-        results = []
-        recordsCount = 0
-        totals = .zero
-        currentDirectoryTotals = nil
+        if keepingResults {
+            viewPreferences.stoppedAt = stopDate
+        } else {
+            results = []
+            recordsCount = 0
+            totals = .zero
+            currentDirectoryTotals = nil
+            lastCalibrationDate = nil
+            activity = nil
+            directoryCache.removeAll()
+            resetChangeTracking()
+        }
         displayedPage = nil
         displayedRowOrder = nil
         requiredBrowseRevision = 0
         lastRevision = nil
-        lastCalibrationDate = nil
         isCalibrating = false
-        activity = nil
-        directoryCache.removeAll()
-        resetChangeTracking()
         let controller = controller
-        self.controller = nil
+        if !keepingResults { self.controller = nil }
         historyQueue.async {
             controller?.stop()
             try? history?.save()
@@ -726,7 +739,66 @@ final class IndexViewModel: ObservableObject {
         }
         stoppingTask = stopping
         Task {
-            self.finishStop(generation: generation, status: await stopping.value)
+            self.finishStop(generation: generation, status: await stopping.value, keepingResults: keepingResults)
+        }
+    }
+
+    func loadSavedResults() {
+        guard windowVisible, canStartMonitoring, controller == nil, savedResultsTask == nil,
+              let snapshotURL = snapshotURLOverride, FileManager.default.fileExists(atPath: snapshotURL.path) else { return }
+        let root = rootPath
+        let generation = generation
+        let snapshotDate = viewPreferences.stoppedAt
+        let requestedDirectory = viewPreferences.directoryPath
+        let requestedHistory = viewPreferences.directoryHistory
+        let scopeExclusions = configuredExcludedPaths
+        let retentionDays = Int(historyRetentionInterval / 86_400)
+        let historyQueue = historyQueue
+        let activityURL = ChangeHistoryStore.activityURL(for: snapshotURL)
+        let oldHistoryURL = ChangeHistoryStore.legacyURL(for: snapshotURL)
+        isLoading = true
+        let read = Task.detached(priority: .userInitiated) {
+            let snapshots = SnapshotStore()
+            guard let saved = try? snapshots.load(from: snapshotURL, expectedRoot: root), !Task.isCancelled else {
+                return nil as (IndexController, SpaceActivity, Date?, String, DirectoryNavigationHistory)?
+            }
+            let store = snapshots.store(from: saved)
+            let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: saved.fsEventsUUID)
+            let date = snapshotDate ?? (try? snapshotURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+            let activity = SpaceActivity(root: root, now: date ?? Date())
+            activity.setRetention(days: retentionDays)
+            let fileSystemVolume = try? URL(fileURLWithPath: root).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            let history = historyQueue.sync {
+                ChangeHistoryStore.load(from: activityURL) ?? ChangeHistoryStore.load(from: oldHistoryURL)
+            }
+            if let history {
+                if let archive = history.activity {
+                    activity.restore(archive, scope: [saved.fsEventsUUID ?? "unknown"] + scopeExclusions.sorted(),
+                                     fileSystemVolumeUUID: fileSystemVolume, eventID: store.lastEventID,
+                                     records: store.recordCount, allocated: store.totals(at: root)?.allocatedSize ?? 0)
+                } else {
+                    ChangeHistoryStore.migrate(history, into: activity, root: root)
+                }
+            }
+            let directory = requestedDirectory.flatMap { store.record(at: $0)?.kind == .directory ? $0 : nil } ?? root
+            var navigation = requestedHistory ?? DirectoryNavigationHistory()
+            let validPaths = Set(navigation.paths.filter { store.record(at: $0)?.kind == .directory })
+            navigation.retain(validPaths, current: directory)
+            return (controller, activity, date, directory, navigation)
+        }
+        savedResultsTask = Task { [weak self] in
+            let result = await read.value
+            guard let self, self.generation == generation, !Task.isCancelled else { return }
+            self.savedResultsTask = nil
+            self.isLoading = false
+            guard let (controller, activity, date, directory, navigation) = result, self.canStartMonitoring else { return }
+            self.controller = controller
+            self.activity = activity
+            self.directoryHistory = navigation
+            self.currentDirectoryPath = directory
+            if self.errorText == nil { self.statusMessage = "已停止" }
+            if self.viewPreferences.stoppedAt == nil { self.viewPreferences.stoppedAt = date }
+            self.refresh()
         }
     }
 
@@ -744,9 +816,9 @@ final class IndexViewModel: ObservableObject {
             controller?.releaseNameSearchResources()
         }
         if refreshTimer != nil { scheduleRefresh() }
-        if isMonitoring, startupTask == nil || isPresentingPreviousIndex {
+        if controller != nil, startupTask == nil || isPresentingPreviousIndex {
             refresh()
-            if visible { poll() }
+            if visible && isMonitoring { poll() }
         }
     }
 
@@ -765,7 +837,7 @@ final class IndexViewModel: ObservableObject {
     var monitoringStatus: MonitoringStatus? { controller?.currentStatus() }
 
     private func updateBrowsedDirectory() {
-        guard let controller else { return }
+        guard let controller, isMonitoring else { return }
         if startupTask != nil { controller.prioritizeInitialDirectory(currentDirectoryPath) }
         let path = isMonitoring && windowVisible && query.isEmpty && startupTask == nil ? currentDirectoryPath : nil
         controller.setBrowsedDirectory(path) { [weak self, weak controller] revision in
@@ -1152,6 +1224,7 @@ final class IndexViewModel: ObservableObject {
     private func finishStart(status: MonitoringStatus, calibrationBaseline: Int64?) {
         cachedMonitoringStatus = (status, ProcessInfo.processInfo.systemUptime)
         isStarting = false
+        viewPreferences.stoppedAt = nil
         publishCoverageStatus(status)
         let message = Self.monitoringStatusMessage(for: status)
         if isPresentingPreviousIndex { replacementStatusMessage = message }
@@ -1184,9 +1257,10 @@ final class IndexViewModel: ObservableObject {
         self.controller = nil
         statusMessage = "启动失败"
         errorText = InterfaceLanguage.message(for: error)
+        if viewPreferences.stoppedAt != nil { loadSavedResults() }
     }
 
-    private func finishStop(generation: UInt64, status: MonitoringStatus?) {
+    private func finishStop(generation: UInt64, status: MonitoringStatus?, keepingResults: Bool) {
         guard self.generation == generation else { return }
         cachedMonitoringStatus = status.map { ($0, ProcessInfo.processInfo.systemUptime) }
         stoppingTask = nil
@@ -1194,6 +1268,10 @@ final class IndexViewModel: ObservableObject {
         statusMessage = "已停止"
         lastCalibrationDate = status?.lastCalibrationDate
         errorText = status.flatMap(Self.monitoringErrorText)
+        if keepingResults {
+            if controller != nil { refresh() }
+            else { loadSavedResults() }
+        }
     }
 
     private func applyContent(_ snapshot: ContentSnapshot, controller: IndexController, generation: UInt64, queryGeneration: UInt64) {
@@ -1214,7 +1292,7 @@ final class IndexViewModel: ObservableObject {
             replacementStatusMessage = nil
         }
         if !isPresentingPreviousIndex {
-            historyIsDirty = true
+            if isMonitoring { historyIsDirty = true }
             updateChangeMetrics()
         }
         if !windowVisible {
@@ -1259,19 +1337,20 @@ final class IndexViewModel: ObservableObject {
 
     func historyReport(at directory: String, interval: ChangeInterval? = nil, now: Date = Date()) -> ActivityReport? {
         guard PathRules.contains(directory, under: rootPath) else { return nil }
-        return activity?.report(directory: directory, interval: (interval ?? changeInterval).seconds, now: now)
+        return activity?.report(directory: directory, interval: (interval ?? changeInterval).seconds, now: stoppedAt ?? now)
     }
 
     func trendHistoryStart(now: Date) -> Date? {
-        activity?.trendHistoryStart(now: now)
+        activity?.trendHistoryStart(now: stoppedAt ?? now)
     }
 
     func historicalTrend(in range: ClosedRange<Date>, now: Date) async -> ActivityTrend? {
         guard let activity else { return nil }
         let directory = currentDirectoryPath
+        let referenceDate = stoppedAt ?? now
         let job = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled else { return nil as ActivityTrend? }
-            return activity.historicalTrend(directory: directory, in: range, now: now)
+            return activity.historicalTrend(directory: directory, in: range, now: referenceDate)
         }
         return await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
     }
@@ -1314,8 +1393,9 @@ final class IndexViewModel: ObservableObject {
         let interval = changeInterval
         let visible = windowVisible
         let historyGeneration = historyGeneration
+        let now = stoppedAt ?? Date()
         let job = Task.detached(priority: visible ? .userInitiated : .utility) {
-            activity.report(directory: directory, interval: interval.seconds, summaryOnly: !visible)
+            activity.report(directory: directory, interval: interval.seconds, summaryOnly: !visible, now: now)
         }
         changeMetricsTask = Task { [weak self] in
             let report = await job.value
@@ -1743,6 +1823,7 @@ enum SelfTest {
     }
 
     static func run() async throws {
+        try await verifyMonitoringLocations()
         try verifyDirectorySwipeBoundaries()
         try VolumeHistory.verifyPersistence()
         try AllocationProbes.verifyRoundBudget()
@@ -2054,6 +2135,106 @@ enum SelfTest {
         print(summary)
     }
 
+    private static func verifyMonitoringLocations() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("space-helper-scopes-\(UUID())")
+            .resolvingSymlinksInPath()
+        let settings = folder.appendingPathComponent("state/settings.json")
+        let parent = folder.appendingPathComponent("project")
+        let child = parent.appendingPathComponent("ui")
+        let second = folder.appendingPathComponent("notes")
+        let outside = folder.appendingPathComponent("ignored")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for directory in [child, second, outside] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data("example".utf8).write(to: directory.appendingPathComponent("file"))
+        }
+        var probes = 0
+        var mounted = [MountedDisk.startup]
+        let catalog = MonitoringCatalog(settingsURL: settings, migrateLegacyDefaults: false, diskAccessProbe: {
+            probes += 1
+            return .granted
+        }, mountedDisks: { mounted })
+        defer { catalog.prepareForTermination() }
+        let automaticDiskID = catalog.selectedID
+        guard catalog.fileLocations.isEmpty, catalog.selectedLocation.kind == .startupVolume,
+              catalog.currentModel?.isMonitoring == false, catalog.currentModel?.totalCapacity ?? 0 > 0,
+              !catalog.startFolderMonitoring(), probes == 0,
+              !FileManager.default.fileExists(atPath: catalog.snapshotURL(for: automaticDiskID).path),
+              await wait(until: { !catalog.volumeHistory.reports.isEmpty }) else {
+            throw Failure("Automatic disk information required file access or did not report capacity")
+        }
+        let removable = MountedDisk(path: outside.path, name: "Test Disk", volumeUUID: "temporary-disk")
+        mounted.append(removable)
+        catalog.refreshMountedDisks()
+        guard catalog.mountedDiskLocations.contains(where: { $0.id == removable.location.id }), catalog.fileLocations.isEmpty else {
+            throw Failure("Newly mounted disks did not appear separately from file locations")
+        }
+        catalog.select(removable.location.id)
+        guard catalog.selectedID == automaticDiskID else {
+            throw Failure("The monitoring location selector accepted a disk")
+        }
+        mounted.removeLast()
+        catalog.refreshMountedDisks()
+        guard catalog.selectedID == automaticDiskID, catalog.model(for: removable.location.id) == nil else {
+            throw Failure("Removing a discovered disk did not restore the startup disk selection")
+        }
+        let parentID = try catalog.addLocation(path: parent.path, name: "开发", selectAfterAdding: false)
+        guard catalog.selectedID == parentID else {
+            throw Failure("The first folder added in settings did not replace the disk overview")
+        }
+        catalog.setLocationEnabled(false, id: parentID)
+        guard catalog.selectedID == automaticDiskID else {
+            throw Failure("Disabling the last folder did not restore the disk overview")
+        }
+        catalog.setLocationEnabled(true, id: parentID)
+        guard catalog.selectedID == parentID else {
+            throw Failure("Re-enabling the only folder did not restore its dashboard")
+        }
+        let childID = try catalog.addLocation(path: child.path, name: "界面项目")
+        let secondID = try catalog.addLocation(path: second.path)
+        catalog.setLocationEnabled(false, id: secondID)
+        catalog.select(automaticDiskID)
+        guard catalog.selectedID == parentID, catalog.enabledFileLocations.map(\.id) == [parentID, childID],
+              let first = catalog.model(for: parentID), let nested = catalog.model(for: childID),
+              let disabled = catalog.model(for: secondID), !first.isMonitoring,
+              catalog.startFolderMonitoring(), probes == 1 else {
+            throw Failure("Global monitoring did not start with an enabled folder selected")
+        }
+        catalog.select(childID)
+        guard catalog.selectedID == childID,
+              await wait(until: { first.canStopMonitoring && nested.canStopMonitoring && nested.results.count == 1 }),
+              !disabled.isMonitoring else {
+            throw Failure("Global monitoring did not respect enabled locations")
+        }
+        let rows = nested.results
+        let totals = nested.totals
+        catalog.stopFolderMonitoring()
+        guard await wait(until: { !first.isStopping && !nested.isStopping && !nested.isLoading }),
+              let stoppedAt = nested.stoppedAt, first.stoppedAt == stoppedAt,
+              nested.results == rows, nested.totals == totals, !nested.isMonitoring,
+              !catalog.fileMonitoringRequested, catalog.activeCapacityIDs.contains(automaticDiskID) else {
+            throw Failure("Global stop lost saved results or affected the disk")
+        }
+        try Data("change while stopped".utf8).write(to: child.appendingPathComponent("later"))
+        let restored = MonitoringCatalog(settingsURL: settings, migrateLegacyDefaults: false,
+                                         diskAccessProbe: { .denied }, mountedDisks: { [.startup] })
+        defer { restored.prepareForTermination() }
+        restored.restoreMonitoring()
+        guard await wait(until: { restored.currentModel?.canBrowseIndex == true && restored.currentModel?.isLoading == false }),
+              !restored.fileMonitoringRequested, restored.currentModel?.stoppedAt == stoppedAt,
+              restored.currentModel?.results == rows, restored.currentModel?.totals == totals,
+              restored.currentModel?.isMonitoring == false else {
+            throw Failure("Opening stopped results from disk required authorization or lost the stop checkpoint")
+        }
+        restored.currentModel?.query = "file"
+        restored.currentModel?.refresh()
+        guard await wait(until: { restored.currentModel?.isLoading == false }),
+              restored.currentModel?.results.map(\.id) == rows.map(\.id) else {
+            throw Failure("Searching the stopped index did not return the last result: \(restored.currentModel?.results.map(\.id) ?? [])")
+        }
+        print("MONITORING_LOCATIONS PASS (automatic capacity, global file controls, disabled folders and persisted stopped results)")
+    }
+
     private static func checkCatalogPresentation(_ catalog: MonitoringCatalog) async throws {
         catalog.setWindowSection(nil)
         var publications = 0
@@ -2091,25 +2272,28 @@ enum SelfTest {
         let catalog = MonitoringCatalog(
             settingsURL: settingsURL,
             migrateLegacyDefaults: false,
-            diskAccessProbe: { hostDiskAccess }
+            diskAccessProbe: { hostDiskAccess },
+            mountedDisks: { [] }
         )
         defer { catalog.prepareForTermination() }
-        guard catalog.locations.count == 1, catalog.locations[0].path == "/" else {
-            throw Failure("SpaceHelperApp startup location self-test failed")
+        guard catalog.locations.isEmpty, catalog.currentModel == nil else {
+            throw Failure("SpaceHelperApp installed a default monitoring location")
         }
+        let disabledRoot = firstRoot.deletingLastPathComponent().appendingPathComponent("space-helper-disabled-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: disabledRoot) }
+        try FileManager.default.createDirectory(at: disabledRoot, withIntermediateDirectories: false)
+        let disabledID = try catalog.addLocation(path: disabledRoot.path)
+        catalog.setLocationEnabled(false, id: disabledID)
         let one = 1, many = 2
         guard catalog.interfaceLanguage == .simplifiedChinese, catalog.appearance == .system,
-              catalog.selectedLocation.displayName(in: .english) == "Internal Startup Disk",
               InterfaceLanguage.english.text("\(one) 项") == "1 item",
               InterfaceLanguage.english.text("\(many) 项") == "2 items",
               InterfaceLanguage.simplifiedChinese.text("\(one) 项") == "1 项" else {
             throw Failure("SpaceHelperApp interface language resources self-test failed")
         }
-        try await checkCatalogPresentation(catalog)
         do {
-            do { try catalog.addLocation(path: firstRoot.path); throw Failure("Overlapping root accepted without confirmation") }
-            catch MonitorLocationError.alreadyCovered {}
-            try catalog.addLocation(path: firstRoot.path, name: "  工作目录  ", switchOverlaps: true)
+            try catalog.addLocation(path: firstRoot.path, name: "  工作目录  ")
+            try await checkCatalogPresentation(catalog)
             let selected = catalog.selectedID
             try catalog.addLocation(path: secondRoot.path, selectAfterAdding: false)
             guard catalog.selectedID == selected,
@@ -2121,13 +2305,13 @@ enum SelfTest {
         }
         guard let firstID = catalog.locations.first(where: { $0.path == firstRoot.path })?.id,
               let secondID = catalog.locations.first(where: { $0.path == secondRoot.path })?.id,
-              let disabledStartupID = catalog.locations.first(where: { !$0.isEnabled })?.id,
+              let disabledIDForTests = catalog.fileLocations.first(where: { !$0.isEnabled })?.id,
               let firstModel = catalog.model(for: firstID),
-              let disabledModel = catalog.model(for: disabledStartupID) else {
+              let disabledModel = catalog.model(for: disabledIDForTests) else {
             throw Failure("SpaceHelperApp location identity self-test failed")
         }
         // Clearing history from settings must also work before this location has started in the current run.
-        let inactiveSnapshot = catalog.snapshotURL(for: disabledStartupID)
+        let inactiveSnapshot = catalog.snapshotURL(for: disabledIDForTests)
         let inactiveHistory = ChangeHistoryStore.activityURL(for: inactiveSnapshot)
         let legacyHistory = ChangeHistoryStore.legacyURL(for: inactiveSnapshot)
         let selectedHistory = ChangeHistoryStore.activityURL(for: catalog.snapshotURL(for: firstID))
@@ -2144,35 +2328,28 @@ enum SelfTest {
             throw Failure("Clearing inactive location history affected the wrong location")
         }
         ChangeHistoryStore.delete(at: selectedHistory)
-        catalog.setLocationEnabled(true, id: disabledStartupID)
-        catalog.select(disabledStartupID)
-        guard !catalog.selectedLocation.isEnabled else { throw Failure("Enabled an overlapping location without confirmation") }
-        catalog.startSelectedMonitoring()
-        guard !catalog.selectedModel.isMonitoring else {
-            throw Failure("SpaceHelperApp disabled location start self-test failed")
+        catalog.select(disabledIDForTests)
+        guard catalog.selectedID == firstID, !catalog.enabledFileLocations.contains(where: { $0.id == disabledIDForTests }) else {
+            throw Failure("A disabled folder appeared in the main window")
         }
         catalog.select(firstID)
-        catalog.startSelectedMonitoring()
+        catalog.startFolderMonitoring()
         guard !catalog.selectedModel.isMonitoring,
               !catalog.fullDiskAccessAcknowledged,
               catalog.diskAccessStatus == .denied else {
             throw Failure("SpaceHelperApp missing full disk access start self-test failed")
         }
         hostDiskAccess = .inconclusive
-        catalog.startSelectedMonitoring()
+        catalog.startFolderMonitoring()
         guard !catalog.selectedModel.isMonitoring, catalog.diskAccessStatus == .inconclusive else {
             throw Failure("SpaceHelperApp inconclusive disk access start self-test failed")
         }
         hostDiskAccess = .granted
-        catalog.startSelectedMonitoring()
-        catalog.startSelectedMonitoring()
+        catalog.startFolderMonitoring()
         guard catalog.selectedModel.isStarting, !catalog.selectedModel.isStopping,
               catalog.fullDiskAccessAcknowledged, catalog.diskAccessStatus == .granted else {
             throw Failure("SpaceHelperApp verified full disk access self-test failed")
         }
-        catalog.select(secondID)
-        catalog.startSelectedMonitoring()
-        catalog.select(firstID)
         guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 5 }) else {
             throw Failure("SpaceHelperApp first location self-test failed: records=\(catalog.selectedModel.recordsCount) loading=\(catalog.selectedModel.isLoading) monitoring=\(catalog.selectedModel.isMonitoring) status=\(catalog.selectedModel.statusText) error=\(String(describing: catalog.selectedModel.errorMessage))")
         }
@@ -2225,11 +2402,11 @@ enum SelfTest {
         }
         catalog.setExcludedPaths([firstRoot.appendingPathComponent("folder").path], id: firstID)
         catalog.setLocationEnabled(false, id: firstID)
-        guard await wait(until: { !catalog.selectedModel.isStopping }), !catalog.selectedModel.isMonitoring else {
+        guard await wait(until: { !firstModel.isStopping }), !firstModel.isMonitoring else {
             throw Failure("Queued rule change restarted a disabled location")
         }
         catalog.setLocationEnabled(true, id: firstID)
-        catalog.startSelectedMonitoring()
+        catalog.select(firstID)
         guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 3 }) else {
             throw Failure("Could not restart the first location")
         }
@@ -2261,7 +2438,12 @@ enum SelfTest {
         guard catalog.searchHistory == expectedSearchHistory else {
             throw Failure("Recent searches did not trim, deduplicate or respect the history limit")
         }
-        catalog.dashboardView.storageScopes = [.directory: .directory, .map: .disk, .changes: .disk]
+        guard catalog.dashboardView[.map] == .directory, catalog.dashboardView[.directory] == .directory,
+              catalog.dashboardView[.changes] == .disk else {
+            throw Failure("The initial dashboard did not combine folder contents with the disk trend")
+        }
+        catalog.dashboardView[.map] = .disk
+        catalog.dashboardView[.changes] = .directory
         catalog.dashboardView.directoryMode = .rapidChanges
         catalog.dashboardView.rapidChangeDirection = .shrinkage
         catalog.dashboardView.rapidChangeSort.select(.name)
@@ -2312,7 +2494,8 @@ enum SelfTest {
         let restored = MonitoringCatalog(
             settingsURL: settingsURL,
             migrateLegacyDefaults: false,
-            diskAccessProbe: { hostDiskAccess }
+            diskAccessProbe: { hostDiskAccess },
+            mountedDisks: { [] }
         )
         defer { restored.prepareForTermination() }
         guard restored.locations.count == 3, restored.fullDiskAccessAcknowledged,
@@ -2384,19 +2567,12 @@ enum SelfTest {
         guard await wait(until: { restored.diskAccessStatus == .denied && !restored.selectedModel.isStopping }),
               !restored.selectedModel.isMonitoring else { throw Failure("Rule restart skipped the permission check") }
 
-        try restored.removeLocation(disabledStartupID)
-        try restored.addLocation(path: "/", name: "本机磁盘", switchOverlaps: true)
-        let startupID = restored.selectedID
-        guard restored.selectedLocation.kind == .startupVolume,
-              restored.selectedLocation.displayName(in: .english) == "本机磁盘",
-              !restored.selectedModel.isMonitoring else {
-            throw Failure("The removed startup disk could not be added as a named startup location")
-        }
-        try restored.addLocation(path: "/", name: "  ")
-        guard restored.locations.count == 3, restored.selectedID == startupID,
-              restored.selectedLocation.displayName(in: .english) == "Internal Startup Disk" else {
-            throw Failure("Clearing the startup disk name did not restore its default on the same location")
-        }
+        try restored.removeLocation(disabledIDForTests)
+        do {
+            try restored.addLocation(path: "/")
+            throw Failure("The disk root was added as a folder location")
+        } catch MonitorLocationError.filesystemRoot {}
+
     }
 
     private static func verifyLiveDiagnostics(catalog: MonitoringCatalog, settingsURL: URL) async throws {

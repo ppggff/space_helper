@@ -11,9 +11,13 @@ struct VolumeCapacitySample: Codable, Equatable, Sendable {
 
     static let dataMount = "/System/Volumes/Data"
 
-    static func capture() -> (sample: Self, startupDevice: String)? {
+    static func capture(at path: String = "/", volumeUUID: String? = nil) -> (sample: Self, startupDevice: String)? {
+        if let volumeUUID {
+            let current = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            guard current == volumeUUID else { return nil }
+        }
         var root = statfs()
-        guard statfs("/", &root) == 0 else { return nil }
+        guard path.withCString({ statfs($0, &root) }) == 0, name(root.f_mntonname) == path else { return nil }
         let source = name(root.f_mntfromname)
         var used: [String: Int64] = [:]
 
@@ -62,6 +66,13 @@ struct VolumeCapacitySample: Codable, Equatable, Sendable {
 struct VolumeChartPoint: Equatable, Sendable {
     let date: Date
     let occupiedBytes: Int64
+    var isInterpolated = false
+
+    func interpolated(at boundary: Date, toward next: Self) -> Self {
+        let fraction = boundary.timeIntervalSince(date) / next.date.timeIntervalSince(date)
+        let delta = Double(next.occupiedBytes - occupiedBytes) * fraction
+        return Self(date: boundary, occupiedBytes: occupiedBytes + Int64(delta.rounded()), isInterpolated: true)
+    }
 }
 
 private struct VolumeCapacityPoint: Codable, Sendable {
@@ -138,6 +149,7 @@ struct VolumeCapacityReport: Equatable, Sendable {
 }
 
 struct VolumeCapacityTrend: Equatable, Sendable {
+    static let maximumSampleGap: TimeInterval = 90
     let range: ClosedRange<Date>
     let segments: [[VolumeChartPoint]]
     let complete: Bool
@@ -157,14 +169,23 @@ struct VolumeCapacityTrend: Equatable, Sendable {
     }
 
     func showing(_ window: ClosedRange<Date>) -> Self {
-        guard range != window else { return self }
+        // Clip each continuous line separately, even when both samples lie outside the window.
         let visible = segments.compactMap { segment -> [VolumeChartPoint]? in
-            let points = segment.filter { window.contains($0.date) }
-            return points.isEmpty ? nil : points
+            guard let lower = segment.firstIndex(where: { $0.date >= window.lowerBound }),
+                  let upper = segment.lastIndex(where: { $0.date <= window.upperBound }) else { return nil }
+            var points: [VolumeChartPoint] = []
+            if lower > 0, segment[lower].date > window.lowerBound {
+                points.append(segment[lower - 1].interpolated(at: window.lowerBound, toward: segment[lower]))
+            }
+            if lower <= upper { points.append(contentsOf: segment[lower...upper]) }
+            if upper + 1 < segment.count, segment[upper].date < window.upperBound {
+                points.append(segment[upper].interpolated(at: window.upperBound, toward: segment[upper + 1]))
+            }
+            return points
         }
         let complete = visible.count == 1
-            && visible.first?.first.map { $0.date.timeIntervalSince(window.lowerBound) <= 90 } == true
-            && visible.last?.last.map { window.upperBound.timeIntervalSince($0.date) <= 90 } == true
+            && visible.first?.first.map { $0.date.timeIntervalSince(window.lowerBound) <= Self.maximumSampleGap } == true
+            && visible.last?.last.map { window.upperBound.timeIntervalSince($0.date) <= Self.maximumSampleGap } == true
         return Self(range: window, segments: visible, complete: complete)
     }
 }
@@ -332,11 +353,10 @@ final class VolumeHistory {
     var oldestSample: Date? { minutes.keys.min().flatMap { minutes[$0]?.first.date } }
 
     func trend(in range: ClosedRange<Date>) -> VolumeCapacityTrend {
-        let history = (minuteKey(range.lowerBound)...minuteKey(range.upperBound)).compactMap { minutes[$0] }
-        let (segments, gap) = chartSegments(in: range, history: history)
-        let complete = !gap && segments.first?.first.map { $0.date.timeIntervalSince(range.lowerBound) <= 90 } == true
-            && segments.last?.last.map { range.upperBound.timeIntervalSince($0.date) <= 90 } == true
-        return VolumeCapacityTrend(range: range, segments: segments, complete: complete)
+        let margin = VolumeCapacityTrend.maximumSampleGap
+        let context = (range.lowerBound - margin)...(range.upperBound + margin)
+        let history = (minuteKey(context.lowerBound)...minuteKey(context.upperBound)).compactMap { minutes[$0] }
+        return chartTrend(in: range, context: context, history: history)
     }
 
     func reports(at latest: VolumeCapacitySample) -> [ChangeInterval: VolumeCapacityReport] {
@@ -362,8 +382,10 @@ final class VolumeHistory {
             if hasBaseline, let old = baseline?.used[item.key] { output[item.key] = item.value - old }
         }
 
-        let (segments, gap) = chartSegments(in: from...max(from, latest.date), history: range)
-        let complete = !gap && (baseline.map { $0.date.timeIntervalSince(from) <= 15 } ?? false)
+        let window = from...max(from, latest.date)
+        let context = (from - VolumeCapacityTrend.maximumSampleGap)...window.upperBound
+        let trend = chartTrend(in: window, context: context, history: history.drop(while: { $0.last.date < context.lowerBound }))
+        let complete = trend.complete && (baseline.map { $0.date.timeIntervalSince(from) <= 15 } ?? false)
         let capacity = latestCapacity?.bytes
         let latestOccupied = VolumeCapacityPoint(latest).chartPoint(fallbackCapacity: capacity)?.occupiedBytes
         let baselineOccupied = baseline.flatMap {
@@ -378,18 +400,17 @@ final class VolumeHistory {
         return VolumeCapacityReport(from: from, latest: latest,
                                     latestOccupiedBytes: latestOccupied, occupiedChange: occupiedChange,
                                     availableChange: hasBaseline ? baseline.map { latest.available - $0.available } : nil,
-                                    usedChanges: changes, segments: segments, complete: complete)
+                                    usedChanges: changes, segments: trend.segments, complete: complete)
     }
 
-    private func chartSegments(in range: ClosedRange<Date>, history: some Collection<VolumeMinute>)
-        -> (segments: [[VolumeChartPoint]], gap: Bool) {
+    private func chartTrend(in window: ClosedRange<Date>, context: ClosedRange<Date>,
+                            history: some Collection<VolumeMinute>) -> VolumeCapacityTrend {
         // Keep extrema when reducing long ranges for the chart.
         let stride = max(1, history.count / 180)
         var segments: [[VolumeChartPoint]] = []
         var segment: [VolumeChartPoint] = []
         var bin: [VolumeChartPoint] = []
         var previous: Date?
-        var gap = false
         func collect() {
             guard let first = bin.first, let last = bin.last else { return }
             let low = bin.min { $0.occupiedBytes < $1.occupiedBytes } ?? first
@@ -400,10 +421,9 @@ final class VolumeHistory {
             bin.removeAll(keepingCapacity: true)
         }
         for (index, minute) in history.enumerated() {
-            let points = minute.points(fallbackCapacity: latestCapacity?.bytes).filter { range.contains($0.date) }
+            let points = minute.points(fallbackCapacity: latestCapacity?.bytes).filter { context.contains($0.date) }
             guard let first = points.first, let last = points.last else { continue }
-            if let previous, first.date.timeIntervalSince(previous) > 90 {
-                gap = true
+            if let previous, first.date.timeIntervalSince(previous) > VolumeCapacityTrend.maximumSampleGap {
                 collect()
                 if !segment.isEmpty { segments.append(segment) }
                 segment = []
@@ -414,7 +434,7 @@ final class VolumeHistory {
         }
         collect()
         if !segment.isEmpty { segments.append(segment) }
-        return (segments, gap)
+        return VolumeCapacityTrend(range: context, segments: segments, complete: false).showing(window)
     }
 }
 
@@ -471,8 +491,9 @@ extension VolumeHistory {
         let narrow = restored.trend(in: (start + 5)...(start + 15))
         let empty = restored.trend(in: (start - 90)...(start - 60))
         guard restored.oldestSample == start - 120, !older.complete, older.segments.count == 2,
-              older.segments.flatMap({ $0 }).map(\.occupiedBytes) == [1_100, 1_500, 2_300],
-              narrow.complete, narrow.segments.flatMap({ $0 }).map(\.occupiedBytes) == [2_300],
+              older.segments.joined().filter({ !$0.isInterpolated }).map(\.occupiedBytes) == [1_100, 1_500, 2_300],
+              narrow.complete, narrow.segments.first?.map(\.occupiedBytes) == [2_000, 2_300, 2_189],
+              narrow.segments.first?.map(\.isInterpolated) == [true, false, true],
               !empty.complete, empty.segments.isEmpty else {
             throw SelfTest.Failure("A historical disk window lost an extremum or drew through an outage")
         }
@@ -481,6 +502,13 @@ extension VolumeHistory {
         let nextWindow = start...(start + 16)
         let buffered = VolumeCapacityTrend.bufferedRange(around: firstWindow, within: limits)
         let cached = restored.trend(in: buffered)
+        let betweenSamples = cached.showing((start + 12)...(start + 22))
+        guard betweenSamples.segments.count == 1,
+              betweenSamples.segments.first?.map(\.date) == [start + 12, start + 22],
+              betweenSamples.segments.first?.allSatisfy(\.isInterpolated) == true,
+              older.showing((start - 90)...(start - 60)).segments.isEmpty else {
+            throw SelfTest.Failure("Disk chart clipping dropped a crossing line or joined separate sessions")
+        }
         guard buffered == VolumeCapacityTrend.bufferedRange(around: nextWindow, within: limits),
               cached.covers(firstWindow), cached.covers(nextWindow),
               !cached.covers((start + 7)...(start + 9)),

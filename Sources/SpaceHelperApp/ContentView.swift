@@ -72,16 +72,17 @@ struct ContentView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
     let openSettings: () -> Void
+    let addCustomLocation: () -> Void
     let searchExpanded: Bool
     let searchFocusRequest: Int
     let expandSearch: () -> Void
     let dismissSearch: () -> Void
     @State private var issueDetail: ScanIssueCategory?
     @State private var probeLocation: MonitorLocation?
-    @State private var pendingStop: MonitorLocation?
+    @State private var needsDiskAccess = false
 
     private var model: IndexViewModel { catalog.selectedModel }
-    private var showsSearch: Bool { model.isMonitoring && (searchExpanded || !model.query.isEmpty) }
+    private var showsSearch: Bool { model.canBrowseIndex && (searchExpanded || !model.query.isEmpty) }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -91,22 +92,37 @@ struct ContentView: View {
                     searchBar
                 } else {
                     monitoringAddress.frame(maxWidth: .infinity, alignment: .leading)
-                    Button(action: expandSearch) { searchIcon("magnifyingglass") }
-                        .buttonStyle(BrowseButtonStyle(tint: .primary))
-                        .disabled(!model.isMonitoring)
-                        .accessibilityLabel(language.text("搜索"))
-                        .accessibilityIdentifier("show-search")
-                        .help(language.text("搜索 · ⌘F 或 /"))
+                    if !catalog.selectedLocation.isDisk {
+                        Button(action: expandSearch) { searchIcon("magnifyingglass") }
+                            .buttonStyle(BrowseButtonStyle(tint: .primary))
+                            .disabled(!model.canBrowseIndex)
+                            .accessibilityLabel(language.text("搜索"))
+                            .accessibilityIdentifier("show-search")
+                            .help(language.text("搜索 · ⌘F 或 /"))
+                    }
                 }
                 monitoringButton
+                if !catalog.hasCustomLocations {
+                    Button(language.text("添加自定义位置…"), action: addCustomLocation)
+                        .help(language.text("选择一个文件夹，查看文件占用和变化。"))
+                        .accessibilityIdentifier("add-first-monitoring-location")
+                }
                 Button(language.text("设置"), action: openSettings)
             }
-            DirectoryBreadcrumb(root: model.rootPath, rootName: catalog.selectedLocation.displayName(in: language),
-                                path: model.currentDirectoryPath, trail: model.directoryTrail,
-                                model: model, compact: true, open: { model.openDirectory($0) })
+            if !catalog.selectedLocation.isDisk {
+                DirectoryBreadcrumb(root: model.rootPath, rootName: catalog.selectedLocation.displayName(in: language),
+                                    path: model.currentDirectoryPath, trail: model.directoryTrail,
+                                    model: model, compact: true, open: { model.openDirectory($0) })
+            }
 
-            if !model.isMonitoring || model.query.isEmpty {
-                if model.isMonitoring { directoryMetrics }
+            if !showsSearch || model.query.isEmpty {
+                if catalog.selectedLocation.isDisk {
+                    DiskMetrics(history: catalog.selectedVolumeHistory, interval: model.changeInterval,
+                                availableCapacity: model.availableCapacity, totalCapacity: model.totalCapacity,
+                                mounted: catalog.selectedLocation.isMounted)
+                } else {
+                    directoryMetrics
+                }
                 dashboard
             } else {
                 DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory)
@@ -120,20 +136,19 @@ struct ContentView: View {
         .onChange(of: model.query) { model.refresh() }
         .onChange(of: model.fuzzySearch) { if !model.query.isEmpty { model.refresh() } }
         .onChange(of: model.searchScope) { if !model.query.isEmpty { model.refresh() } }
-        .alert(language.text("停止监控？"), isPresented: Binding(get: { pendingStop != nil }, set: {
-            if !$0 { pendingStop = nil }
-        }), presenting: pendingStop) { location in
+        .alert(language.text("需要完全磁盘访问"), isPresented: $needsDiskAccess) {
+            Button(language.text("打开系统设置"), action: DiskAccessSettings.openFullDiskAccess)
+            Button(language.text("重新验证"), action: startFolders)
             Button(language.text("取消"), role: .cancel) {}.keyboardShortcut(.defaultAction)
-            Button(language.text("停止"), role: .destructive) { catalog.model(for: location.id)?.stopMonitoring() }
-        } message: { location in
-            Text(language.text("将停止监控“\(location.displayName(in: language))”。已有索引和历史会保留。"))
+        } message: {
+            Text(language.text("启用 Space Helper 的完全磁盘访问后，返回这里重新验证。"))
         }
         .sheet(item: $issueDetail) { category in
-            ScanIssueDetailsView(model: model, category: category)
+            ScanIssueDetailsView(model: model, category: category).scaleAppSheet()
         }
         .sheet(item: $probeLocation) { location in
             if let model = catalog.model(for: location.id) {
-                AllocationProbeList(location: location, model: model, probes: catalog.allocationProbes)
+                AllocationProbeList(location: location, model: model, probes: catalog.allocationProbes).scaleAppSheet()
             }
         }
     }
@@ -143,44 +158,46 @@ struct ContentView: View {
             .font(.caption).foregroundStyle(.secondary)
             .lineLimit(1).truncationMode(.middle)
             .help(model.rootPath)
-            .pathContextMenu(model.rootPath, detail: .folder(model))
+            .pathContextMenu(model.rootPath, detail: catalog.selectedLocation.isDisk ? nil : .folder(model))
     }
 
     @ViewBuilder private var monitoringButton: some View {
-        if model.isStopping {
+        if catalog.stoppingFiles && !catalog.fileMonitoringRequested {
             Button(language.text("正在停止…")) {}.disabled(true)
-        } else if model.isStarting {
-            Button(language.text("正在启动…")) {}.disabled(true)
-        } else if model.canStopMonitoring {
-            Button(language.text("停止")) { pendingStop = catalog.selectedLocation }
+        } else if catalog.fileMonitoringRequested {
+            Button(language.text("停止"), action: catalog.stopFolderMonitoring)
+                .help(language.text("停止监控所有文件夹"))
+                .accessibilityIdentifier("stop-all-folders")
         } else {
-            Button(language.text("开始"), action: catalog.startSelectedMonitoring)
-                .help(language.text(catalog.selectedLocation.kind == .startupVolume
-                                    ? "监控启动磁盘" : "开始监控当前位置"))
-                .disabled(!model.canStartMonitoring || !catalog.selectedLocation.isEnabled)
-                .keyboardShortcut(.defaultAction)
+            Button(language.text("开始监控文件夹"), action: startFolders)
+                .disabled(catalog.enabledFileLocations.isEmpty)
+                .accessibilityIdentifier("start-all-folders")
         }
     }
 
+    private func startFolders() {
+        if !catalog.startFolderMonitoring() { needsDiskAccess = true }
+    }
+
     private var dashboard: some View {
-        DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
-            let scope = Binding(
-                get: { catalog.dashboardView.storageScopes[pane] ?? (model.isMonitoring ? .directory : .disk) },
-                set: { catalog.dashboardView.storageScopes[pane] = $0 }
+        let isDisk = catalog.selectedLocation.isDisk
+        return DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
+            let scope = isDisk ? nil : Binding(
+                get: { catalog.dashboardView[pane] },
+                set: { catalog.dashboardView[pane] = $0 }
             )
             switch pane {
             case .directory:
-                DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory, swipeUpdates: swipes,
+                DirectoryTableView(model: model, volumeHistory: catalog.selectedVolumeHistory, swipeUpdates: swipes,
                                    storageScope: scope, directoryMode: $catalog.dashboardView.directoryMode,
                                    rapidChangeThreshold: $catalog.rapidChangeThreshold,
                                    rapidChangeDirection: $catalog.dashboardView.rapidChangeDirection,
                                    rapidChangeSort: $catalog.dashboardView.rapidChangeSort)
-            case .map: SpaceMapView(model: model, volumeHistory: catalog.volumeHistory,
+            case .map: SpaceMapView(model: model, volumeHistory: catalog.selectedVolumeHistory,
                                     style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
-                                    startupModel: catalog.startupVolumeModel,
                                     minimumAllocated: catalog.spaceMapMinimumAllocated)
             case .changes:
-                ChangeView(model: model, volumeHistory: catalog.volumeHistory, scope: scope)
+                ChangeView(model: model, volumeHistory: catalog.selectedVolumeHistory, scope: scope)
             }
         }
     }
@@ -203,7 +220,7 @@ struct ContentView: View {
                     }
                     .frame(width: 16)
                     WindowSearchField(text: Binding(get: { model.query }, set: { model.query = $0 }),
-                                      enabled: model.isMonitoring, focusRequest: searchFocusRequest,
+                                      enabled: model.canBrowseIndex, focusRequest: searchFocusRequest,
                                       submit: model.refresh, remember: catalog.rememberSearch)
                         .frame(maxWidth: .infinity)
                         .frame(height: 24)
@@ -293,38 +310,60 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var monitoringLocation: some View {
-        if catalog.locations.count > 1 {
+        let folders = catalog.enabledFileLocations
+        let title = catalog.selectedLocation.displayName(in: language)
+        if folders.count > 1 {
             Menu {
-                Picker(language.text("监控位置"), selection: Binding(get: { catalog.selectedID }, set: catalog.select)) {
-                    ForEach(catalog.locations) { location in
-                        Text(location.displayName(in: language)).tag(location.id)
+                ForEach(folders) { folder in
+                    Button { catalog.select(folder.id) } label: {
+                        if folder.id == catalog.selectedID {
+                            Label(folder.displayName(in: language), systemImage: "checkmark")
+                        } else {
+                            Text(folder.displayName(in: language))
+                        }
                     }
                 }
-                .labelsHidden()
             } label: {
-                Text(catalog.selectedLocation.displayName(in: language))
-                    .font(.headline)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                Text(title).font(.headline).truncationMode(.middle)
                     .frame(maxWidth: 240, alignment: .leading)
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
             .accessibilityLabel(language.text("监控位置"))
-            .accessibilityValue(catalog.selectedLocation.displayName(in: language))
+            .accessibilityValue(title)
             .accessibilityIdentifier("monitoring-location")
             .pathContextMenu(model.rootPath, detail: .folder(model))
         } else {
-            Text(catalog.selectedLocation.displayName(in: language)).font(.headline)
-                .pathContextMenu(model.rootPath, detail: .folder(model))
+            Text(title).font(.headline).truncationMode(.middle)
+                .pathContextMenu(model.rootPath, detail: catalog.selectedLocation.isDisk ? nil : .folder(model))
         }
     }
 
-    private var footer: some View {
+    @ViewBuilder private var footer: some View {
+        if catalog.selectedLocation.isDisk {
+            HStack(spacing: 6) {
+                Text(language.text(catalog.selectedLocation.isMounted ? "正在监控磁盘容量" : "磁盘未挂载"))
+                Spacer(minLength: 0)
+                Text(language.text("只读"))
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 2)
+        } else {
+            folderFooter
+        }
+    }
+
+    private var folderFooter: some View {
         let errors = max(model.issueCount - model.permissionIssueCount, model.errorText == nil ? 0 : 1)
         let calibrationTime = model.lastCalibrationDurationMilliseconds > 0 ? UIFormat.milliseconds(model.lastCalibrationDurationMilliseconds) : "—"
+        let stopTime = model.stoppedAt?.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale))
         return HStack(spacing: 6) {
-            footerValue(language.text(model.statusMessage), width: 142)
+            if let stopTime, !model.isStopping {
+                footerValue(language.text("已停止 · \(stopTime)"), width: 160)
+            } else {
+                footerValue(language.text(model.statusMessage), width: 142)
+            }
             footerValue(language.text("\(model.recordsCount) 条"), width: 76)
             issueButton(.permissions, count: model.permissionIssueCount, width: 80, tint: .orange)
             issueButton(.errors, count: errors, width: 64, tint: .red)
@@ -369,18 +408,18 @@ struct ContentView: View {
                 detail: totals.map { language.text("去重估算 · 按路径 \(language.bytes($0.allocatedSize))") } ?? language.text("正在读取索引")
             )
             .help(totals.map { language.text("逻辑大小 \(language.bytes($0.logicalSize))") } ?? language.text("正在读取索引"))
-            DiskAvailabilityMetric(history: catalog.volumeHistory, interval: model.changeInterval,
+            DiskAvailabilityMetric(history: catalog.selectedVolumeHistory, interval: model.changeInterval,
                                    availableCapacity: model.availableCapacity, totalCapacity: model.totalCapacity)
             MetricView(
                 title: language.text("当前目录净变化"),
-                value: language.signedBytes(model.intervalChangeBytes),
+                value: model.recordsCount > 0 ? language.signedBytes(model.intervalChangeBytes) : "—",
                 detail: language.text(model.changeInterval.label),
                 tint: MetricView.changeTint(model.intervalChangeBytes)
             )
             MetricView(
                 title: language.text("当前目录净速率"),
-                value: language.rate(model.directoryRatePerSecond),
-                detail: language.text("最近 60 秒 · 实时变化"),
+                value: model.recordsCount > 0 ? language.rate(model.directoryRatePerSecond) : "—",
+                detail: language.text(model.stoppedAt == nil ? "最近 60 秒 · 实时变化" : "停止时的读数"),
                 tint: MetricView.changeTint(Int64(model.directoryRatePerSecond.rounded()))
             )
         }

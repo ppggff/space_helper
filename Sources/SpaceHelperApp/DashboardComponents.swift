@@ -199,8 +199,7 @@ struct SpaceMapView: View {
     @ObservedObject var volumeHistory: VolumeHistoryModel
     @Binding var style: SpaceMapStyle
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
-    @Binding var scope: DashboardStorageScope
-    let startupModel: IndexViewModel?
+    let scope: Binding<DashboardStorageScope>?
     let minimumAllocated: Int64
     @State private var showsOtherProjects = false
     @State private var showsProjectSheet = false
@@ -209,7 +208,7 @@ struct SpaceMapView: View {
     @State private var summary = SpaceMapSummary(rows: [], minimumAllocated: 0)
     @State private var summaryPath: String?
 
-    private var showsDisk: Bool { scope == .disk }
+    private var showsDisk: Bool { scope?.wrappedValue != .directory }
 
     private var volume: VolumeCapacityReport? {
         volumeHistory.reports[model.changeInterval]
@@ -237,8 +236,7 @@ struct SpaceMapView: View {
 
     var body: some View {
         DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates, title: language.text("空间分布"),
-                            storageScope: $scope,
-                            allowsSwipe: !showsDisk, trailing: {
+                            storageScope: scope, allowsSwipe: !showsDisk, trailing: {
             if !showsDisk {
                 DirectoryNavigationButtons(model: model)
                 Picker(language.text("空间分布显示方式"), selection: $style) {
@@ -255,10 +253,7 @@ struct SpaceMapView: View {
         }) {
             Group {
                 if let volume, showsDisk {
-                    let startup = startupModel.flatMap { $0.isMonitoring && $0.totals.allocatedSize > 0 ? $0 : nil }
-                    DiskSpaceDistribution(report: volume, indexedBytes: startup?.totals.uniqueAllocatedSize,
-                                          indexedChange: { startupIndexChange(startup, at: volume.latest.date) },
-                                          browseDirectories: startup === model ? { scope = .directory } : nil)
+                    DiskSpaceDistribution(report: volume)
                 } else if showsDisk {
                     Text(language.text("磁盘容量历史积累中")).font(.caption2).foregroundStyle(.secondary)
                 } else if showsOtherProjects && summaryPath == model.currentDirectoryPath {
@@ -276,6 +271,7 @@ struct SpaceMapView: View {
             detailsView(isSheet: true)
                 .padding(FileListLayout.containerInset)
                 .frame(minWidth: 420, idealWidth: 530, minHeight: 300, idealHeight: 420)
+                .scaleAppSheet()
                 .environment(\.dashboardDragHandle, nil)
         }
         .onChange(of: model.results, initial: true) { refreshSummary() }
@@ -293,7 +289,7 @@ struct SpaceMapView: View {
             refreshSummary()
         }
         .onChange(of: style) { resetProjectDetails() }
-        .onChange(of: scope) {
+        .onChange(of: showsDisk) {
             resetProjectDetails()
             refreshSummary()
         }
@@ -343,12 +339,6 @@ struct SpaceMapView: View {
         } else {
             DirectoryMonitoringPlaceholder(isMonitoring: model.isMonitoring)
         }
-    }
-
-    private func startupIndexChange(_ startup: IndexViewModel?, at date: Date) -> Int64? {
-        guard let activity = startup?.historyReport(at: "/", interval: model.changeInterval, now: date),
-              activity.complete, !activity.gap else { return nil }
-        return activity.net
     }
 
     private func trackHover(_ id: String, hovering: Bool) {
@@ -548,7 +538,7 @@ struct ChangeView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var model: IndexViewModel
     @ObservedObject var volumeHistory: VolumeHistoryModel
-    @Binding var scope: DashboardStorageScope
+    let scope: Binding<DashboardStorageScope>?
     @State private var showsHistory = false
     @State private var statuses: [String: ActivityPathStatus] = [:]
 
@@ -557,7 +547,7 @@ struct ChangeView: View {
     }
 
     private var showsDisk: Bool {
-        scope == .disk
+        scope?.wrappedValue != .directory
     }
 
     private var changes: [(path: String, delta: Int64)] {
@@ -579,13 +569,12 @@ struct ChangeView: View {
     }
 
     private func panel(changes: [(path: String, delta: Int64)]) -> some View {
-        PanelView(title: language.text("实时变化"),
-                            storageScope: $scope, trailing: {
-            if showsDisk || model.isMonitoring {
+        PanelView(title: language.text("实时变化"), storageScope: scope, trailing: {
+            if showsDisk || model.canBrowseIndex {
                 IntervalPicker(interval: $model.changeInterval)
             }
         }) {
-            if !showsDisk && !model.isMonitoring {
+            if !showsDisk && !model.canBrowseIndex {
                 DirectoryMonitoringPlaceholder()
             } else {
                 GeometryReader { geometry in
@@ -616,6 +605,7 @@ struct ChangeView: View {
         }
         .sheet(isPresented: $showsHistory) {
             ActivityBrowser(model: model, directory: model.currentDirectoryPath)
+                .scaleAppSheet()
                 .environment(\.dashboardDragHandle, nil)
         }
     }
@@ -728,11 +718,12 @@ struct DirectoryTableView: View {
         GeometryReader { geometry in
             let compact = geometry.size.width < 480
             let isSearching = storageScope == nil && !model.query.isEmpty
-            let showsDisk = storageScope?.wrappedValue == .disk
+            let showsDisk = !isSearching && storageScope?.wrappedValue != .directory
             let showsRapid = storageScope?.wrappedValue == .directory && directoryMode.wrappedValue == .rapidChanges
             let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
             DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates,
-                                title: isSearching ? language.text("搜索结果") : language.text("当前目录与变化"),
+                                title: isSearching ? language.text("搜索结果")
+                                    : language.text(showsDisk ? "容量变化" : "当前目录与变化"),
                                 storageScope: storageScope,
                                 allowsSwipe: !showsDisk && !isSearching, trailing: {
                 if storageScope?.wrappedValue == .directory {

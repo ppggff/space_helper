@@ -16,10 +16,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func configure(catalog: MonitoringCatalog, openWindow: @escaping () -> Void) {
+    func configure(catalog: MonitoringCatalog, openWindow: @escaping () -> Void, showMonitoring: @escaping () -> Void,
+                   showSettings: @escaping () -> Void, addLocation: @escaping () -> Void) {
         guard statusItemController == nil else { return }
-        statusItemController = StatusItemController(catalog: catalog, openWindow: openWindow)
-        if !catalog.showWindowAtLaunch {
+        statusItemController = StatusItemController(catalog: catalog, openWindow: openWindow, showMonitoring: showMonitoring,
+                                                     showSettings: showSettings, addLocation: addLocation)
+        if !catalog.showWindowAtLaunch, !catalog.locations.isEmpty {
             Task { @MainActor in
                 NSApp.windows.first(where: { $0.identifier?.rawValue == "main" })?.close()
             }
@@ -114,16 +116,24 @@ struct SpaceHelperApp: App {
     @ObservedObject private var catalog = AppEntry.catalog
     @Environment(\.openWindow) private var openWindow
     @State private var selectedSection = MainWindowView.Section.monitoring
+    @State private var showsAddLocation = false
 
     var body: some Scene {
         Window("Space Helper", id: "main") {
-            MainWindowView(catalog: catalog, updates: appDelegate.updates, selectedSection: $selectedSection)
+            MainWindowView(catalog: catalog, updates: appDelegate.updates,
+                           selectedSection: $selectedSection, showsAddLocation: $showsAddLocation)
             .environment(\.interfaceLanguage, catalog.interfaceLanguage)
             .environment(\.locale, catalog.interfaceLanguage.locale)
+            .environment(\.interfaceScale, catalog.interfaceScale)
             .onAppear {
-                appDelegate.configure(catalog: catalog) {
-                    openWindow(id: "main")
-                }
+                appDelegate.configure(catalog: catalog, openWindow: { openWindow(id: "main") }, showMonitoring: {
+                    selectedSection = .monitoring
+                }, showSettings: {
+                    selectedSection = .settings
+                }, addLocation: {
+                    selectedSection = .monitoring
+                    showsAddLocation = true
+                })
             }
         }
         .defaultSize(width: 980, height: 690)
@@ -136,9 +146,26 @@ struct SpaceHelperApp: App {
                 }
             }
             CommandGroup(after: .sidebar) {
-                Button(catalog.interfaceLanguage.text("上一级目录")) { catalog.selectedModel.goToParent() }
+                Button(catalog.interfaceLanguage.text("上一级目录")) { catalog.currentModel?.goToParent() }
                     .keyboardShortcut(.upArrow, modifiers: .command)
-                    .disabled(catalog.windowSection != .monitoring)
+                    .disabled(catalog.windowSection != .monitoring || catalog.currentModel == nil)
+                Divider()
+                Button(catalog.interfaceLanguage.text("放大")) { catalog.interfaceScale = catalog.interfaceScale.stepped(by: 1) }
+                    .keyboardShortcut("+", modifiers: .command)
+                    .disabled(catalog.interfaceScale == .largest)
+                Button(catalog.interfaceLanguage.text("缩小界面")) { catalog.interfaceScale = catalog.interfaceScale.stepped(by: -1) }
+                    .keyboardShortcut("-", modifiers: .command)
+                    .disabled(catalog.interfaceScale == .smaller)
+                Button(catalog.interfaceLanguage.text("实际大小")) { catalog.interfaceScale = .actual }
+                    .keyboardShortcut("0", modifiers: .command)
+                    .disabled(catalog.interfaceScale == .actual)
+            }
+            CommandGroup(replacing: .appSettings) {
+                Button(catalog.interfaceLanguage.text("设置…")) {
+                    selectedSection = .settings
+                    openWindow(id: "main")
+                }
+                .keyboardShortcut(",", modifiers: .command)
             }
         }
     }

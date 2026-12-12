@@ -7,7 +7,7 @@ struct MainWindowView: View {
     @ObservedObject var catalog: MonitoringCatalog
     @ObservedObject var updates: AppUpdates
     @Binding var selectedSection: Section
-    @State private var confirmsQuit = false
+    @Binding var showsAddLocation: Bool
     @State private var searchExpanded = false
     @State private var searchFocusRequest = 0
 
@@ -17,31 +17,26 @@ struct MainWindowView: View {
     }
 
     var body: some View {
-        Group {
+        ScaledWindowContent(scale: catalog.interfaceScale) {
             if selectedSection == .monitoring {
-                ContentView(catalog: catalog, openSettings: { selectedSection = .settings },
-                            searchExpanded: searchExpanded, searchFocusRequest: searchFocusRequest,
-                            expandSearch: { _ = expandSearch() }, dismissSearch: { _ = dismissSearch() })
+                if catalog.currentModel != nil {
+                    ContentView(catalog: catalog, openSettings: { selectedSection = .settings },
+                                addCustomLocation: { showsAddLocation = true },
+                                searchExpanded: searchExpanded, searchFocusRequest: searchFocusRequest,
+                                expandSearch: { _ = expandSearch() }, dismissSearch: { _ = dismissSearch() })
+                } else {
+                    emptyMonitoring
+                }
             } else {
                 VStack(spacing: 0) {
                     HStack(spacing: 6) {
                         Text(language.text("设置")).font(.headline)
                         Spacer()
-                        Button(language.text("退出 Space Helper")) { confirmsQuit = true }
-                            .help(language.text("保存数据并结束所有后台监控"))
-                            .accessibilityIdentifier("quit-space-helper")
                         Button(language.text("返回")) { selectedSection = .monitoring }
                     }
                     .padding(.horizontal, 10)
                     .padding(.top, 10)
                     SettingsView(catalog: catalog, updates: updates)
-                }
-                .alert(language.text("退出 Space Helper？"), isPresented: $confirmsQuit) {
-                    Button(language.text("取消"), role: .cancel) {}
-                        .keyboardShortcut(.defaultAction)
-                    Button(language.text("退出"), role: .destructive) { NSApp.terminate(nil) }
-                } message: {
-                    Text(language.text("保存数据并结束所有后台监控"))
                 }
             }
         }
@@ -49,11 +44,17 @@ struct MainWindowView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .disabled(catalog.isTerminating)
         .background(MainWindowConfiguration(
-            goToParent: selectedSection == .monitoring ? { catalog.selectedModel.goToParent() } : nil,
+            goToParent: selectedSection == .monitoring ? { catalog.currentModel?.goToParent() } : nil,
             expandSearch: selectedSection == .monitoring ? expandSearch : nil,
             dismissSearch: selectedSection == .monitoring ? dismissSearch : nil,
+            zoomIn: { catalog.interfaceScale = catalog.interfaceScale.stepped(by: 1) },
             updateBadge: updateBadge
         ))
+        .sheet(isPresented: $showsAddLocation) {
+            AddMonitoringLocationView(catalog: catalog, selectAfterAdding: true)
+                .scaleAppSheet()
+                .environment(\.interfaceLanguage, language)
+        }
         .onAppear { catalog.setWindowSection(selectedSection) }
         .onDisappear { catalog.setWindowSection(nil) }
         .onChange(of: selectedSection) { _, section in
@@ -69,15 +70,39 @@ struct MainWindowView: View {
         }
     }
 
+    private var emptyMonitoring: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                Button(language.text("设置")) { selectedSection = .settings }
+            }
+            .padding(10)
+            Spacer()
+            VStack(spacing: 10) {
+                Text(language.text("添加第一个监控位置")).font(.title2.weight(.semibold))
+                Text(language.text("选择一个文件夹，查看文件占用和变化。"))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button(language.text("添加自定义位置…")) { showsAddLocation = true }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("add-first-monitoring-location")
+            }
+            .frame(maxWidth: 430)
+            .padding()
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private func expandSearch() -> Bool {
-        guard catalog.selectedModel.isMonitoring else { return false }
+        guard catalog.currentModel?.canBrowseIndex == true else { return false }
         searchExpanded = true
         searchFocusRequest &+= 1
         return true
     }
 
     private func dismissSearch() -> Bool {
-        let model = catalog.selectedModel
+        guard let model = catalog.currentModel else { return false }
         guard searchExpanded || !model.query.isEmpty else { return false }
         searchExpanded = false
         model.query = ""
@@ -123,6 +148,7 @@ private struct MainWindowConfiguration: NSViewRepresentable {
     var goToParent: (() -> Void)?
     var expandSearch: (() -> Bool)?
     var dismissSearch: (() -> Bool)?
+    var zoomIn: (() -> Void)?
     var updateBadge: UpdateBadge?
 
     func makeNSView(context: Context) -> WindowAttachment { WindowAttachment() }
@@ -131,6 +157,7 @@ private struct MainWindowConfiguration: NSViewRepresentable {
         view.goToParent = goToParent
         view.expandSearch = expandSearch
         view.dismissSearch = dismissSearch
+        view.zoomIn = zoomIn
         view.updateBadge = updateBadge
     }
 
@@ -142,6 +169,7 @@ private struct MainWindowConfiguration: NSViewRepresentable {
         var goToParent: (() -> Void)?
         var expandSearch: (() -> Bool)?
         var dismissSearch: (() -> Bool)?
+        var zoomIn: (() -> Void)?
         var updateBadge: UpdateBadge? { didSet { refreshBadge() } }
 
         private var navigationKeys: Any?
@@ -166,6 +194,10 @@ private struct MainWindowConfiguration: NSViewRepresentable {
             guard let window, event.window === window, window.attachedSheet == nil else { return false }
             let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
             let editor = window.firstResponder as? NSTextView
+            if modifiers == .command, event.charactersIgnoringModifiers == "=", let zoomIn {
+                zoomIn()
+                return true
+            }
             if modifiers == .command, event.specialKey == .upArrow, let goToParent {
                 goToParent()
                 return true

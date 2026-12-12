@@ -58,6 +58,16 @@ fi
 if [ -n "${SPACE_HELPER_BUILD:-}" ]; then
     plutil -replace CFBundleVersion -string "$SPACE_HELPER_BUILD" "$CONTENTS/Info.plist"
 fi
+if [ -n "${SPACE_HELPER_PREVIEW_DATA_DIR:-}" ]; then
+    if [[ "$SPACE_HELPER_PREVIEW_DATA_DIR" != /* || "$SPACE_HELPER_PREVIEW_DATA_DIR" == / ]]; then
+        printf '预览数据目录必须是绝对路径。\n' >&2
+        exit 1
+    fi
+    plutil -replace CFBundleIdentifier -string com.spacehelper.SpaceHelper.preview "$CONTENTS/Info.plist"
+    plutil -replace CFBundleDisplayName -string 'Space Helper 预览' "$CONTENTS/Info.plist"
+    plutil -replace CFBundleName -string 'Space Helper 预览' "$CONTENTS/Info.plist"
+    plutil -insert SpaceHelperPreviewDataDirectory -string "$SPACE_HELPER_PREVIEW_DATA_DIR" "$CONTENTS/Info.plist"
+fi
 if [ -n "${SPACE_HELPER_UPDATE_FEED:-}${SPACE_HELPER_UPDATE_KEY:-}" ]; then
     : "${SPACE_HELPER_UPDATE_FEED:?Missing Sparkle appcast URL}"
     : "${SPACE_HELPER_UPDATE_KEY:?Missing Sparkle public key}"

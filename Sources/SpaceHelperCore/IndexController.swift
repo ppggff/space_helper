@@ -312,6 +312,7 @@ public final class IndexController: @unchecked Sendable {
         if normalized == "/" { exclusions.insert("/System/Volumes/Data") }
         self.scanner = DirectoryScanner(
             excludedPaths: exclusions,
+            includedRoots: Set(scanner.includedRoots.map { PathRules.canonicalEventPath($0, under: normalized) }),
             scanStartedObserver: scanner.scanStartedObserver,
             scanFinishedObserver: scanner.scanFinishedObserver,
             deferredReadFinishedObserver: scanner.deferredReadFinishedObserver

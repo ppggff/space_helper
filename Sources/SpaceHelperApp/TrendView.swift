@@ -13,7 +13,7 @@ struct TrendView<Summary: View>: View {
     @State private var historyTask: Task<Void, Never>?
 
     var body: some View {
-        let now = Date()
+        let now = model.changeReferenceDate ?? Date()
         let earliest = model.trendHistoryStart(now: now) ?? now
         let current = model.directoryTrend
         let end = current?.through ?? now

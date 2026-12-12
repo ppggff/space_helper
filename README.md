@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Space Helper is a read-only disk space monitor for macOS. It indexes file and folder names on the startup disk or in selected folders, then uses FSEvents to track what grows and shrinks. Browse space usage, search the index, and review changes from a native SwiftUI window.
+Space Helper is a read-only disk space monitor for macOS. It reads disk capacity directly, indexes names in the folders you select, and uses FSEvents to track what grows and shrinks. Browse space usage, search the index, and review changes from a native SwiftUI window.
 
 ![Space Helper dashboard with a treemap, a disk used-space trend, and recent folder changes in a sample workspace](docs/images/dashboard.png)
 
@@ -17,7 +17,7 @@ brew install --cask ppggff/tap/space-helper
 For a manual install, download the ZIP from the [latest GitHub release](https://github.com/ppggff/space_helper/releases/latest), extract it, and drag `Space Helper.app` into Applications.
 
 1. **Open the app for the first time.** Releases are signed with the project's self-signed certificate and are currently distributed without Apple notarization. Download only from the sources above. If macOS reports that it cannot verify the developer, try opening the app first, then choose **Open Anyway** for Space Helper in **System Settings → Privacy & Security**. This grants an exception for the app. You can leave your certificate trust settings as they are. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
-2. **Grant Full Disk Access before starting a monitor.** In **System Settings → Privacy & Security → Full Disk Access**, add and enable `Space Helper.app`. Quit and reopen the app if macOS asks. The **Monitoring Location** settings page shows a link and a recheck button when access needs attention. You can recheck at any time under **Settings → Advanced → Disk Access**.
+2. **View disk capacity or start monitoring folders.** When no folders are enabled, the main window shows startup disk capacity. Add and enable individual folders in Settings, then use **Start Folder Monitoring** to track them together. For file monitoring, enable `Space Helper.app` in **System Settings → Privacy & Security → Full Disk Access**. Quit and reopen the app if macOS asks. You can recheck from the permission prompt or **Settings → Advanced → Disk Access**.
 3. **Check for updates.** Open **Settings → General → Software Update** to see the time and result of the last check or click **Check Now**. Automatic checks are on by default and run every 24 hours. You can change the interval or turn off automatic checks and continue checking manually.
 
 ![Software Update settings showing the 24-hour interval, an example check result, and the Check Now button](docs/images/software-update.png)
@@ -29,8 +29,8 @@ You can also choose **Check for Updates…** from the **Space Helper** menu or c
 - **Browse by size.** Open folders as the first scan discovers them. Switch the space distribution panel between bars and a treemap. Select a file to highlight it, or open a folder to drill down.
 - **Search by name or path.** Press `/` to focus search and `Esc` to leave it. Search the whole location or the current folder and its descendants. Separate words with spaces, use `/` for path components, and put a phrase in quotes to keep its spaces. Enable fuzzy search to match abbreviations such as `shl` for `SpaceHelper`. Prefix a word with `=` to require a contiguous match.
 - **Track what changed.** Open a file or folder from the growth and shrinkage lists. Use **View All Changes** to browse recent or historical changes, including paths that have been removed or moved. The trend shows cumulative net changes over the selected interval.
-- **Compare disk and directory trends.** Switch between **Disk** and **Directory** in **Live Changes** to compare the same time range. The disk chart shows used space from filesystem capacity and free-space readings. The line rises as usage grows and falls as space is freed. The summary shows current usage, the net change, and peak usage.
-- **Keep monitoring in the background.** Add or disable locations in Settings. Closing the main window leaves monitoring running. Click the menu bar item to reopen it, or press `⌘Q` to save and quit. Drag panel titles and dividers to rearrange the dashboard.
+- **Compare disk and folder usage.** The dashboard shows folder usage, net change, and net rate alongside free disk space. When multiple folders are enabled, use the menu in the upper left to switch between them. Click the icon beside a panel title to switch that panel between disk and folder data. In **Live Changes**, switching views keeps the same time range. The disk chart shows used space from filesystem capacity and free-space readings. The line rises as usage grows and falls as space is freed. The summary shows current usage, the net change, and peak usage.
+- **Keep monitoring in the background.** Add or disable locations in Settings. Closing the main window leaves monitoring running. The menu bar item offers **Open Main Window** and **Settings…**. Under **Settings → General → Menu Bar**, choose the icon and up to two readings. Use `⌘+`, `⌘−`, and `⌘0` to change interface zoom, or `⌘Q` to save and quit. Drag panel titles and dividers to rearrange the dashboard.
 
 ![Space Helper search showing matching files and folders, highlighted names, and their containing folders](docs/images/search.png)
 

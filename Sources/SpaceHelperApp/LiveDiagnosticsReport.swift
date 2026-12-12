@@ -90,7 +90,7 @@ enum LiveDiagnosticsReport {
             return failure("Unsupported diagnostics operation or parameters")
         }
         let uptime = ProcessInfo.processInfo.systemUptime
-        let locations = catalog.locations.map { location in
+        let locations = catalog.fileLocations.map { location in
             let model = catalog.model(for: location.id)
             let cached = model?.cachedMonitoringStatus
             return Location(id: location.id, path: location.path, enabled: location.isEnabled,

@@ -12,7 +12,7 @@ struct AddMonitoringLocationButton: View {
         Button {
             isPresented = true
         } label: {
-            Label(language.text("添加监控位置…"), systemImage: "plus")
+            Label(language.text("添加自定义位置…"), systemImage: "plus")
                 .lineLimit(1)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -21,6 +21,7 @@ struct AddMonitoringLocationButton: View {
         .buttonStyle(BrowseButtonStyle())
         .sheet(isPresented: $isPresented) {
             AddMonitoringLocationView(catalog: catalog, selectAfterAdding: selectAfterAdding)
+                .scaleAppSheet()
                 .environment(\.interfaceLanguage, language)
         }
     }
@@ -43,19 +44,26 @@ struct AddMonitoringLocationButton: View {
                   sizes.allSatisfy({ abs($0.width - initial.width) < 0.5 && abs($0.height - initial.height) < 0.5 }) else {
                 throw SelfTest.Failure("Adding a monitoring location changes sheet size (\(language.rawValue): \(sizes))")
             }
+            let enlarged = NSHostingView(rootView: AddMonitoringLocationView(catalog: catalog, selectAfterAdding: true)
+                .scaleAppSheet()
+                .environment(\.interfaceScale, .largest)
+                .environment(\.interfaceLanguage, language)).fittingSize
+            guard abs(enlarged.width - initial.width * 1.5) < 1,
+                  abs(enlarged.height - initial.height * 1.5) < 1 else {
+                throw SelfTest.Failure("Monitoring location sheet did not respect the chosen interface scale")
+            }
         }
-        print("LOCATION_SHEET_LAYOUT PASS (empty, startup disk, home folder and long path)")
+        print("LOCATION_SHEET_LAYOUT PASS (empty, startup disk, home folder, long path and 150% zoom)")
     }
 }
 
-private struct AddMonitoringLocationView: View {
+struct AddMonitoringLocationView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
     let selectAfterAdding: Bool
     @State private var path: String?
     @State private var name = ""
-    @State private var confirmOverlap = false
     @State private var errorMessage: String.LocalizationValue?
 
     init(catalog: MonitoringCatalog, selectAfterAdding: Bool, path: String? = nil) {
@@ -78,7 +86,6 @@ private struct AddMonitoringLocationView: View {
             (.downloadsDirectory, "下载", "arrow.down.circle")
         ]
         return [
-            Preset(path: "/", title: "内置启动磁盘", symbol: "internaldrive"),
             Preset(path: files.homeDirectoryForCurrentUser.path, title: "个人文件夹", symbol: "house")
         ] + userFolders.compactMap { directory, title, symbol in
             files.urls(for: directory, in: .userDomainMask).first.map {
@@ -88,19 +95,18 @@ private struct AddMonitoringLocationView: View {
     }
 
     private var defaultName: String {
-        guard let path else { return "" }
-        return path == "/" ? language.text("内置启动磁盘") : PathRules.name(of: path)
+        path.map(PathRules.name(of:)) ?? ""
     }
 
     private var existingLocation: MonitorLocation? {
         guard let path else { return nil }
-        return catalog.locations.first { PathRules.normalize($0.path) == path }
+        return catalog.fileLocations.first { $0.path == path }
     }
 
     var body: some View {
         let isExisting = existingLocation != nil
         VStack(alignment: .leading, spacing: 16) {
-            Text(language.text("添加监控位置")).font(.headline)
+            Text(language.text("添加自定义位置")).font(.headline)
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
                 GridRow(alignment: .top) {
                     Text(language.text("监控位置")).padding(.top, 4)
@@ -139,7 +145,8 @@ private struct AddMonitoringLocationView: View {
                     Button {
                         addLocation()
                     } label: {
-                        Text(language.text(isExisting ? "保存" : "添加")).frame(minWidth: 44)
+                        Text(language.text(isExisting ? "保存" : "添加"))
+                            .frame(minWidth: 44)
                     }
                     .keyboardShortcut(.defaultAction)
                     .disabled(path == nil)
@@ -150,16 +157,6 @@ private struct AddMonitoringLocationView: View {
         }
         .padding(20)
         .frame(width: 460)
-        .confirmationDialog(language.text(selectAfterAdding ? "切换监控位置？" : "添加重叠的监控位置？"),
-                            isPresented: $confirmOverlap, presenting: path) { _ in
-            Button(language.text(selectAfterAdding ? "停用重叠位置并切换" : "停用重叠位置并添加")) {
-                addLocation(switchOverlaps: true)
-            }
-            Button(language.text("取消"), role: .cancel) {}
-        } message: { path in
-            let names = catalog.overlaps(for: path).map { $0.displayName(in: language) }.joined(separator: ", ")
-            Text(language.text("选择“\(path)”将停用以下位置，并保留已有索引：\(names)"))
-        }
         .alert(language.text("无法保存监控位置"), isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
@@ -173,14 +170,13 @@ private struct AddMonitoringLocationView: View {
     private var locationMenu: some View {
         let choices = presets
         let preset = choices.first { $0.path == path }
-        let title = preset.map { language.text($0.title) } ?? (path == nil ? language.text("选择位置") : defaultName)
+        let title = preset.map { language.text($0.title) } ?? (path == nil ? language.text("选择文件夹") : defaultName)
         return Menu {
             ForEach(choices, id: \.path) { preset in
                 Button { selectPath(preset.path) } label: {
                     Label(language.text(preset.title), systemImage: preset.symbol)
                 }
             }
-            Divider()
             Button(language.text("选择其他文件夹…"), action: chooseFolder)
         } label: {
             Label {
@@ -202,27 +198,25 @@ private struct AddMonitoringLocationView: View {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.prompt = language.text("选择")
-        panel.directoryURL = URL(fileURLWithPath: path ?? catalog.selectedLocation.path)
+        panel.directoryURL = URL(fileURLWithPath: path ?? NSHomeDirectory())
         guard panel.runModal() == .OK, let url = panel.url else { return }
         selectPath(url.path)
     }
 
-    private func selectPath(_ newPath: String) {
-        let normalized = PathRules.normalize(newPath)
+    private func selectPath(_ selected: String) {
+        let normalized = PathRules.normalize(selected)
         guard normalized != path else { return }
         path = normalized
         name = existingLocation?.name ?? ""
         errorMessage = nil
     }
 
-    private func addLocation(switchOverlaps: Bool = false) {
+    private func addLocation() {
         guard let path else { return }
         errorMessage = nil
         do {
-            try catalog.addLocation(path: path, name: name, switchOverlaps: switchOverlaps, selectAfterAdding: selectAfterAdding)
+            try catalog.addLocation(path: path, name: name, selectAfterAdding: selectAfterAdding)
             dismiss()
-        } catch MonitorLocationError.alreadyCovered {
-            confirmOverlap = true
         } catch {
             errorMessage = InterfaceLanguage.message(for: error)
         }

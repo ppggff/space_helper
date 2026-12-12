@@ -6,8 +6,14 @@ import SpaceHelperCore
 @main
 @MainActor
 enum AppEntry {
-    private static let settingsURL = MonitoringCatalog.defaultSettingsURL
-    static let catalog = MonitoringCatalog(settingsURL: settingsURL)
+    private static let previewDirectory: URL? = {
+        guard let path = Bundle.main.object(forInfoDictionaryKey: "SpaceHelperPreviewDataDirectory") as? String,
+              path.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }()
+    private static let settingsURL = previewDirectory?.appendingPathComponent("settings.json")
+        ?? MonitoringCatalog.defaultSettingsURL
+    static let catalog = MonitoringCatalog(settingsURL: settingsURL, migrateLegacyDefaults: previewDirectory == nil)
     private static var dataLock: ApplicationDataLock?
 
     static func main() async {
@@ -28,6 +34,7 @@ enum AppEntry {
             await runDiagnostic {
                 try SettingsView.checkGeneralPickerWidths()
                 try AddMonitoringLocationButton.checkSheetSizing()
+                try StatusItemController.checkNumberWidths()
             }
         } else if CommandLine.arguments.contains("--self-test") {
             await runDiagnostic { try await SelfTest.run() }

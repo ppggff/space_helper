@@ -1,4 +1,6 @@
+import AppKit
 import Combine
+import CryptoKit
 import Darwin
 import Foundation
 import ServiceManagement
@@ -7,6 +9,7 @@ import SpaceHelperCore
 struct MonitorLocation: Codable, Identifiable, Equatable {
     enum Kind: String, Codable {
         case startupVolume
+        case disk
         case customDirectory
     }
 
@@ -16,9 +19,59 @@ struct MonitorLocation: Codable, Identifiable, Equatable {
     var isEnabled: Bool
     var excludedPaths: [String]
     var name: String? = nil
+    // Old settings identify one directory by path. Grouped locations retain
+    // their chosen roots separately from the common index/navigation root.
+    var groupedPaths: [String]? = nil
+    var volumeUUID: String? = nil
+    var monitorsFiles: Bool? = nil
+
+    var isDisk: Bool { kind != .customDirectory }
+    static func stableID(for key: String) -> UUID {
+        let hash = Array(SHA256.hash(data: Data(key.utf8)))
+        return UUID(uuid: (hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+                           hash[8], hash[9], hash[10], hash[11], hash[12], hash[13], hash[14], hash[15]))
+    }
+
+    var isMounted: Bool {
+        guard let volumeUUID else { return true }
+        let current = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+        return current == volumeUUID
+    }
 
     func displayName(in language: InterfaceLanguage) -> String {
         name ?? (kind == .startupVolume ? language.text("内置启动磁盘") : PathRules.name(of: path))
+    }
+}
+
+struct MountedDisk: Equatable {
+    let path: String
+    let name: String?
+    let volumeUUID: String?
+
+    static let startup = Self(path: "/", name: nil, volumeUUID: nil)
+
+    static func localVolumes() -> [Self] {
+        let keys: [URLResourceKey] = [.volumeUUIDStringKey, .volumeIsLocalKey, .volumeNameKey]
+        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) ?? []
+        let external = urls.compactMap { url -> Self? in
+            guard url.path != "/", let values = try? url.resourceValues(forKeys: Set(keys)),
+                  values.volumeIsLocal == true, let uuid = values.volumeUUIDString else { return nil }
+            return Self(path: url.path, name: values.volumeName, volumeUUID: uuid)
+        }
+        return [.startup] + external.sorted { $0.path < $1.path }
+    }
+
+    func matches(_ location: MonitorLocation) -> Bool {
+        guard location.isDisk else { return false }
+        if path == "/" { return location.kind == .startupVolume }
+        return volumeUUID != nil && location.volumeUUID == volumeUUID
+    }
+
+    var location: MonitorLocation {
+        let id = MonitorLocation.stableID(for: "space-helper-disk:" + (volumeUUID ?? path))
+        return MonitorLocation(id: id, path: path, kind: path == "/" ? .startupVolume : .disk,
+                               isEnabled: true, excludedPaths: [], name: name, volumeUUID: volumeUUID,
+                               monitorsFiles: false)
     }
 }
 
@@ -33,6 +86,8 @@ private struct StoredMonitoringSettings: Codable {
     var locations: [MonitorLocation]
     var selectedID: UUID
     var activeIDs: Set<UUID>
+    var fileMonitoringRequested: Bool?
+    var archivedFolderGroups: [MonitorLocation]?
     var showWindowAtLaunch: Bool
     var calibrationMinutes: Double
     var historyRetentionDays: Int
@@ -51,13 +106,14 @@ private struct StoredMonitoringSettings: Codable {
     var searchHistory: [String]?
     var dashboardView: DashboardViewPreferences?
     var locationViews: [String: LocationViewPreferences]?
+    var interfaceScale: InterfaceScale?
+    var statusItem: StatusItemPreferences?
 }
 
 enum MonitorLocationError: LocalizedError {
     case invalidDirectory
     case externalVolume
-    case alreadyCovered
-    case lastLocation
+    case filesystemRoot
 
     var errorDescription: String? {
         InterfaceLanguage.simplifiedChinese.text(message)
@@ -67,8 +123,7 @@ enum MonitorLocationError: LocalizedError {
         switch self {
         case .invalidDirectory: "请选择启动磁盘上存在的目录"
         case .externalVolume: "不支持外置盘、网络卷或其他挂载位置"
-        case .alreadyCovered: "该目录已被现有监控位置覆盖"
-        case .lastLocation: "至少需要保留一个监控位置"
+        case .filesystemRoot: "请选择磁盘上的具体文件夹"
         }
     }
 }
@@ -117,6 +172,12 @@ final class MonitoringCatalog: ObservableObject {
     @Published var appearance: AppAppearance = .system {
         didSet { if oldValue != appearance { saveSettings() } }
     }
+    @Published var interfaceScale: InterfaceScale = .actual {
+        didSet { if oldValue != interfaceScale { saveSettings() } }
+    }
+    @Published var statusItemPreferences = StatusItemPreferences() {
+        didSet { if oldValue != statusItemPreferences { saveSettings() } }
+    }
     @Published var calibrationMinutes = 4_320.0 {
         didSet {
             applyPerformanceSettings()
@@ -133,6 +194,7 @@ final class MonitoringCatalog: ObservableObject {
         didSet {
             applyPerformanceSettings()
             volumeDiagnostics.setRetention(historyRetentionDays)
+            for disk in diskHistory.values { disk.diagnostics.setRetention(historyRetentionDays) }
             saveSettings()
         }
     }
@@ -159,6 +221,8 @@ final class MonitoringCatalog: ObservableObject {
     }
     @Published private(set) var liveDiagnosticsEnabled = false
     @Published private(set) var liveDiagnosticsError: String.LocalizationValue?
+    @Published private(set) var activeCapacityIDs: Set<UUID> = []
+    @Published private(set) var fileMonitoringRequested = false
     @Published private(set) var searchHistory: [String] = []
     private var liveDiagnosticsServer: LiveDiagnosticsServer?
     private var liveDiagnosticsGeneration = UUID()
@@ -167,17 +231,21 @@ final class MonitoringCatalog: ObservableObject {
     private let dataDirectory: URL
     private let volumeDiagnostics: VolumeDiagnostics
     let volumeHistory: VolumeHistoryModel
+    private var diskHistory: [UUID: (diagnostics: VolumeDiagnostics, model: VolumeHistoryModel)] = [:]
     let allocationProbes = AllocationProbes()
     private var diagnosticRecorders: [UUID: DiagnosticsRecorder] = [:]
     var diagnosticsDirectory: URL { dataDirectory.appendingPathComponent("Diagnostics", isDirectory: true) }
     /// 完全磁盘访问探测。生产使用真实探测，自检注入固定结果，避免测试依赖宿主 TCC 状态。
     private let diskAccessProbe: () -> DiskAccessStatus
+    private let mountedDisks: () -> [MountedDisk]
+    private var automaticDiskIDs: Set<UUID> = []
+    private var diskNotifications: AnyCancellable?
     private var models: [UUID: IndexViewModel] = [:]
     private var locationViews: [String: LocationViewPreferences] = [:]
     private var pendingLocationViewSave: Task<Void, Never>?
     private(set) var windowSection: MainWindowView.Section? = .monitoring
     private var modelUpdateScheduled = false
-    let statusItemTitle = CurrentValueSubject<String, Never>("—")
+    let statusItemUpdates = PassthroughSubject<Void, Never>()
 
     func setWindowSection(_ section: MainWindowView.Section?) {
         guard windowSection != section else { return }
@@ -189,24 +257,39 @@ final class MonitoringCatalog: ObservableObject {
     private func updatePresentation() {
         for (id, model) in models {
             model.setWindowVisible(windowSection == .monitoring && id == selectedID)
+            if windowSection == .monitoring, id == selectedID,
+               fileLocations.contains(where: { $0.id == id }),
+               !fileMonitoringRequested || model.errorText != nil {
+                model.loadSavedResults()
+            }
         }
     }
 
     private var subscriptions: [UUID: [AnyCancellable]] = [:]
     private var activeIDs: Set<UUID> = []
+    private var pendingFolderStarts: Set<UUID> = []
+    private var archivedFolderGroups: [MonitorLocation] = []
     private var ruleRestarts: [UUID: Task<Void, Never>] = [:]
 
     var selectedModel: IndexViewModel {
-        models[selectedID] ?? models.values.first!
+        models[selectedID]!
+    }
+
+    var currentModel: IndexViewModel? { models[selectedID] }
+
+    var fileLocations: [MonitorLocation] { locations.filter { !$0.isDisk } }
+    var enabledFileLocations: [MonitorLocation] { fileLocations.filter(\.isEnabled) }
+    var hasCustomLocations: Bool { !fileLocations.isEmpty }
+    var stoppingFiles: Bool { fileLocations.contains { models[$0.id]?.isStopping == true } }
+    var mountedDiskLocations: [MonitorLocation] {
+        locations.filter { activeCapacityIDs.contains($0.id) }
     }
 
     func model(for id: UUID) -> IndexViewModel? {
         models[id]
     }
 
-    var startupVolumeModel: IndexViewModel? {
-        locations.first { $0.kind == .startupVolume && $0.path == "/" }.flatMap { models[$0.id] }
-    }
+    var selectedVolumeHistory: VolumeHistoryModel { diskHistory[selectedID]?.model ?? volumeHistory }
 
     var selectedLocation: MonitorLocation {
         locations.first { $0.id == selectedID } ?? locations[0]
@@ -217,9 +300,48 @@ final class MonitoringCatalog: ObservableObject {
         set { calibrationMinutes = Double(max(1, min(7, newValue))) * 1_440 }
     }
 
-    var volumeUsageText: String {
-        let model = selectedModel
-        return model.totalCapacity > 0 ? UIFormat.percent(model.volumeUsageRatio) : "—"
+    func refreshStatusItemCapacity() {
+        if locations.first(where: { $0.id == selectedID && $0.isDisk })?.isMounted == true {
+            currentModel?.updateVolumeCapacity()
+        }
+        let preference = statusItemPreferences
+        if preference.metrics.contains(where: \.showsDisk) {
+            let id = statusDiskID(for: preference)
+            if (id != selectedID || locations.first(where: { $0.id == id })?.isDisk == false),
+               locations.first(where: { $0.id == id })?.isMounted == true { models[id]?.updateVolumeCapacity() }
+        }
+    }
+
+    private func statusDiskID(for preferences: StatusItemPreferences) -> UUID {
+        if let id = preferences.diskID { return id }
+        if activeCapacityIDs.contains(selectedID) { return selectedID }
+        return mountedDiskLocations.first(where: { $0.kind == .startupVolume })?.id ?? selectedID
+    }
+
+    func statusItemValue(_ metric: StatusItemPreferences.Metric, preferences: StatusItemPreferences) -> String {
+        if !metric.showsDisk {
+            let id = preferences.locationID ?? (enabledFileLocations.contains(where: { $0.id == selectedID })
+                ? selectedID : enabledFileLocations.first?.id)
+            guard let id, let model = models[id], model.recordsCount > 0 else { return "—" }
+            if metric == .locationRate && !model.isMonitoring { return "—" }
+            return metric == .locationSize
+                ? StatusItemPreferences.Metric.compactBytes(Double(model.totals.uniqueAllocatedSize))
+                : StatusItemPreferences.Metric.compactBytes(model.changeRatePerSecond, rate: true)
+        }
+        let id = statusDiskID(for: preferences)
+        guard locations.first(where: { $0.id == id })?.isMounted == true else { return "—" }
+        let disk = models[id]
+        let sample = (diskHistory[id]?.model ?? volumeHistory).reports[.hour]?.latest
+        let total = disk?.totalCapacity ?? sample?.capacity ?? 0
+        let free = disk?.availableCapacity ?? sample?.available ?? 0
+        guard total > 0 else { return "—" }
+        let used = max(0, total - free)
+        switch metric {
+        case .diskUsage: return UIFormat.percent(min(1, Double(used) / Double(total)))
+        case .diskAvailable: return StatusItemPreferences.Metric.compactBytes(Double(free))
+        case .diskUsed: return StatusItemPreferences.Metric.compactBytes(Double(used))
+        case .locationSize, .locationRate: return "—"
+        }
     }
 
     static var defaultSettingsURL: URL {
@@ -233,10 +355,12 @@ final class MonitoringCatalog: ObservableObject {
     init(
         settingsURL: URL? = nil,
         migrateLegacyDefaults: Bool = true,
-        diskAccessProbe: @escaping () -> DiskAccessStatus = DiskAccessSettings.probe
+        diskAccessProbe: @escaping () -> DiskAccessStatus = DiskAccessSettings.probe,
+        mountedDisks: @escaping () -> [MountedDisk] = MountedDisk.localVolumes
     ) {
         self.settingsURL = settingsURL ?? Self.defaultSettingsURL
         self.diskAccessProbe = diskAccessProbe
+        self.mountedDisks = mountedDisks
         dataDirectory = self.settingsURL.deletingLastPathComponent()
         let volumes = VolumeDiagnostics(
             url: dataDirectory.appendingPathComponent("Diagnostics/volume-capacity.jsonl"),
@@ -247,10 +371,34 @@ final class MonitoringCatalog: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
         let diagnosticArgument = CommandLine.arguments.contains("--record-diagnostics")
 
-        if let stored = Self.loadSettings(from: self.settingsURL), !stored.locations.isEmpty {
-            locations = stored.locations
-            selectedID = stored.locations.contains { $0.id == stored.selectedID } ? stored.selectedID : stored.locations[0].id
-            activeIDs = stored.activeIDs
+        if let stored = Self.loadSettings(from: self.settingsURL) {
+            var replacements: [UUID: UUID] = [:]
+            archivedFolderGroups = (stored.archivedFolderGroups ?? []) + stored.locations.filter {
+                !$0.isDisk && $0.groupedPaths?.isEmpty == false
+            }
+            locations = stored.locations.flatMap { location -> [MonitorLocation] in
+                if location.isDisk {
+                    var disk = location
+                    disk.monitorsFiles = false
+                    return [disk]
+                }
+                // The legacy group's snapshot and history use its common root.
+                // New folder IDs preserve those files when the folders are indexed.
+                guard let roots = location.groupedPaths, !roots.isEmpty else { return [location] }
+                let folders = roots.map { root in
+                    MonitorLocation(id: MonitorLocation.stableID(for: "\(location.id.uuidString):\(root)"),
+                                    path: root, kind: .customDirectory, isEnabled: location.isEnabled,
+                                    excludedPaths: location.excludedPaths.filter {
+                                        PathRules.contains($0, under: root) || PathRules.contains(root, under: $0)
+                                    })
+                }
+                replacements[location.id] = folders.first?.id
+                return folders
+            }
+            selectedID = replacements[stored.selectedID] ?? stored.selectedID
+            fileMonitoringRequested = stored.fileMonitoringRequested ?? stored.locations.contains {
+                !$0.isDisk && $0.isEnabled && stored.activeIDs.contains($0.id)
+            }
             showWindowAtLaunch = stored.showWindowAtLaunch
             spaceMapStyle = stored.spaceMapStyle.flatMap(SpaceMapStyle.init(rawValue:)) ?? .bars
             spaceMapMinimumMB = min(max(0, stored.spaceMapMinimumMB ?? 0), 1_000_000_000)
@@ -259,6 +407,8 @@ final class MonitoringCatalog: ObservableObject {
             dashboardView = stored.dashboardView ?? DashboardViewPreferences()
             locationViews = stored.locationViews ?? [:]
             appearance = stored.appearance.flatMap(AppAppearance.init(rawValue:)) ?? .system
+            interfaceScale = stored.interfaceScale ?? .actual
+            statusItemPreferences = stored.statusItem ?? StatusItemPreferences()
             interfaceLanguage = stored.interfaceLanguage.flatMap(InterfaceLanguage.init(rawValue:)) ?? .simplifiedChinese
             calibrationMinutes = stored.calibrationMinutes < 1_440 ? 4_320 : stored.calibrationMinutes
             lowIOCalibration = stored.lowIOCalibration ?? true
@@ -272,56 +422,148 @@ final class MonitoringCatalog: ObservableObject {
                 allocationProbeSettings = AllocationProbeSettings(intervalSeconds: Int(probes.interval), filesPerRound: probes.budget)
             }
         } else {
-            let startup = MonitorLocation(id: UUID(), path: "/", kind: .startupVolume, isEnabled: true, excludedPaths: [])
-            locations = [startup]
-            selectedID = startup.id
+            locations = []
+            selectedID = UUID()
             diagnosticsEnabled = diagnosticArgument
+            let restoreLegacy = UserDefaults.standard.bool(forKey: "restoreMonitoring")
             if migrateLegacyDefaults,
                let legacyRoot = UserDefaults.standard.string(forKey: "rootPath"), legacyRoot != "/" {
-                let custom = MonitorLocation(id: UUID(), path: legacyRoot, kind: .customDirectory, isEnabled: true, excludedPaths: [])
-                locations[0].isEnabled = false
-                locations.append(custom)
-                selectedID = custom.id
-                if UserDefaults.standard.bool(forKey: "restoreMonitoring") {
-                    activeIDs = [custom.id]
-                }
+                let location = MonitorLocation(id: UUID(), path: legacyRoot,
+                                               kind: .customDirectory,
+                                               isEnabled: true, excludedPaths: [])
+                locations.append(location)
+                selectedID = location.id
+                fileMonitoringRequested = restoreLegacy
             }
         }
         for location in locations {
             installModel(for: location)
         }
+        refreshMountedDisks()
+        updatePresentation()
+        let notifications = NSWorkspace.shared.notificationCenter
+        diskNotifications = Publishers.Merge3(notifications.publisher(for: NSWorkspace.didMountNotification),
+                                               notifications.publisher(for: NSWorkspace.didUnmountNotification),
+                                               notifications.publisher(for: NSWorkspace.didRenameVolumeNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshMountedDisks() }
         volumeDiagnostics.start(retentionDays: historyRetentionDays, diagnosticsEnabled: diagnosticsEnabled) { [weak self] reports, historyStart, jump in
             Task { @MainActor in
                 guard let self, !self.isTerminating else { return }
                 self.volumeHistory.update(reports, historyStart: historyStart)
+                self.statusItemUpdates.send(())
                 self.allocationProbes.tick(controllers: self.models.compactMapValues(\.allocationProbeController),
                                            settings: self.allocationProbeSettings, urgent: jump)
             }
         }
     }
 
+    func refreshMountedDisks() {
+        guard !isTerminating else { return }
+        var mounted: Set<UUID> = []
+        for disk in mountedDisks() {
+            if let index = locations.firstIndex(where: disk.matches) {
+                let id = locations[index].id
+                if locations[index].path != disk.path {
+                    if let model = models[id], !model.canStartMonitoring {
+                        if model.canStopMonitoring {
+                            model.stopMonitoring()
+                        }
+                        continue
+                    }
+                    diskHistory.removeValue(forKey: id)?.diagnostics.stop()
+                    activeCapacityIDs.remove(id)
+                    locations[index].path = disk.path
+                    installModel(for: locations[index])
+                    if !automaticDiskIDs.contains(id) { saveSettings() }
+                }
+                mounted.insert(id)
+            } else {
+                let location = disk.location
+                automaticDiskIDs.insert(location.id)
+                if disk.path == "/" { locations.insert(location, at: 0) }
+                else { locations.append(location) }
+                installModel(for: location)
+                mounted.insert(location.id)
+            }
+        }
+        if activeCapacityIDs != mounted {
+            let gone = activeCapacityIDs.subtracting(mounted)
+            let added = mounted.subtracting(activeCapacityIDs)
+            activeCapacityIDs = mounted
+            for id in gone {
+                diskHistory[id]?.diagnostics.stop()
+                models[id]?.stopMonitoring()
+                if automaticDiskIDs.remove(id) != nil {
+                    locations.removeAll { $0.id == id }
+                    models.removeValue(forKey: id)
+                    subscriptions.removeValue(forKey: id)
+                    diagnosticRecorders.removeValue(forKey: id)
+                    diskHistory.removeValue(forKey: id)
+                }
+            }
+            for id in added {
+                models[id]?.updateVolumeCapacity()
+                startVolumeHistory(for: id)
+            }
+            statusItemUpdates.send(())
+        }
+        selectAvailableFallback()
+    }
+
+    private func selectAvailableFallback() {
+        let folders = enabledFileLocations
+        guard !folders.contains(where: { $0.id == selectedID }) else { return }
+        let fallback = folders.first ?? mountedDiskLocations.first(where: { $0.kind == .startupVolume })
+        if let fallback {
+            if selectedID != fallback.id { selectedID = fallback.id }
+        } else if currentModel != nil {
+            selectedID = UUID()
+        }
+    }
+
     func select(_ id: UUID) {
-        guard models[id] != nil, selectedID != id else { return }
+        guard enabledFileLocations.contains(where: { $0.id == id }), selectedID != id else { return }
         selectedID = id
         saveSettings()
     }
 
-    func startSelectedMonitoring() {
-        guard selectedModel.canStartMonitoring else { return }
-        guard selectedLocation.isEnabled else {
-            if selectedLocation.kind == .startupVolume, selectedLocation.name == nil {
-                selectedModel.reportConfigurationError("请先在设置中启用内置启动磁盘")
-            } else {
-                selectedModel.reportConfigurationError("请先在设置中启用“\(selectedLocation.displayName(in: interfaceLanguage))”")
+    @discardableResult
+    func startFolderMonitoring() -> Bool {
+        guard !enabledFileLocations.isEmpty, !isTerminating else { return false }
+        guard verifyDiskAccess().isGranted else { return false }
+        fileMonitoringRequested = true
+        pendingFolderStarts.formUnion(enabledFileLocations.map(\.id))
+        startQueuedFolders()
+        saveSettings()
+        return true
+    }
+
+    func stopFolderMonitoring() {
+        fileMonitoringRequested = false
+        pendingFolderStarts.removeAll()
+        for task in ruleRestarts.values { task.cancel() }
+        ruleRestarts.removeAll()
+        let stoppedAt = Date()
+        for location in fileLocations {
+            models[location.id]?.stopMonitoring(keepingResults: true, at: stoppedAt)
+        }
+        saveSettings()
+    }
+
+    private func startQueuedFolders() {
+        guard fileMonitoringRequested, !isTerminating, !pendingFolderStarts.isEmpty else { return }
+        var slots = 2 - fileLocations.filter { models[$0.id]?.isStarting == true }.count
+        for location in enabledFileLocations where pendingFolderStarts.contains(location.id) {
+            guard let model = models[location.id] else { continue }
+            if model.isMonitoring {
+                pendingFolderStarts.remove(location.id)
+            } else if slots > 0, model.canStartMonitoring {
+                pendingFolderStarts.remove(location.id)
+                model.startMonitoring(restoringDirectory: true)
+                slots -= 1
             }
-            return
         }
-        let status = verifyDiskAccess()
-        guard status.isGranted else {
-            selectedModel.reportConfigurationError(status.failureMessage ?? "完全磁盘访问验证失败，未开始监控")
-            return
-        }
-        selectedModel.startMonitoring(restoringDirectory: true)
     }
 
     /// 重新探测并返回状态，供 UI 与启动检查共用。
@@ -330,12 +572,8 @@ final class MonitoringCatalog: ObservableObject {
         let status = diskAccessProbe()
         diskAccessStatus = status
         fullDiskAccessAcknowledged = status.isGranted
-        if !status.isGranted {
-            for task in ruleRestarts.values { task.cancel() }
-            ruleRestarts.removeAll()
-            for model in models.values {
-                model.stopMonitoring()
-            }
+        if !status.isGranted, fileMonitoringRequested {
+            stopFolderMonitoring()
         }
         saveSettings()
         return status
@@ -347,10 +585,7 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     func restoreMonitoring() {
-        guard verifyDiskAccess().isGranted else { return }
-        for location in locations where location.isEnabled && activeIDs.contains(location.id) {
-            models[location.id]?.startMonitoring(restoringDirectory: true)
-        }
+        if fileMonitoringRequested { _ = startFolderMonitoring() }
     }
 
     func restoreLiveDiagnostics() {
@@ -392,9 +627,11 @@ final class MonitoringCatalog: ObservableObject {
 
     func prepareForTermination() {
         if pendingLocationViewSave != nil { saveSettings() }
+        diskNotifications?.cancel()
         stopLiveDiagnostics()
         allocationProbes.stop()
         volumeDiagnostics.stop()
+        for disk in diskHistory.values { disk.diagnostics.stop() }
         for task in ruleRestarts.values { task.cancel() }
         for model in models.values {
             model.prepareForTermination()
@@ -404,79 +641,77 @@ final class MonitoringCatalog: ObservableObject {
     func beginTermination() -> [@Sendable () async throws -> Void] {
         isTerminating = true
         if pendingLocationViewSave != nil { saveSettings() }
+        diskNotifications?.cancel()
         stopLiveDiagnostics()
         allocationProbes.stop()
         volumeDiagnostics.stop()
         for task in ruleRestarts.values { task.cancel() }
-        let volumes = volumeDiagnostics
-        return models.values.map { $0.terminationWork() } + [{ volumes.flushHistory() }]
+        let volumes = [volumeDiagnostics] + diskHistory.values.map(\.diagnostics)
+        for sampler in diskHistory.values { sampler.diagnostics.stop() }
+        return models.values.map { $0.terminationWork() } + [{ for sampler in volumes { sampler.flushHistory() } }]
     }
 
-    func overlaps(for path: String) -> [MonitorLocation] {
-        let normalized = PathRules.normalize(path)
-        return locations.filter {
-            let existing = PathRules.normalize($0.path)
-            return $0.isEnabled && existing != normalized &&
-                (PathRules.contains(normalized, under: existing) || PathRules.contains(existing, under: normalized))
-        }
-    }
-
-    func addLocation(path: String, name: String? = nil, switchOverlaps: Bool = false, selectAfterAdding: Bool = true) throws {
-        let normalized = PathRules.normalize(path)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: normalized, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw MonitorLocationError.invalidDirectory
-        }
+    @discardableResult
+    func addLocation(path: String, name: String? = nil, selectAfterAdding: Bool = true) throws -> UUID {
+        let path = PathRules.normalize(path)
+        guard path != "/" else { throw MonitorLocationError.filesystemRoot }
         var rootInfo = stat()
         var pathInfo = stat()
-        guard "/".withCString({ stat($0, &rootInfo) }) == 0,
-              normalized.withCString({ stat($0, &pathInfo) }) == 0 else {
+        guard path.hasPrefix("/"), stat("/", &rootInfo) == 0, path.withCString({ stat($0, &pathInfo) }) == 0,
+              pathInfo.st_mode & S_IFMT == S_IFDIR else {
             throw MonitorLocationError.invalidDirectory
         }
-        guard pathInfo.st_dev == rootInfo.st_dev, !PathRules.contains(normalized, under: "/Volumes") else {
+        guard pathInfo.st_dev == rootInfo.st_dev, !PathRules.contains(path, under: "/Volumes") else {
             throw MonitorLocationError.externalVolume
         }
-        let overlaps = overlaps(for: normalized)
-        guard overlaps.isEmpty || switchOverlaps else { throw MonitorLocationError.alreadyCovered }
-        for location in overlaps { setLocationEnabled(false, id: location.id) }
-        let kind: MonitorLocation.Kind = normalized == "/" ? .startupVolume : .customDirectory
         let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         let customName = trimmedName.flatMap { $0.isEmpty ? nil : $0 }
         let id: UUID
-        if let index = locations.firstIndex(where: { PathRules.normalize($0.path) == normalized }) {
+        if let index = locations.firstIndex(where: { !$0.isDisk && $0.path == path }) {
             var location = locations[index]
-            location.kind = kind
             location.isEnabled = true
             if name != nil { location.name = customName }
             if location != locations[index] { locations[index] = location }
             id = location.id
         } else {
             let location = MonitorLocation(
-                id: UUID(), path: normalized, kind: kind, isEnabled: true, excludedPaths: [],
-                name: customName
+                id: UUID(), path: path, kind: .customDirectory, isEnabled: true, excludedPaths: [], name: customName
             )
             locations.append(location)
             installModel(for: location)
             id = location.id
         }
-        if selectAfterAdding, selectedID != id { selectedID = id }
+        if selectAfterAdding {
+            if selectedID != id { selectedID = id }
+        } else {
+            selectAvailableFallback()
+        }
+        if fileMonitoringRequested {
+            pendingFolderStarts.insert(id)
+            startQueuedFolders()
+        }
         saveSettings()
+        return id
     }
 
     func removeLocation(_ id: UUID) throws {
-        guard locations.count > 1 else { throw MonitorLocationError.lastLocation }
-        guard let location = locations.first(where: { $0.id == id }), let model = models[id] else { return }
+        guard let location = fileLocations.first(where: { $0.id == id }), let model = models[id] else { return }
         ruleRestarts.removeValue(forKey: id)?.cancel()
+        pendingFolderStarts.remove(id)
         model.stopMonitoring()
         activeIDs.remove(id)
         locations.removeAll { $0.id == id }
         models.removeValue(forKey: id)
+        diagnosticRecorders.removeValue(forKey: id)
         subscriptions.removeValue(forKey: id)
         locationViews.removeValue(forKey: id.uuidString)
         scheduleModelUpdate()
-        if selectedID == id, let first = locations.first {
-            selectedID = first.id
-        }
+        selectAvailableFallback()
+        if enabledFileLocations.isEmpty { fileMonitoringRequested = false }
+        var statusPreferences = statusItemPreferences
+        if statusPreferences.diskID == id { statusPreferences.diskID = nil }
+        if statusPreferences.locationID == id { statusPreferences.locationID = nil }
+        if statusPreferences != statusItemPreferences { statusItemPreferences = statusPreferences }
         saveSettings()
         Task { @MainActor in
             while model.isStopping {
@@ -492,30 +727,26 @@ final class MonitoringCatalog: ObservableObject {
         }
     }
 
-    func setLocationEnabled(_ enabled: Bool, id: UUID, switchOverlaps: Bool = false) {
-        guard let index = locations.firstIndex(where: { $0.id == id }), locations[index].isEnabled != enabled else { return }
-        if enabled {
-            let overlaps = overlaps(for: locations[index].path)
-            guard overlaps.isEmpty || switchOverlaps else { return }
-            for other in overlaps { setLocationEnabled(false, id: other.id) }
-        }
+    func setLocationEnabled(_ enabled: Bool, id: UUID) {
+        guard let index = locations.firstIndex(where: { $0.id == id && !$0.isDisk }),
+              locations[index].isEnabled != enabled else { return }
         locations[index].isEnabled = enabled
-        if !enabled {
+        selectAvailableFallback()
+        if enabled && fileMonitoringRequested {
+            pendingFolderStarts.insert(id)
+            startQueuedFolders()
+        } else if !enabled {
             ruleRestarts.removeValue(forKey: id)?.cancel()
-            models[id]?.stopMonitoring()
+            pendingFolderStarts.remove(id)
+            models[id]?.stopMonitoring(keepingResults: true)
+            if enabledFileLocations.isEmpty { fileMonitoringRequested = false }
         }
         saveSettings()
     }
 
     func setFullDiskAccessAcknowledged(_ enabled: Bool) {
         fullDiskAccessAcknowledged = enabled
-        if !enabled {
-            for task in ruleRestarts.values { task.cancel() }
-            ruleRestarts.removeAll()
-            for model in models.values {
-                model.stopMonitoring()
-            }
-        }
+        if !enabled { stopFolderMonitoring() }
         saveSettings()
     }
 
@@ -531,15 +762,17 @@ final class MonitoringCatalog: ObservableObject {
 
     private func restartMonitoringIfActive(_ model: IndexViewModel, id: UUID) {
         guard model.isMonitoring, !isTerminating else { return }
-        model.stopMonitoring()
+        model.stopMonitoring(keepingResults: true)
         ruleRestarts[id] = Task {
             while model.isStopping && !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(20))
             }
             guard !Task.isCancelled else { return }
             ruleRestarts.removeValue(forKey: id)
-            guard locations.contains(where: { $0.id == id && $0.isEnabled }), verifyDiskAccess().isGranted else { return }
-            model.startMonitoring(restoringDirectory: true)
+            guard fileMonitoringRequested, enabledFileLocations.contains(where: { $0.id == id }),
+                  verifyDiskAccess().isGranted else { return }
+            pendingFolderStarts.insert(id)
+            startQueuedFolders()
         }
     }
 
@@ -551,7 +784,7 @@ final class MonitoringCatalog: ObservableObject {
                 try SMAppService.mainApp.unregister()
             }
         } catch {
-            selectedModel.reportConfigurationError("登录启动设置失败：\(error.localizedDescription)")
+            currentModel?.reportConfigurationError("登录启动设置失败：\(error.localizedDescription)")
         }
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
@@ -593,6 +826,12 @@ final class MonitoringCatalog: ObservableObject {
             viewPreferences: locationViews[location.id.uuidString] ?? LocationViewPreferences()
         )
         model.rootPath = location.path
+        if location.kind == .disk {
+            let directory = dataDirectory.appendingPathComponent("DiskHistory/\(location.id.uuidString)")
+            let diagnostics = VolumeDiagnostics(url: diagnosticsDirectory.appendingPathComponent("disk-\(location.id.uuidString).jsonl"),
+                                                historyDirectory: directory, mountPath: location.path, volumeUUID: location.volumeUUID)
+            diskHistory[location.id] = (diagnostics, VolumeHistoryModel(diagnostics: diagnostics))
+        }
         models[location.id] = model
         model.setWindowVisible(windowSection == .monitoring && location.id == selectedID)
         let key = location.id.uuidString
@@ -608,6 +847,18 @@ final class MonitoringCatalog: ObservableObject {
                 }
             }
         ]
+    }
+
+    private func startVolumeHistory(for id: UUID) {
+        guard let history = diskHistory[id] else { return }
+        history.diagnostics.start(retentionDays: historyRetentionDays, diagnosticsEnabled: false) {
+            [weak self, weak model = history.model] reports, historyStart, _ in
+            Task { @MainActor in
+                guard self?.activeCapacityIDs.contains(id) == true else { return }
+                model?.update(reports, historyStart: historyStart)
+                self?.statusItemUpdates.send(())
+            }
+        }
     }
 
     func clearDiagnostics() async throws {
@@ -641,9 +892,9 @@ final class MonitoringCatalog: ObservableObject {
         // update once, even when one poll changes several displayed values.
         Task { @MainActor in
             modelUpdateScheduled = false
+            startQueuedFolders()
             syncActivity()
-            let title = volumeUsageText
-            if title != statusItemTitle.value { statusItemTitle.send(title) }
+            statusItemUpdates.send(())
             if windowSection != nil { objectWillChange.send() }
         }
     }
@@ -689,11 +940,12 @@ final class MonitoringCatalog: ObservableObject {
     private func saveSettings() {
         pendingLocationViewSave?.cancel()
         pendingLocationViewSave = nil
-        guard !locations.isEmpty else { return }
         let stored = StoredMonitoringSettings(
-            locations: locations,
+            locations: locations.filter { !automaticDiskIDs.contains($0.id) },
             selectedID: selectedID,
             activeIDs: activeIDs,
+            fileMonitoringRequested: fileMonitoringRequested,
+            archivedFolderGroups: archivedFolderGroups.isEmpty ? nil : archivedFolderGroups,
             showWindowAtLaunch: showWindowAtLaunch,
             calibrationMinutes: calibrationMinutes,
             historyRetentionDays: historyRetentionDays,
@@ -711,13 +963,15 @@ final class MonitoringCatalog: ObservableObject {
             rapidChangeMinimumMB: rapidChangeThreshold.rawValue,
             searchHistory: searchHistory.isEmpty ? nil : searchHistory,
             dashboardView: dashboardView == DashboardViewPreferences() ? nil : dashboardView,
-            locationViews: locationViews.isEmpty ? nil : locationViews
+            locationViews: locationViews.isEmpty ? nil : locationViews,
+            interfaceScale: interfaceScale,
+            statusItem: statusItemPreferences
         )
         do {
             try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
             try JSONEncoder().encode(stored).write(to: settingsURL, options: .atomic)
         } catch {
-            selectedModel.reportConfigurationError("设置保存失败：\(error.localizedDescription)")
+            currentModel?.reportConfigurationError("设置保存失败：\(error.localizedDescription)")
         }
     }
 

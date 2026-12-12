@@ -240,12 +240,15 @@ public struct DirectoryScanner {
     var cancellation: ScanCancellation?
     public let excludedPaths: Set<String>
     private let exclusionScopes: [(path: String, prefix: String)]
+    let includedRoots: Set<String>
+    private let inclusionAncestors: Set<String>
     var scanStartedObserver: (() -> Void)?
     var scanFinishedObserver: (() -> Void)?
     var deferredReadFinishedObserver: ((String) -> Void)?
 
-    public init(excludedPaths: Set<String> = []) {
-        self.init(excludedPaths: excludedPaths, scanStartedObserver: nil, scanFinishedObserver: nil)
+    public init(excludedPaths: Set<String> = [], includedRoots: Set<String> = []) {
+        self.init(excludedPaths: excludedPaths, includedRoots: includedRoots,
+                  scanStartedObserver: nil, scanFinishedObserver: nil)
     }
 
     private func resolvedWorkerCount(for root: String) -> Int {
@@ -281,18 +284,33 @@ public struct DirectoryScanner {
 
     init(
         excludedPaths: Set<String>,
+        includedRoots: Set<String> = [],
         scanStartedObserver: (() -> Void)?,
         scanFinishedObserver: (() -> Void)?,
         deferredReadFinishedObserver: ((String) -> Void)? = nil
     ) {
         self.excludedPaths = Set(excludedPaths.map(PathRules.normalize))
         exclusionScopes = self.excludedPaths.map { ($0, $0 + "/") }
+        let included = Set(includedRoots.map(PathRules.normalize))
+        self.includedRoots = included.contains("/") ? [] : included
+        var ancestors: Set<String> = []
+        for root in self.includedRoots {
+            var current = PathRules.parent(of: root)
+            while let path = current, ancestors.insert(path).inserted {
+                current = PathRules.parent(of: path)
+            }
+        }
+        inclusionAncestors = ancestors
         self.scanStartedObserver = scanStartedObserver
         self.scanFinishedObserver = scanFinishedObserver
         self.deferredReadFinishedObserver = deferredReadFinishedObserver
     }
 
     func isExcluded(_ path: String) -> Bool {
+        if !includedRoots.isEmpty, !inclusionAncestors.contains(path),
+           !includedRoots.contains(where: { PathRules.contains(path, under: $0) }) {
+            return true
+        }
         guard !exclusionScopes.isEmpty else { return false }
         if exclusionScopes.contains(where: { $0.path == "/" || path == $0.path || path.hasPrefix($0.prefix) }) { return true }
         // Checkpoint writers stage .<excluded filename>.<UUID>.tmp beside their destination.
@@ -376,7 +394,7 @@ public struct DirectoryScanner {
         if let issue = collector.issues.first {
             throw ScanError.posix(operation: "directory entry", path: issue.path, code: issue.code)
         }
-        if excludedPaths.isEmpty { return collector.records }
+        if excludedPaths.isEmpty && includedRoots.isEmpty { return collector.records }
         return collector.records.filter { !isExcluded($0.path) }
     }
 
@@ -431,7 +449,7 @@ public struct DirectoryScanner {
         onRoot: (FileMetadata, Int) -> Void,
         onBatch: @escaping (SHRecordBatch, UInt32) -> UInt32
     ) throws -> ScanProgress {
-        let estimatedRows = root == "/" && cancellation?.isCancelled != true ? startupVolumeRowEstimate() : 0
+        let estimatedRows = root == "/" && includedRoots.isEmpty && cancellation?.isCancelled != true ? startupVolumeRowEstimate() : 0
         return try stream(root: root, directoryDelay: directoryDelay, shouldStop: nil, estimatedRows: estimatedRows,
                    onRoot: { onRoot($0, estimatedRows) },
                    onDirectoryFinished: nil) { batch, _, parent in onBatch(batch, parent) }
@@ -467,6 +485,7 @@ public struct DirectoryScanner {
         // Every child must pass its own parent's filter before it can be
         // scheduled. Only parents of exclusions need to decode every name.
         var exclusionParents = Set(excludedPaths.compactMap { PathRules.parent(of: $0) })
+        exclusionParents.formUnion(inclusionAncestors)
         if root == "/" { exclusionParents.insert("/System/Volumes") }
         let rootIsExcluded = excludedPaths.contains { PathRules.contains(root, under: $0) }
         func exclusionCheck(in parent: String) -> ((String) -> Bool)? {

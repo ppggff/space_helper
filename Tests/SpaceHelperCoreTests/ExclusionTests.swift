@@ -2,6 +2,39 @@ import XCTest
 @testable import SpaceHelperCore
 
 final class ExclusionTests: XCTestCase {
+    func testSparseIndexScansAndUpdatesOnlySelectedDirectories() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("space-helper-scope-\(UUID())")
+        let selected = root.appendingPathComponent("projects/selected")
+        let otherSelection = root.appendingPathComponent("documents")
+        let sibling = root.appendingPathComponent("projects/unselected")
+        defer { try? FileManager.default.removeItem(at: root) }
+        for directory in [selected, otherSelection, sibling] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data("existing".utf8).write(to: directory.appendingPathComponent("old.txt"))
+        }
+
+        let scanner = DirectoryScanner(includedRoots: [selected.path, otherSelection.path])
+        let controller = IndexController(rootPath: root.path, scanner: scanner)
+        try controller.start()
+        defer { controller.stop() }
+        controller.withStore { store in
+            XCTAssertNotNil(store.record(at: selected.appendingPathComponent("old.txt").path))
+            XCTAssertNotNil(store.record(at: otherSelection.appendingPathComponent("old.txt").path))
+            XCTAssertNil(store.record(at: sibling.path))
+        }
+
+        let changed = selected.appendingPathComponent("new.txt")
+        let ignored = sibling.appendingPathComponent("new.txt")
+        for file in [changed, ignored] { try Data("new".utf8).write(to: file) }
+        controller.process([changed, ignored].map { FileSystemEvent(path: $0.path, flags: 0x1000, eventID: 0) })
+        controller.withStore { store in
+            XCTAssertNotNil(store.record(at: changed.path))
+            XCTAssertNil(store.record(at: ignored.path))
+        }
+        try controller.rebuild()
+        XCTAssertNil(controller.withStore { $0.record(at: sibling.path) })
+    }
+
     func testStreamingScanFiltersNestedExclusionsAndTheirStagingFiles() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let nested = root.appendingPathComponent("nested")

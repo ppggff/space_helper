@@ -36,6 +36,39 @@ struct DiskAvailabilityMetric: View {
     }
 }
 
+struct DiskMetrics: View {
+    @Environment(\.interfaceLanguage) private var language
+    @ObservedObject var history: VolumeHistoryModel
+    let interval: ChangeInterval
+    let availableCapacity: Int64
+    let totalCapacity: Int64
+    let mounted: Bool
+
+    var body: some View {
+        let report = history.reports[interval]
+        let available = report?.latest.available ?? availableCapacity
+        let capacity = report?.latest.capacity ?? totalCapacity
+        let used = max(0, capacity - available)
+        let valid = mounted && capacity > 0
+        let percent = valid ? UIFormat.percent(Double(used) / Double(capacity)) : nil
+        let period = language.text(interval.label)
+        let delta = report?.occupiedChange
+        let amount = delta.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) }
+        let coverage = delta == nil ? language.text("历史不足")
+            : report?.complete == false ? language.text("部分记录") : nil
+        HStack(spacing: 7) {
+            MetricView(title: language.text("磁盘已用"), value: valid ? language.bytes(used) : "—",
+                       detail: percent.map { language.text("已用 \($0)") } ?? "")
+            MetricView(title: language.text("磁盘可用"), value: valid ? language.bytes(available) : "—",
+                       detail: mounted ? "" : language.text("磁盘未挂载"))
+            MetricView(title: language.text("磁盘总容量"), value: valid ? language.bytes(capacity) : "—", detail: "")
+            MetricView(title: language.text("已用空间变化"), value: amount ?? "—",
+                       detail: [period, coverage].compactMap { $0 }.joined(separator: " · "),
+                       tint: MetricView.changeTint(delta ?? 0))
+        }
+    }
+}
+
 private struct VolumeDisplayRow: Identifiable {
     let id: String
     let bytes: Int64
@@ -84,9 +117,6 @@ private struct VolumeDisplayRow: Identifiable {
 struct DiskSpaceDistribution: View {
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
-    let indexedBytes: Int64?
-    let indexedChange: () -> Int64?
-    let browseDirectories: (() -> Void)?
     @State private var expandsData = false
 
     var body: some View {
@@ -130,24 +160,11 @@ struct DiskSpaceDistribution: View {
     }
 
     private var dataDetails: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            if let indexedBytes {
-                Text(language.text("根目录索引（去重估算） \(language.bytes(indexedBytes))"))
-            }
-            if report.complete, let indexedChange = indexedChange(),
-               let delta = report.usedChanges[VolumeCapacitySample.dataMount] {
-                Text(language.text("卷与目录变化差额（估算）") + " " + language.signedBytes(delta - indexedChange))
-            }
-            if let browseDirectories {
-                Button(language.text("查看已索引目录"), action: browseDirectories)
-                    .buttonStyle(PanelLinkStyle())
-            }
-            Text(language.text("系统保护路径的占用计入卷统计。"))
-                .foregroundStyle(.secondary)
-        }
-        .font(.caption2)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, 29)
+        Text(language.text("系统保护路径的占用计入卷统计。"))
+            .foregroundStyle(.secondary)
+            .font(.caption2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 29)
     }
 
     private func rowLabel(_ row: VolumeDisplayRow) -> some View {
@@ -221,7 +238,8 @@ struct VolumeUsageSection: View {
     }
 
     private var summary: some View {
-        let peak = report.segments.joined().max { $0.occupiedBytes < $1.occupiedBytes }
+        let peak = report.segments.joined().lazy.filter { !$0.isInterpolated }
+            .max { $0.occupiedBytes < $1.occupiedBytes }
         let change = report.occupiedChange.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) } ?? "—"
         let highest = peak.map { language.bytes($0.occupiedBytes) } ?? "—"
         let notes = [language.text("已用空间变化") + " " + change, language.text("峰值占用") + " " + highest]
@@ -373,7 +391,8 @@ private struct VolumeUsagePlot<Summary: View>: View {
         return trend.segments.first { segment in
             guard let first = segment.first, let last = segment.last else { return false }
             return hover >= position(first) - 3 && hover <= position(last) + 3
-        }?.min { abs(position($0) - hover) < abs(position($1) - hover) }
+        }?.lazy.filter { !$0.isInterpolated }
+            .min { abs(position($0) - hover) < abs(position($1) - hover) }
     }
 
     private func plot(range: ClosedRange<Date>, segments: [[VolumeChartPoint]],

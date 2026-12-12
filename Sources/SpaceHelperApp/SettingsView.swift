@@ -19,7 +19,7 @@ struct SettingsView: View {
     @ObservedObject var catalog: MonitoringCatalog
     @ObservedObject var updates: AppUpdates
     @State private var page = Page.locations
-    @State private var targetID: UUID
+    @State private var targetID: UUID?
     @State private var errorMessage: String.LocalizationValue?
     @State private var selectedExclusion: String?
     @State private var locationToRemove: MonitorLocation?
@@ -37,11 +37,12 @@ struct SettingsView: View {
     init(catalog: MonitoringCatalog, updates: AppUpdates) {
         self.catalog = catalog
         self.updates = updates
-        _targetID = State(initialValue: catalog.selectedLocation.id)
+        _targetID = State(initialValue: catalog.fileLocations.first(where: { $0.id == catalog.selectedID })?.id
+                          ?? catalog.fileLocations.first?.id)
     }
 
-    private var targetLocation: MonitorLocation {
-        catalog.locations.first { $0.id == targetID } ?? catalog.selectedLocation
+    private var targetLocation: MonitorLocation? {
+        catalog.fileLocations.first { $0.id == targetID } ?? catalog.fileLocations.first
     }
 
     var body: some View {
@@ -68,6 +69,7 @@ struct SettingsView: View {
                         softwareUpdateCard
                     }
                 } trailing: {
+                    statusItemCard
                     spaceDistributionCard
                 }
             case .advanced:
@@ -82,7 +84,7 @@ struct SettingsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onChange(of: targetLocation.id) { _, id in
+        .onChange(of: targetLocation?.id) { _, id in
             if targetID != id { targetID = id }
             selectedExclusion = nil
             errorMessage = nil
@@ -116,7 +118,7 @@ struct SettingsView: View {
         }
         .sheet(item: $probeLocation) { location in
             if let model = catalog.model(for: location.id) {
-                AllocationProbeList(location: location, model: model, probes: catalog.allocationProbes)
+                AllocationProbeList(location: location, model: model, probes: catalog.allocationProbes).scaleAppSheet()
             }
         }
     }
@@ -268,7 +270,7 @@ struct SettingsView: View {
     private var locationsPage: some View {
         let location = targetLocation
         return VStack(spacing: 12) {
-            if let warning = diskAccessWarning {
+            if location != nil, let warning = diskAccessWarning {
                 diskAccessNotice(warning)
                     .padding(.horizontal, pageInset)
             }
@@ -277,13 +279,13 @@ struct SettingsView: View {
                     locationsList
                     Divider()
                     AddMonitoringLocationButton(catalog: catalog, selectAfterAdding: false)
-                        .help(language.text("启动磁盘和自定义位置都不会进入其他挂载卷；外置盘、网络卷和 DMG 不会被索引。"))
+                        .help(language.text("选择一个文件夹，查看文件占用和变化。"))
                         .accessibilityIdentifier("add-monitoring-location")
                 }
                 .frame(width: 220)
                 .nativeGroupBackground()
                 .padding(.bottom, 12)
-                if let model = catalog.model(for: location.id) {
+                if let location, let model = catalog.model(for: location.id) {
                     settingsScroll(leading: 0) {
                         locationDetails(for: location, model: model)
                         if let errorMessage {
@@ -298,18 +300,19 @@ struct SettingsView: View {
     }
 
     private var locationsList: some View {
-        List(catalog.locations, selection: Binding<UUID?>(
-            get: { targetLocation.id },
+        List(catalog.fileLocations, selection: Binding<UUID?>(
+            get: { targetLocation?.id },
             set: { if let id = $0 { targetID = id } }
         )) { location in
             Label {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(location.displayName(in: language)).lineLimit(1).truncationMode(.middle)
-                    Text(location.path).font(.caption2).foregroundStyle(.secondary)
+                    Text(location.path)
+                        .font(.caption2).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
                 }
             } icon: {
-                Image(systemName: location.kind == .startupVolume ? "internaldrive" : "folder")
+                Image(systemName: "folder")
             }
             .help(location.path)
             .tag(location.id)
@@ -335,6 +338,11 @@ struct SettingsView: View {
             Text(location.path).font(.caption).foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.middle).help(location.path)
                 .pathContextMenu(location.path, detail: .folder(model))
+            if let error = model.errorText {
+                Text(language.text(error)).font(.caption).foregroundStyle(.red)
+            } else {
+                Text(language.text(model.statusMessage)).font(.caption).foregroundStyle(.secondary)
+            }
             LocationSettingsActions(location: location, catalog: catalog) { locationToRemove = location }
             Divider()
             exclusionsSettings(for: location)
@@ -426,12 +434,84 @@ struct SettingsView: View {
             settingRow("外观") {
                 Self.appearancePicker(language, selection: $catalog.appearance)
             }
+            settingRow("界面缩放") {
+                Picker(language.text("界面缩放"), selection: $catalog.interfaceScale) {
+                    ForEach(InterfaceScale.allCases, id: \.self) { scale in Text(scale.label).tag(scale) }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
             Divider()
             switchRow("登录时启动", isOn: Binding(
                 get: { catalog.launchAtLogin },
                 set: { catalog.setLaunchAtLogin($0) }
             ))
             switchRow("启动时显示主窗口", isOn: $catalog.showWindowAtLaunch)
+        }
+    }
+
+    private var statusItemCard: some View {
+        let metrics = catalog.statusItemPreferences.metrics
+        return settingsSection(language.text("菜单栏")) {
+            settingRow("图标") {
+                Picker(language.text("图标"), selection: $catalog.statusItemPreferences.icon) {
+                    ForEach(StatusItemPreferences.Icon.allCases, id: \.self) { icon in
+                        Text(language.text(icon.title)).tag(icon)
+                    }
+                }
+                .labelsHidden()
+            }
+            settingRow("显示方式") {
+                Picker(language.text("显示方式"), selection: $catalog.statusItemPreferences.display) {
+                    ForEach(StatusItemPreferences.Display.allCases, id: \.self) { display in
+                        Text(language.text(display.title)).tag(display)
+                    }
+                }
+                .labelsHidden()
+            }
+            if !metrics.isEmpty {
+                statusMetricPicker("第一行", selection: $catalog.statusItemPreferences.first)
+            }
+            if metrics.count == 2 {
+                statusMetricPicker("第二行", selection: $catalog.statusItemPreferences.second)
+            }
+            let disks = catalog.locations.filter(\.isDisk)
+            if metrics.contains(where: \.showsDisk), !disks.isEmpty {
+                settingRow("磁盘数据来自") {
+                    Picker(language.text("磁盘数据来自"), selection: $catalog.statusItemPreferences.diskID) {
+                        Text(language.text("自动")).tag(UUID?.none)
+                        if let id = catalog.statusItemPreferences.diskID, !disks.contains(where: { $0.id == id }) {
+                            Text(language.text("磁盘未挂载")).tag(Optional(id))
+                        }
+                        ForEach(disks) { location in
+                            Text(location.displayName(in: language)).tag(Optional(location.id))
+                        }
+                    }
+                    .labelsHidden()
+                }
+            }
+            if metrics.contains(where: { !$0.showsDisk }), !catalog.fileLocations.isEmpty {
+                settingRow("文件数据来自") {
+                    Picker(language.text("文件数据来自"), selection: $catalog.statusItemPreferences.locationID) {
+                        Text(language.text("自动")).tag(UUID?.none)
+                        ForEach(catalog.fileLocations) { location in
+                            Text(location.displayName(in: language)).tag(Optional(location.id))
+                        }
+                    }
+                    .labelsHidden()
+                }
+            }
+        }
+    }
+
+    private func statusMetricPicker(_ title: String.LocalizationValue, selection: Binding<StatusItemPreferences.Metric>) -> some View {
+        settingRow(title) {
+            Picker(language.text(title), selection: selection) {
+                ForEach(StatusItemPreferences.Metric.allCases, id: \.self) { metric in
+                    Text(language.text(metric.title)).tag(metric)
+                }
+            }
+            .labelsHidden()
         }
     }
 
@@ -752,30 +832,18 @@ private struct LocationSettingsActions: View {
     let location: MonitorLocation
     let catalog: MonitoringCatalog
     let remove: () -> Void
-    @State private var confirmSwitch = false
 
     var body: some View {
         HStack(spacing: 8) {
             Toggle(language.text("启用"), isOn: Binding(
                 get: { location.isEnabled },
-                set: { enabled in
-                    if enabled && !catalog.overlaps(for: location.path).isEmpty { confirmSwitch = true }
-                    else { catalog.setLocationEnabled(enabled, id: location.id) }
-                }
+                set: { catalog.setLocationEnabled($0, id: location.id) }
             ))
             .toggleStyle(.switch)
             .accessibilityLabel(language.text("启用 \(location.displayName(in: language))"))
             Spacer(minLength: 8)
             Button(language.text("移除位置"), role: .destructive, action: remove)
-                .disabled(catalog.locations.count <= 1)
                 .accessibilityLabel(language.text("移除 \(location.displayName(in: language))"))
-        }
-        .confirmationDialog(language.text("启用“\(location.displayName(in: language))”？"), isPresented: $confirmSwitch) {
-            Button(language.text("停用重叠位置并启用")) { catalog.setLocationEnabled(true, id: location.id, switchOverlaps: true) }
-            Button(language.text("取消"), role: .cancel) {}
-        } message: {
-            let names = catalog.overlaps(for: location.path).map { $0.displayName(in: language) }.joined(separator: ", ")
-            Text(language.text("将停用以下位置，并保留已有索引：\(names)"))
         }
     }
 }
