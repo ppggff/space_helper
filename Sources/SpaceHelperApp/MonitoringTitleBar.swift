@@ -1,11 +1,87 @@
 import SwiftUI
 import SpaceHelperCore
 
-struct MonitoringTitleBar: View {
+struct MonitoringToolbarLayout {
+    static let minimumWindowWidth: CGFloat = 740
+    static let searchTitleLimit: CGFloat = 160
+    let locationWidth: CGFloat
+    let searchWidth: CGFloat
+
+    init(showsUpdate: Bool, showsWarning: Bool) {
+        // AppKit decides overflow before SwiftUI receives the new window size.
+        // Size both items for the narrowest window and let the native drag space grow.
+        let windowControlsAndInsets: CGFloat = 100
+        let dragSpace: CGFloat = 56
+        let buttonSlot: CGFloat = 28 + 4
+        let actions = 2 + (showsUpdate ? 1 : 0) + (showsWarning ? 1 : 0)
+        let available = Self.minimumWindowWidth - windowControlsAndInsets - dragSpace - CGFloat(actions) * buttonSlot
+        locationWidth = available - buttonSlot
+        searchWidth = available - Self.searchTitleLimit
+    }
+}
+
+struct MonitoringLocationTitle: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
     @ObservedObject var model: IndexViewModel
+    let searchExpanded: Bool
+
+    var body: some View {
+        let searching = model.canBrowseIndex && (searchExpanded || !model.query.isEmpty)
+        HStack(spacing: 8) {
+            monitoringLocation
+                .frame(maxWidth: searching ? MonitoringToolbarLayout.searchTitleLimit : 240, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
+                .help(model.rootPath)
+            if !searching { monitoringAddress }
+        }
+    }
+
+    private var monitoringAddress: some View {
+        Text(verbatim: model.rootPath)
+            .font(zoom.caption).foregroundStyle(.secondary)
+            .lineLimit(1).truncationMode(.middle)
+            .help(model.rootPath)
+            .pathContextMenu(model.rootPath, detail: catalog.selectedLocation.isDisk ? nil : .folder(model))
+    }
+
+    @ViewBuilder private var monitoringLocation: some View {
+        let folders = catalog.enabledFileLocations
+        let title = catalog.selectedLocation.displayName(in: language)
+        if folders.count > 1 {
+            Menu {
+                ForEach(folders) { folder in
+                    Button { catalog.select(folder.id) } label: {
+                        if folder.id == catalog.selectedID {
+                            Label(folder.displayName(in: language), systemImage: "checkmark")
+                        } else {
+                            Text(folder.displayName(in: language))
+                        }
+                    }
+                }
+            } label: {
+                Text(title).font(zoom.headline).truncationMode(.middle)
+                    .lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .accessibilityLabel(language.text("监控位置"))
+            .accessibilityValue(title)
+            .accessibilityIdentifier("monitoring-location")
+            .pathContextMenu(model.rootPath, detail: .folder(model))
+        } else {
+            Text(title).font(zoom.headline).truncationMode(.middle).lineLimit(1)
+                .pathContextMenu(model.rootPath, detail: catalog.selectedLocation.isDisk ? nil : .folder(model))
+        }
+    }
+}
+
+struct MonitoringTitleActions: View {
+    @Environment(\.interfaceScale) private var zoom
+    @Environment(\.interfaceLanguage) private var language
+    @ObservedObject var catalog: MonitoringCatalog
+    @ObservedObject var model: IndexViewModel
+    let searchWidth: CGFloat
     let addCustomLocation: () -> Void
     let searchExpanded: Bool
     let searchFocusRequest: Int
@@ -16,21 +92,13 @@ struct MonitoringTitleBar: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            monitoringLocation
-                .frame(maxWidth: showsSearch ? 160 : 240, alignment: .leading)
-                .fixedSize(horizontal: true, vertical: false)
-                .help(model.rootPath)
             if showsSearch {
-                searchBar.padding(.leading, 30)
-            } else {
-                monitoringAddress.padding(.leading, 4)
-                Spacer(minLength: 32)
-                if !catalog.selectedLocation.isDisk {
-                    TitleBarButton(symbol: "magnifyingglass", title: language.text("搜索"),
-                                   help: language.text("搜索 · ⌘F 或 /"), action: expandSearch)
-                        .disabled(!model.canBrowseIndex)
-                        .accessibilityIdentifier("show-search")
-                }
+                searchBar.frame(width: searchWidth)
+            } else if !catalog.selectedLocation.isDisk {
+                TitleBarButton(symbol: "magnifyingglass", title: language.text("搜索"),
+                               help: language.text("搜索 · ⌘F 或 /"), action: expandSearch)
+                    .disabled(!model.canBrowseIndex)
+                    .accessibilityIdentifier("show-search")
             }
             monitoringButton.fixedSize()
             if !catalog.hasCustomLocations {
@@ -49,14 +117,6 @@ struct MonitoringTitleBar: View {
     }
 
     private var showsSearch: Bool { model.canBrowseIndex && (searchExpanded || !model.query.isEmpty) }
-
-    private var monitoringAddress: some View {
-        Text(verbatim: model.rootPath)
-            .font(zoom.caption).foregroundStyle(.secondary)
-            .lineLimit(1).truncationMode(.middle)
-            .help(model.rootPath)
-            .pathContextMenu(model.rootPath, detail: catalog.selectedLocation.isDisk ? nil : .folder(model))
-    }
 
     @ViewBuilder private var monitoringButton: some View {
         if catalog.stoppingFiles && !catalog.fileMonitoringRequested {
@@ -181,35 +241,6 @@ struct MonitoringTitleBar: View {
 
     private func searchIcon(_ symbol: String) -> some View {
         Image(systemName: symbol).modifier(SearchIconAppearance())
-    }
-
-    @ViewBuilder private var monitoringLocation: some View {
-        let folders = catalog.enabledFileLocations
-        let title = catalog.selectedLocation.displayName(in: language)
-        if folders.count > 1 {
-            Menu {
-                ForEach(folders) { folder in
-                    Button { catalog.select(folder.id) } label: {
-                        if folder.id == catalog.selectedID {
-                            Label(folder.displayName(in: language), systemImage: "checkmark")
-                        } else {
-                            Text(folder.displayName(in: language))
-                        }
-                    }
-                }
-            } label: {
-                Text(title).font(zoom.headline).truncationMode(.middle)
-                    .lineLimit(1)
-            }
-            .menuStyle(.borderlessButton)
-            .accessibilityLabel(language.text("监控位置"))
-            .accessibilityValue(title)
-            .accessibilityIdentifier("monitoring-location")
-            .pathContextMenu(model.rootPath, detail: .folder(model))
-        } else {
-            Text(title).font(zoom.headline).truncationMode(.middle).lineLimit(1)
-                .pathContextMenu(model.rootPath, detail: catalog.selectedLocation.isDisk ? nil : .folder(model))
-        }
     }
 }
 

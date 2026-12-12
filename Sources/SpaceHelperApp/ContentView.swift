@@ -75,7 +75,6 @@ struct ContentView: View {
             footer
         }
         .padding([.horizontal, .bottom], zoom.points(10))
-        .padding(.top, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
         .onChange(of: model.query) { model.refresh() }

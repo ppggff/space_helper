@@ -138,7 +138,7 @@ struct SpaceHelperApp: App {
         }
         .defaultSize(width: 980, height: 690)
         .windowResizability(.contentMinSize)
-        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .commands {
             CommandGroup(after: .appInfo) {
                 if appDelegate.updates.isConfigured {
