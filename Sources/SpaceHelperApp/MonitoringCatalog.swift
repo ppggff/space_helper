@@ -180,9 +180,6 @@ final class MonitoringCatalog: ObservableObject {
         didSet { if oldValue != spaceMapMinimumMB { saveSettings() } }
     }
 
-    var spaceMapMinimumAllocated: Int64 {
-        Int64(min(max(0, spaceMapMinimumMB), 1_000_000_000)) * 1_000_000
-    }
     @Published var rapidChangeThreshold = RapidChangeThreshold.mb500 {
         didSet { if oldValue != rapidChangeThreshold { saveSettings() } }
     }

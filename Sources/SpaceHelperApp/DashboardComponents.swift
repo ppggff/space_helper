@@ -257,7 +257,9 @@ struct SpaceMapView: View {
     @Binding var style: SpaceMapStyle
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     let scope: Binding<DashboardStorageScope>?
-    let minimumAllocated: Int64
+    @Binding var minimumMB: Int
+    private var minimumAllocated: Int64 { Int64(minimumMB) * 1_000_000 }
+    private var footerHeight: CGFloat { zoom.points(22) }
     @State private var showsOtherProjects = false
     @State private var showsProjectSheet = false
     @State private var showsAllDetailItems = false
@@ -367,34 +369,40 @@ struct SpaceMapView: View {
     @ViewBuilder private func directoryMap(_ content: DirectoryPresentation?, summary cachedSummary: SpaceMapSummary?,
                                            isPreview: Bool) -> some View {
         if let content {
-            if content.rows.isEmpty {
-                Text(language.text(content.totals == nil ? "暂无目录数据" : "当前目录为空"))
-                    .font(zoom.caption2).foregroundStyle(.secondary)
-            } else {
-                let summary = cachedSummary ?? SpaceMapSummary(rows: content.rows, minimumAllocated: minimumAllocated)
-                let total = max(1, content.totals?.allocatedSize ?? 0)
-                let changes = content.interval == model.changeInterval ? content.changes : [:]
-                VStack(alignment: .leading, spacing: zoom.points(7)) {
-                    if style == .bars {
-                        if summary.visible.isEmpty && summary.hiddenCount > 0 {
-                            Text(language.text("没有符合显示门槛的项目"))
-                                .font(zoom.caption).foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else {
-                            bars(summary, total: total, isPreview: isPreview)
-                        }
-                    } else {
-                        treemap(items(from: summary), total: total, changes: changes, isPreview: isPreview)
-                    }
-                    if isPreview {
-                        Color.clear.frame(height: zoom.points(16))
-                    } else {
-                        projectsFooter
-                    }
+            VStack(alignment: .leading, spacing: zoom.points(7)) {
+                mapPlot(content, summary: cachedSummary, isPreview: isPreview)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if isPreview {
+                    Color.clear.frame(height: footerHeight)
+                } else {
+                    projectsFooter
                 }
             }
         } else {
             DirectoryMonitoringPlaceholder(isMonitoring: model.isMonitoring)
+        }
+    }
+
+    @ViewBuilder private func mapPlot(_ content: DirectoryPresentation, summary cachedSummary: SpaceMapSummary?,
+                                      isPreview: Bool) -> some View {
+        if content.rows.isEmpty {
+            Text(language.text(content.totals == nil ? "暂无目录数据" : "当前目录为空"))
+                .font(zoom.caption2).foregroundStyle(.secondary)
+        } else {
+            let summary = cachedSummary ?? SpaceMapSummary(rows: content.rows, minimumAllocated: minimumAllocated)
+            let total = max(1, content.totals?.allocatedSize ?? 0)
+            let changes = content.interval == model.changeInterval ? content.changes : [:]
+            if style == .bars {
+                if summary.visible.isEmpty && summary.hiddenCount > 0 {
+                    Text(language.text("没有符合显示门槛的项目"))
+                        .font(zoom.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    bars(summary, total: total, isPreview: isPreview)
+                }
+            } else {
+                treemap(items(from: summary), total: total, changes: changes, isPreview: isPreview)
+            }
         }
     }
 
@@ -437,8 +445,9 @@ struct SpaceMapView: View {
                 Text(language.text("已隐藏 \(summary.hiddenCount) 项 · 共 \(language.bytes(summary.hiddenAllocated))"))
                     .font(zoom.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
+            SpaceMapMinimumPicker(minimumMB: $minimumMB)
         }
-        .frame(height: zoom.points(16))
+        .frame(height: footerHeight)
     }
 
     @ViewBuilder private func hiddenItemsFooter(_ showsAll: Binding<Bool>) -> some View {

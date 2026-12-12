@@ -200,7 +200,7 @@ struct ContentView: View {
                                    rapidChangeSort: $catalog.dashboardView.rapidChangeSort)
             case .map: SpaceMapView(model: model, volumeHistory: catalog.selectedVolumeHistory,
                                     style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
-                                    minimumAllocated: catalog.spaceMapMinimumAllocated)
+                                    minimumMB: $catalog.spaceMapMinimumMB)
             case .changes:
                 ChangeView(model: model, volumeHistory: catalog.selectedVolumeHistory, scope: scope)
             }

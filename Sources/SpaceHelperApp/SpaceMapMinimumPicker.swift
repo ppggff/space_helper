@@ -1,0 +1,84 @@
+import SwiftUI
+
+struct SpaceMapMinimumPicker: View {
+    @Environment(\.interfaceLanguage) private var language
+    @Environment(\.interfaceScale) private var zoom
+    @Binding var minimumMB: Int
+    @State private var editing = false
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+    private let presets = [0, 1, 10, 100]
+
+    private func label(_ value: Int) -> String {
+        value == 0 ? language.text("不限") : "\(value) MB"
+    }
+
+    private var validMinimum: Int? {
+        guard let value = Int(draft.trimmingCharacters(in: .whitespacesAndNewlines)),
+              (0...1_000_000_000).contains(value) else { return nil }
+        return value
+    }
+
+    var body: some View {
+        HStack(spacing: zoom.points(5)) {
+            ViewThatFits(in: .horizontal) {
+                Text(language.text("门槛")).font(zoom.caption2).foregroundStyle(.secondary)
+                Color.clear.frame(width: 0, height: 0)
+            }
+            Menu {
+                ForEach(presets, id: \.self) { value in
+                    Button { minimumMB = value } label: {
+                        if value == minimumMB {
+                            Label(label(value), systemImage: "checkmark")
+                        } else {
+                            Text(label(value))
+                        }
+                    }
+                }
+                Divider()
+                Button(language.text("自定义")) {
+                    draft = String(minimumMB)
+                    editing = true
+                }
+            } label: {
+                Text(label(minimumMB)).monospacedDigit()
+            }
+            .controlSize(zoom.smallControl)
+            .fixedSize()
+            .frame(minWidth: zoom.points(76), alignment: .trailing)
+            .layoutPriority(1)
+            .accessibilityLabel(language.text("最小显示占用"))
+            .accessibilityValue(label(minimumMB))
+            .accessibilityIdentifier("space-map-minimum")
+            .popover(isPresented: $editing) {
+                VStack(alignment: .leading, spacing: zoom.points(10)) {
+                    Text(language.text("自定义门槛（MB）")).font(zoom.headline)
+                    TextField(language.text("自定义门槛（MB）"), text: $draft)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($focused)
+                        .accessibilityIdentifier("space-map-custom-minimum")
+                        .onSubmit { apply() }
+                    HStack {
+                        Spacer()
+                        Button(language.text("取消")) { editing = false }.keyboardShortcut(.cancelAction)
+                        Button(language.text("完成")) { apply() }
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(validMinimum == nil)
+                    }
+                }
+                .frame(width: zoom.points(188))
+                .padding(zoom.points(12))
+                .onAppear { focused = true }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .layoutPriority(1)
+        .help(language.text("按文件或文件夹的已分配空间筛选。总占用和占比仍按完整数据计算。"))
+    }
+
+    private func apply() {
+        guard let value = validMinimum else { return }
+        minimumMB = value
+        editing = false
+    }
+}

@@ -29,9 +29,7 @@ struct SettingsView: View {
     @State private var clearingDiagnostics = false
     @State private var diagnosticMessage: String.LocalizationValue?
     @State private var probeLocation: MonitorLocation?
-    @State private var editsCustomSpaceMinimum = false
 
-    private let spaceMinimumPresets = [0, 1, 10, 100]
     private let updateCheckIntervals: [TimeInterval] = [1, 6, 12, 24, 48].map { $0 * 3_600 }
     private var pageInset: CGFloat { zoom.points(16) }
 
@@ -71,7 +69,6 @@ struct SettingsView: View {
                     }
                 } trailing: {
                     statusItemCard
-                    spaceDistributionCard
                 }
             case .advanced:
                 adaptivePage {
@@ -597,43 +594,6 @@ struct SettingsView: View {
         case .failed: return "检查失败"
         case .cancelled: return "检查已取消"
         case nil: return "结果未记录"
-        }
-    }
-
-    private var spaceDistributionCard: some View {
-        let custom = editsCustomSpaceMinimum || !spaceMinimumPresets.contains(catalog.spaceMapMinimumMB)
-        return settingsSection(language.text("空间分布")) {
-            settingRow("最小显示占用") {
-                Picker(language.text("最小显示占用"), selection: Binding(get: {
-                    custom ? -1 : catalog.spaceMapMinimumMB
-                }, set: { value in
-                    editsCustomSpaceMinimum = value == -1
-                    if value >= 0 { catalog.spaceMapMinimumMB = value }
-                })) {
-                    ForEach(spaceMinimumPresets, id: \.self) { value in
-                        Text(value == 0 ? language.text("不限") : "\(value) MB").tag(value)
-                    }
-                    Text(language.text("自定义")).tag(-1)
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .fixedSize()
-                .accessibilityIdentifier("space-map-minimum")
-            }
-            if custom {
-                settingRow("自定义门槛（MB）") {
-                    TextField(language.text("自定义门槛（MB）"), value: Binding(get: { catalog.spaceMapMinimumMB }, set: {
-                        catalog.spaceMapMinimumMB = min(max(0, $0), 1_000_000_000)
-                    }), format: .number.grouping(.never))
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: zoom.points(100))
-                    .accessibilityIdentifier("space-map-custom-minimum")
-                }
-            }
-            Text(language.text("按文件或文件夹的已分配空间筛选。总占用和占比仍按完整数据计算。"))
-                .font(zoom.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
