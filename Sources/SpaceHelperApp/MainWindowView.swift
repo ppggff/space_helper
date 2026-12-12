@@ -3,6 +3,7 @@ import Combine
 import SwiftUI
 
 struct MainWindowView: View {
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
@@ -43,6 +44,12 @@ struct MainWindowView: View {
         }
         .frame(minWidth: 740, minHeight: 560)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        // AppKit can hide its separator at the scroll edge. Keep one physical pixel outside the zoomed content.
+        .overlay(alignment: .top) {
+            Color(nsColor: .separatorColor)
+                .frame(height: 1 / displayScale)
+                .allowsHitTesting(false)
+        }
         .disabled(catalog.isTerminating)
         .background(MainWindowConfiguration(
             goToParent: selectedSection == .monitoring ? { catalog.currentModel?.goToParent() } : nil,
@@ -185,6 +192,7 @@ private struct MainWindowConfiguration: NSViewRepresentable {
             if let navigationKeys { NSEvent.removeMonitor(navigationKeys) }
             guard let window else { navigationKeys = nil; return }
             window.collectionBehavior.insert(.fullScreenPrimary)
+            window.titlebarSeparatorStyle = .none
             window.initialFirstResponder = self
             navigationKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 self?.handleKey(event) == true ? nil : event
