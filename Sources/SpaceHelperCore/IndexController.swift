@@ -1221,9 +1221,19 @@ public final class IndexController: @unchecked Sendable {
                 let prepareStarted = Date()
                 let prepared = IndexStore(mappedBase: result.base)
                 let prepareMilliseconds = Date().timeIntervalSince(prepareStarted) * 1000
+                // Stop and rebuild may wait on saveGroup from the index queue.
+                // Release it before obtaining the replay prefix. From this point
+                // the worker owns only an unpublished index, with no more writes.
                 self.saveGroup.leave()
+                var replay = self.queue.sync { () -> IndexStore.SaveReplay? in
+                    guard saveGeneration == self.saveGeneration, self.snapshotURL == snapshotURL else { return nil }
+                    return self.store.prepareSaveReplay(onto: prepared, changes: changes)
+                }
+                let replayStarted = ProcessInfo.processInfo.systemUptime
+                replay?.run()
+                let replayMilliseconds = (ProcessInfo.processInfo.systemUptime - replayStarted) * 1000
                 let publishQueuedAt = Date()
-                self.queue.async {
+                self.queue.async { [replay] in
                     let publishStarted = Date()
                     guard saveGeneration == self.saveGeneration else { return }
                     self.inFlightCheckpoint = nil
@@ -1231,7 +1241,7 @@ public final class IndexController: @unchecked Sendable {
                     var installed = false
                     if self.snapshotURL == snapshotURL {
                         let unchanged = self.store.revision == revision
-                        installed = self.store.installSavedBase(prepared, changes: changes)
+                        installed = self.store.installSavedBase(prepared, changes: changes, replayed: replay)
                         self.compactionRetryDate = installed ? .distantPast : Date().addingTimeInterval(30)
                         self.lastSavedEventID = savedEventID
                         self.lastSavedRevision = unchanged && installed ? self.store.revision : revision
@@ -1243,7 +1253,9 @@ public final class IndexController: @unchecked Sendable {
                     self.status.lastSavePublishQueueWaitMilliseconds = publishStarted.timeIntervalSince(publishQueuedAt) * 1000
                     self.status.completedSaveCount += 1
                     self.status.lastSavePublishDurationMilliseconds = Date().timeIntervalSince(publishStarted) * 1000
-                    self.recordSaveDiagnostics(writeMilliseconds: result.writeMilliseconds, mapMilliseconds: result.mapMilliseconds, revision: revision, prepareMilliseconds: prepareMilliseconds, installed: installed)
+                    self.recordSaveDiagnostics(writeMilliseconds: result.writeMilliseconds, mapMilliseconds: result.mapMilliseconds,
+                                               revision: revision, prepareMilliseconds: prepareMilliseconds, installed: installed,
+                                               replayCount: replay?.count ?? 0, replayMilliseconds: replayMilliseconds)
                     self.scheduleSaveLocked()
                 }
             } catch {
@@ -1259,7 +1271,9 @@ public final class IndexController: @unchecked Sendable {
         }
     }
 
-    private func recordSaveDiagnostics(writeMilliseconds: Double, mapMilliseconds: Double, revision: UInt64, prepareMilliseconds: Double = 0, installed: Bool = true, format: String = "full") {
+    private func recordSaveDiagnostics(writeMilliseconds: Double, mapMilliseconds: Double, revision: UInt64,
+                                       prepareMilliseconds: Double = 0, installed: Bool = true, format: String = "full",
+                                       replayCount: Int = 0, replayMilliseconds: Double = 0) {
         var event = DiagnosticsEvent(category: "save")
         event.records = store.recordCount
         event.revision = revision
@@ -1267,6 +1281,7 @@ public final class IndexController: @unchecked Sendable {
         event.queueWaitMilliseconds = mapMilliseconds
         event.details = ["format": format, "completedSaves": String(status.completedSaveCount), "installed": String(installed),
                          "prepareMilliseconds": String(prepareMilliseconds),
+                         "backgroundReplayCount": String(replayCount), "backgroundReplayMilliseconds": String(replayMilliseconds),
                          "publishWaitMilliseconds": String(status.lastSavePublishQueueWaitMilliseconds),
                          "publishMilliseconds": String(status.lastSavePublishDurationMilliseconds)]
         diagnostics?.record(event)
@@ -1744,6 +1759,10 @@ public final class IndexController: @unchecked Sendable {
                 }
             }
         }
+        // Only emit phase costs for slow or large batches. No paths or names.
+        func mark() -> UInt64 { recorder == nil ? 0 : DispatchTime.now().uptimeNanoseconds }
+        let cpuStart = recorder == nil ? 0 : clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let batchStart = mark()
         let started = Date()
         if started.timeIntervalSince(lastDirectoryWorkPrune) >= 1 {
             recentDirectoryWork = recentDirectoryWork.filter { started.timeIntervalSince($0.value) < 1 }
@@ -1925,6 +1944,9 @@ public final class IndexController: @unchecked Sendable {
         // is waiting or has inaccessible siblings. Parents must attach first.
         let ordered = directMetadata.map { (path: $0.key, metadata: $0.value, length: $0.key.utf8.count) }
             .sorted { $0.length < $1.length }
+        let preloadStart = mark()
+        let previous = store.prepareUpdates(ordered) { $0.metadata }
+        let applyStart = mark()
         let installedAt = Date()
         for (path, metadata, _) in ordered {
             if let parent = PathRules.parentOfNormalizedPath(path) {
@@ -1932,7 +1954,7 @@ public final class IndexController: @unchecked Sendable {
                 recentDirectoryWork[parent] = installedAt
             }
             if let metadata {
-                if !store.apply(metadata) {
+                if !store.apply(metadata, previous: previous) {
                     deepPaths.insert(PathRules.parentOfNormalizedPath(path) ?? store.rootPath)
                 } else if metadata.kind != .directory, store.coverage.retryPaths[path] != nil {
                     replaceIssues(under: path)
@@ -1947,8 +1969,10 @@ public final class IndexController: @unchecked Sendable {
                 recentDirectoryWork.removeValue(forKey: path)
             }
         }
+        let removalStart = mark()
         for path in removedPaths { store.remove(at: path) }
         clearIssuesForRemovals(removedPaths)
+        let parentStart = mark()
         for path in parentPaths where !ReconciliationPlanner.covers(path, roots: deepPaths) {
             if let metadata = try? scanner.metadata(atNormalizedPath: path) {
                 _ = store.apply(metadata)
@@ -1958,8 +1982,10 @@ public final class IndexController: @unchecked Sendable {
         if store.activity != nil, source != .live {
             for path in deepPaths { activityDeepSources[path] = source }
         }
+        let enqueueStart = mark()
         enqueueDeepWorkLocked(deepPaths, delayable: delayableDeepPaths)
         scheduleDeepWork()
+        let shallowStart = mark()
         for path in shallowPaths where !ReconciliationPlanner.covers(path, roots: deepPaths) {
             do {
                 try reconcileLocked(path: path, deep: false, prepared: preparedListings[path])
@@ -1979,7 +2005,9 @@ public final class IndexController: @unchecked Sendable {
             event.eventID = store.lastEventID
             event.revision = store.revision
             event.records = store.recordCount
-            event.durationMilliseconds = Date().timeIntervalSince(started) * 1000
+            let end = mark()
+            let elapsed = Double(end - batchStart) / 1e6
+            event.durationMilliseconds = elapsed
             event.issueCount = status.totalIssueCount
             event.allocatedBytes = store.totals(at: store.rootPath)?.allocatedSize
             event.details = [
@@ -2005,6 +2033,17 @@ public final class IndexController: @unchecked Sendable {
             ]
             if let before = allocatedBefore, let after = event.allocatedBytes {
                 event.details["allocatedDeltaBytes"] = String(after - before)
+            }
+            if elapsed >= 50 || events.count >= 256 {
+                func ms(_ a: UInt64, _ b: UInt64) -> String { String(Double(b - a) / 1e6) }
+                event.details["threadCPUMilliseconds"] = ms(cpuStart, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID))
+                event.details["planMilliseconds"] = ms(batchStart, preloadStart)
+                event.details["preloadMilliseconds"] = ms(preloadStart, applyStart)
+                event.details["applyMilliseconds"] = ms(applyStart, removalStart)
+                event.details["removalMilliseconds"] = ms(removalStart, parentStart)
+                event.details["parentMilliseconds"] = ms(parentStart, enqueueStart)
+                event.details["enqueueDeepMilliseconds"] = ms(enqueueStart, shallowStart)
+                event.details["shallowMilliseconds"] = ms(shallowStart, end)
             }
             addEventCounts(to: &event)
             recorder.record(event)

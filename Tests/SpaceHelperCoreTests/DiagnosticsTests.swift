@@ -43,6 +43,9 @@ final class DiagnosticsTests: XCTestCase {
         try Data("content".utf8).write(to: file)
         controller.process([FileSystemEvent(path: file.path, flags: 0x100, eventID: 1)])
         controller.process([FileSystemEvent(path: root.path, flags: 0, eventID: 2)])
+        controller.process((0..<256).map {
+            FileSystemEvent(path: root.path + "/gone-\($0)", flags: 0x200, eventID: UInt64($0 + 3))
+        })
         controller.stop()
         recorder.flush()
 
@@ -60,6 +63,13 @@ final class DiagnosticsTests: XCTestCase {
             let milliseconds = try XCTUnwrap(shallow.details[key].flatMap(Double.init))
             XCTAssertGreaterThanOrEqual(milliseconds, 0)
         }
+        let batch = try XCTUnwrap(events.first { $0.category == "events" && $0.events == 256 })
+        let phases = ["plan", "preload", "apply", "removal", "parent", "enqueueDeep", "shallow"]
+        let elapsed = try phases.map { try XCTUnwrap(batch.details[$0 + "Milliseconds"].flatMap(Double.init)) }
+        XCTAssertTrue(elapsed.allSatisfy { $0 >= 0 })
+        XCTAssertEqual(elapsed.reduce(0, +), try XCTUnwrap(batch.durationMilliseconds), accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(batch.details["threadCPUMilliseconds"].flatMap(Double.init)), 0)
+        XCTAssertFalse(text.contains("gone-"))
         let categories = Set(events.map(\.category))
         XCTAssertTrue(categories.isSuperset(of: ["start", "initial_scan", "events", "stop"]))
         XCTAssertEqual(events.first { $0.category == "events" }?.events, 1)

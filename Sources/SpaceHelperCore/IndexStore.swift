@@ -460,11 +460,35 @@ public final class IndexStore {
         prepared.activeSearch = ActiveSearch(text: cache.text, fuzzy: cache.fuzzy, ids: ids, nextID: prepared.count, upperPath: cache.upperPath)
     }
 
+    // SaveChanges for an in-flight full save only appends (no checkpoint
+    // coalescing). Capture its COW prefix on the index queue. The worker only
+    // reads that immutable prefix and mutates the unpublished destination.
+    struct SaveReplay {
+        fileprivate let source: SaveChanges
+        fileprivate let destination: IndexStore
+        fileprivate let prefix: [SaveChanges.Mutation]
+        fileprivate(set) var succeeded = false
+        var count: Int { prefix.count }
+
+        mutating func run() {
+            succeeded = destination.replay(prefix)
+        }
+    }
+
+    func prepareSaveReplay(onto prepared: IndexStore, changes: SaveChanges) -> SaveReplay? {
+        guard saveChanges === changes, changes.valid, changes.mutations.count >= 32 else { return nil }
+        return SaveReplay(source: changes, destination: prepared, prefix: changes.mutations)
+    }
+
     @discardableResult
-    func installSavedBase(_ prepared: IndexStore, changes: SaveChanges? = nil) -> Bool {
+    func installSavedBase(_ prepared: IndexStore, changes: SaveChanges? = nil, replayed: SaveReplay? = nil) -> Bool {
+        if let replayed {
+            guard replayed.succeeded, replayed.source === changes, replayed.destination === prepared else { return false }
+        }
         if let changes {
             guard saveChanges === changes, changes.valid else { return false }
-            guard prepared.replay(changes.mutations) else { return false }
+            let skip = replayed?.count ?? 0
+            guard skip <= changes.mutations.count, prepared.replay(changes.mutations.dropFirst(skip)) else { return false }
         }
         guard liveCount == prepared.liveCount else { return false }
         if allocationProbeBaseCursor == baseCount {
@@ -484,14 +508,18 @@ public final class IndexStore {
         return true
     }
 
-    private func replay(_ mutations: [SaveChanges.Mutation]) -> Bool {
+    private func replay<Batch: Collection>(_ mutations: Batch) -> Bool where Batch.Element == SaveChanges.Mutation {
+        let previous = prepareUpdates(mutations) { mutation in
+            if case .update(let record) = mutation { return record }
+            return nil
+        }
         for mutation in mutations {
             let applied: Bool
             switch mutation {
             case .insert(let record): applied = insert(record)
             case .update(let record):
                 guard let id = id(for: record.path) else { return false }
-                applied = apply(record, at: id)
+                applied = apply(record, at: id, previous: previous)
             case .remove(let path): applied = remove(at: path)
             case .move(let path, let record): applied = move(from: path, to: record.path, metadata: record)
             }
@@ -1395,11 +1423,39 @@ public final class IndexStore {
         lastEventID = max(lastEventID, eventID)
     }
 
+    // The compressed base has a small per-column block cache. Interleaved
+    // directory changes can evict a block before its next row is read. Gather
+    // immutable rows in storage order without reordering any mutations.
+    struct PreparedUpdates {
+        fileprivate let base: MappedBinaryBase
+        fileprivate let rows: [UInt32: FileMetadata]
+    }
+
+    func prepareUpdates<Batch: Collection>(_ batch: Batch, record: (Batch.Element) -> FileMetadata?) -> PreparedUpdates? {
+        guard let base, batch.count >= 32 else { return nil }
+        var paths: [UInt32: String] = [:]
+        for element in batch {
+            guard let item = record(element), let id = identityID(for: item.identity),
+                  id < baseCount, overrides[id] == nil else { continue }
+            paths[id] = item.path
+            if paths.count == 4096 { break }
+        }
+        guard paths.count >= 32 else { return nil }
+        var rows: [UInt32: FileMetadata] = [:]
+        rows.reserveCapacity(paths.count)
+        for id in paths.keys.sorted() { rows[id] = metadata(id, path: paths[id]) }
+        return PreparedUpdates(base: base, rows: rows)
+    }
+
     @discardableResult
     public func apply(_ metadata: FileMetadata) -> Bool {
+        apply(metadata, previous: nil)
+    }
+
+    func apply(_ metadata: FileMetadata, previous: PreparedUpdates?) -> Bool {
         guard PathRules.contains(metadata.path, under: rootPath) else { return false }
         if let id = id(for: metadata.path) {
-            return apply(metadata, at: id)
+            return apply(metadata, at: id, previous: previous)
         }
 
         return applyMissing(metadata, parent: nil)
@@ -1428,8 +1484,16 @@ public final class IndexStore {
     }
 
     @discardableResult
-    private func apply(_ metadata: FileMetadata, at id: UInt32) -> Bool {
-        let previous = self.metadata(id, path: metadata.path)
+    private func apply(_ metadata: FileMetadata, at id: UInt32, previous batch: PreparedUpdates? = nil) -> Bool {
+        // Resolve the live path first. A move, hard link, earlier update or
+        // base replacement can make an identity hint inapplicable.
+        let previous: FileMetadata
+        if let batch, batch.base === base, overrides[id] == nil,
+           let cached = batch.rows[id], cached.path == metadata.path {
+            previous = cached
+        } else {
+            previous = self.metadata(id, path: metadata.path)
+        }
         if previous.kind != metadata.kind || (metadata.kind == .directory && previous.identity != metadata.identity) {
             remove(id)
             return insert(metadata)

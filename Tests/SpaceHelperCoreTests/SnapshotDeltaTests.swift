@@ -235,6 +235,52 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertEqual(restored.lastEventID, 110)
     }
 
+    func testFullSavePublishesReplayedUpdatesButKeepsFrozenDiskCursor() throws {
+        let store = try makeBase()
+        let log = directory.appendingPathComponent("background-replay.jsonl")
+        let recorder = try DiagnosticsRecorder(url: log)
+        let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: volume, diagnostics: recorder)
+        defer { controller.stop() }
+        try withCheckpointDirectoryLock(url) {
+            controller.withStore { live in
+                for i in 1...256 {
+                    XCTAssertTrue(live.insert(record("new-\(i)", fileID: UInt64(30000 + i))))
+                }
+                live.setLastEventID(70)
+            }
+            controller.configurePersistence(at: url, options: PersistenceOptions(interval: 3600, overlayLimit: 200))
+            let deadline = Date().addingTimeInterval(5)
+            while !controller.currentStatus().isSaving && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+            XCTAssertTrue(controller.currentStatus().isSaving)
+            controller.withStore { live in
+                for i in 1...64 {
+                    XCTAssertTrue(live.apply(record("file-\(i)", fileID: UInt64(10 + i), bytes: 43)))
+                }
+                live.setLastEventID(105)
+            }
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while controller.currentStatus().isSaving && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertFalse(controller.currentStatus().isSaving)
+        recorder.flush()
+        let entries = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+        let save = try XCTUnwrap(entries.first(where: { $0.contains("\"category\":\"save\"") }))
+        XCTAssertTrue(save.contains("\"backgroundReplayCount\":\"64\""))
+        XCTAssertTrue(save.contains("\"installed\":\"true\""))
+        XCTAssertEqual(controller.currentStatus().checkpointEventID, 70)
+        XCTAssertEqual(try reopen().lastEventID, 70)
+        XCTAssertEqual(try reopen().record(at: root + "/file-64")?.logicalSize, 1)
+        controller.withStore { live in
+            XCTAssertEqual(live.lastEventID, 105)
+            XCTAssertEqual(live.record(at: root + "/file-64")?.logicalSize, 43)
+        }
+        try controller.flushCheckpoint()
+        let resumed = try reopen()
+        XCTAssertEqual(resumed.lastEventID, 105)
+        XCTAssertEqual(resumed.records, controller.withStore { $0.records })
+        XCTAssertEqual(resumed.totals, controller.withStore { $0.totals })
+    }
+
     func testTerminalStopReusesFullSaveAndKeepsTrailingChanges() throws {
         for trailing in [false, true] {
             let store = try makeBase()

@@ -267,6 +267,80 @@ final class BinaryStoreTests: XCTestCase {
         XCTAssertEqual(store.search("find"), fresh.search("find"))
     }
 
+    func testPreparedUpdatesRespectOverwritesMovesAndReplacedBase() throws {
+        let root = try XCTUnwrap(temporaryDirectory)
+        let files = (0..<48).map { root.appendingPathComponent("row-\($0)") }
+        for path in files { try Data([1]).write(to: path) }
+        let records = try scanner.scan(root: root.path).records
+        let store = IndexStore(rootPath: root.path, records: records)
+        let url = root.deletingLastPathComponent().appendingPathComponent("\(UUID()).shidx")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: nil), to: url)
+        let batch = try XCTUnwrap(store.prepareUpdates(records) { $0 })
+        let old = try XCTUnwrap(store.record(at: files[0].path))
+        try Data(repeating: 7, count: 9000).write(to: files[0])
+        let latest = try XCTUnwrap(scanner.metadata(at: files[0].path))
+        XCTAssertTrue(store.apply(latest, previous: batch))
+        XCTAssertTrue(store.apply(old, previous: batch))
+        XCTAssertEqual(store.record(at: old.path), old)
+        XCTAssertTrue(store.apply(latest, previous: batch))
+        let moved = root.appendingPathComponent("renamed")
+        try FileManager.default.moveItem(at: files[1], to: moved)
+        XCTAssertTrue(store.apply(try XCTUnwrap(scanner.metadata(at: moved.path)), previous: batch))
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: nil), to: url)
+        XCTAssertTrue(store.apply(old, previous: batch))
+        XCTAssertEqual(store.record(at: old.path), old)
+        XCTAssertTrue(store.apply(latest, previous: batch))
+        XCTAssertTrue(store.apply(try XCTUnwrap(scanner.metadata(at: root.path))))
+        let fresh = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+        XCTAssertEqual(store.records, fresh.records)
+        XCTAssertEqual(store.totals, fresh.totals)
+    }
+
+    func testSaveReplayPrefixKeepsConcurrentTailAndRejectsInvalidatedJournal() throws {
+        let root = try XCTUnwrap(temporaryDirectory)
+        let files = (0..<48).map { root.appendingPathComponent("item-\($0)") }
+        for path in files { try Data([1]).write(to: path) }
+        let store = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+        let url = root.deletingLastPathComponent().appendingPathComponent("\(UUID()).shidx")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let saved = try snapshots.write(snapshots.makeFrozenSnapshot(from: store, fsEventsUUID: nil), to: url)
+        let changes = store.beginSaveChanges()
+        let prepared = IndexStore(mappedBase: saved.base)
+        for file in files {
+            try Data(repeating: 5, count: 80).write(to: file)
+            XCTAssertTrue(store.apply(try XCTUnwrap(scanner.metadata(at: file.path))))
+        }
+        var replay = try XCTUnwrap(store.prepareSaveReplay(onto: prepared, changes: changes))
+        let moved = root.appendingPathComponent("moved")
+        try FileManager.default.moveItem(at: files[1], to: moved)
+        XCTAssertTrue(store.apply(try XCTUnwrap(scanner.metadata(at: moved.path))))
+        try FileManager.default.removeItem(at: files[2])
+        XCTAssertTrue(store.remove(at: files[2].path))
+        replay.run()
+        XCTAssertEqual(replay.count, files.count)
+        XCTAssertNotNil(prepared.record(at: files[2].path))
+        try Data([3, 7]).write(to: files[0])
+        XCTAssertTrue(store.apply(try XCTUnwrap(scanner.metadata(at: files[0].path))))
+        XCTAssertTrue(store.apply(try XCTUnwrap(scanner.metadata(at: root.path))))
+        store.setLastEventID(912)
+        XCTAssertFalse(store.installSavedBase(IndexStore(mappedBase: saved.base), changes: changes, replayed: replay))
+        XCTAssertTrue(store.installSavedBase(prepared, changes: changes, replayed: replay))
+        XCTAssertEqual(store.lastEventID, 912)
+        let fresh = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+        XCTAssertEqual(store.records, fresh.records)
+        XCTAssertEqual(store.totals, fresh.totals)
+
+        let stale = store.beginSaveChanges(limit: 32)
+        let other = IndexStore(mappedBase: saved.base)
+        for file in files.suffix(32) { XCTAssertTrue(store.remove(at: file.path)) }
+        var invalid = try XCTUnwrap(store.prepareSaveReplay(onto: other, changes: stale))
+        XCTAssertTrue(store.remove(at: files[3].path))
+        invalid.run()
+        XCTAssertFalse(store.installSavedBase(other, changes: stale, replayed: invalid))
+        XCTAssertNil(store.record(at: files[3].path))
+    }
+
     func testOverflowDuringSaveKeepsLiveStateAndNextCheckpoint() throws {
         let root = try XCTUnwrap(temporaryDirectory)
         let file = root.appendingPathComponent("match")
