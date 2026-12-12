@@ -2800,7 +2800,23 @@ enum SelfTest {
         selectedModel.changeInterval = .sixHours
         selectedModel.sort(by: .logical)
         selectedModel.sort(by: .logical)
-        selectedModel.searchScope = .directory
+        // NSMenu routes actions through NSApp, even in the command-line self-test.
+        _ = NSApplication.shared
+        let menu = SearchScopeMenu(model: selectedModel, language: .simplifiedChinese)
+        let items = menu.items
+        selectedModel.refresh()
+        await selectedModel.waitForContent()
+        guard items.map(\.title) == ["整个监控位置", "此目录及子目录"],
+              items.allSatisfy({ $0.submenu == nil && $0.isEnabled }),
+              items.map(\.state) == [.on, .off],
+              menu.items.elementsEqual(items, by: { $0 === $1 }) else {
+            throw Failure("Search scopes were nested or changed during a content refresh")
+        }
+        menu.performActionForItem(at: 1)
+        let reopened = SearchScopeMenu(model: selectedModel, language: .english)
+        guard selectedModel.searchScope == .directory, reopened.items.map(\.state) == [.off, .on] else {
+            throw Failure("Search scope selection was not applied")
+        }
         selectedModel.fuzzySearch = true
         selectedModel.query = "temporary-query"
         let removedDirectory = secondRoot.appendingPathComponent("removed")

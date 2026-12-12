@@ -86,6 +86,7 @@ struct ContentView: View {
     @State private var issueDetail: ScanIssueCategory?
     @State private var probeLocation: MonitorLocation?
     @State private var needsDiskAccess = false
+    @State private var scopeButton = SearchScopeButtonAnchor()
 
     private var showsSearch: Bool { model.canBrowseIndex && (searchExpanded || !model.query.isEmpty) }
 
@@ -301,17 +302,13 @@ struct ContentView: View {
 
     private var searchScopeMenu: some View {
         let scopeName = language.text(model.searchScope.label)
-        return Menu {
-            Picker(language.text("搜索范围"), selection: Binding(get: { model.searchScope }, set: { model.searchScope = $0 })) {
-                ForEach(FileSearchScope.allCases, id: \.self) { scope in
-                    Label(language.text(scope.label), systemImage: scope.symbol).tag(scope)
-                }
-            }
-            .labelsHidden()
+        return Button {
+            scopeButton.show(for: model, language: language)
         } label: {
             searchIcon("folder")
         }
-        .modifier(SearchMenuAppearance())
+        .buttonStyle(BrowseButtonStyle(tint: .primary))
+        .background(SearchScopeButtonAnchor.Position(anchor: scopeButton).allowsHitTesting(false))
         .accessibilityLabel(language.text("搜索范围"))
         .accessibilityValue(scopeName)
         .accessibilityIdentifier("search-scope")

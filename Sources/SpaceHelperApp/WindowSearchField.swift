@@ -1,6 +1,59 @@
 import AppKit
 import SwiftUI
 
+// Build one native menu per click. Window updates can change the button's
+// position but never mutate the items AppKit is currently tracking.
+@MainActor
+final class SearchScopeButtonAnchor {
+    private weak var view: NSView?
+
+    struct Position: NSViewRepresentable {
+        let anchor: SearchScopeButtonAnchor
+
+        func makeNSView(context: Context) -> NSView {
+            let view = NSView()
+            anchor.view = view
+            return view
+        }
+
+        func updateNSView(_ view: NSView, context: Context) {
+            anchor.view = view
+        }
+    }
+
+    func show(for model: IndexViewModel, language: InterfaceLanguage) {
+        guard let view, view.window != nil else { return }
+        let menu = SearchScopeMenu(model: model, language: language)
+        let edge = view.isFlipped ? view.bounds.maxY : view.bounds.minY
+        menu.popUp(positioning: nil, at: NSPoint(x: view.bounds.minX, y: edge), in: view)
+    }
+}
+
+@MainActor
+final class SearchScopeMenu: NSMenu {
+    private weak var model: IndexViewModel?
+
+    init(model: IndexViewModel, language: InterfaceLanguage) {
+        self.model = model
+        super.init(title: language.text("搜索范围"))
+        for scope in FileSearchScope.allCases {
+            let item = addItem(withTitle: language.text(scope.label), action: #selector(choose(_:)), keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: scope.symbol, accessibilityDescription: nil)
+            item.state = scope == model.searchScope ? .on : .off
+            item.representedObject = scope.rawValue
+        }
+    }
+
+    required init(coder: NSCoder) { fatalError("Search scope menus are created on demand") }
+
+    @objc private func choose(_ item: NSMenuItem) {
+        guard let model, let value = item.representedObject as? String,
+              let scope = FileSearchScope(rawValue: value), scope != model.searchScope else { return }
+        model.searchScope = scope
+    }
+}
+
 struct WindowSearchField: NSViewRepresentable {
     @Environment(\.interfaceLanguage) private var language
     @Binding var text: String
