@@ -71,6 +71,19 @@ struct TrendView<Summary: View>: View {
         func y(_ value: Int64) -> CGFloat {
             inset + plotHeight * (maximum - Double(value)) / span
         }
+        func stepCurve() -> [CGPoint] {
+            var previousY = y(0)
+            var line = [CGPoint(x: inset, y: previousY)]
+            line.reserveCapacity(2 * trend.points.count + 2)
+            for sample in trend.points {
+                let stepX = x(sample.date)
+                line.append(CGPoint(x: stepX, y: previousY))
+                previousY = y(sample.netBytes)
+                line.append(CGPoint(x: stepX, y: previousY))
+            }
+            line.append(CGPoint(x: inset + plotWidth, y: previousY))
+            return line
+        }
         let selected = hoverX.flatMap { position in
             let points = trend.points
             guard !points.isEmpty else { return nil as ActivityTrendPoint? }
@@ -120,7 +133,8 @@ struct TrendView<Summary: View>: View {
         }
         .overlay {
             if let selected, let marker {
-                TrendPointLabel(text: "\(time(selected.date, in: trend)) · \(language.signedBytes(selected.deltaBytes))", point: marker)
+                TrendPointLabel(text: "\(time(selected.date, in: trend)) · \(language.signedBytes(selected.deltaBytes))",
+                                point: marker, curves: [stepCurve()])
             }
         }
         .contentShape(Rectangle())

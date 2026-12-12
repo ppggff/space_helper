@@ -124,7 +124,9 @@
 "按%@排序" = "Sort by %@";
 "当前目录与变化" = "Folder and Changes";
 "搜索结果" = "Search Results";
-"%@ · 最多 100 项" = "%@ · Up to 100 items";
+"%@ · 正在搜索…" = "%@ · Searching…";
+"%@ · 已显示 %lld 项" = "%@ · Showing %lld";
+"%@ · 已显示 %lld 项（上限）" = "%@ · Showing %lld (limit)";
 "占比" = "Share";
 "占根目录" = "% of Root";
 "位置" = "Location";

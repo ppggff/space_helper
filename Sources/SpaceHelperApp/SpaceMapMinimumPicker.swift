@@ -52,7 +52,7 @@ struct SpaceMapMinimumPicker: View {
             .accessibilityIdentifier("space-map-minimum")
             .popover(isPresented: $editing) {
                 VStack(alignment: .leading, spacing: zoom.points(10)) {
-                    Text(language.text("自定义门槛（MB）")).font(zoom.headline)
+                    Text(language.text("自定义门槛（MB）")).font(zoom.formTitle)
                     TextField(language.text("自定义门槛（MB）"), text: $draft)
                         .textFieldStyle(.roundedBorder)
                         .focused($focused)
@@ -68,6 +68,7 @@ struct SpaceMapMinimumPicker: View {
                 }
                 .frame(width: zoom.points(188))
                 .padding(zoom.points(12))
+                .scaleAppSheet()
                 .onAppear { focused = true }
             }
         }

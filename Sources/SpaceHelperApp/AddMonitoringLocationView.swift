@@ -109,7 +109,7 @@ struct AddMonitoringLocationView: View {
     var body: some View {
         let isExisting = existingLocation != nil
         VStack(alignment: .leading, spacing: zoom.points(16)) {
-            Text(language.text("添加自定义位置")).font(zoom.headline)
+            Text(language.text("添加自定义位置")).font(zoom.formTitle)
             Grid(alignment: .leading, horizontalSpacing: zoom.points(16), verticalSpacing: zoom.points(10)) {
                 GridRow(alignment: .top) {
                     Text(language.text("监控位置")).padding(.top, zoom.points(4))
@@ -117,7 +117,7 @@ struct AddMonitoringLocationView: View {
                         locationMenu
                             .frame(height: zoom.points(24))
                         Text(verbatim: path ?? "/")
-                            .font(zoom.caption)
+                            .font(zoom.formDetail)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -136,7 +136,7 @@ struct AddMonitoringLocationView: View {
             }
             HStack(spacing: zoom.points(12)) {
                 Text(language.text("此位置已存在，保存时会保留已有索引和历史。"))
-                    .font(zoom.caption)
+                    .font(zoom.formDetail)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)

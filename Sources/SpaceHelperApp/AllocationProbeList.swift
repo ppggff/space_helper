@@ -20,12 +20,13 @@ struct AllocationProbeList: View {
         VStack(alignment: .leading, spacing: zoom.points(10)) {
             HStack {
                 VStack(alignment: .leading, spacing: zoom.points(3)) {
-                    Text(language.text("复测文件")).font(zoom.headline)
-                    Text(location.displayName(in: language)).font(zoom.caption).foregroundStyle(.secondary)
+                    Text(language.text("复测文件")).font(zoom.formTitle)
+                    Text(location.displayName(in: language)).font(zoom.formDetail).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button(language.text("完成")) { dismiss() }
                     .keyboardShortcut(.defaultAction)
+                    .sheetHeaderControl(zoom)
             }
             if model.isMonitoring && probes.discoveredLocations.contains(location.id) {
                 HStack {
@@ -35,7 +36,7 @@ struct AllocationProbeList: View {
                         Text(language.text("预计轮完") + " " + time(estimate))
                     }
                 }
-                .font(zoom.caption).foregroundStyle(.secondary)
+                .font(zoom.formDetail).foregroundStyle(.secondary)
                 TextField(language.text("筛选路径"), text: $filter)
                 if rows.isEmpty {
                     Text(language.text(allRows.isEmpty ? "未发现需要复测的大型稀疏文件" : "没有匹配的文件"))
@@ -63,6 +64,7 @@ struct AllocationProbeList: View {
                             .disabled(visiblePage == lastPage)
                             .accessibilityLabel(language.text("下一页"))
                     }
+                    .font(zoom.formDetail)
                     .controlSize(zoom.smallControl)
                 }
             } else if model.isMonitoring {

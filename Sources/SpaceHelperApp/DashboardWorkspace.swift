@@ -531,7 +531,7 @@ struct DirectoryBreadcrumb: View {
                 }
             }
         }
-        .font(zoom.caption)
+        .font(compact ? zoom.caption : zoom.formDetail)
         .frame(height: zoom.points(compact ? 21 : 25))
         .help(path)
     }

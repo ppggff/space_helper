@@ -403,6 +403,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
                     y: inset + max(0, size.height - 2 * inset) * scale.position(of: point.occupiedBytes))
         }
         let marker = selected.map(position)
+        let curves = segments.map { $0.map(position) }
         return Canvas { context, _ in
             let midline = Path { path in
                 path.move(to: CGPoint(x: inset, y: size.height / 2))
@@ -410,8 +411,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
             }
             context.stroke(midline, with: .color(.secondary.opacity(0.28)),
                            style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            for segment in segments {
-                let positions = segment.map(position)
+            for positions in curves {
                 guard let origin = positions.first else { continue }
                 if positions.count == 1 {
                     context.fill(Path(ellipseIn: CGRect(x: origin.x - 2, y: origin.y - 2, width: 4, height: 4)),
@@ -428,7 +428,8 @@ private struct VolumeUsagePlot<Summary: View>: View {
         }
         .overlay {
             if let selected, let marker {
-                TrendPointLabel(text: time(selected.date, in: range) + " · " + language.bytes(selected.occupiedBytes), point: marker)
+                TrendPointLabel(text: time(selected.date, in: range) + " · " + language.bytes(selected.occupiedBytes),
+                                point: marker, curves: curves)
             }
         }
     }

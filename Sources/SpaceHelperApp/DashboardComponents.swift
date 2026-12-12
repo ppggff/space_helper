@@ -9,9 +9,11 @@ struct MetricView: View {
     let detail: Text
     let tint: Color
     let badge: String?
+    private var detailFont: Font?
 
-    init(title: String, value: String, detail: String, tint: Color = .primary) {
+    init(title: String, value: String, detail: String, tint: Color = .primary, detailFont: Font? = nil) {
         self.init(title: title, value: value, detail: Text(verbatim: detail), tint: tint)
+        self.detailFont = detailFont
     }
 
     init(title: String, value: String, detail: Text, tint: Color = .primary, badge: String? = nil) {
@@ -35,12 +37,12 @@ struct MetricView: View {
                     Spacer(minLength: 0)
                     Text(badge).monospacedDigit().fixedSize()
                 }
-                .font(zoom.caption2).foregroundStyle(.secondary).lineLimit(1)
+                .font(detailFont ?? zoom.caption2).foregroundStyle(.secondary).lineLimit(1)
             } else {
-                Text(title).font(zoom.caption2).foregroundStyle(.secondary)
+                Text(title).font(detailFont ?? zoom.caption2).foregroundStyle(.secondary)
             }
             Text(value).font(zoom.headline).foregroundStyle(tint).lineLimit(1)
-            detail.font(zoom.caption2).foregroundStyle(.secondary).lineLimit(1)
+            detail.font(detailFont ?? zoom.caption2).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(zoom.points(7))
@@ -758,6 +760,17 @@ struct ChangeView: View {
     }
 }
 
+extension FileSearchScope {
+    func summary(count: Int, loading: Bool, language: InterfaceLanguage) -> String {
+        let scope = language.text(label)
+        if loading { return language.text("\(scope) · 正在搜索…") }
+        if count == IndexStore.activeSearchLimit {
+            return language.text("\(scope) · 已显示 \(count) 项（上限）")
+        }
+        return language.text("\(scope) · 已显示 \(count) 项")
+    }
+}
+
 struct DirectoryTableView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
@@ -831,7 +844,8 @@ struct DirectoryTableView: View {
                     .accessibilityIdentifier("directory-table-mode")
                 }
                 if isSearching {
-                    Text(language.text("\(language.text(model.searchScope.label)) · 最多 100 项"))
+                    Text(model.searchScope.summary(count: model.results.count, loading: model.isLoading, language: language))
+                        .monospacedDigit()
                         .font(zoom.caption2).foregroundStyle(.secondary)
                 }
             }) {
@@ -1093,14 +1107,14 @@ struct FileSpaceDetailView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: zoom.points(8)) {
-            Text(record.name).font(zoom.headline)
+            Text(record.name).font(zoom.formTitle)
             if let detail {
                 Text(language.text("按路径分配 \(language.bytes(Int64(clamping: detail.allocated)))"))
                 Text(language.text("文件独占 \(language.bytes(Int64(clamping: detail.privateBytes)))"))
                 Text(language.text("删除此路径预计可释放 \(language.bytes(Int64(clamping: detail.freeable)))"))
                 if detail.links > 1 { Text(language.text("硬链接数 \(detail.links)")) }
             } else if let error {
-                Text(language.text("无法复核：\(error)")).font(zoom.caption)
+                Text(language.text("无法复核：\(error)")).font(zoom.formDetail)
             } else { readingIndicator }
             HStack {
                 Button(language.text("重新读取")) {
@@ -1110,6 +1124,7 @@ struct FileSpaceDetailView: View {
                 .disabled(isReading)
                 if isReading && (detail != nil || error != nil) { readingIndicator }
             }
+            .font(zoom.formDetail)
             .controlSize(zoom.smallControl)
         }
         .padding().frame(minWidth: zoom.points(235), alignment: .leading)

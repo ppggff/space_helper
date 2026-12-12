@@ -115,13 +115,13 @@ struct ActivityBrowser: View {
         }
         VStack(alignment: .leading, spacing: zoom.points(8)) {
             HStack {
-                Text(language.text("全部变化")).font(zoom.headline).fixedSize()
+                Text(language.text("全部变化")).font(zoom.formTitle).fixedSize()
                 Spacer(minLength: zoom.points(6))
                 IntervalPicker(interval: $model.changeInterval)
+                    .sheetHeaderControl(zoom)
                 Button(language.text("完成")) { dismiss() }
-                    .controlSize(zoom.smallControl)
                     .keyboardShortcut(.cancelAction)
-                    .fixedSize()
+                    .sheetHeaderControl(zoom)
             }
             DirectoryBreadcrumb(root: model.rootPath, rootName: PathRules.name(of: model.rootPath),
                                 path: directory, trail: trail, model: model, open: browseDirectory)
@@ -129,28 +129,29 @@ struct ActivityBrowser: View {
             if let report {
                 HStack(spacing: zoom.points(8)) {
                     MetricView(title: language.text("净变化"), value: language.signedBytes(report.net),
-                               detail: language.text(model.changeInterval.label), tint: MetricView.changeTint(report.net))
-                    MetricView(title: language.text("净速率"), value: language.rate(report.directoryRate), detail: language.text("最近 60 秒"))
+                               detail: language.text(model.changeInterval.label), tint: MetricView.changeTint(report.net),
+                               detailFont: zoom.formDetail)
+                    MetricView(title: language.text("净速率"), value: language.rate(report.directoryRate), detail: language.text("最近 60 秒"), detailFont: zoom.formDetail)
                 }
                 if report.resolution > 1 {
                     let from = report.from.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: language.locale))
                     Text(language.text("统计起点 \(from)") + (report.resolution == 3600 ? language.text(" · 按小时汇总") : language.text(" · 按分钟汇总")))
-                        .font(zoom.caption).foregroundStyle(.secondary)
+                        .font(zoom.formDetail).foregroundStyle(.secondary)
                 }
                 if !report.complete {
                     Text([report.gap ? language.text("含监控中断") : nil, report.incompleteCoverage ? language.text("含未覆盖路径") : nil,
                           report.limited ? language.text("部分路径只保留上级汇总") : nil, language.text("仅显示已记录时段")].compactMap { $0 }.joined(separator: " · "))
-                        .font(zoom.caption).foregroundStyle(.secondary)
+                        .font(zoom.formDetail).foregroundStyle(.secondary)
                 }
                 ForEach(report.sources.keys.sorted(), id: \.self) { source in
                     let labels = ["coverage": language.text("权限补读"), "replay": language.text("启动补放"), "calibration": language.text("校准"), "recovery": language.text("恢复重扫")]
                     Text((labels[source] ?? source) + " " + language.signedBytes(report.sources[source] ?? 0))
-                        .font(zoom.caption).foregroundStyle(.secondary)
+                        .font(zoom.formDetail).foregroundStyle(.secondary)
                 }
             }
             FileListSectionHeading(title: language.text("增长与缩小"), count: language.text("\(rows.count) 项"))
             if rows.isEmpty {
-                Text(language.text("没有已记录的子项变化")).font(zoom.caption).foregroundStyle(.secondary)
+                Text(language.text("没有已记录的子项变化")).font(zoom.formDetail).foregroundStyle(.secondary)
             } else {
                 FileListTable(title: language.text("名称"), columns: {
                     FileListCell(value: language.text("净变化"), width: 90, tint: .secondary)

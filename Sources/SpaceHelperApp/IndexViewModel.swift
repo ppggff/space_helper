@@ -2802,6 +2802,14 @@ enum SelfTest {
         selectedModel.sort(by: .logical)
         // NSMenu routes actions through NSApp, even in the command-line self-test.
         _ = NSApplication.shared
+        let scope = FileSearchScope.directory
+        guard scope.summary(count: 0, loading: true, language: .simplifiedChinese) == "此目录及子目录 · 正在搜索…",
+              scope.summary(count: 0, loading: false, language: .simplifiedChinese) == "此目录及子目录 · 已显示 0 项",
+              scope.summary(count: 9, loading: false, language: .english).hasSuffix("Showing 9"),
+              scope.summary(count: IndexStore.activeSearchLimit, loading: false, language: .simplifiedChinese)
+                == "此目录及子目录 · 已显示 100 项（上限）" else {
+            throw Failure("Search summary did not reflect the current page")
+        }
         let menu = SearchScopeMenu(model: selectedModel, language: .simplifiedChinese)
         let items = menu.items
         selectedModel.refresh()

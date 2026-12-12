@@ -24,7 +24,7 @@ struct FileListTable<Columns: View, Rows: View>: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 columns
             }
-            .font(zoom.caption2)
+            .font(zoom.formDetail)
             .foregroundStyle(.secondary)
             .padding(.horizontal, zoom.points(FileListLayout.cellInset))
             .frame(height: zoom.points(26))
@@ -51,9 +51,9 @@ struct FileListSectionHeading: View {
 
     var body: some View {
         HStack {
-            Text(title).font(zoom.callout.weight(.semibold))
+            Text(title).font(zoom.formBody.weight(.semibold))
             Spacer(minLength: zoom.points(6))
-            if let count { Text(count).font(zoom.caption).foregroundStyle(.secondary) }
+            if let count { Text(count).font(zoom.formDetail).foregroundStyle(.secondary) }
         }
     }
 }
@@ -68,20 +68,20 @@ struct FileListRow<Columns: View>: View {
     var body: some View {
         HStack(spacing: zoom.points(FileListLayout.columnSpacing)) {
             Image(systemName: symbol)
-                .font(zoom.caption)
+                .font(zoom.formDetail)
                 .foregroundStyle(.secondary)
                 .frame(width: zoom.points(FileListLayout.iconWidth))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: zoom.points(2)) {
-                Text(name).font(zoom.caption.weight(.medium))
+                Text(name).font(zoom.formDetail.weight(.medium))
                 if let detail, !detail.isEmpty {
-                    Text(detail).font(zoom.caption2).foregroundStyle(.secondary)
+                    Text(detail).font(zoom.formDetail).foregroundStyle(.secondary)
                 }
             }
             .lineLimit(1)
             .truncationMode(.middle)
             .frame(maxWidth: .infinity, alignment: .leading)
-            columns.font(zoom.caption2)
+            columns.font(zoom.formDetail)
         }
         .padding(.horizontal, zoom.points(FileListLayout.cellInset))
         .padding(.vertical, zoom.points(4))

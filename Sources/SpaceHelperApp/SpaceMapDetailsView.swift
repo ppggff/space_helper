@@ -16,12 +16,17 @@ struct SpaceMapDetailsView: View {
         let current = selected.flatMap { item in model.results.first { $0.id == item.id } }
         return VStack(alignment: .leading, spacing: zoom.points(10)) {
             HStack {
-                if selected != nil && !rows.isEmpty { Button(language.text("返回项目")) { selected = nil } }
-                Text(selected?.metadata.name ?? title).font(zoom.headline).textSelection(.enabled)
+                if selected != nil && !rows.isEmpty {
+                    let back = Button(language.text("返回项目")) { selected = nil }
+                    if isSheet { back.sheetHeaderControl(zoom) } else { back }
+                }
+                Text(selected?.metadata.name ?? title).font(zoom.formTitle).textSelection(.enabled)
                     .pathContextMenu(for: current?.metadata, model: model)
                 Spacer(minLength: zoom.points(10))
                 if isSheet {
-                    Button(language.text("完成"), action: close).keyboardShortcut(.cancelAction)
+                    Button(language.text("完成"), action: close)
+                        .keyboardShortcut(.cancelAction)
+                        .sheetHeaderControl(zoom)
                 } else {
                     Button(language.text("返回图表"), action: close).buttonStyle(PanelLinkStyle())
                 }
@@ -31,7 +36,7 @@ struct SpaceMapDetailsView: View {
                     VStack(alignment: .leading, spacing: zoom.points(5)) {
                         let path = model.relativePath(selected.id)
                         if path != selected.metadata.name {
-                            Text(path).font(zoom.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            Text(path).font(zoom.formDetail).foregroundStyle(.secondary).textSelection(.enabled)
                                 .pathContextMenu(for: selected.metadata, model: model)
                         }
                         LabeledContent(language.text("按路径分配量"), value: language.bytes(selected.displayAllocatedSize))
@@ -54,7 +59,7 @@ struct SpaceMapDetailsView: View {
                 Text(language.text(selected == nil && hasFilteredItems ? "没有符合显示门槛的项目" : "当前目录中已没有这些项目"))
                     .foregroundStyle(.secondary)
             } else {
-                Text(language.text("\(rows.count) 项")).font(zoom.caption).foregroundStyle(.secondary)
+                Text(language.text("\(rows.count) 项")).font(zoom.formDetail).foregroundStyle(.secondary)
                 FileListTable(title: language.text("名称"), columns: {
                     FileListCell(value: language.text("已分配"), width: 72, tint: .secondary)
                 }) {

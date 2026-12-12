@@ -31,6 +31,11 @@ enum InterfaceScale: Int, CaseIterable, Codable {
     var subheadline: Font { font(.subheadline, fallback: .subheadline) }
     var title2: Font { font(.title2, fallback: .title2) }
 
+    // Keep settings and sheets independent of the font inferred by controlSize.
+    var formBody: Font { .system(size: points(13)) }
+    var formTitle: Font { formBody.bold() }
+    var formDetail: Font { .system(size: points(11)) }
+
     private func font(_ base: Font, fallback: NSFont.TextStyle) -> Font {
         guard self != .actual else { return base }
         if #available(macOS 26, *) { return base.scaled(by: factor) }
@@ -56,15 +61,21 @@ extension EnvironmentValues {
 }
 
 extension View {
-    func scaleAppSheet() -> some View { modifier(InterfaceDefaults()) }
+    func scaleAppSheet() -> some View { modifier(InterfaceDefaults(isSheet: true)) }
+
+    func sheetHeaderControl(_ zoom: InterfaceScale) -> some View {
+        font(zoom.formDetail).controlSize(zoom.smallControl).fixedSize()
+    }
 }
 
 private struct InterfaceDefaults: ViewModifier {
     @Environment(\.interfaceScale) private var scale
 
+    var isSheet = false
+
     func body(content: Content) -> some View {
         content
-            .font(scale == .actual ? nil : scale.body)
+            .font(isSheet ? scale.formBody : (scale == .actual ? nil : scale.body))
             .controlSize(scale.regularControl)
     }
 }

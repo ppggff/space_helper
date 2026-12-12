@@ -37,17 +37,19 @@ struct ScanIssueDetailsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: zoom.points(8)) {
             HStack {
-                Text(category == .permissions ? language.text("访问受限的路径") : language.text("扫描与索引错误")).font(zoom.headline)
+                Text(category == .permissions ? language.text("访问受限的路径") : language.text("扫描与索引错误")).font(zoom.formTitle)
                 Spacer()
-                Button(language.text("完成")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(language.text("完成")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .sheetHeaderControl(zoom)
             }
             if category == .errors, let message = model.errorText {
-                Text(language.text(message)).font(zoom.caption).foregroundStyle(.red).textSelection(.enabled)
+                Text(language.text(message)).font(zoom.formDetail).foregroundStyle(.red).textSelection(.enabled)
             }
             FileListSectionHeading(title: language.text("路径"), count: issues.map { language.text("\($0.count) 项") })
             if let issues {
                 if issues.isEmpty {
-                    Text(language.text("暂无待处理路径")).font(zoom.caption).foregroundStyle(.secondary)
+                    Text(language.text("暂无待处理路径")).font(zoom.formDetail).foregroundStyle(.secondary)
                 } else {
                     FileListTable(title: language.text("路径"), columns: {
                         FileListCell(value: language.text("原因"), width: 172, tint: .secondary)

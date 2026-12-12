@@ -82,6 +82,7 @@ struct SettingsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .font(zoom.formBody)
         .onChange(of: targetLocation?.id) { _, id in
             if targetID != id { targetID = id }
             selectedExclusion = nil
@@ -160,7 +161,7 @@ struct SettingsView: View {
         settingsSection(language.text("诊断")) {
             switchRow("记录诊断信息", isOn: $catalog.diagnosticsEnabled)
             Text(language.text("在后台记录文件事件处理和启动盘各卷容量。日志保存在本机，按大小轮换。"))
-                .font(zoom.caption)
+                .font(zoom.formDetail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             ViewThatFits(in: .horizontal) {
@@ -168,20 +169,20 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: zoom.points(6)) { diagnosticActions }
             }
             if let diagnosticMessage {
-                Text(language.text(diagnosticMessage)).font(zoom.caption).foregroundStyle(.secondary)
+                Text(language.text(diagnosticMessage)).font(zoom.formDetail).foregroundStyle(.secondary)
             }
             Divider()
             switchRow("允许本机诊断连接", isOn: Binding(
                 get: { catalog.liveDiagnosticsEnabled }, set: { catalog.setLiveDiagnosticsEnabled($0) }
             ))
             Text(language.text("允许当前用户查询监控状态和控制诊断记录。"))
-                .font(zoom.caption)
+                .font(zoom.formDetail)
                 .foregroundStyle(.secondary)
             Text(language.text("启动历史检查间隔上限：\(Int(IndexController.defaultHistoryPollMaximumDelay)) 秒"))
-                .font(zoom.caption)
+                .font(zoom.formDetail)
                 .foregroundStyle(.secondary)
             if let error = catalog.liveDiagnosticsError {
-                Text(language.text(error)).font(zoom.caption).foregroundStyle(.red)
+                Text(language.text(error)).font(zoom.formDetail).foregroundStyle(.red)
             }
         }
     }
@@ -230,7 +231,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: zoom.points(6)) { diskAccessActions }
             }
             Text(language.text(DiskAccessSettings.explanation))
-                .font(zoom.caption)
+                .font(zoom.formDetail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -251,12 +252,13 @@ struct SettingsView: View {
         .padding(zoom.points(10))
         .frame(maxWidth: .infinity, alignment: .leading)
         .nativeGroupBackground()
+        .font(zoom.formDetail)
         .controlSize(zoom.smallControl)
     }
 
     private func diskAccessStatus(_ message: String.LocalizationValue, verified: Bool = false) -> some View {
         Label(language.text(message), systemImage: verified ? "checkmark.circle" : "exclamationmark.circle")
-            .font(zoom.callout)
+            .font(zoom.formDetail)
             .foregroundStyle(verified ? .green : .orange)
     }
 
@@ -287,7 +289,7 @@ struct SettingsView: View {
                     settingsScroll(leading: 0) {
                         locationDetails(for: location, model: model)
                         if let errorMessage {
-                            Text(language.text(errorMessage)).font(zoom.caption).foregroundStyle(.red)
+                            Text(language.text(errorMessage)).font(zoom.formDetail).foregroundStyle(.red)
                         }
                     }
                     .id(location.id)
@@ -304,9 +306,9 @@ struct SettingsView: View {
         )) { location in
             Label {
                 VStack(alignment: .leading, spacing: zoom.points(2)) {
-                    Text(location.displayName(in: language)).lineLimit(1).truncationMode(.middle)
+                    Text(location.displayName(in: language)).font(zoom.formBody).lineLimit(1).truncationMode(.middle)
                     Text(location.path)
-                        .font(zoom.caption2).foregroundStyle(.secondary)
+                        .font(zoom.formDetail).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
                 }
             } icon: {
@@ -325,7 +327,7 @@ struct SettingsView: View {
     private func locationDetails(for location: MonitorLocation, model: IndexViewModel) -> some View {
         settingsSection(header: {
             HStack(spacing: zoom.points(8)) {
-                Text(location.displayName(in: language)).font(zoom.headline)
+                Text(location.displayName(in: language)).font(zoom.formTitle)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: zoom.points(8))
                 Button(language.text("复测文件")) { probeLocation = location }
@@ -333,13 +335,13 @@ struct SettingsView: View {
                     .accessibilityIdentifier("allocation-probe-files")
             }
         }) {
-            Text(location.path).font(zoom.caption).foregroundStyle(.secondary)
+            Text(location.path).font(zoom.formDetail).foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.middle).help(location.path)
                 .pathContextMenu(location.path, detail: .folder(model))
             if let error = model.errorText {
-                Text(language.text(error)).font(zoom.caption).foregroundStyle(.red)
+                Text(language.text(error)).font(zoom.formDetail).foregroundStyle(.red)
             } else {
-                Text(language.text(model.statusMessage)).font(zoom.caption).foregroundStyle(.secondary)
+                Text(language.text(model.statusMessage)).font(zoom.formDetail).foregroundStyle(.secondary)
             }
             LocationSettingsActions(location: location, catalog: catalog) { locationToRemove = location }
             Divider()
@@ -355,7 +357,7 @@ struct SettingsView: View {
                 Self.fileEventLatencyPicker(language, selection: $catalog.fileEventLatency)
             }
             Text(language.text("适用于所有监控位置。更改时会重新启动正在运行的监控。"))
-                .font(zoom.caption)
+                .font(zoom.formDetail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -366,19 +368,19 @@ struct SettingsView: View {
             settingRow("复测间隔（秒）") {
                 Stepper(value: $catalog.allocationProbeSettings.intervalSeconds, in: 10...600, step: 10) {
                     Text(catalog.allocationProbeSettings.intervalSeconds, format: .number)
-                        .monospacedDigit()
+                        .font(zoom.formDetail).monospacedDigit()
                 }
                 .accessibilityIdentifier("allocation-probe-interval")
             }
             settingRow("每卷每轮复测文件数") {
                 Stepper(value: $catalog.allocationProbeSettings.filesPerRound, in: 1...512) {
                     Text(catalog.allocationProbeSettings.filesPerRound, format: .number)
-                        .monospacedDigit()
+                        .font(zoom.formDetail).monospacedDigit()
                 }
                 .accessibilityIdentifier("allocation-probe-budget")
             }
             Text(language.text("同一卷上的监控位置共享额度。超出一轮额度的文件继续排队。"))
-                .font(zoom.caption).foregroundStyle(.secondary)
+                .font(zoom.formDetail).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -391,7 +393,7 @@ struct SettingsView: View {
 
     private func exclusionsSettings(for location: MonitorLocation) -> some View {
         VStack(alignment: .leading, spacing: zoom.points(8)) {
-            Text(language.text("跳过路径")).font(zoom.subheadline.weight(.semibold))
+            Text(language.text("跳过路径")).font(zoom.formDetail.weight(.semibold))
             if location.excludedPaths.isEmpty {
                 Text(language.text("没有自定义跳过路径"))
                     .foregroundStyle(.secondary)
@@ -417,7 +419,7 @@ struct SettingsView: View {
                 .disabled(!location.excludedPaths.contains { $0 == selectedExclusion })
             }
             Text(language.text("路径会连同整个子树跳过。修改规则时，正在运行的位置会自动重启索引。"))
-                .font(zoom.caption)
+                .font(zoom.formDetail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -454,7 +456,7 @@ struct SettingsView: View {
         let readings = catalog.statusItemReadings
         return settingsSection(header: {
             HStack {
-                Text(language.text("菜单栏")).font(zoom.headline)
+                Text(language.text("菜单栏")).font(zoom.formTitle)
                 Spacer()
                 StatusItemPreview(graphic: StatusItemGraphic(preferences: preferences, readings: readings))
                     .equatable()
@@ -511,7 +513,7 @@ struct SettingsView: View {
                     .labelsHidden()
                 }
             }
-            Text(language.text("单击打开主窗口，右键显示菜单")).font(zoom.caption).foregroundStyle(.secondary)
+            Text(language.text("单击打开主窗口，右键显示菜单")).font(zoom.formDetail).foregroundStyle(.secondary)
         }
     }
 
@@ -561,7 +563,7 @@ struct SettingsView: View {
             HStack(spacing: zoom.points(12)) {
                 VStack(alignment: .leading, spacing: zoom.points(3)) {
                     Text(language.text("最近一次检查"))
-                        .font(zoom.caption)
+                        .font(zoom.formDetail)
                         .foregroundStyle(.secondary)
                     Text(lastUpdateCheckSummary)
                         .monospacedDigit()
@@ -648,13 +650,13 @@ struct SettingsView: View {
 
     private static func pickerWidth(_ picker: some View, language: InterfaceLanguage) -> CGFloat {
         NSHostingView(rootView: WideSettingsPickerProbe { picker }
-            .controlSize(.small).environment(\.locale, language.locale)).fittingSize.width
+            .font(InterfaceScale.actual.formDetail).controlSize(.small).environment(\.locale, language.locale)).fittingSize.width
     }
 
     private var automaticSettingsCard: some View {
         settingsSection(language.text("自动校准与保留")) {
             Text(language.text("适用于所有监控位置"))
-                .font(zoom.caption)
+                .font(zoom.formDetail)
                 .foregroundStyle(.secondary)
             dayStepper("完整校准间隔", value: Binding(
                 get: { catalog.calibrationDays },
@@ -663,7 +665,7 @@ struct SettingsView: View {
             dayStepper("变化历史保留", value: $catalog.historyRetentionDays, in: 1...30)
             switchRow("校准时使用低 IO 模式", isOn: $catalog.lowIOCalibration)
             Text(language.text("校准重新读取元数据，用于修正 APFS 快照、clone 或共享块造成的空间统计偏差；不会修改文件，但会产生磁盘读取。普通文件事件不会触发校准。"))
-                .font(zoom.caption)
+                .font(zoom.formDetail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -671,25 +673,25 @@ struct SettingsView: View {
 
     private func calibrationSettings(for location: MonitorLocation, model: IndexViewModel) -> some View {
         VStack(alignment: .leading, spacing: zoom.points(8)) {
-            Text(language.text("校准与历史")).font(zoom.subheadline.weight(.semibold))
+            Text(language.text("校准与历史")).font(zoom.formDetail.weight(.semibold))
             if let next = model.nextFullCalibrationDate {
                 Text(language.text("下次完整校准：\(next.formatted(Date.FormatStyle(date: .numeric, time: .shortened, locale: language.locale)))"))
-                    .font(zoom.caption)
+                    .font(zoom.formDetail)
                     .foregroundStyle(.secondary)
             }
             if let local = model.lastLocalCalibrationDate {
                 Text(language.text("最近局部校准：\(local.formatted(Date.FormatStyle(date: .numeric, time: .shortened, locale: language.locale)))"))
-                    .font(zoom.caption)
+                    .font(zoom.formDetail)
                     .foregroundStyle(.secondary)
             }
             if model.lastCalibrationDirectoryCount > 0 {
                 Text(language.text("上次校准：\(model.lastCalibrationDirectoryCount) 个目录，\(Int(model.lastCalibrationDirectoriesPerSecond.rounded())) 目录/秒"))
-                    .font(zoom.caption)
+                    .font(zoom.formDetail)
                     .foregroundStyle(.secondary)
             }
             if model.isMonitoring && model.currentDirectoryPath != location.path {
                 Text(language.text("核对目录：\(model.currentDirectoryPath)"))
-                    .font(zoom.caption)
+                    .font(zoom.formDetail)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -701,10 +703,10 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: zoom.points(6)) { calibrationActions(for: model) }
             }
             if model.isCalibrating {
-                Text(language.text(model.statusMessage)).font(zoom.caption).foregroundStyle(.secondary)
+                Text(language.text(model.statusMessage)).font(zoom.formDetail).foregroundStyle(.secondary)
             } else if !model.isMonitoring {
                 Text(language.text("启动监控后可校准。"))
-                    .font(zoom.caption)
+                    .font(zoom.formDetail)
                     .foregroundStyle(.secondary)
             }
             Button(language.text("清空历史"), role: .destructive) {
@@ -753,7 +755,7 @@ struct SettingsView: View {
     }
 
     private func settingsSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        settingsSection(header: { Text(title).font(zoom.headline) }, content: content)
+        settingsSection(header: { Text(title).font(zoom.formTitle) }, content: content)
     }
 
     private func settingsSection<Header: View, Content: View>(@ViewBuilder header: () -> Header,
@@ -766,6 +768,7 @@ struct SettingsView: View {
         .padding(zoom.points(12))
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .nativeGroupBackground()
+        .font(zoom.formDetail)
         .controlSize(zoom.smallControl)
     }
 
@@ -815,6 +818,7 @@ private struct LocationSettingsActions: View {
                 set: { catalog.setLocationEnabled($0, id: location.id) }
             ))
             .toggleStyle(.switch)
+            .font(zoom.formDetail)
             .accessibilityLabel(language.text("启用 \(location.displayName(in: language))"))
             Spacer(minLength: zoom.points(8))
             Button(language.text("移除位置"), role: .destructive, action: remove)

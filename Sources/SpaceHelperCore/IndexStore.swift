@@ -1697,7 +1697,9 @@ public final class IndexStore {
         searchNames = nil
     }
 
-    /// The UI displays the first 100 paths. New rows are append-only between
+    public static let activeSearchLimit = 100
+
+    /// The UI displays the first page of paths. New rows are append-only between
     /// rebases; existing rows can change their name only through a move.
     public func activeNameSearch(_ text: String, fuzzy: Bool = false) -> (results: [SearchResult], scannedIndex: Bool) {
         let result = activeNameSearch(text, fuzzy: fuzzy, isCancelled: { false })!
@@ -1706,7 +1708,7 @@ public final class IndexStore {
 
     public func activeNameSearch(_ text: String, fuzzy: Bool = false, isCancelled: @escaping () -> Bool)
         -> (results: [SearchResult], scannedIndex: Bool, strategy: String)? {
-        let page = 100
+        let page = Self.activeSearchLimit
         let capacity = 2 * page
         let limit = capacity + 1
         let ascii = !text.isEmpty && text.utf8.allSatisfy { $0 < 128 }
@@ -1813,7 +1815,7 @@ public final class IndexStore {
             scope = id
         } else { scope = nil }
 
-        let page = 100
+        let page = Self.activeSearchLimit
         let seeds = query.nameSeeds
         let subtree = scope.flatMap { $0 == root ? nil : $0 }
         let parents = singleName == nil ? 1024 : 0

@@ -226,12 +226,14 @@ struct MonitoringTitleActions: View {
 
     private var searchScopeMenu: some View {
         let scopeName = language.text(model.searchScope.label)
+        let scoped = model.searchScope == .directory
         return Button {
             scopeButton.show(for: model, language: language)
         } label: {
-            searchIcon("folder")
+            searchIcon(scoped ? "folder.fill" : "folder")
         }
-        .buttonStyle(BrowseButtonStyle(tint: .primary))
+        .buttonStyle(BrowseButtonStyle(selected: scoped, tint: scoped ? .accentColor : .primary))
+        .accessibilityAddTraits(scoped ? .isSelected : [])
         .background(SearchScopeButtonAnchor.Position(anchor: scopeButton).allowsHitTesting(false))
         .accessibilityLabel(language.text("搜索范围"))
         .accessibilityValue(scopeName)
