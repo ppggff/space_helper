@@ -24,7 +24,7 @@ struct MonitoringLocationTitle: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
     let searchExpanded: Bool
 
     var body: some View {
@@ -80,7 +80,7 @@ struct MonitoringTitleActions: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
     let searchWidth: CGFloat
     let addCustomLocation: () -> Void
     let searchExpanded: Bool

@@ -902,8 +902,8 @@ final class MonitoringCatalog: ObservableObject {
         model.setWindowVisible(windowSection == .monitoring && location.id == selectedID)
         let key = location.id.uuidString
         subscriptions[location.id] = [
-            model.objectWillChange.sink { [weak self] _ in self?.scheduleModelUpdate() },
-            model.$viewPreferences.removeDuplicates().dropFirst().sink { [weak self] preferences in
+            model.catalogUpdates.sink { [weak self] _ in self?.scheduleModelUpdate() },
+            model.preferenceUpdates.sink { [weak self] preferences in
                 guard let self else { return }
                 let previous = self.locationViews.updateValue(preferences, forKey: key) ?? LocationViewPreferences()
                 if previous.directoryPath != preferences.directoryPath || previous.directoryHistory != preferences.directoryHistory {
@@ -954,14 +954,13 @@ final class MonitoringCatalog: ObservableObject {
     private func scheduleModelUpdate() {
         guard !modelUpdateScheduled else { return }
         modelUpdateScheduled = true
-        // Published properties notify before assignment. Read the completed model
-        // update once, even when one poll changes several displayed values.
+        // Coalesce lifecycle and menu changes from the same poll.
         Task { @MainActor in
             modelUpdateScheduled = false
             startQueuedFolders()
             syncActivity()
             statusItemUpdates.send(())
-            // ContentView observes its selected model directly. Only the global
+            // Views observe the properties they read directly. Only the global
             // stop button depends on other models. Settings covers all locations.
             let stopping = stoppingFiles
             let stoppingChanged = stopping != lastStoppingFiles

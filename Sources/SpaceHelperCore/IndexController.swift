@@ -1970,7 +1970,7 @@ public final class IndexController: @unchecked Sendable {
             }
         }
         let removalStart = mark()
-        for path in removedPaths { store.remove(at: path) }
+        store.removeBatch(removedPaths)
         clearIssuesForRemovals(removedPaths)
         let parentStart = mark()
         for path in parentPaths where !ReconciliationPlanner.covers(path, roots: deepPaths) {

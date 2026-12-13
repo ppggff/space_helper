@@ -13,20 +13,17 @@ struct SpaceMapSummary {
     var otherCount: Int { ordered.count - leading.count }
 
     init(rows: [SearchResult], minimumAllocated: Int64) {
-        let ordered = rows.sorted { $0.displayAllocatedSize > $1.displayAllocatedSize }
-        var hiddenCount = 0
-        var hiddenAllocated: Int64 = 0
-        let visible = ordered.filter { row in
-            guard row.displayAllocatedSize < minimumAllocated else { return true }
-            hiddenCount += 1
-            hiddenAllocated += row.displayAllocatedSize
-            return false
-        }
+        // The default directory order already matches the map. Share its
+        // storage when possible, including when every row passes the filter.
+        let needsSort = rows.indices.dropFirst().contains { rows[$0 - 1].displayAllocatedSize < rows[$0].displayAllocatedSize }
+        let ordered = needsSort ? rows.sorted { $0.displayAllocatedSize > $1.displayAllocatedSize } : rows
+        let split = ordered.firstIndex { $0.displayAllocatedSize < minimumAllocated } ?? ordered.endIndex
+        let visible = split == ordered.endIndex ? ordered : Array(ordered[..<split])
         leading = visible.prefix(Self.leadingCount)
         self.ordered = ordered
         self.visible = visible
-        self.hiddenCount = hiddenCount
-        self.hiddenAllocated = hiddenAllocated
+        hiddenCount = ordered.count - split
+        hiddenAllocated = ordered[split...].reduce(0) { $0 + $1.displayAllocatedSize }
         otherAllocated = hiddenAllocated + visible.dropFirst(Self.leadingCount).reduce(0) { $0 + $1.displayAllocatedSize }
     }
 

@@ -7,7 +7,7 @@ struct SpaceMapDetailsView: View {
     let title: String
     let rows: [SearchResult]
     @State private var selected: SearchResult?
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
     var isSheet = false
     var hasFilteredItems = false
     let close: () -> Void

@@ -27,8 +27,8 @@ final class SnapshotDeltaTests: XCTestCase {
                      flags: 0, extendedFlags: 0, modificationSeconds: 1, modificationNanoseconds: 0)
     }
 
-    private func makeBase() throws -> IndexStore {
-        let items = (1...11000).map { record("file-\($0)", fileID: UInt64($0 + 10)) }
+    private func makeBase(count: Int = 11000) throws -> IndexStore {
+        let items = (1...count).map { record("file-\($0)", fileID: UInt64($0 + 10)) }
         let store = IndexStore(rootPath: root, records: [record("", directory: true)] + items, lastEventID: 45)
         try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
         XCTAssertLessThan(store.mappedByteCount, SnapshotDelta.minimumBaseBytes)
@@ -43,6 +43,194 @@ final class SnapshotDeltaTests: XCTestCase {
         let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: volume)
         controller.configurePersistence(at: url, options: PersistenceOptions(interval: interval))
         return controller
+    }
+
+    func testMappedListingUsesLiveNamesAcrossPreparedBatches() throws {
+        let column = BinaryColumn.logicalSizes
+        let rowsPerBlock = column.blockBytes / column.stride
+        let count = rowsPerBlock * (MappedBinaryBase.cachedBlocksPerColumn + 1)
+        let store = try makeBase(count: count)
+        let writer = controller(store)
+        let directory = record("", directory: true)
+        // Visit more blocks than fit in cache before moving a prepared row.
+        // Its old name is reused later in the same batch.
+        let order = (1...rowsPerBlock).flatMap { stride(from: $0, through: count, by: rowsPerBlock) }
+        XCTAssertTrue(store.apply(record("file-4", fileID: 14, bytes: 41)))
+        var listing: [FileMetadata] = []
+        for i in order where i != 3 {
+            switch i {
+            case 2:
+                listing.append(record("moved", fileID: 17, bytes: 80))
+                listing.append(record("file-2", fileID: UInt64(count + 102), directory: true))
+            case 7: listing.append(record("file-7", fileID: UInt64(count + 107), bytes: 42))
+            case 4, 4096, 4097, count:
+                listing.append(record("file-\(i)", fileID: UInt64(i + 10), bytes: 128))
+            default: listing.append(record("file-\(i)", fileID: UInt64(i + 10)))
+            }
+        }
+        var removed: [String] = [], deep: [String] = []
+        try store.reconcileChildren(of: root, with: listing, didRemove: { removed.append($0) },
+                                    needsDeepScan: { deep.append($0) })
+        XCTAssertEqual(removed, [root + "/file-3"])
+        XCTAssertEqual(deep, [root + "/file-2"])
+        let fresh = IndexStore(rootPath: root, records: [directory] + listing)
+        XCTAssertTrue(store.records == fresh.records)
+        XCTAssertEqual(store.totals, fresh.totals)
+        writer.stop()
+        let restored = try reopen()
+        XCTAssertTrue(restored.records == fresh.records)
+        XCTAssertEqual(restored.totals, fresh.totals)
+    }
+
+    func testDirectoryPageIgnoresSiblingBurstsAndChecksBothMoveEndpoints() throws {
+        let folder = record("view", fileID: 2, directory: true)
+        let sibling = record("view-old", fileID: 3, directory: true)
+        let nested = record("view/sub", fileID: 4, directory: true)
+        let store = IndexStore(rootPath: root, records: [record("", directory: true), folder, sibling, nested])
+        let page = store.trackDirectoryPage(at: folder.path)
+        for i in 0..<300 {
+            XCTAssertTrue(store.apply(record("view-old/f\(i)", fileID: UInt64(100 + i))))
+        }
+        XCTAssertTrue(try XCTUnwrap(store.directoryRowChanges(at: folder.path, since: page)).paths.isEmpty)
+        let moved = record("view/sub/new", fileID: 100)
+        XCTAssertTrue(store.move(from: sibling.path + "/f0", to: moved.path, metadata: moved))
+        let into = try XCTUnwrap(store.directoryRowChanges(at: folder.path, since: page))
+        XCTAssertEqual(into.paths, [nested.path])
+        XCTAssertEqual(into.rows, store.directoryContents(at: folder.path))
+        let next = store.trackDirectoryPage(at: folder.path)
+        let out = record("view-old/returned", fileID: 100)
+        XCTAssertTrue(store.move(from: moved.path, to: out.path, metadata: out))
+        XCTAssertEqual(store.directoryRowChanges(at: folder.path, since: next)?.paths, [nested.path])
+        let subtree = store.trackDirectoryPage(at: nested.path)
+        let renamed = record("renamed", fileID: 2, directory: true)
+        XCTAssertTrue(store.move(from: folder.path, to: renamed.path, metadata: renamed))
+        XCTAssertNil(store.directoryRowChanges(at: nested.path, since: subtree))
+    }
+
+    func testDirectoryPageSplitsBeforeCombiningMark() throws {
+        let folder = record("view", fileID: 2, directory: true)
+        let nested = record("view/\u{301}sub", fileID: 3, directory: true)
+        let store = IndexStore(rootPath: root, records: [record("", directory: true), folder, nested])
+        let page = store.trackDirectoryPage(at: folder.path)
+        XCTAssertTrue(store.apply(record("view/\u{301}sub/file", fileID: 4)))
+        let changed = try XCTUnwrap(store.directoryRowChanges(at: folder.path, since: page))
+        XCTAssertEqual(changed.paths, [nested.path])
+        XCTAssertEqual(changed.rows, store.directoryContents(at: folder.path))
+    }
+
+    func testDirectoryPageFallsBackForEquivalentParentSpelling() throws {
+        let folder = record("caf\u{e9}", fileID: 2, directory: true)
+        let nested = record("caf\u{e9}/\u{301}sub", fileID: 3, directory: true)
+        let store = IndexStore(rootPath: root, records: [record("", directory: true), folder, nested])
+        let page = store.trackDirectoryPage(at: folder.path)
+        // The slash before the first combining mark isn't a whole Character.
+        XCTAssertTrue(store.apply(record("cafe\u{301}/\u{301}sub/new", fileID: 4)))
+        XCTAssertNil(store.directoryRowChanges(at: folder.path, since: page))
+        XCTAssertEqual(store.directoryContents(at: folder.path).first?.totals?.fileCount, 1)
+    }
+
+    func testDirectoryPageFallsBackAfterRelevantRowAndWorkLimits() throws {
+        let store = IndexStore(rootPath: root, records: [record("", directory: true)])
+        let first = store.trackDirectoryPage(at: root)
+        for i in 1...32 {
+            XCTAssertTrue(store.apply(record("item-\(i)", fileID: UInt64(i + 10))))
+        }
+        XCTAssertEqual(store.directoryRowChanges(at: root, since: first)?.paths.count, 32)
+        XCTAssertTrue(store.apply(record("last", fileID: 100)))
+        XCTAssertNil(store.directoryRowChanges(at: root, since: first))
+        let second = store.trackDirectoryPage(at: root)
+        for size in 2...129 {
+            XCTAssertTrue(store.apply(record("last", fileID: 100, bytes: UInt64(size))))
+        }
+        let edits = try XCTUnwrap(store.directoryRowChanges(at: root, since: second))
+        XCTAssertEqual(edits.paths, [root + "/last"])
+        XCTAssertEqual(edits.rows.first?.metadata.allocatedSize, 129)
+        XCTAssertTrue(store.apply(record("last", fileID: 100, bytes: 130)))
+        XCTAssertNil(store.directoryRowChanges(at: root, since: second))
+    }
+
+    func testRemovingMixedSubtreeRetainsAdjacentSiblingsAndReaddedPaths() throws {
+        let folders = ["before", "removed", "after", "removed/sub"].enumerated().map {
+            record($0.element, fileID: UInt64($0.offset + 2), directory: true)
+        }
+        let base = [record("", directory: true)] + folders
+        let files = (0..<512).map { record("removed/sub/f\($0)", fileID: UInt64(100 + $0)) }
+        let store = IndexStore(rootPath: root, records: base + files)
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
+        let extra = record("removed/new", fileID: 1000)
+        XCTAssertTrue(store.apply(extra))
+        let survivor = record("after/moved", fileID: 101)
+        XCTAssertTrue(store.move(from: files[1].path, to: survivor.path, metadata: survivor))
+        XCTAssertNotNil(store.record(at: files[2].path))
+        XCTAssertTrue(store.remove(at: folders[1].path))
+        XCTAssertNil(store.record(at: extra.path))
+        XCTAssertNil(store.record(at: files[2].path))
+        XCTAssertEqual(store.childPaths(at: root), [folders[0].path, folders[2].path])
+        XCTAssertEqual(store.record(at: survivor.path), survivor)
+        XCTAssertTrue(store.apply(folders[1]))
+        XCTAssertTrue(store.apply(folders[3]))
+        XCTAssertTrue(store.apply(files[2]))
+        let fresh = IndexStore(rootPath: root, records: base + [survivor, files[2]])
+        XCTAssertEqual(store.records, fresh.records)
+        XCTAssertEqual(store.totals, fresh.totals)
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
+        let restored = try reopen()
+        XCTAssertEqual(restored.records, fresh.records)
+        XCTAssertEqual(restored.totals, fresh.totals)
+    }
+
+    func testBatchedUnlinksMatchSequentialRemovalWithMixedParentsAndOverlaps() throws {
+        let dirs = ["a", "b", "a/nested"].enumerated().map {
+            record($0.element, fileID: UInt64(2 + $0.offset), directory: true)
+        }
+        let files = (0..<240).map { i in
+            record(["a", "b", "a/nested"][i % 3] + "/f\(i)", fileID: UInt64(100 + i))
+        }
+        let all = [record("", directory: true)] + dirs + files
+        let expected = IndexStore(rootPath: root, records: all)
+        let actual = IndexStore(rootPath: root, records: all)
+        try snapshots.save(snapshots.makeSnapshot(from: actual, fsEventsUUID: volume), to: url)
+        var paths = (0..<165).map { files[($0 * 71) % files.count].path }
+        paths.insert(dirs[2].path, at: 26)
+        paths.append(paths[9])
+        paths.append(root + "/missing")
+        let journal = actual.beginSaveChanges()
+        for path in paths { expected.remove(at: path) }
+        actual.removeBatch(paths)
+        XCTAssertEqual(actual.records, expected.records)
+        XCTAssertEqual(actual.totals, expected.totals)
+        XCTAssertEqual(actual.children, expected.children)
+        for dir in dirs {
+            XCTAssertEqual(actual.directoryContents(at: dir.path), expected.directoryContents(at: dir.path))
+        }
+        let replay = try reopen()
+        XCTAssertTrue(actual.installSavedBase(replay, changes: journal))
+        XCTAssertEqual(actual.records, expected.records)
+        XCTAssertEqual(actual.totals, expected.totals)
+        XCTAssertEqual(actual.children, expected.children)
+    }
+
+    func testLookupEvictionAfterGrowingAndShrinkingDirectory() throws {
+        let roots = (0..<820).map { record("d\($0)", fileID: UInt64(1000 + $0), directory: true) }
+        let files = (0..<32).map { record("d0/f\($0)", fileID: UInt64(2000 + $0)) }
+        let store = IndexStore(rootPath: root, records: [record("", directory: true)] + roots + files)
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
+        XCTAssertEqual(store.record(at: files[0].path), files[0])
+        let added = record("d0/new", fileID: 3000)
+        XCTAssertTrue(store.apply(added))
+        let moved = added.replacing(path: root + "/d1/new")
+        XCTAssertTrue(store.move(from: added.path, to: moved.path, metadata: moved))
+        for folder in roots.dropFirst(2) {
+            XCTAssertNil(store.record(at: folder.path + "/missing"))
+        }
+        XCTAssertNil(store.record(at: added.path))
+        XCTAssertEqual(store.record(at: moved.path), moved)
+        XCTAssertTrue(store.remove(at: files[0].path))
+        XCTAssertTrue(store.move(from: moved.path, to: added.path, metadata: added))
+        XCTAssertEqual(store.record(at: added.path), added)
+        XCTAssertNil(store.record(at: moved.path))
+        XCTAssertNil(store.record(at: files[0].path))
+        XCTAssertEqual(store.childPaths(at: root + "/d0"), Set(files.dropFirst().map(\.path) + [added.path]))
     }
 
     func testCumulativeCheckpointAndCompactionAcrossRestarts() throws {
@@ -151,6 +339,46 @@ final class SnapshotDeltaTests: XCTestCase {
         }
     }
 
+    func testRepeatedCompressedBlocksRetainRowReferencesAndRejectDamagedCopy() throws {
+        // The stored data-allocated column is XORed with each row's allocated
+        // size. Two identical encoded blocks must still use different references.
+        let column = BinaryColumn.dataAllocatedSizes
+        let rows = column.blockBytes / column.stride
+        let files = (1...2 * rows + 5).map { record("item-\($0)", fileID: UInt64($0 + 1), bytes: UInt64($0)) }
+        let store = IndexStore(rootPath: root, records: [record("", directory: true)] + files)
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
+        let previous = try MappedBinaryBase(url: url)
+        for i in [1, rows + 1, rows - 1, 2 * rows, 2 * rows + 5] {
+            XCTAssertEqual(previous.value(column, UInt32(i), as: UInt64.self), UInt64(i))
+        }
+
+        var damaged = try Data(contentsOf: url)
+        let columns = MappedBinaryBase.storedColumns
+        let slot = try XCTUnwrap(columns.firstIndex(of: column))
+        let first = damaged.withUnsafeBytes { bytes in
+            let metadata = [36, 48, 88].reduce(0) { $0 + Int(bytes.loadUnaligned(fromByteOffset: $1, as: UInt32.self)) }
+            let directory = MappedBinaryBase.headerSize + metadata
+            var position = directory + columns.count * 8
+            for i in 0..<slot { position += Int(bytes.loadUnaligned(fromByteOffset: directory + i * 8, as: UInt64.self)) }
+            return position
+        }
+        let field = damaged.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: first, as: UInt32.self) }
+        XCTAssertNotEqual(field & SnapshotBlock.compressedFlag, 0)
+        let length = Int(field & ~SnapshotBlock.compressedFlag)
+        let second = first + 4 + length
+        XCTAssertEqual(damaged[first..<second], damaged[second..<(second + 4 + length)])
+        damaged.replaceSubrange((second + 4)..<(second + 4 + length), with: Data(repeating: 0xff, count: length))
+        var digest = SHA256()
+        digest.update(data: damaged.dropFirst(MappedBinaryBase.headerSize))
+        digest.update(data: damaged.prefix(MappedBinaryBase.digestOffset))
+        damaged.replaceSubrange(MappedBinaryBase.digestOffset..<MappedBinaryBase.headerSize, with: Data(digest.finalize()))
+        let changed = directory.appendingPathComponent("changed.shidx")
+        try damaged.write(to: changed)
+        XCTAssertThrowsError(try MappedBinaryBase(url: changed, reusingValidationFrom: previous)) { error in
+            XCTAssertEqual(error.localizedDescription, "Snapshot block could not be decompressed")
+        }
+    }
+
     func testJournalOverflowAndBackgroundSave() throws {
         let store = try makeBase()
         let c = controller(store, interval: 0.1)
@@ -207,6 +435,37 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertEqual(restored.records, store.records)
         XCTAssertEqual(restored.totals, store.totals)
         XCTAssertEqual(restored.lastEventID, 120)
+    }
+
+    func testDirectoryUpdatesCompactOnlyInCheckpointWithoutCrossingStructuralChanges() throws {
+        let store = try makeBase()
+        let base = try Data(contentsOf: url)
+        let controller = controller(store)
+        let folder = record("folder", fileID: 20000, directory: true)
+        XCTAssertTrue(store.apply(folder))
+        let temporary = record("temporary", fileID: 20001)
+        XCTAssertTrue(store.apply(temporary))
+        XCTAssertTrue(store.apply(record("folder", fileID: 20000, bytes: 2, directory: true)))
+        XCTAssertTrue(store.remove(at: temporary.path))
+        // A directory update after the removed insert must not use an old index.
+        for n in 3...17000 {
+            XCTAssertTrue(store.apply(record("folder", fileID: 20000, bytes: UInt64(n), directory: true)))
+        }
+        let moved = record("renamed", fileID: 20000, bytes: 17001, directory: true)
+        XCTAssertTrue(store.move(from: folder.path, to: moved.path, metadata: moved))
+        let replacement = record("folder", fileID: 20002, bytes: 17002, directory: true)
+        XCTAssertTrue(store.apply(replacement))
+        XCTAssertTrue(store.apply(record("renamed", fileID: 20000, bytes: 17003, directory: true)))
+        store.setLastEventID(250)
+        try controller.stopForTermination()
+        XCTAssertEqual(try Data(contentsOf: url), base)
+        let delta = try XCTUnwrap(SnapshotDelta.read(beside: url))
+        XCTAssertLessThanOrEqual(delta.mutations.count, 6)
+        let restored = try reopen()
+        XCTAssertTrue(restored.records == store.records)
+        XCTAssertEqual(restored.totals, store.totals)
+        XCTAssertEqual(restored.lastEventID, 250)
+        XCTAssertEqual(restored.record(at: folder.path), replacement)
     }
 
     func testCheckpointMergesRepeatedFileUpdatesBetweenStructuralChanges() throws {

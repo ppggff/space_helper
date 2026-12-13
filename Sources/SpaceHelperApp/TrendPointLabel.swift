@@ -1,4 +1,44 @@
 import SwiftUI
+import Combine
+
+// Keep the exact pointer position for resizes and incoming data. Motion within
+// one sample changes neither the marker nor the label.
+private final class TrendPointer: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
+    private(set) var x: CGFloat?
+
+    func move<Sample: Equatable>(to next: CGFloat?, selecting: (CGFloat?) -> Sample?) {
+        guard x != next else { return }
+        if selecting(x) != selecting(next) { objectWillChange.send() }
+        x = next
+    }
+}
+
+struct TrendHover<Sample: Equatable, Annotation: View>: ViewModifier {
+    let select: (CGFloat?) -> Sample?
+    @ViewBuilder var annotation: (Sample) -> Annotation
+    @StateObject private var pointer = TrendPointer()
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if let sample = select(pointer.x) {
+                    annotation(sample).allowsHitTesting(false)
+                }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let location): update(location.x)
+                case .ended: update(nil)
+                }
+            }
+    }
+
+    private func update(_ x: CGFloat?) {
+        pointer.move(to: x, selecting: select)
+    }
+}
 
 struct TrendPointLabel: View {
     @Environment(\.interfaceScale) private var zoom
@@ -98,6 +138,22 @@ struct TrendPointLabelLayout: Layout {
 
 extension TrendPointLabelLayout {
     static func checkPlacement() throws {
+        let pointer = TrendPointer()
+        var updates = 0
+        let observation = pointer.objectWillChange.sink { updates += 1 }
+        defer { observation.cancel() }
+        func sample(_ x: CGFloat?) -> Int? { x.map { Int($0 / 10) } }
+        pointer.move(to: 12, selecting: sample)
+        pointer.move(to: 18, selecting: sample)
+        guard updates == 1, pointer.x == 18 else {
+            throw SelfTest.Failure("Motion within one sample lost the pointer or redrew the label")
+        }
+        pointer.move(to: 21, selecting: sample)
+        pointer.move(to: nil, selecting: sample)
+        pointer.move(to: nil, selecting: sample)
+        guard updates == 3, pointer.x == nil else {
+            throw SelfTest.Failure("Trend hover did not track a new sample and clear on exit")
+        }
         let bounds = CGRect(x: 12, y: 8, width: 260, height: 100)
         let size = CGSize(width: 80, height: 18)
         let point = CGPoint(x: 130, y: 50)

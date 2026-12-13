@@ -266,7 +266,7 @@ private struct DiskReportContent<Content: View>: View {
 struct SpaceMapView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
     let volumeHistory: VolumeHistoryModel
     @Binding var style: SpaceMapStyle
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
@@ -274,12 +274,11 @@ struct SpaceMapView: View {
     @Binding var minimumMB: Int
     private var minimumAllocated: Int64 { Int64(minimumMB) * 1_000_000 }
     private var footerHeight: CGFloat { zoom.points(22) }
-    @State private var showsOtherProjects = false
+    @State private var otherProjectsPath: String?
     @State private var showsProjectSheet = false
     @State private var showsAllDetailItems = false
     @State private var hoveredItemID: String?
-    @State private var summary = SpaceMapSummary(rows: [], minimumAllocated: 0)
-    @State private var summaryPath: String?
+    private var summary: SpaceMapSummary { model.mapSummary(minimumAllocated: minimumAllocated) }
 
     private var showsDisk: Bool { scope?.wrappedValue != .directory }
 
@@ -329,16 +328,23 @@ struct SpaceMapView: View {
                             Text(language.text("磁盘容量历史积累中")).font(zoom.caption2).foregroundStyle(.secondary)
                         }
                     }
-                } else if showsOtherProjects && summaryPath == model.currentDirectoryPath {
+                } else if otherProjectsPath == model.currentDirectoryPath {
                     detailsView(isSheet: false)
+                } else if model.hasDirectoryContents {
+                    directoryMap(summary, totals: model.currentDirectoryTotals,
+                                 changes: style == .treemap ? model.directoryChanges : [:], isPreview: false)
                 } else {
-                    let content = model.directoryPresentation(for: model.currentDirectoryPath)
-                    let current = summaryPath == model.currentDirectoryPath ? summary : nil
-                    directoryMap(content, summary: current, isPreview: false)
+                    DirectoryMonitoringPlaceholder(isMonitoring: model.isMonitoring)
                 }
             }
         } preview: { content in
-            directoryMap(content, summary: nil, isPreview: true)
+            if let content {
+                directoryMap(SpaceMapSummary(rows: content.rows, minimumAllocated: minimumAllocated),
+                             totals: content.totals, changes: content.interval == model.changeInterval ? content.changes : [:],
+                             isPreview: true)
+            } else {
+                DirectoryMonitoringPlaceholder(isMonitoring: model.isMonitoring)
+            }
         }
         .sheet(isPresented: $showsProjectSheet) {
             detailsView(isSheet: true)
@@ -347,65 +353,42 @@ struct SpaceMapView: View {
                 .scaleAppSheet()
                 .environment(\.dashboardDragHandle, nil)
         }
-        .onChange(of: model.results, initial: true) { refreshSummary() }
         .onChange(of: minimumAllocated) {
             hoveredItemID = nil
             showsAllDetailItems = false
-            refreshSummary()
         }
-        .onChange(of: model.currentDirectoryPath) {
-            resetProjectDetails()
-            refreshSummary()
-        }
-        .onChange(of: ObjectIdentifier(model)) {
-            resetProjectDetails()
-            refreshSummary()
-        }
+        .onChange(of: model.currentDirectoryPath) { resetProjectDetails() }
+        .onChange(of: ObjectIdentifier(model)) { resetProjectDetails() }
         .onChange(of: style) { resetProjectDetails() }
-        .onChange(of: showsDisk) {
-            resetProjectDetails()
-            refreshSummary()
-        }
+        .onChange(of: showsDisk) { resetProjectDetails() }
     }
 
     private func resetProjectDetails() {
         showsProjectSheet = false
-        showsOtherProjects = false
+        otherProjectsPath = nil
         hoveredItemID = nil
     }
 
-    private func refreshSummary() {
-        guard !showsDisk else { return }
-        summary = SpaceMapSummary(rows: model.results, minimumAllocated: minimumAllocated)
-        summaryPath = model.currentDirectoryPath
-    }
-
-    @ViewBuilder private func directoryMap(_ content: DirectoryPresentation?, summary cachedSummary: SpaceMapSummary?,
-                                           isPreview: Bool) -> some View {
-        if let content {
-            VStack(alignment: .leading, spacing: zoom.points(7)) {
-                mapPlot(content, summary: cachedSummary, isPreview: isPreview)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if isPreview {
-                    Color.clear.frame(height: footerHeight)
-                } else {
-                    projectsFooter
-                }
+    private func directoryMap(_ summary: SpaceMapSummary, totals: DirectoryTotals?,
+                              changes: [String: Int64], isPreview: Bool) -> some View {
+        VStack(alignment: .leading, spacing: zoom.points(7)) {
+            mapPlot(summary, totals: totals, changes: changes, isPreview: isPreview)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if isPreview {
+                Color.clear.frame(height: footerHeight)
+            } else {
+                projectsFooter
             }
-        } else {
-            DirectoryMonitoringPlaceholder(isMonitoring: model.isMonitoring)
         }
     }
 
-    @ViewBuilder private func mapPlot(_ content: DirectoryPresentation, summary cachedSummary: SpaceMapSummary?,
-                                      isPreview: Bool) -> some View {
-        if content.rows.isEmpty {
-            Text(language.text(content.totals == nil ? "暂无目录数据" : "当前目录为空"))
+    @ViewBuilder private func mapPlot(_ summary: SpaceMapSummary, totals: DirectoryTotals?,
+                                      changes: [String: Int64], isPreview: Bool) -> some View {
+        if summary.ordered.isEmpty {
+            Text(language.text(totals == nil ? "暂无目录数据" : "当前目录为空"))
                 .font(zoom.caption2).foregroundStyle(.secondary)
         } else {
-            let summary = cachedSummary ?? SpaceMapSummary(rows: content.rows, minimumAllocated: minimumAllocated)
-            let total = max(1, content.totals?.allocatedSize ?? 0)
-            let changes = content.interval == model.changeInterval ? content.changes : [:]
+            let total = max(1, totals?.allocatedSize ?? 0)
             if style == .bars {
                 if summary.visible.isEmpty && summary.hiddenCount > 0 {
                     Text(language.text("没有符合显示门槛的项目"))
@@ -547,7 +530,7 @@ struct SpaceMapView: View {
             else {
                 hoveredItemID = nil
                 showsAllDetailItems = false
-                showsOtherProjects = true
+                otherProjectsPath = model.currentDirectoryPath
             }
         } label: {
             shape.fill(colors[item.colorIndex % colors.count].opacity(0.24))
@@ -617,7 +600,7 @@ private struct DirectoryMonitoringPlaceholder: View {
 struct ChangeView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    @ObservedObject var model: IndexViewModel
+    @Bindable var model: IndexViewModel
     let volumeHistory: VolumeHistoryModel
     let scope: Binding<DashboardStorageScope>?
     @State private var showsHistory = false
@@ -774,7 +757,7 @@ extension FileSearchScope {
 struct DirectoryTableView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
     let volumeHistory: VolumeHistoryModel
     var swipeUpdates = Empty<DirectorySwipeUpdate, Never>().eraseToAnyPublisher()
     var storageScope: Binding<DashboardStorageScope>? = nil
@@ -861,9 +844,8 @@ struct DirectoryTableView: View {
                     let changes = isSearching ? [:] : model.directoryChanges
                     let rows = showsRapid ? model.rapidRows(threshold: rapidChangeThreshold.wrappedValue,
                                                            direction: rapidChangeDirection.wrappedValue,
-                                                           sort: rapidChangeSort.wrappedValue) {
-                        rapidResults(from: model.results, changes: changes)
-                    } : model.tableResults
+                                                           sort: rapidChangeSort.wrappedValue,
+                                                           compute: rapidResults) : model.tableResults
                     directoryList(rows, changes: changes, compact: compact, isSearching: isSearching,
                                   showsRapid: showsRapid, total: total, isPreview: false)
                         .id(model.currentDirectoryPath)

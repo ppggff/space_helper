@@ -43,7 +43,7 @@ struct ContentView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
     @State private var issueDetail: ScanIssueCategory?
     @State private var probeLocation: MonitorLocation?
 
@@ -65,7 +65,7 @@ struct ContentView: View {
                                 availableCapacity: model.availableCapacity, totalCapacity: model.totalCapacity,
                                 mounted: catalog.selectedLocation.isMounted)
                 } else {
-                    directoryMetrics
+                    DirectoryMetrics(model: model, history: catalog.selectedVolumeHistory)
                 }
                 dashboard
             } else {
@@ -124,11 +124,22 @@ struct ContentView: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, zoom.points(2))
         } else {
-            folderFooter
+            FolderFooter(location: catalog.selectedLocation, probes: catalog.allocationProbes, model: model,
+                         issueDetail: $issueDetail, probeLocation: $probeLocation)
         }
     }
+}
 
-    private var folderFooter: some View {
+private struct FolderFooter: View {
+    @Environment(\.interfaceScale) private var zoom
+    @Environment(\.interfaceLanguage) private var language
+    let location: MonitorLocation
+    let probes: AllocationProbes
+    let model: IndexViewModel
+    @Binding var issueDetail: ScanIssueCategory?
+    @Binding var probeLocation: MonitorLocation?
+
+    var body: some View {
         let errors = max(model.issueCount - model.permissionIssueCount, model.errorText == nil ? 0 : 1)
         let calibrationTime = model.lastCalibrationDurationMilliseconds > 0 ? UIFormat.milliseconds(model.lastCalibrationDurationMilliseconds) : "—"
         let stopTime = model.stoppedAt?.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale))
@@ -141,9 +152,9 @@ struct ContentView: View {
             footerValue(language.text("\(model.recordsCount) 条"), width: 76)
             issueButton(.permissions, count: model.permissionIssueCount, width: 80, tint: .orange)
             issueButton(.errors, count: errors, width: 64, tint: .red)
-            AllocationProbeCountButton(probes: catalog.allocationProbes, locationID: catalog.selectedID,
+            AllocationProbeCountButton(probes: probes, locationID: location.id,
                                        isMonitoring: model.isMonitoring) {
-                probeLocation = catalog.selectedLocation
+                probeLocation = location
             }
             QueryTimingLabel(updates: model.queryTimingUpdates)
             footerValue(language.text("校准 \(calibrationTime)"), width: 72)
@@ -172,8 +183,15 @@ struct ContentView: View {
         .help(category == .permissions ? language.text("查看访问受限的路径") : language.text("查看错误路径"))
         .frame(width: zoom.points(width), alignment: .leading)
     }
+}
 
-    private var directoryMetrics: some View {
+private struct DirectoryMetrics: View {
+    @Environment(\.interfaceScale) private var zoom
+    @Environment(\.interfaceLanguage) private var language
+    let model: IndexViewModel
+    let history: VolumeHistoryModel
+
+    var body: some View {
         let totals = model.currentDirectoryTotals
         return HStack(spacing: zoom.points(7)) {
             MetricView(
@@ -182,7 +200,7 @@ struct ContentView: View {
                 detail: totals.map { language.text("去重估算 · 按路径 \(language.bytes($0.allocatedSize))") } ?? language.text("正在读取索引")
             )
             .help(totals.map { language.text("逻辑大小 \(language.bytes($0.logicalSize))") } ?? language.text("正在读取索引"))
-            DiskAvailabilityMetric(history: catalog.selectedVolumeHistory, interval: model.changeInterval,
+            DiskAvailabilityMetric(history: history, interval: model.changeInterval,
                                    availableCapacity: model.availableCapacity, totalCapacity: model.totalCapacity)
             MetricView(
                 title: language.text("当前目录净变化"),

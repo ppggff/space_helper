@@ -121,6 +121,8 @@ struct SnapshotBlockLocation {
     let storedBytes: Int
     let decodedBytes: Int
     let compressed: Bool
+    // First byte-identical full block in this column, or the block itself.
+    let cacheIndex: Int
 
     func validate(from address: UnsafeRawPointer, column: BinaryColumn, using buffer: UnsafeMutableRawBufferPointer) throws {
         guard compressed else { return }

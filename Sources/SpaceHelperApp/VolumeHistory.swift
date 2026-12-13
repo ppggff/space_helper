@@ -129,11 +129,21 @@ private struct VolumeMinute: Codable, Sendable {
         if trough.isMoreOccupied(than: other.trough, fallbackCapacity: capacity) { trough = other.trough }
     }
 
-    func points(fallbackCapacity: Int64?) -> [VolumeChartPoint] {
+    func points(in context: ClosedRange<Date>, fallbackCapacity: Int64?, into points: inout [VolumeChartPoint]) {
+        // A week can include 10,080 minutes. Reuse four slots instead of
+        // allocating separate arrays to convert, sort and clip each minute.
+        points.removeAll(keepingCapacity: true)
         let capacity = capacity ?? fallbackCapacity
-        return [VolumeCapacityPoint(first), peak, trough, VolumeCapacityPoint(last)]
-            .compactMap { $0.chartPoint(fallbackCapacity: capacity) }
-            .sorted { $0.date < $1.date }
+        func add(_ sample: VolumeCapacityPoint) {
+            if context.contains(sample.date), let point = sample.chartPoint(fallbackCapacity: capacity) {
+                points.append(point)
+            }
+        }
+        add(VolumeCapacityPoint(first))
+        add(peak)
+        add(trough)
+        add(VolumeCapacityPoint(last))
+        points.sort { $0.date < $1.date }
     }
 }
 
@@ -214,6 +224,13 @@ final class VolumeHistory {
     private let sessionStart: Date
     private var retentionDays: Int
     private var minutes: [Int: VolumeMinute] = [:]
+    private var sortedKeys: [Int]?
+    private var minuteKeys: [Int] {
+        if let sortedKeys { return sortedKeys }
+        let keys = minutes.keys.sorted()
+        sortedKeys = keys
+        return keys
+    }
     private var pending: Set<Int> = []
     private var lastPruneDay: Int?
     private var firstSessionSample: VolumeCapacitySample?
@@ -298,7 +315,10 @@ final class VolumeHistory {
         }
         let key = minuteKey(minute.first.date)
         if minutes[key] != nil { minutes[key]?.merge(minute) }
-        else { minutes[key] = minute }
+        else {
+            minutes[key] = minute
+            sortedKeys = nil
+        }
     }
 
     private func importDiagnostics(_ urls: [URL]) {
@@ -341,6 +361,7 @@ final class VolumeHistory {
         lastPruneDay = dayKey(now)
         let earliest = minuteKey(now.addingTimeInterval(-Double(retentionDays) * 86_400))
         minutes = minutes.filter { $0.key >= earliest }
+        sortedKeys = nil
         pending = pending.filter { $0 >= earliest }
         for (day, url) in historyFiles() where day < earliest / 1_440 {
             try? FileManager.default.removeItem(at: url)
@@ -350,7 +371,7 @@ final class VolumeHistory {
     private func minuteKey(_ date: Date) -> Int { Int(date.timeIntervalSince1970 / 60) }
     private func dayKey(_ date: Date) -> Int { minuteKey(date) / 1_440 }
 
-    var oldestSample: Date? { minutes.keys.min().flatMap { minutes[$0]?.first.date } }
+    var oldestSample: Date? { minuteKeys.first.flatMap { minutes[$0]?.first.date } }
 
     func trend(in range: ClosedRange<Date>) -> VolumeCapacityTrend {
         let margin = VolumeCapacityTrend.maximumSampleGap
@@ -362,7 +383,7 @@ final class VolumeHistory {
     func reports(at latest: VolumeCapacitySample) -> [ChangeInterval: VolumeCapacityReport] {
         let firstVisible = min(minuteKey(sessionStart), minuteKey(latest.date - 7 * 86_400 - 90))
         let lastVisible = minuteKey(latest.date)
-        let history = minutes.keys.filter { firstVisible <= $0 && $0 <= lastVisible }.sorted().compactMap { minutes[$0] }
+        let history = minuteKeys.compactMap { firstVisible <= $0 && $0 <= lastVisible ? minutes[$0] : nil }
         return Dictionary(uniqueKeysWithValues: ChangeInterval.allCases.map { interval in
             let from = interval.seconds.map { latest.date.addingTimeInterval(-$0) } ?? sessionStart
             let report = report(from: from, latest: latest, history: history,
@@ -373,9 +394,20 @@ final class VolumeHistory {
 
     private func report(from: Date, latest: VolumeCapacitySample,
                         history: [VolumeMinute], sessionBaseline: VolumeCapacitySample?) -> VolumeCapacityReport {
-        let range = history.drop(while: { $0.last.date < from })
-        let before = history.last { $0.last.date <= from }?.last
-        let first = range.first.map { $0.first.date >= from ? $0.first : $0.last }
+        // Each minute is ordered by time. Locate the two adjacent samples for
+        // the baseline without scanning the whole history for every interval.
+        func firstIndex(endingAtOrAfter date: Date) -> Int {
+            var lo = 0, hi = history.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if history[mid].last.date < date { lo = mid + 1 } else { hi = mid }
+            }
+            return lo
+        }
+        let index = firstIndex(endingAtOrAfter: from)
+        let current = history[index...].first
+        let before = current?.last.date == from ? current?.last : history[..<index].last?.last
+        let first = current.map { $0.first.date >= from ? $0.first : $0.last }
         let baseline = sessionBaseline ?? before.flatMap { from.timeIntervalSince($0.date) <= 90 ? $0 : nil } ?? first
         let hasBaseline = baseline.map { $0.date < latest.date } ?? false
         let changes = latest.used.reduce(into: [String: Int64]()) { output, item in
@@ -384,7 +416,7 @@ final class VolumeHistory {
 
         let window = from...max(from, latest.date)
         let context = (from - VolumeCapacityTrend.maximumSampleGap)...window.upperBound
-        let trend = chartTrend(in: window, context: context, history: history.drop(while: { $0.last.date < context.lowerBound }))
+        let trend = chartTrend(in: window, context: context, history: history[firstIndex(endingAtOrAfter: context.lowerBound)...])
         let complete = trend.complete && (baseline.map { $0.date.timeIntervalSince(from) <= 15 } ?? false)
         let capacity = latestCapacity?.bytes
         let latestOccupied = VolumeCapacityPoint(latest).chartPoint(fallbackCapacity: capacity)?.occupiedBytes
@@ -420,8 +452,10 @@ final class VolumeHistory {
             }
             bin.removeAll(keepingCapacity: true)
         }
+        var points: [VolumeChartPoint] = []
+        points.reserveCapacity(4)
         for (index, minute) in history.enumerated() {
-            let points = minute.points(fallbackCapacity: latestCapacity?.bytes).filter { context.contains($0.date) }
+            minute.points(in: context, fallbackCapacity: latestCapacity?.bytes, into: &points)
             guard let first = points.first, let last = points.last else { continue }
             if let previous, first.date.timeIntervalSince(previous) > VolumeCapacityTrend.maximumSampleGap {
                 collect()
@@ -543,6 +577,19 @@ extension VolumeHistory {
         guard resizeReport?.availableChange == 100, resizeReport?.occupiedChange == 400,
               resizeReport?.segments.flatMap({ $0 }).map(\.occupiedBytes) == [1_500, 2_450, 1_900] else {
             throw SelfTest.Failure("Disk usage history lost an extremum or used the wrong capacity after a resize")
+        }
+        // Warm the minute order, then update a minute and append its successor.
+        let boundary = sample(110, available: 800, used: 1_100)
+        let newest = sample(170, available: 700, used: 1_200)
+        restored.record(boundary)
+        let merged = restored.reports(at: boundary)[.minute]
+        restored.record(newest)
+        let advanced = restored.reports(at: newest)[.minute]
+        guard merged?.segments.last?.last?.date == boundary.date,
+              advanced?.segments.first?.first?.date == boundary.date,
+              advanced?.segments.last?.last?.date == newest.date,
+              advanced?.occupiedChange == 100, advanced?.availableChange == -100 else {
+            throw SelfTest.Failure("Disk report missed a new minute or its exact baseline")
         }
         print("VOLUME_HISTORY PASS (used-space direction, diagnostic import, restart, capacity changes, extrema, time ranges, gaps, buffered panning and disk scale)")
     }

@@ -43,7 +43,7 @@ enum RapidChangeDirection: String, CaseIterable, Codable {
 struct RapidChangeFilters: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
     @Binding var threshold: RapidChangeThreshold
     @Binding var direction: RapidChangeDirection
 

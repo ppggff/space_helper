@@ -316,7 +316,6 @@ private struct VolumeUsagePlot<Summary: View>: View {
     let history: VolumeHistoryModel
     let plotHeight: CGFloat
     @ViewBuilder var summary: () -> Summary
-    @State private var hover: CGFloat?
     @State private var viewport = TrendViewport()
     @State private var historicalTrend: VolumeCapacityTrend?
 
@@ -353,15 +352,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
             : trend.complete ? nil : language.text("部分区间无样本")
         return VStack(spacing: zoom.points(2)) {
             GeometryReader { geometry in
-                let selected = selectedPoint(in: trend, width: geometry.size.width)
-                plot(range: range, segments: trend.segments, selected: selected, size: geometry.size)
-                    .contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case .active(let location): hover = location.x
-                        case .ended: hover = nil
-                        }
-                    }
+                plot(range: range, segments: trend.segments, size: geometry.size)
             }
             TrendTimeAxis(start: time(range.lowerBound, in: range), end: time(range.upperBound, in: range), detail: detail)
         }
@@ -383,18 +374,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
         return inset + max(0, width - 2 * inset) * fraction
     }
 
-    private func selectedPoint(in trend: VolumeCapacityTrend, width: CGFloat) -> VolumeChartPoint? {
-        guard let hover else { return nil }
-        func position(_ point: VolumeChartPoint) -> CGFloat { x(point.date, in: trend.range, width: width) }
-        return trend.segments.first { segment in
-            guard let first = segment.first, let last = segment.last else { return false }
-            return hover >= position(first) - 3 && hover <= position(last) + 3
-        }?.lazy.filter { !$0.isInterpolated }
-            .min { abs(position($0) - hover) < abs(position($1) - hover) }
-    }
-
-    private func plot(range: ClosedRange<Date>, segments: [[VolumeChartPoint]],
-                      selected: VolumeChartPoint?, size: CGSize) -> some View {
+    private func plot(range: ClosedRange<Date>, segments: [[VolumeChartPoint]], size: CGSize) -> some View {
         let values = segments.joined().map(\.occupiedBytes)
         let scale = VolumeUsageScale(minimum: values.min() ?? 0, maximum: values.max() ?? 0)
         let inset = zoom.points(TrendTimeAxis.plotInset)
@@ -402,8 +382,27 @@ private struct VolumeUsagePlot<Summary: View>: View {
             CGPoint(x: x(point.date, in: range, width: size.width),
                     y: inset + max(0, size.height - 2 * inset) * scale.position(of: point.occupiedBytes))
         }
-        let marker = selected.map(position)
         let curves = segments.map { $0.map(position) }
+        func select(_ hover: CGFloat?) -> VolumeChartPoint? {
+            guard let hover, let index = curves.firstIndex(where: { line in
+                guard let first = line.first, let last = line.last else { return false }
+                return hover >= first.x - 3 && hover <= last.x + 3
+            }) else { return nil }
+            let line = curves[index]
+            let segment = segments[index]
+            // Reuse the projected coordinates. Stop after the closest real
+            // sample; clipped endpoints only extend the line, not the data.
+            var best: VolumeChartPoint?
+            var distance = CGFloat.infinity
+            for i in segment.indices where !segment[i].isInterpolated {
+                let next = abs(line[i].x - hover)
+                if next < distance {
+                    best = segment[i]
+                    distance = next
+                } else if line[i].x >= hover { break }
+            }
+            return best
+        }
         return Canvas { context, _ in
             let midline = Path { path in
                 path.move(to: CGPoint(x: inset, y: size.height / 2))
@@ -421,16 +420,15 @@ private struct VolumeUsagePlot<Summary: View>: View {
                     context.stroke(line, with: .color(.blue), style: StrokeStyle(lineWidth: zoom.points(1.4), lineJoin: .round))
                 }
             }
-            if let point = marker {
-                context.fill(Path(ellipseIn: CGRect(x: point.x - 2.5, y: point.y - 2.5, width: 5, height: 5)),
-                             with: .color(.blue))
-            }
         }
-        .overlay {
-            if let selected, let marker {
+        .modifier(TrendHover(select: select) { selected in
+            let marker = position(selected)
+            ZStack(alignment: .topLeading) {
+                Path(ellipseIn: CGRect(x: marker.x - 2.5, y: marker.y - 2.5, width: 5, height: 5))
+                    .fill(.blue)
                 TrendPointLabel(text: time(selected.date, in: range) + " · " + language.bytes(selected.occupiedBytes),
                                 point: marker, curves: curves)
             }
-        }
+        })
     }
 }

@@ -5,7 +5,7 @@ import SwiftUI
 struct DirectoryNavigationButtons: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
 
     var body: some View {
         HStack(spacing: zoom.points(2)) {
@@ -290,7 +290,7 @@ private struct SwipeOffset: ViewModifier {
 struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     let title: String
     var storageScope: Binding<DashboardStorageScope>? = nil

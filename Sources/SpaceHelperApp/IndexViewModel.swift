@@ -1,6 +1,7 @@
 import Combine
 import Darwin
 import Foundation
+import Observation
 import ServiceManagement
 import SwiftUI
 import SpaceHelperCore
@@ -145,8 +146,14 @@ struct SwipeDestination: Sendable {
 }
 
 @MainActor
-final class IndexViewModel: ObservableObject {
-    @Published var rootPath = NSHomeDirectory() {
+@Observable
+final class IndexViewModel {
+    // SwiftUI tracks individual reads. Only lifecycle and menu-bar inputs
+    // also need a catalog notification when no window is observing the model.
+    let catalogUpdates = PassthroughSubject<Void, Never>()
+    let preferenceUpdates = PassthroughSubject<LocationViewPreferences, Never>()
+
+    var rootPath = NSHomeDirectory() {
         didSet {
             guard oldValue != rootPath else { return }
             directoryHistory = DirectoryNavigationHistory()
@@ -155,7 +162,7 @@ final class IndexViewModel: ObservableObject {
             presentDirectory(rootPath)
         }
     }
-    @Published var query = "" {
+    var query = "" {
         didSet {
             guard query != oldValue else { return }
             invalidateContentRequest()
@@ -179,7 +186,9 @@ final class IndexViewModel: ObservableObject {
             }
         }
     }
-    @Published private(set) var viewPreferences: LocationViewPreferences
+    private(set) var viewPreferences: LocationViewPreferences {
+        didSet { if viewPreferences != oldValue { preferenceUpdates.send(viewPreferences) } }
+    }
     var fuzzySearch: Bool {
         get { viewPreferences.fuzzySearch }
         set { viewPreferences.fuzzySearch = newValue }
@@ -188,7 +197,7 @@ final class IndexViewModel: ObservableObject {
         get { viewPreferences.searchScope }
         set { viewPreferences.searchScope = newValue }
     }
-    @Published private(set) var searchHighlights: [String: FileSearchHighlight] = [:]
+    private(set) var searchHighlights: [String: FileSearchHighlight] = [:]
     private var sortField: DirectorySort { viewPreferences.sortField }
     private var ascending: Bool { viewPreferences.ascending }
     var changeInterval: ChangeInterval {
@@ -202,19 +211,19 @@ final class IndexViewModel: ObservableObject {
     // Folder dashboards already display the shared volume sample. Keep a local
     // fallback for startup, missing capacity and standalone model clients.
     weak var capacityHistory: VolumeHistoryModel?
-    @Published private(set) var availableCapacity: Int64 = 0
-    @Published private(set) var totalCapacity: Int64 = 0
-    @Published private(set) var sessionChangeBytes: Int64 = 0
-    @Published private(set) var intervalChangeBytes: Int64 = 0
-    @Published private(set) var shortHistoryAvailable = true
+    private(set) var availableCapacity: Int64 = 0 { didSet { catalogUpdates.send(()) } }
+    private(set) var totalCapacity: Int64 = 0 { didSet { catalogUpdates.send(()) } }
+    private(set) var sessionChangeBytes: Int64 = 0
+    private(set) var intervalChangeBytes: Int64 = 0
+    private(set) var shortHistoryAvailable = true
     var intervalAvailable: Bool { shortHistoryAvailable || (changeInterval.seconds ?? 0) > 60 }
-    @Published private(set) var directoryRatePerSecond: Double = 0
-    @Published private(set) var changeRatePerSecond: Double = 0
-    @Published private(set) var directoryTrend: ActivityTrend?
-    @Published private(set) var directoryChanges: [String: Int64] = [:] {
+    private(set) var directoryRatePerSecond: Double = 0
+    private(set) var changeRatePerSecond: Double = 0 { didSet { catalogUpdates.send(()) } }
+    private(set) var directoryTrend: ActivityTrend?
+    private(set) var directoryChanges: [String: Int64] = [:] {
         didSet { rapidCache = nil; updateChangeOrder() }
     }
-    @Published private(set) var hasFullChangeHistory = false
+    private(set) var hasFullChangeHistory = false
     private var directoryHistory = DirectoryNavigationHistory()
     var directoryTrail: DirectoryTrail { directoryHistory.trail }
     var previousDirectoryPath: String? { directoryHistory.back.last }
@@ -231,61 +240,77 @@ final class IndexViewModel: ObservableObject {
         return path.indices.contains(adjacent) ? path[adjacent] : nil
     }
 
-    @Published private(set) var currentDirectoryPath = NSHomeDirectory() {
+    private(set) var currentDirectoryPath = NSHomeDirectory() {
         didSet { directoryHistory.trail.visit(currentDirectoryPath) }
     }
-    @Published private(set) var currentDirectoryTotals: DirectoryTotals?
+    private(set) var currentDirectoryTotals: DirectoryTotals?
     private var directoryCache: [(path: String, content: DirectoryPresentation)] = []
-    @Published private(set) var hasDirectoryContents = false
-    @Published private(set) var results: [SearchResult] = [] {
-        didSet { rapidCache = nil; updateChangeOrder() }
+    private(set) var hasDirectoryContents = false
+    private(set) var results: [SearchResult] = [] {
+        didSet {
+            mapCache = nil
+            rapidCache = nil
+            updateChangeOrder()
+        }
     }
-    @Published private(set) var locatedPath: String?
+    private(set) var locatedPath: String?
     private var changeOrderedResults: [SearchResult]?
-    private var rapidCache: (threshold: RapidChangeThreshold, direction: RapidChangeDirection,
-                             sort: RapidChangeSort, rows: [SearchResult])?
+    @ObservationIgnored private var mapCache: (minimum: Int64, summary: SpaceMapSummary)?
+    @ObservationIgnored private var rapidCache: (threshold: RapidChangeThreshold, direction: RapidChangeDirection,
+                                                 sort: RapidChangeSort, rows: [SearchResult])?
+
+    func mapSummary(minimumAllocated: Int64) -> SpaceMapSummary {
+        // Register the input even on a cache hit. A new page invalidates the
+        // summary before SwiftUI draws it, without a second state update.
+        let rows = results
+        if let cache = mapCache, cache.minimum == minimumAllocated { return cache.summary }
+        let summary = SpaceMapSummary(rows: rows, minimumAllocated: minimumAllocated)
+        mapCache = (minimumAllocated, summary)
+        return summary
+    }
 
     func rapidRows(threshold: RapidChangeThreshold, direction: RapidChangeDirection, sort: RapidChangeSort,
-                   compute: () -> [SearchResult]) -> [SearchResult] {
+                   compute: ([SearchResult], [String: Int64]) -> [SearchResult]) -> [SearchResult] {
+        let currentRows = results, changes = directoryChanges
         if let cache = rapidCache, cache.threshold == threshold, cache.direction == direction, cache.sort == sort {
             return cache.rows
         }
-        let rows = compute()
+        let rows = compute(currentRows, changes)
         rapidCache = (threshold, direction, sort, rows)
         return rows
     }
     var tableResults: [SearchResult] { changeOrderedResults ?? results }
     var tableSortField: DirectorySort { sortField == .change && !query.isEmpty ? .allocated : sortField }
     var tableAscending: Bool { sortField == tableSortField && ascending }
-    @Published private(set) var recordsCount = 0
-    @Published private(set) var totals = DirectoryTotals.zero
-    @Published private(set) var statusMessage: String.LocalizationValue = "未启动"
-    @Published private(set) var isMonitoring = false
+    private(set) var recordsCount = 0 { didSet { catalogUpdates.send(()) } }
+    private(set) var totals = DirectoryTotals.zero { didSet { catalogUpdates.send(()) } }
+    private(set) var statusMessage: String.LocalizationValue = "未启动"
+    private(set) var isMonitoring = false { didSet { catalogUpdates.send(()) } }
     var stoppedAt: Date? { isMonitoring ? nil : viewPreferences.stoppedAt }
     var canBrowseIndex: Bool { isMonitoring || controller != nil && recordsCount > 0 }
     var changeReferenceDate: Date? { stoppedAt }
-    @Published private(set) var isStarting = false
+    private(set) var isStarting = false { didSet { catalogUpdates.send(()) } }
     var canStartMonitoring: Bool { !isMonitoring && !isStarting && !isStopping }
     var canStopMonitoring: Bool { isMonitoring && !isStarting && !isStopping }
-    @Published private(set) var isStopping = false
-    @Published private(set) var isLoading = false
-    @Published private(set) var isCalibrating = false
-    @Published private(set) var lastCalibrationDate: Date?
-    @Published private(set) var lastLocalCalibrationDate: Date?
-    @Published private(set) var nextFullCalibrationDate: Date?
-    @Published private(set) var lastCalibrationDurationMilliseconds = 0.0
-    @Published private(set) var lastCalibrationDirectoryCount = 0
-    @Published private(set) var lastCalibrationDirectoriesPerSecond = 0.0
+    private(set) var isStopping = false { didSet { catalogUpdates.send(()) } }
+    private(set) var isLoading = false
+    private(set) var isCalibrating = false
+    private(set) var lastCalibrationDate: Date?
+    private(set) var lastLocalCalibrationDate: Date?
+    private(set) var nextFullCalibrationDate: Date?
+    private(set) var lastCalibrationDurationMilliseconds = 0.0
+    private(set) var lastCalibrationDirectoryCount = 0
+    private(set) var lastCalibrationDirectoriesPerSecond = 0.0
     private(set) var lastQueryDurationMilliseconds = 0.0
     private let queryTiming = CurrentValueSubject<Double, Never>(0)
     var lastQueryEndToEndMilliseconds: Double { queryTiming.value }
     var queryTimingUpdates: AnyPublisher<Double, Never> { queryTiming.eraseToAnyPublisher() }
-    @Published private(set) var errorText: String.LocalizationValue?
-    @Published private(set) var issueCount = 0
-    @Published private(set) var permissionIssueCount = 0
-    @Published private(set) var coverageRevision: UInt64 = 0
-    @Published private(set) var hasIncompleteSubtrees = false
-    @Published private(set) var launchAtLogin = false
+    private(set) var errorText: String.LocalizationValue? { didSet { catalogUpdates.send(()) } }
+    private(set) var issueCount = 0
+    private(set) var permissionIssueCount = 0
+    private(set) var coverageRevision: UInt64 = 0
+    private(set) var hasIncompleteSubtrees = false
+    private(set) var launchAtLogin = false
 
     private var controller: IndexController?
     private let diagnosticRecorder: DiagnosticsRecorder?
@@ -328,13 +353,14 @@ final class IndexViewModel: ObservableObject {
     private var lastAutomaticLocalCalibration = Date.distantPast
     private var activity: SpaceActivity?
     private var changeMetricsTask: Task<Void, Never>?
-    @Published private(set) var activitySources: [String: Int64] = [:]
-    @Published private(set) var pastCoverageIncomplete = false
-    @Published private(set) var activityCorrection: Int64 = 0
-    @Published private(set) var activityLimited = false
-    @Published private(set) var activityGap = false
-    @Published private(set) var activityResolution = 1
-    @Published private(set) var uncoveredPaths: [String] = []
+    private(set) var lastReportDate: Date?
+    private(set) var activitySources: [String: Int64] = [:]
+    private(set) var pastCoverageIncomplete = false
+    private(set) var activityCorrection: Int64 = 0
+    private(set) var activityLimited = false
+    private(set) var activityGap = false
+    private(set) var activityResolution = 1
+    private(set) var uncoveredPaths: [String] = []
 
     private var activityScope: ActivityScope = ([], nil)
     // Archive, write and delete in submission order for this location. The
@@ -1524,6 +1550,7 @@ final class IndexViewModel: ObservableObject {
                 self.updateChangeMetrics()
                 return
             }
+            self.lastReportDate = now
             self.applyChangeMetrics(report)
         }
     }
@@ -2196,24 +2223,30 @@ enum SelfTest {
         guard await wait(until: { !model.isLoading && model.currentDirectoryPath == root.path && model.results.count == 2 }) else {
             throw Failure("SpaceHelperApp parent navigation self-test failed")
         }
+        guard model.mapSummary(minimumAllocated: .max).visible.isEmpty,
+              model.mapSummary(minimumAllocated: 0).visible.count == 2 else {
+            throw Failure("Changing the map minimum reused the previous filter")
+        }
+        let mapUpdates = ChangeCount { _ = model.mapSummary(minimumAllocated: 0) }
         try Data("gamma".utf8).write(to: root.appendingPathComponent("gamma.txt"))
         guard await wait(until: { model.recordsCount == 5 && model.sessionChangeBytes > 0 && model.directoryChanges[root.appendingPathComponent("gamma.txt").path] != nil && model.directoryTrend != nil }),
               model.availableCapacity > 0 else {
             throw Failure("SpaceHelperApp change tracking self-test failed: records=\(model.recordsCount) session=\(model.sessionChangeBytes) changes=\(model.directoryChanges) trend=\(model.directoryTrend?.points.count ?? 0) capacity=\(model.availableCapacity)")
         }
 
+        guard mapUpdates.count > 0, model.mapSummary(minimumAllocated: 0).ordered.count == 3 else {
+            throw Failure("A warm map summary missed a directory change")
+        }
+
         model.openDirectory(folder.id)
         guard let destination = await model.prepareSwipe(to: root.path), destination.report.trend != nil else {
             throw Failure("Missing trend for prepared parent page")
         }
-        var clearedTrend = false
-        var clearedRows = false
-        let trendUpdates = model.$directoryTrend.dropFirst().sink { if $0 == nil { clearedTrend = true } }
-        let rowUpdates = model.$results.dropFirst().sink { if $0.isEmpty { clearedRows = true } }
+        let trendUpdates = ChangeCount { _ = model.directoryTrend }
+        let rowUpdates = ChangeCount { _ = model.results }
         model.openPreparedDirectory(destination)
-        trendUpdates.cancel()
-        rowUpdates.cancel()
-        guard !clearedTrend, !clearedRows, model.directoryTrend == destination.report.trend,
+        // Clearing and refilling either nonempty value would require two writes.
+        guard trendUpdates.count <= 1, rowUpdates.count <= 1, model.directoryTrend == destination.report.trend,
               model.currentDirectoryPath == root.path, model.results.count == 3,
               model.currentDirectoryTotals == destination.content.totals,
               model.directoryChanges == destination.report.children else {
@@ -2535,6 +2568,26 @@ enum SelfTest {
         print("MONITORING_LOCATIONS PASS (automatic capacity, global file controls, disabled folders and persisted stopped results)")
     }
 
+    @MainActor
+    private final class ChangeCount {
+        private(set) var count = 0
+        private let read: () -> Void
+
+        init(_ read: @escaping () -> Void) {
+            self.read = read
+            observe()
+        }
+
+        private func observe() {
+            withObservationTracking(read) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.count += 1
+                    self?.observe()
+                }
+            }
+        }
+    }
+
     private static func checkCatalogPresentation(_ catalog: MonitoringCatalog, backgroundID: UUID) async throws {
         catalog.setWindowSection(nil)
         var publications = 0
@@ -2554,11 +2607,12 @@ enum SelfTest {
         guard !catalog.selectedModel.windowVisible else { throw Failure("Settings requested the monitoring presentation") }
         catalog.setWindowSection(.monitoring)
         publications = 0
-        var selectedUpdates = 0
-        let selected = catalog.selectedModel.objectWillChange.sink { selectedUpdates += 1 }
-        defer { selected.cancel() }
+        let selectedModel = catalog.selectedModel
+        let selectedUpdates = ChangeCount { _ = selectedModel.errorText }
+        let rowUpdates = ChangeCount { _ = selectedModel.results }
+        let trendUpdates = ChangeCount { _ = selectedModel.directoryTrend }
         catalog.selectedModel.reportConfigurationError("reopened")
-        guard catalog.selectedModel.windowVisible, selectedUpdates == 1 else {
+        guard catalog.selectedModel.windowVisible, selectedUpdates.count == 1 else {
             throw Failure("Reopened monitoring window missed a model update")
         }
         guard let background = catalog.model(for: backgroundID), backgroundID != catalog.selectedID else {
@@ -2569,14 +2623,17 @@ enum SelfTest {
         defer { status.cancel() }
         publications = 0
         background.reportConfigurationError("background only")
-        guard await wait(until: { statusUpdates > 0 }), selectedUpdates == 1, publications == 0 else {
+        guard await wait(until: { statusUpdates > 0 }), selectedUpdates.count == 1, publications == 0 else {
             throw Failure("Background location refreshed the folder window or missed the menu bar")
         }
         statusUpdates = 0
         background.reportConfigurationError("background first")
         catalog.selectedModel.reportConfigurationError("selected next")
-        guard await wait(until: { statusUpdates > 0 }), selectedUpdates == 2, publications == 0 else {
+        guard await wait(until: { statusUpdates > 0 }), selectedUpdates.count == 2, publications == 0 else {
             throw Failure("Selected folder updates were lost or sent through the catalog twice")
+        }
+        guard rowUpdates.count == 0, trendUpdates.count == 0 else {
+            throw Failure("A status-only update invalidated directory rows or trend data")
         }
         catalog.setWindowSection(.settings)
         publications = 0

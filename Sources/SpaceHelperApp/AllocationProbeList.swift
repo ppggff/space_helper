@@ -6,7 +6,7 @@ struct AllocationProbeList: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.interfaceLanguage) private var language
     let location: MonitorLocation
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
     @ObservedObject var probes: AllocationProbes
     @State private var filter = ""
     @State private var page = 0

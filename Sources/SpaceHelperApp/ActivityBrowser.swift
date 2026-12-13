@@ -95,7 +95,7 @@ struct ActivityPathRow: View {
 struct ActivityBrowser: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    @ObservedObject var model: IndexViewModel
+    @Bindable var model: IndexViewModel
     @State var directory: String
     @State private var trail = DirectoryTrail()
     @Environment(\.dismiss) private var dismiss
@@ -108,7 +108,7 @@ struct ActivityBrowser: View {
     }
 
     var body: some View {
-        let report = model.historyReport(at: directory)
+        let report = model.historyReport(at: directory, now: model.lastReportDate ?? Date())
         let changes = report?.children ?? [:]
         let rows = changes.sorted {
             $0.value.magnitude == $1.value.magnitude ? $0.key < $1.key : $0.value.magnitude > $1.value.magnitude

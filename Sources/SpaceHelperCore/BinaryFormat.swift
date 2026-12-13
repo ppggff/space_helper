@@ -121,6 +121,7 @@ final class SnapshotSearchNames {
 /// Compressed immutable columns. The identity and navigation columns stay
 /// decoded. Other reads retain a bounded cache of blocks per column.
 final class MappedBinaryBase {
+    static let cachedBlocksPerColumn = 4
     static let currentVersion: UInt32 = 6
     static let headerSize = 128
     static let digestOffset = 96
@@ -267,7 +268,9 @@ final class MappedBinaryBase {
             let slot = Int(column.rawValue)
             let oldBlocks = previous?.columns[slot] ?? []
             return columns[slot].enumerated().compactMap { index, block -> (BinaryColumn, SnapshotBlockLocation)? in
-                guard block.compressed else { return nil }
+                // Each distinct compressed block is still checked. The layout
+                // has already compared every byte of any repeated full block.
+                guard block.compressed, block.cacheIndex == index else { return nil }
                 if let previous, index < oldBlocks.count {
                     let old = oldBlocks[index]
                     // The whole new file was authenticated above. Reuse the
@@ -466,9 +469,10 @@ final class MappedBinaryBase {
     }
 
     private func block(_ column: BinaryColumn, at index: Int) -> Data {
-        blockCache.data(for: column, index: index) {
+        let location = columns[Int(column.rawValue)][index]
+        return blockCache.data(for: column, index: location.cacheIndex) {
             // The immutable file was authenticated and every block decoded at open.
-            try! columns[Int(column.rawValue)][index].decode(from: address, column: column)
+            try! location.decode(from: address, column: column)
         }
     }
 
@@ -549,6 +553,8 @@ final class MappedBinaryBase {
                 }
                 let columnEnd = offset + Int(storedLength)
                 var remaining = (column == .names ? names : column.isTotals ? directories : records) * column.stride
+                var repeated: [Data: Int] = [:]
+                let slot = Int(column.rawValue)
                 while remaining > 0 {
                     guard columnEnd - offset >= 4 else {
                         throw BinaryFormatError.invalid("Snapshot block header is truncated")
@@ -562,8 +568,17 @@ final class MappedBinaryBase {
                           compressed ? stored < decoded : stored == decoded else {
                         throw BinaryFormatError.invalid("Snapshot block length is invalid")
                     }
-                    blocks[Int(column.rawValue)].append(.init(offset: offset, storedBytes: stored,
-                                                              decodedBytes: decoded, compressed: compressed))
+                    // Columns such as flags and clone IDs contain long runs of
+                    // constants. Share validation and decoded cache entries, but
+                    // retain original offsets for subsequent checkpoint writes.
+                    var cacheIndex = blocks[slot].count
+                    if !column.loadsAtOpen, compressed, decoded == column.blockBytes, stored <= 256 {
+                        let payload = Data(bytes: address + offset, count: stored)
+                        if let first = repeated[payload] { cacheIndex = first }
+                        else if repeated.count < 1024 { repeated[payload] = cacheIndex }
+                    }
+                    blocks[slot].append(.init(offset: offset, storedBytes: stored, decodedBytes: decoded,
+                                              compressed: compressed, cacheIndex: cacheIndex))
                     offset += stored
                     remaining -= decoded
                 }
@@ -583,7 +598,6 @@ private final class SnapshotBlockCache {
 
     private let lock = NSLock()
     private var entries = [[Entry]](repeating: [], count: BinaryColumn.allCases.count + 1)
-    private let blocksPerColumn = 4
 
     func data(for column: BinaryColumn, index: Int, decode: () -> Data) -> Data {
         let key = Int(column.rawValue)
@@ -597,7 +611,7 @@ private final class SnapshotBlockCache {
         let decoded = decode()
         lock.withLock {
             if entries[key].contains(where: { $0.index == index }) { return }
-            if entries[key].count == blocksPerColumn { entries[key].removeLast() }
+            if entries[key].count == MappedBinaryBase.cachedBlocksPerColumn { entries[key].removeLast() }
             entries[key].insert(Entry(index: index, data: decoded), at: 0)
         }
         return decoded

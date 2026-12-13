@@ -29,7 +29,7 @@ enum ScanIssueCategory: String, Identifiable {
 struct ScanIssueDetailsView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
     let category: ScanIssueCategory
     @Environment(\.dismiss) private var dismiss
     @State private var issues: [ScanIssue]?

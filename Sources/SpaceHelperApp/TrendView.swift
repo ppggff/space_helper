@@ -4,10 +4,9 @@ import SpaceHelperCore
 struct TrendView<Summary: View>: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    @ObservedObject var model: IndexViewModel
+    let model: IndexViewModel
     let plotHeight: CGFloat
     @ViewBuilder var summary: () -> Summary
-    @State private var hoverX: CGFloat?
     @State private var viewport = TrendViewport()
     @State private var history: ActivityTrendHistory?
 
@@ -84,9 +83,9 @@ struct TrendView<Summary: View>: View {
             line.append(CGPoint(x: inset + plotWidth, y: previousY))
             return line
         }
-        let selected = hoverX.flatMap { position in
+        func select(_ position: CGFloat?) -> ActivityTrendPoint? {
             let points = trend.points
-            guard !points.isEmpty else { return nil as ActivityTrendPoint? }
+            guard let position, points.count > 1 else { return points.count == 1 ? points.first : nil }
             var low = 0, high = points.count
             while low < high {
                 let mid = (low + high) / 2
@@ -95,8 +94,7 @@ struct TrendView<Summary: View>: View {
             if low == 0 { return points.first }
             if low == points.count { return points.last }
             return position - x(points[low - 1].date) <= x(points[low].date) - position ? points[low - 1] : points[low]
-        } ?? (trend.points.count == 1 ? trend.points.first : nil)
-        let marker = selected.map { CGPoint(x: x($0.date), y: y($0.netBytes)) }
+        }
         return ZStack(alignment: .topLeading) {
             ForEach(trend.gaps.indices, id: \.self) { index in
                 let gap = trend.gaps[index]
@@ -117,11 +115,6 @@ struct TrendView<Summary: View>: View {
                                    style: StrokeStyle(lineWidth: zoom.points(1.4), lineJoin: .round))
                 }
             }
-            if let selected, let marker {
-                Circle().fill(MetricView.changeTint(selected.deltaBytes))
-                    .frame(width: zoom.points(6), height: zoom.points(6))
-                    .position(marker)
-            }
             if trend.points.isEmpty {
                 Text(language.text(trend.gaps.isEmpty ? "此时段暂无净变化" : "区间含监控中断"))
                     .font(zoom.caption2)
@@ -131,19 +124,16 @@ struct TrendView<Summary: View>: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }
         }
-        .overlay {
-            if let selected, let marker {
+        .modifier(TrendHover(select: select) { selected in
+            let marker = CGPoint(x: x(selected.date), y: y(selected.netBytes))
+            ZStack(alignment: .topLeading) {
+                Circle().fill(MetricView.changeTint(selected.deltaBytes))
+                    .frame(width: zoom.points(6), height: zoom.points(6))
+                    .position(marker)
                 TrendPointLabel(text: "\(time(selected.date, in: trend)) · \(language.signedBytes(selected.deltaBytes))",
                                 point: marker, curves: [stepCurve()])
             }
-        }
-        .contentShape(Rectangle())
-        .onContinuousHover { phase in
-            switch phase {
-            case .active(let location): hoverX = location.x
-            case .ended: hoverX = nil
-            }
-        }
+        })
     }
 
     private static func stepPaths(_ points: [ActivityTrendPoint], from startX: CGFloat, through endX: CGFloat,
