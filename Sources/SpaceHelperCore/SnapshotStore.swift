@@ -124,11 +124,14 @@ public struct SnapshotStore {
 private final class BinaryOutput {
     private let descriptor: Int32
     private let encoder = SnapshotBlockEncoder()
+    private let previous: MappedBinaryBase?
+    private var blockIndex = 0
     private var buffer = Data()
     private var offset = 0
     private var columnLengths = Data()
 
-    init(url: URL) throws {
+    init(url: URL, previous: MappedBinaryBase?) throws {
+        self.previous = previous
         descriptor = open(url.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         buffer.reserveCapacity(SnapshotBlock.byteLimit)
@@ -142,6 +145,7 @@ private final class BinaryOutput {
 
     func writeColumn(_ column: BinaryColumn, _ emit: ((UnsafeRawBufferPointer) throws -> Void) throws -> Void) throws {
         let start = offset
+        blockIndex = 0
         try emit { try self.write($0, column: column) }
         try flush(column)
         appendScalar(UInt64(offset - start), to: &columnLengths)
@@ -150,6 +154,7 @@ private final class BinaryOutput {
     fileprivate func copyAlignedBlock(_ bytes: UnsafeRawBufferPointer) throws -> Bool {
         guard buffer.isEmpty else { return false }
         try writeToDescriptor(bytes)
+        blockIndex += 1
         return true
     }
 
@@ -191,6 +196,12 @@ private final class BinaryOutput {
     }
 
     private func writeBlock(_ bytes: UnsafeRawBufferPointer, column: BinaryColumn) throws {
+        defer { blockIndex += 1 }
+        // A changed row splits every column's span, even when only its size
+        // or timestamp changed. Reuse an identical block without encoding it.
+        if let previous, try previous.copyCachedBlock(column, at: blockIndex, matching: bytes, to: writeToDescriptor) {
+            return
+        }
         try encoder.encode(bytes, column: column) { word, data in
             try withUnsafeBytes(of: word, writeToDescriptor)
             try writeToDescriptor(data)
@@ -244,6 +255,7 @@ struct MappedSnapshotRows {
 
     let base: MappedBinaryBase
     let rows: [Span]
+    let residentRows: [Span]
     let directories: [Span]
     let appendedRows: [UInt32]
     let appendedDirectories: [UInt32]
@@ -260,7 +272,7 @@ struct MappedSnapshotRows {
     func nameByteCount(materializedLength: (UInt32) -> UInt32) -> Int {
         base.withNameOffsets { _, offset in
             let appendedBytes = appendedRows.reduce(0) { $0 + Int(materializedLength($1)) }
-            return rows.reduce(into: appendedBytes) { count, span in
+            return residentRows.reduce(into: appendedBytes) { count, span in
                 switch span {
                 case .unchanged(let rows): count += Int(offset(rows.upperBound) - offset(rows.lowerBound))
                 case .materialized(let id): count += Int(materializedLength(id))
@@ -274,7 +286,9 @@ struct MappedSnapshotRows {
         decoded: (UnsafeRawBufferPointer) throws -> Void, materialize: (UInt32) throws -> Void
     ) throws {
         let stride = column.stride
-        for span in column.isTotals ? directories : rows {
+        // The name bytes themselves may differ even at identical lengths.
+        let spans = column.isTotals ? directories : (column.loadsAtOpen ? residentRows : rows)
+        for span in spans {
             switch span {
             case .unchanged(let rows):
                 let bytes = column == .names
@@ -387,7 +401,7 @@ private func writeBinary<Rows: Sequence>(
     let mappedRootID = remap?.compactID(Int(store.rootID)) ?? Int32(store.rootID)
     guard mappedRootID >= 0 else { throw BinaryFormatError.invalid("Snapshot root is not live") }
 
-    let output = try BinaryOutput(url: url)
+    let output = try BinaryOutput(url: url, previous: mapped?.base)
     var header = Data()
     header.append(contentsOf: MappedBinaryBase.magic)
     appendScalar(MappedBinaryBase.currentVersion, to: &header)

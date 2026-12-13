@@ -658,8 +658,7 @@ final class IndexViewModel {
                 // Offline replay can hold the index queue well past watcher registration.
                 controller.configurePersistence(at: snapshotURL, options: PersistenceOptions(initialSaveDelay: 1))
                 let status = controller.currentStatus()
-                let calibrationBaseline: Int64? = savedJournal.lastFullCalibrationDate == nil
-                    && status.isCaughtUp && status.lastCalibrationDate != nil
+                let calibrationBaseline = savedJournal.restorableFullDate(from: status, at: Date()) != nil
                     ? controller.withStore { $0.totals(at: normalized)?.allocatedSize ?? 0 }
                     : nil
                 var paths = requestedHistory?.paths ?? []
@@ -1355,6 +1354,14 @@ final class IndexViewModel {
         refresh()
     }
 
+    private func restoreCalibrationBaseline(from status: MonitoringStatus, allocated: Int64, now: Date) {
+        guard let date = calibrationJournal.restorableFullDate(from: status, at: now) else { return }
+        calibrationJournal.recordFull(previousAllocated: allocated, currentAllocated: allocated,
+                                      baseDays: calibrationBaseDays, date: date)
+        nextFullCalibrationDate = calibrationJournal.nextFullCalibrationDate
+        persistCalibrationJournal(sync: false)
+    }
+
     private func finishStart(status: MonitoringStatus, calibrationBaseline: Int64?) {
         cachedMonitoringStatus = (status, ProcessInfo.processInfo.systemUptime)
         isStarting = false
@@ -1363,17 +1370,8 @@ final class IndexViewModel {
         let message = Self.monitoringStatusMessage(for: status)
         if isPresentingPreviousIndex { replacementStatusMessage = message }
         else { statusMessage = message }
-        if calibrationJournal.lastFullCalibrationDate == nil,
-           let calibrationBaseline,
-           let calibrationDate = status.lastCalibrationDate {
-            calibrationJournal.recordFull(
-                previousAllocated: calibrationBaseline,
-                currentAllocated: calibrationBaseline,
-                baseDays: calibrationBaseDays,
-                date: calibrationDate
-            )
-            nextFullCalibrationDate = calibrationJournal.nextFullCalibrationDate
-            persistCalibrationJournal(sync: false)
+        if let calibrationBaseline {
+            restoreCalibrationBaseline(from: status, allocated: calibrationBaseline, now: Date())
         } else if calibrationJournal.nextFullCalibrationDate == nil,
                   calibrationJournal.lastFullCalibrationDate == nil, status.hasIncompleteSubtrees,
                   calibrationInterval.isFinite {
@@ -1727,14 +1725,16 @@ final class IndexViewModel {
         publishCoverageStatus(status)
         publishIfChanged(Self.monitoringErrorText(for: status), at: \.errorText)
         let now = Date()
-        let fullIsDue = calibrationJournal.fullDue(at: now, interval: calibrationInterval)
-        if calibrationInterval.isFinite, status.isWatching,
+        if status.isWatching,
            status.eventQueueCaughtUp, !status.isWaitingForStartupHistory, !status.isRebuilding,
            status.pendingEventCount == 0, status.deferredEventCount == 0, status.queuedDeepScanCount == 0,
-           !status.isSaving,
-           !isCalibrating,
-           contentTask == nil {
-            if fullIsDue {
+           !status.isSaving, canCalibrate,
+           contentTask == nil, lastRevision == revision {
+            // Use the root totals already published for this revision. Waiting for
+            // startup history must not turn a recent scan into an immediate rebuild.
+            restoreCalibrationBaseline(from: status, allocated: totals.allocatedSize, now: now)
+            guard calibrationInterval.isFinite else { return }
+            if calibrationJournal.fullDue(at: now, interval: calibrationInterval) {
                 calibrate()
             } else {
                 scheduleAutomaticLocalCalibration(now: now, controller: controller)
@@ -1981,6 +1981,7 @@ enum SelfTest {
 
     static func run() async throws {
         try await verifyMonitoringLocations()
+        try verifyByteLabels()
         try verifyDirectorySwipeBoundaries()
         try VolumeHistory.verifyPersistence()
         try AllocationProbes.verifyRoundBudget()
@@ -2331,6 +2332,7 @@ enum SelfTest {
         guard await wait(until: { !model.isStopping }) else {
             throw Failure("SpaceHelperApp final stop self-test failed")
         }
+        try await verifyCalibrationRestore(snapshotURL: snapshotURL, root: root)
         try Data("broken".utf8).write(to: snapshotURL)
         let historyURL = ChangeHistoryStore.activityURL(for: snapshotURL)
         try Data("broken".utf8).write(to: historyURL)
@@ -2344,6 +2346,83 @@ enum SelfTest {
         }
         try await runCatalogTest(firstRoot: root)
         print(summary)
+    }
+
+    private static func verifyByteLabels() throws {
+        let sizes: [Int64] = [.min, -1, 0, 1, 999, 1_000, 1_024, 999_999, 1_000_000, 1 << 40, .max]
+        for pass in 0...1 {
+            for size in sizes {
+                for language in InterfaceLanguage.allCases {
+                    let style = ByteCountFormatStyle(style: .file, spellsOutZero: false).locale(language.locale)
+                    let first = language.bytes(size)
+                    guard first == max(0, size).formatted(style), language.bytes(size) == first else {
+                        throw Failure("Cached capacity label differs from the system formatter")
+                    }
+                }
+            }
+            if pass == 0 {
+                for i in 1...520 {
+                    for language in InterfaceLanguage.allCases { _ = language.bytes(Int64(i * 4_096)) }
+                }
+            }
+        }
+        print("BYTE_LABELS PASS (language, size boundaries and eviction)")
+    }
+
+    private static func verifyCalibrationRestore(snapshotURL: URL, root: URL) async throws {
+        let now = Date()
+        let old = now.addingTimeInterval(-4 * 86_400)
+        var status = MonitoringStatus()
+        status.isWatching = true
+        status.lastCalibrationDate = old
+        var journal = CalibrationJournal()
+        guard journal.restorableFullDate(from: status, at: now) == nil else {
+            throw Failure("An index still replaying events established a calibration baseline")
+        }
+        status.isCaughtUp = true
+        status.eventQueueCaughtUp = true
+        for invalid in [nil, now.addingTimeInterval(60)] {
+            status.lastCalibrationDate = invalid
+            guard journal.restorableFullDate(from: status, at: now) == nil else {
+                throw Failure("A missing or future date postponed a calibration")
+            }
+        }
+        status.lastCalibrationDate = old
+        for flag in [\MonitoringStatus.isWaitingForStartupHistory, \.hasIncompleteSubtrees, \.isRebuilding] {
+            status[keyPath: flag] = true
+            guard journal.restorableFullDate(from: status, at: now) == nil else {
+                throw Failure("An unverified calibration baseline was accepted")
+            }
+            status[keyPath: flag] = false
+        }
+        guard let date = journal.restorableFullDate(from: status, at: now), date == old else {
+            throw Failure("Lost the original snapshot calibration date")
+        }
+        journal.recordFull(previousAllocated: 1, currentAllocated: 1, baseDays: 3, date: date)
+        guard journal.fullDue(at: now, interval: 259_200),
+              journal.restorableFullDate(from: status, at: now) == nil,
+              CalibrationJournal(lastPartialCalibrationDate: now).restorableFullDate(from: status, at: now) == nil,
+              CalibrationJournal(nextFullCalibrationDate: now).restorableFullDate(from: status, at: now) == nil else {
+            throw Failure("Restoring a baseline displaced an existing or overdue calibration")
+        }
+
+        // Reopen a current checkpoint with no scheduling journal and automatic calibration enabled.
+        let url = snapshotURL.deletingLastPathComponent().appendingPathComponent("without-journal.shidx")
+        let snapshots = SnapshotStore()
+        try snapshots.save(snapshots.load(from: snapshotURL, expectedRoot: root.path), to: url)
+        let saved = try snapshots.load(from: url, expectedRoot: root.path)
+        let restored = IndexViewModel(snapshotURL: url)
+        defer { restored.prepareForTermination() }
+        restored.rootPath = root.path
+        restored.startMonitoring()
+        guard let original = snapshots.store(from: saved).lastCalibrationDate,
+              await wait(until: { !restored.isLoading && restored.nextFullCalibrationDate != nil }),
+              restored.nextFullCalibrationDate == original.addingTimeInterval(3 * 86_400),
+              restored.lastCalibrationDate == original, !restored.isCalibrating,
+              restored.lastCalibrationDirectoryCount == 0 else {
+            throw Failure("Opening a recent snapshot without its journal triggered another full scan")
+        }
+        print("CALIBRATION_RESTORE PASS (history, coverage, retries, overdue and missing journal)")
     }
 
     private static func verifyHistoryCheckpoints(in folder: URL) throws {
@@ -3040,13 +3119,13 @@ enum SelfTest {
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw Failure("UI benchmark root is not a directory")
         }
-        let snapshotURL = root.deletingLastPathComponent().appendingPathComponent(".space-helper-ui-benchmark-\(UUID().uuidString).shidx")
-        let historyURL = snapshotURL.deletingPathExtension().appendingPathExtension("history.json")
-        defer {
-            try? FileManager.default.removeItem(at: snapshotURL)
-            try? FileManager.default.removeItem(at: historyURL)
-            try? FileManager.default.removeItem(at: ChangeHistoryStore.activityURL(for: snapshotURL))
-        }
+        // Keep the snapshot and all sidecars together on the benchmark volume.
+        let workspace = root.deletingLastPathComponent()
+            .appendingPathComponent(".space-helper-ui-benchmark-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let snapshotURL = workspace.appendingPathComponent("index.shidx")
         let model = IndexViewModel(snapshotURL: snapshotURL)
         defer { model.prepareForTermination() }
         model.rootPath = root.path

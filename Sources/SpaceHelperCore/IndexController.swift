@@ -208,7 +208,6 @@ public final class IndexController: @unchecked Sendable {
         queue.async { self.store.releaseNameSearchResources() }
     }
 
-    private var recoveryCancellation: ScanCancellation?
     private var recoveryEvents: EventJournal
     private var recoveryNeedsRestart = false
     private var recoveryRequested = false
@@ -262,9 +261,10 @@ public final class IndexController: @unchecked Sendable {
             written.enter()
         }
     }
-    private var rebuildInProgress = false {
+    private var rebuildCancellation: ScanCancellation? {
         didSet { status.isRebuilding = rebuildInProgress }
     }
+    private var rebuildInProgress: Bool { rebuildCancellation != nil }
 
     public convenience init(
         rootPath: String,
@@ -580,13 +580,12 @@ public final class IndexController: @unchecked Sendable {
             workGeneration &+= 1
             initialPreview = nil
             progressHandler = nil
-            recoveryCancellation?.cancel()
-            recoveryCancellation = nil
+            rebuildCancellation?.cancel()
+            rebuildCancellation = nil
             activeRecoveryGeneration = nil
             recoveryEvents.removeAll()
             recoveryNeedsRestart = false
             recoveryRequested = false
-            rebuildInProgress = false
             pendingEvents.removeAll()
             processingScheduled = false
             activityDeepSources.removeAll()
@@ -652,16 +651,29 @@ public final class IndexController: @unchecked Sendable {
         }
     }
 
+    // Run the full comparison on the scan worker. Partial scans may still
+    // restore unreadable subtrees during installation, so compare them there.
+    private func compareReplacement(
+        _ replacement: IndexStore, cancellation: ScanCancellation
+    ) -> IndexStore.ReplacementComparison? {
+        let compare = queue.sync {
+            rebuildCancellation === cancellation
+                ? store.prepareComparison(with: replacement, cancellation: cancellation) : nil
+        }
+        return compare?()
+    }
+
     @discardableResult
     public func rebuild(at path: String? = nil, directoryDelay: TimeInterval = 0) throws -> Bool {
         let rebuildStarted = Date()
         let targetPath = path.map(PathRules.normalize) ?? store.rootPath
         guard PathRules.contains(targetPath, under: store.rootPath), !scanner.isExcluded(targetPath) else { return false }
+        let cancellation = ScanCancellation()
         var revisionAtStart: UInt64 = 0
         let didStart = queue.sync { () -> Bool in
             guard !isTerminating, !rebuildInProgress else { return false }
             revisionAtStart = store.revision
-            rebuildInProgress = true
+            rebuildCancellation = cancellation
             saveGeneration &+= 1
             saveGroup.wait()
             saveInProgress = false
@@ -669,11 +681,17 @@ public final class IndexController: @unchecked Sendable {
         }
         guard didStart else { return false }
         do {
-            let (replacement, progress) = try scanner.buildReplacementIndex(root: targetPath, directoryDelay: directoryDelay)
+            var calibrationScanner = scanner
+            calibrationScanner.cancellation = cancellation
+            let (replacement, progress) = try calibrationScanner.buildReplacementIndex(
+                root: targetPath, directoryDelay: directoryDelay
+            )
             let issues = progress.issues
+            let comparison = targetPath == store.rootPath && issues.isEmpty
+                ? compareReplacement(replacement, cancellation: cancellation) : nil
             let installStarted = Date()
             return try queue.sync {
-                guard !isTerminating else { return false }
+                guard rebuildCancellation === cancellation else { return false }
                 let activityBatch = store.beginActivityBatch(source: .calibration)
                 defer { store.finishActivityBatch(activityBatch) }
                 for issue in issues where issue.code != ENOENT && issue.code != ENOTDIR {
@@ -682,7 +700,7 @@ public final class IndexController: @unchecked Sendable {
                 var didReconcile = false
                 if targetPath == store.rootPath {
                     let previousCalibrationDate = store.lastCalibrationDate
-                    store.takeContents(from: replacement, discardingSource: true)
+                    store.takeContents(from: replacement, discardingSource: true, comparison: comparison)
                     if !issues.isEmpty {
                         store.setLastCalibrationDate(previousCalibrationDate)
                     }
@@ -706,7 +724,7 @@ public final class IndexController: @unchecked Sendable {
                 status.recoveryCount += 1
                 status.lastError = nil
                 status.isCaughtUp = !status.hasIncompleteSubtrees && !awaitingHistory
-                rebuildInProgress = false
+                rebuildCancellation = nil
                 store.finishActivityBatch(activityBatch)
                 if !recoveryRequested, !pendingEvents.isEmpty {
                     let pruned = pendingEvents.didPrune
@@ -743,8 +761,11 @@ public final class IndexController: @unchecked Sendable {
                 return true
             }
         } catch {
-            queue.sync { rebuildInProgress = false }
-            throw error
+            return try queue.sync {
+                guard rebuildCancellation === cancellation else { return false }
+                rebuildCancellation = nil
+                throw error
+            }
         }
     }
 
@@ -1452,8 +1473,7 @@ public final class IndexController: @unchecked Sendable {
         let generation = streamGeneration
         activeRecoveryGeneration = generation
         let cancellation = ScanCancellation()
-        recoveryCancellation = cancellation
-        rebuildInProgress = true
+        rebuildCancellation = cancellation
         recoveryRequested = false
         recoveryNeedsRestart = false
         recoveryReason = reason
@@ -1519,10 +1539,13 @@ public final class IndexController: @unchecked Sendable {
                 } else {
                     (replacement, progress) = try recoveryScanner.buildReplacementIndex(root: rootPath)
                 }
+                let comparison = preview == nil && progress.issues.isEmpty
+                    ? controller.compareReplacement(replacement, cancellation: cancellation) : nil
                 let replacementTransfer = UncheckedTransfer(replacement)
                 controller.queue.async {
                     controller.finishRecovery(
                         replacement: replacementTransfer.value,
+                        comparison: comparison,
                         progress: progress,
                         generation: generation,
                         started: started
@@ -1536,7 +1559,8 @@ public final class IndexController: @unchecked Sendable {
         }
     }
 
-    private func finishRecovery(replacement: IndexStore, progress: ScanProgress, generation: UInt64, started: Date) {
+    private func finishRecovery(replacement: IndexStore, comparison: IndexStore.ReplacementComparison?,
+                                progress: ScanProgress, generation: UInt64, started: Date) {
         guard activeRecoveryGeneration == generation, streamGeneration == generation else { return }
         initialPreview = nil
         progressHandler = nil
@@ -1547,7 +1571,7 @@ public final class IndexController: @unchecked Sendable {
         if store.recordCount == 0 { store.activity?.establishBaseline() }
         let previousCalibrationDate = store.lastCalibrationDate
         let peakScanDirectoryPaths = replacement.peakScanDirectoryPaths
-        store.takeContents(from: replacement, discardingSource: true)
+        store.takeContents(from: replacement, discardingSource: true, comparison: comparison)
         if !issues.isEmpty {
             store.setLastCalibrationDate(previousCalibrationDate)
         }
@@ -1567,8 +1591,7 @@ public final class IndexController: @unchecked Sendable {
         recoveryNeedsRestart = false
         recoveryRequested = false
         activeRecoveryGeneration = nil
-        recoveryCancellation = nil
-        rebuildInProgress = false
+        rebuildCancellation = nil
         if !restart {
             status.eventQueueCaughtUp = status.eventQueueCaughtUp && pendingEvents.isEmpty && deferredEvents.isEmpty && deepWorkQueue.isEmpty && !deepWorkInProgress
             status.isCaughtUp = !status.hasIncompleteSubtrees && status.eventQueueCaughtUp
@@ -1608,9 +1631,8 @@ public final class IndexController: @unchecked Sendable {
         initialPreview = nil
         progressHandler = nil
         activeRecoveryGeneration = nil
-        recoveryCancellation = nil
+        rebuildCancellation = nil
         recordFailure(error, under: store.rootPath)
-        rebuildInProgress = false
         recoveryNeedsRestart = false
         recoveryRequested = false
         let buffered = recoveryEvents.drain()
@@ -1973,6 +1995,7 @@ public final class IndexController: @unchecked Sendable {
         store.removeBatch(removedPaths)
         clearIssuesForRemovals(removedPaths)
         let parentStart = mark()
+        if deepPaths.isEmpty { store.prepareParentComparisons(parentPaths) }
         for path in parentPaths where !ReconciliationPlanner.covers(path, roots: deepPaths) {
             if let metadata = try? scanner.metadata(atNormalizedPath: path) {
                 _ = store.apply(metadata)

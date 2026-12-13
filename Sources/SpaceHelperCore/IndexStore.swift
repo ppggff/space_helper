@@ -2,8 +2,6 @@ import CSpaceHelper
 import Darwin
 import Foundation
 
-private struct ContentDifference: Error {}
-
 private struct RecordFields {
     let nameBytes: UnsafeBufferPointer<UInt8>
     let identity: FileIdentity
@@ -272,6 +270,7 @@ public final class IndexStore {
     private var identityToID = IdentityIndex()
     private var liveCount = 0
     private struct ChildLookup {
+        var slot = 0
         var rows: [String: UInt32] = [:]
         var hasDuplicateNames = false
 
@@ -282,10 +281,18 @@ public final class IndexStore {
     private var childLookupCache: [UInt32: ChildLookup] = [:]
     // Small directories are frequent ancestors in event paths. Give them a
     // separate bounded LRU so a burst of lookups can't evict every hot parent.
-    private static let smallLookupRows = 32
-    private var smallLookupUse: [UInt32: UInt64] = [:]
-    private var childLookupUse: [UInt32: UInt64] = [:]
-    private var lookupClock: UInt64 = 0
+    // Two directories with up to eight entries each can share the budget
+    // of one larger directory. Keep the same maximum of 24,576 small rows.
+    private static func smallLookupWeight(_ count: Int) -> Int {
+        if count <= 8 { return 1 }
+        return count <= 32 ? 2 : 0
+    }
+    private var smallLookupUse = LookupRecency(limit: 1_536)
+    private var childLookupUse = LookupRecency(limit: 256)
+    // Only immutable base rows enter these two bounded generations. Keep
+    // paths out of the cache as an ancestor can move independently.
+    private var recentComparisons: [UInt32: FileMetadata] = [:]
+    private var priorComparisons: [UInt32: FileMetadata] = [:]
     private var initialDirectoryIDs: [String: UInt32] = [:]
     private var publishesPartialTotals = true
     public private(set) var peakScanDirectoryPaths = 0
@@ -541,7 +548,10 @@ public final class IndexStore {
     }
 
     func prepareSaveReplay(onto prepared: IndexStore, changes: SaveChanges) -> SaveReplay? {
-        guard saveChanges === changes, changes.valid, changes.mutations.count >= 32 else { return nil }
+        // Even one path can span several cold name blocks in the new base.
+        // The save worker is already running, so move every nonempty prefix off
+        // the index queue. Later changes are still applied at publication.
+        guard saveChanges === changes, changes.valid, !changes.mutations.isEmpty else { return nil }
         return SaveReplay(source: changes, destination: prepared, prefix: changes.mutations)
     }
 
@@ -623,23 +633,65 @@ public final class IndexStore {
         checkpointChanges = nil
     }
 
-    func hasSameContent(as other: IndexStore) -> Bool {
+    func hasSameContent(as other: IndexStore, cancellation: ScanCancellation? = nil) -> Bool {
         guard recordCount == other.recordCount,
               totals(at: rootPath) == other.totals(at: other.rootPath) else { return false }
-        do {
-            try forEachRecord { record in
-                guard let candidate = other.record(at: record.path),
-                      record.isSemanticallyEqual(to: candidate) else {
-                    throw ContentDifference()
+        guard recordCount > 0 else { return true }
+        guard rootPath == other.rootPath, isLive(root), other.isLive(other.root) else { return false }
+        // Walk mapped rows in storage order. Resolve the parent once per run
+        // of siblings and use the live name index in the replacement, whose
+        // row numbers and child order can differ from the original.
+        var lastParent: UInt32?
+        var otherParent = other.root
+        for raw in 0..<count {
+            if raw.isMultiple(of: 1_024), cancellation?.isCancelled == true { return false }
+            let id = UInt32(raw)
+            guard isLive(id) else { continue }
+            let match: UInt32
+            if id == root {
+                match = other.root
+            } else {
+                let row = value(.parents, id, as: Int32.self)
+                guard row >= 0 else { return false }
+                let parent = UInt32(row)
+                if parent != lastParent {
+                    guard isLive(parent), let found = other.id(for: path(of: parent)) else { return false }
+                    otherParent = found
+                    lastParent = parent
                 }
+                guard let child = other.childID(named: name(of: id), parent: otherParent) else { return false }
+                match = child
             }
-            return true
-        } catch {
-            return false
+            // Parent and name already establish the path, even after an
+            // ancestor move. Compare the remaining attributes as before.
+            guard metadata(id, path: "").isSemanticallyEqual(to: other.metadata(match, path: "")) else { return false }
+        }
+        return true
+    }
+
+    struct ReplacementComparison: Sendable {
+        fileprivate let original: ObjectIdentifier
+        fileprivate let revision: UInt64
+        fileprivate let replacement: ObjectIdentifier
+        fileprivate let replacementRevision: UInt64
+        fileprivate let changed: Bool
+    }
+
+    // Freeze under the index queue. The scanner owns the replacement until
+    // this comparison completes. Neither lookup cache is shared with readers.
+    func prepareComparison(with other: IndexStore, cancellation: ScanCancellation) -> (() -> ReplacementComparison)? {
+        guard recordCount > 0, recordCount == other.recordCount else { return nil }
+        let original = ObjectIdentifier(self)
+        let frozen = copyForSnapshot()
+        return {
+            ReplacementComparison(original: original, revision: frozen.revision,
+                                  replacement: ObjectIdentifier(other), replacementRevision: other.revision,
+                                  changed: !frozen.hasSameContent(as: other, cancellation: cancellation))
         }
     }
 
-    func takeContents(from other: IndexStore, discardingSource: Bool = false) {
+    func takeContents(from other: IndexStore, discardingSource: Bool = false,
+                      comparison: ReplacementComparison? = nil) {
         precondition(!discardingSource || self !== other)
         activeSearch = nil
         saveChanges?.valid = false
@@ -654,7 +706,13 @@ public final class IndexStore {
             }
             activity.record(corrections, source: activityBatch == nil ? .recovery : activitySource, limited: true)
         }
-        let contentChanged = !hasSameContent(as: other)
+        let contentChanged: Bool
+        if let comparison, comparison.original == ObjectIdentifier(self), comparison.revision == revision,
+           comparison.replacement == ObjectIdentifier(other), comparison.replacementRevision == other.revision {
+            contentChanged = comparison.changed
+        } else {
+            contentChanged = !hasSameContent(as: other)
+        }
         installStorage(from: other)
         lastCalibrationDate = other.lastCalibrationDate
         // A completed replacement can drop its references before replay
@@ -682,7 +740,7 @@ public final class IndexStore {
         liveCount = other.liveCount
         allocationProbeRows = other.allocationProbeRows
         allocationProbeBaseCursor = other.allocationProbeBaseCursor
-        clearChildLookups()
+        clearLookupCaches()
         root = other.root
     }
 
@@ -924,7 +982,18 @@ public final class IndexStore {
 
     func mappedSnapshotRows() -> MappedSnapshotRows? {
         guard let base else { return nil }
-        let changed = deletedOverlay.union(overrides.keys)
+        // An ordinary write changes cold attributes, not the parent, kind,
+        // identity or name length. Compare against the resident columns so
+        // those blocks can stay compressed all the way through a checkpoint.
+        var structural = deletedOverlay.union(parentOverrides.keys)
+        for (id, record) in overrides {
+            if base.value(.fileIDs, id, as: UInt64.self) != record.identity.fileID ||
+                base.value(.deviceIDs, id, as: Int32.self) != record.identity.deviceID ||
+                base.value(.kinds, id, as: UInt8.self) != record.kind.rawValue ||
+                base.value(.nameLengths, id, as: UInt32.self) != record.nameBytes.count {
+                structural.insert(id)
+            }
+        }
 
         func spans(changed: Set<UInt32>, coordinate: (Int) -> Int, include: (UInt32) -> Bool) -> [MappedSnapshotRows.Span] {
             var start = 0
@@ -944,13 +1013,16 @@ public final class IndexStore {
             value(.kinds, id, as: UInt8.self) == ItemKind.directory.rawValue
         }
 
-        let rows = spans(changed: changed.union(parentOverrides.keys), coordinate: { $0 }, include: { _ in true })
-        let directories = spans(changed: changed.union(totalsOverrides.keys),
+        let residentRows = spans(changed: structural, coordinate: { $0 }, include: { _ in true })
+        let changed = structural.union(overrides.keys)
+        let rows = changed.count == structural.count ? residentRows
+            : spans(changed: changed, coordinate: { $0 }, include: { _ in true })
+        let directories = spans(changed: structural.union(totalsOverrides.keys),
                                 coordinate: base.directoryRanks.rank(before:), include: isDirectory)
         let appendedRows = appended.deleted.withUnsafeBufferPointer { deleted in
             deleted.indices.compactMap { deleted[$0] == 0 ? UInt32(base.recordCount + $0) : nil }
         }
-        return MappedSnapshotRows(base: base, rows: rows, directories: directories,
+        return MappedSnapshotRows(base: base, rows: rows, residentRows: residentRows, directories: directories,
                                   appendedRows: appendedRows, appendedDirectories: appendedRows.filter(isDirectory))
     }
 
@@ -1286,7 +1358,7 @@ public final class IndexStore {
         liveCount = 0
         allocationProbeRows.removeAll()
         allocationProbeBaseCursor = 0
-        clearChildLookups()
+        clearLookupCaches()
         initialDirectoryIDs.removeAll()
         peakScanDirectoryPaths = 0
         lastCalibrationDate = nil
@@ -1490,6 +1562,36 @@ public final class IndexStore {
     }
 
     private static let preparedRowLimit = 4096
+    private static let comparisonWindow = 1024
+
+    private func comparisonMetadata(_ id: UInt32, path: String) -> FileMetadata {
+        guard id < baseCount, overrides[id] == nil else { return metadata(id, path: path) }
+        if let saved = recentComparisons[id] ?? priorComparisons[id] {
+            return saved.replacing(path: path)
+        }
+        let item = metadata(id, path: path)
+        if recentComparisons.count == Self.comparisonWindow {
+            priorComparisons = recentComparisons
+            recentComparisons = [:]
+        }
+        recentComparisons[id] = item.replacing(path: "")
+        return item
+    }
+
+    // Direct events are gathered in storage order. Their parents are visited
+    // separately in set order, which can thrash the same compressed columns.
+    // Warm only the immutable rows. The actual stat and live lookup stay in order.
+    func prepareParentComparisons(_ paths: Set<String>) {
+        guard base != nil, paths.count >= 32, paths.count <= Self.comparisonWindow else { return }
+        var rows: [UInt32] = []
+        for path in paths {
+            guard let id = id(for: path), id < baseCount, overrides[id] == nil,
+                  recentComparisons[id] == nil, priorComparisons[id] == nil else { continue }
+            rows.append(id)
+        }
+        guard rows.count >= 32 else { return }
+        for id in rows.sorted() { _ = comparisonMetadata(id, path: "") }
+    }
 
     func prepareUpdates<Batch: Collection>(_ batch: Batch, parent: UInt32? = nil,
                                            record: (Batch.Element) -> FileMetadata?) -> PreparedUpdates? {
@@ -1507,9 +1609,14 @@ public final class IndexStore {
             if paths.count == Self.preparedRowLimit { break }
         }
         guard paths.count >= 32 else { return nil }
+        // A sequential listing would evict the working set of direct events.
+        let cacheComparisons = parent == nil && batch.count <= Self.comparisonWindow
         var rows: [UInt32: FileMetadata] = [:]
         rows.reserveCapacity(paths.count)
-        for id in paths.keys.sorted() { rows[id] = metadata(id, path: paths[id]) }
+        for id in paths.keys.sorted() {
+            guard let path = paths[id] else { continue }
+            rows[id] = cacheComparisons ? comparisonMetadata(id, path: path) : metadata(id, path: path)
+        }
         return PreparedUpdates(base: base, rows: rows)
     }
 
@@ -1521,7 +1628,7 @@ public final class IndexStore {
     func apply(_ metadata: FileMetadata, previous: PreparedUpdates?) -> Bool {
         guard PathRules.contains(metadata.path, under: rootPath) else { return false }
         if let id = id(for: metadata.path) {
-            return apply(metadata, at: id, previous: previous)
+            return apply(metadata, at: id, previous: previous, cacheComparison: true)
         }
 
         return applyMissing(metadata, parent: nil)
@@ -1550,13 +1657,16 @@ public final class IndexStore {
     }
 
     @discardableResult
-    private func apply(_ metadata: FileMetadata, at id: UInt32, previous batch: PreparedUpdates? = nil) -> Bool {
+    private func apply(_ metadata: FileMetadata, at id: UInt32, previous batch: PreparedUpdates? = nil,
+                       cacheComparison: Bool = false) -> Bool {
         // Resolve the live path first. A move, hard link, earlier update or
         // base replacement can make an identity hint inapplicable.
         let previous: FileMetadata
         if let batch, batch.base === base, overrides[id] == nil,
            let cached = batch.rows[id], cached.path == metadata.path {
             previous = cached
+        } else if cacheComparison {
+            previous = comparisonMetadata(id, path: metadata.path)
         } else {
             previous = self.metadata(id, path: metadata.path)
         }
@@ -2554,7 +2664,8 @@ public final class IndexStore {
 
     private func childID(named name: String, parent: UInt32) -> UInt32? {
         if let cached = childLookupCache[parent] {
-            touchChildLookup(parent, count: cached.rows.count)
+            if Self.smallLookupWeight(cached.rows.count) > 0 { smallLookupUse.touch(cached.slot) }
+            else { childLookupUse.touch(cached.slot) }
             return cached.rows[name]
         }
         var lookup = ChildLookup()
@@ -2566,30 +2677,40 @@ public final class IndexStore {
                 lookup.hasDuplicateNames = true
             }
         }
+        lookup.slot = trackChildLookup(parent, count: lookup.rows.count)
         childLookupCache[parent] = lookup
-        touchChildLookup(parent, count: lookup.rows.count)
         return lookup.rows[name]
     }
 
-    private func touchChildLookup(_ parent: UInt32, count: Int) {
-        lookupClock &+= 1
-        if count <= Self.smallLookupRows {
-            smallLookupUse[parent] = lookupClock
-            if smallLookupUse.count > 768, let oldest = smallLookupUse.min(by: { $0.value < $1.value }) {
-                discardChildLookup(oldest.key)
-            }
-        } else {
-            childLookupUse[parent] = lookupClock
-            if childLookupUse.count > 256, let oldest = childLookupUse.min(by: { $0.value < $1.value }) {
-                discardChildLookup(oldest.key)
-            }
+    private func trackChildLookup(_ parent: UInt32, count: Int) -> Int {
+        let cost = Self.smallLookupWeight(count)
+        if cost > 0 {
+            let slot = smallLookupUse.insert(parent, cost: cost)
+            while let oldest = smallLookupUse.victim { discardChildLookup(oldest) }
+            return slot
         }
+        let slot = childLookupUse.insert(parent, cost: 1)
+        if let oldest = childLookupUse.victim { discardChildLookup(oldest) }
+        return slot
     }
 
     private func discardChildLookup(_ parent: UInt32) {
         guard let lookup = childLookupCache.removeValue(forKey: parent) else { return }
-        if lookup.rows.count <= Self.smallLookupRows { smallLookupUse.removeValue(forKey: parent) }
-        else { childLookupUse.removeValue(forKey: parent) }
+        stopTrackingLookup(slot: lookup.slot, count: lookup.rows.count)
+    }
+
+    private func stopTrackingLookup(slot: Int, count: Int) {
+        let cost = Self.smallLookupWeight(count)
+        if cost > 0 { smallLookupUse.remove(slot, cost: cost) }
+        else { childLookupUse.remove(slot, cost: 1) }
+    }
+
+    private func resizeLookup(_ parent: UInt32, from old: Int, to new: Int) {
+        guard Self.smallLookupWeight(old) != Self.smallLookupWeight(new),
+              let slot = childLookupCache[parent]?.slot else { return }
+        stopTrackingLookup(slot: slot, count: old)
+        let replacement = trackChildLookup(parent, count: new)
+        childLookupCache[parent]?.slot = replacement
     }
 
     private func removeCachedName(_ name: String, parent: Int32) {
@@ -2599,16 +2720,17 @@ public final class IndexStore {
             // Unlinking the first row can expose a second row with the same name.
             discardChildLookup(parent)
         } else if childLookupCache[parent]?.rows.removeValue(forKey: name) != nil,
-                  childLookupCache[parent]?.rows.count == Self.smallLookupRows {
-            childLookupUse.removeValue(forKey: parent)
-            touchChildLookup(parent, count: Self.smallLookupRows)
+                  let count = childLookupCache[parent]?.rows.count {
+            resizeLookup(parent, from: count + 1, to: count)
         }
     }
 
-    private func clearChildLookups() {
+    private func clearLookupCaches() {
         childLookupCache.removeAll()
         smallLookupUse.removeAll()
         childLookupUse.removeAll()
+        recentComparisons.removeAll()
+        priorComparisons.removeAll()
     }
 
     private func append(_ record: FileMetadata, parent: Int32) -> UInt32 {
@@ -2649,9 +2771,8 @@ public final class IndexStore {
         guard !childLookupCache.isEmpty, let count = childLookupCache[parent]?.rows.count else { return }
         // The new row becomes the first child, including duplicate names.
         childLookupCache[parent]?.prepend(id, named: name())
-        if count == Self.smallLookupRows, childLookupCache[parent]?.rows.count == count + 1 {
-            smallLookupUse.removeValue(forKey: parent)
-            touchChildLookup(parent, count: count + 1)
+        if let newCount = childLookupCache[parent]?.rows.count {
+            resizeLookup(parent, from: count, to: newCount)
         }
     }
 

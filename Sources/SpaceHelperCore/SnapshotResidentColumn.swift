@@ -29,6 +29,19 @@ struct SnapshotResidentColumn {
     private var bytes = Data()
     private var groups = [SHCompactIntegerGroup]()
 
+    /// Only a complete snapshot block can precede more rows, so an
+    /// unchanged prefix ends at a group boundary even when the tail changed.
+    func prefix(rows: Int) -> Self {
+        let end = rows / Self.groupSize
+        precondition(rows.isMultiple(of: Self.groupSize) && end <= groups.count)
+        if end == groups.count { return self }
+        var result = Self()
+        result.groups = Array(groups.prefix(end))
+        // A short surviving prefix should not retain the old column's storage.
+        result.bytes = bytes.subdata(in: 0..<groups[end].offset)
+        return result
+    }
+
     mutating func reserveCapacity(_ rows: Int) {
         bytes.reserveCapacity(rows * 2)
         groups.reserveCapacity((rows + Self.groupSize - 1) / Self.groupSize)

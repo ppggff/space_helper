@@ -210,12 +210,66 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertEqual(actual.children, expected.children)
     }
 
+    func testReplacementComparesLivePathsAcrossMovesAndReordering() throws {
+        let top = record("", directory: true)
+        let left = record("left", fileID: 2, directory: true)
+        let right = record("right", fileID: 3, directory: true)
+        let first = record("left/same", fileID: 4)
+        let second = record("right/same", fileID: 5)
+        let old = IndexStore(rootPath: root, records: [top, left, right, first, second, record("gone", fileID: 6)])
+        try snapshots.save(snapshots.makeSnapshot(from: old, fsEventsUUID: volume), to: url)
+        XCTAssertTrue(old.remove(at: root + "/gone"))
+        XCTAssertTrue(old.apply(record("left/same", fileID: 4, bytes: 7)))
+        let moved = record("moved", fileID: 2, directory: true)
+        XCTAssertTrue(old.move(from: left.path, to: moved.path, metadata: moved))
+        let renamed = record("moved/same", fileID: 4, bytes: 7)
+        let sibling = record("moved/\u{301}a", fileID: 7)
+        XCTAssertTrue(old.apply(sibling))
+        let fresh = IndexStore(rootPath: root, records: [top, right, second, moved, renamed])
+        XCTAssertTrue(fresh.apply(sibling))
+        XCTAssertTrue(old.hasSameContent(as: fresh))
+        XCTAssertTrue(fresh.hasSameContent(as: old))
+        let swapped = IndexStore(rootPath: root, records: [
+            top, right, moved, record("moved/same", fileID: 5), record("right/same", fileID: 4, bytes: 7)
+        ])
+        XCTAssertTrue(swapped.apply(sibling))
+        XCTAssertEqual(old.totals(at: root), swapped.totals(at: root))
+        XCTAssertFalse(old.hasSameContent(as: swapped))
+    }
+
+    func testReplacementRechecksAfterEitherSideChanges() throws {
+        let top = record("", directory: true)
+        let original = record("original", fileID: 2)
+        let live = IndexStore(rootPath: root, records: [top, original])
+        let replacement = IndexStore(rootPath: root, records: [top, original])
+        let work = try XCTUnwrap(live.prepareComparison(with: replacement, cancellation: ScanCancellation()))
+        let revision = live.revision
+        live.takeContents(from: replacement, comparison: work())
+        XCTAssertEqual(live.revision, revision)
+
+        for store in [live, replacement] {
+            let compare = try XCTUnwrap(live.prepareComparison(with: replacement, cancellation: ScanCancellation()))
+            let result = compare()
+            let path = try XCTUnwrap(store.childPaths(at: root).first)
+            let target = store === live ? "during-live" : "during-replacement"
+            let moved = record(target, fileID: 2)
+            XCTAssertTrue(store.move(from: path, to: moved.path, metadata: moved))
+            let before = live.revision
+            live.takeContents(from: replacement, comparison: result)
+            XCTAssertEqual(live.revision, before + 1)
+            XCTAssertEqual(live.records, replacement.records)
+        }
+    }
+
     func testLookupEvictionAfterGrowingAndShrinkingDirectory() throws {
-        let roots = (0..<820).map { record("d\($0)", fileID: UInt64(1000 + $0), directory: true) }
-        let files = (0..<32).map { record("d0/f\($0)", fileID: UInt64(2000 + $0)) }
-        let store = IndexStore(rootPath: root, records: [record("", directory: true)] + roots + files)
+        let roots = (0..<1700).map { record("d\($0)", fileID: UInt64(1000 + $0), directory: true) }
+        let files = (0..<32).map { record("d0/f\($0)", fileID: UInt64(4000 + $0)) }
+        let neighbors = (0..<8).map { record("d1/f\($0)", fileID: UInt64(5000 + $0)) }
+        let store = IndexStore(rootPath: root, records: [record("", directory: true)] + roots + files + neighbors)
         try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
         XCTAssertEqual(store.record(at: files[0].path), files[0])
+        XCTAssertEqual(store.record(at: neighbors[0].path), neighbors[0])
+        // Cross both thresholds, evict the original lookups, then reverse the move.
         let added = record("d0/new", fileID: 3000)
         XCTAssertTrue(store.apply(added))
         let moved = added.replacing(path: root + "/d1/new")
@@ -231,6 +285,7 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertNil(store.record(at: moved.path))
         XCTAssertNil(store.record(at: files[0].path))
         XCTAssertEqual(store.childPaths(at: root + "/d0"), Set(files.dropFirst().map(\.path) + [added.path]))
+        XCTAssertEqual(store.childPaths(at: root + "/d1"), Set(neighbors.map(\.path)))
     }
 
     func testCumulativeCheckpointAndCompactionAcrossRestarts() throws {
@@ -312,6 +367,114 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertThrowsError(try snapshots.load(from: url))
         try bytes.write(to: url, options: .atomic)
         XCTAssertEqual(try reopen().recordCount, 11001)
+    }
+
+    func testOnlyCachedIdenticalDecodedBytesCanReuseAnEncodedBlock() throws {
+        _ = try makeBase()
+        let previous = try MappedBinaryBase(url: url)
+        let column = BinaryColumn.logicalSizes
+        var sizes = [UInt64](repeating: 1, count: column.blockBytes / column.stride)
+        func copied(_ values: [UInt64]) -> Bool {
+            var written = 0
+            let hit = values.withUnsafeBytes { bytes in
+                previous.copyCachedBlock(column, at: 0, matching: bytes) { written = $0.count }
+            }
+            XCTAssertEqual(hit, written > 4)
+            return hit
+        }
+        XCTAssertFalse(copied(sizes))
+        XCTAssertEqual(previous.value(column, 1, as: UInt64.self), 1)
+        XCTAssertTrue(copied(sizes))
+        XCTAssertFalse(copied(Array(sizes.dropLast())))
+        sizes[sizes.count - 1] = 2
+        XCTAssertFalse(copied(sizes))
+    }
+
+    func testComparedRowsFollowAncestorMoveAndForgetReplacedBase() throws {
+        let folder = record("old", fileID: 2, directory: true)
+        let files = (1...2300).map { record("old/f\($0)", fileID: UInt64($0 + 10), bytes: UInt64($0)) }
+        let store = IndexStore(rootPath: root, records: [record("", directory: true), folder] + files)
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
+        let before = store.revision
+        for file in files { XCTAssertTrue(store.apply(file)) }
+        XCTAssertEqual(store.revision, before)
+        let renamed = record("new", fileID: 2, directory: true)
+        XCTAssertTrue(store.move(from: folder.path, to: renamed.path, metadata: renamed))
+        let same = record("new/f2300", fileID: 2310, bytes: 2300)
+        let moved = store.revision
+        XCTAssertTrue(store.apply(same))
+        XCTAssertEqual(store.revision, moved)
+        let changed = record("new/f2300", fileID: 2310, bytes: 5000)
+        let expected = try XCTUnwrap(store.totals(at: root)).allocatedSize + 2700
+        XCTAssertTrue(store.apply(changed))
+        XCTAssertTrue(store.apply(same))
+        XCTAssertTrue(store.apply(changed))
+        XCTAssertEqual(store.totals(at: root)?.allocatedSize, expected)
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
+        let saved = store.revision
+        XCTAssertTrue(store.apply(changed))
+        XCTAssertEqual(store.revision, saved)
+        XCTAssertTrue(store.remove(at: changed.path))
+        XCTAssertTrue(store.apply(same))
+        XCTAssertEqual(store.record(at: same.path), same)
+        XCTAssertEqual(store.totals(at: root)?.allocatedSize, expected - 2700)
+        XCTAssertEqual(try reopen().record(at: changed.path), changed)
+    }
+
+    func testResidentPrefixAcrossAppendMoveIdentityChangeAndShrinkingParentRange() throws {
+        let blockRows = BinaryColumn.parents.blockBytes / BinaryColumn.parents.stride
+        let store = try makeBase(count: blockRows - 1)
+        let original = try Data(contentsOf: url)
+        let added = record("added", fileID: 100_000, directory: true)
+        XCTAssertTrue(store.apply(added))
+        let moved = record("added/name-1", fileID: 11)
+        XCTAssertTrue(store.move(from: root + "/file-1", to: moved.path, metadata: moved))
+        let replaced = record("file-40000", fileID: 100_001, bytes: 23)
+        XCTAssertTrue(store.apply(replaced))
+        let saved = try snapshots.write(snapshots.makeFrozenSnapshot(from: store, fsEventsUUID: volume), to: url)
+        let prepared = IndexStore(mappedBase: saved.base)
+        let reopened = try reopen()
+        for result in [prepared, reopened] {
+            XCTAssertEqual(result.recordCount, blockRows + 1)
+            XCTAssertEqual(result.record(at: moved.path), moved)
+            XCTAssertNil(result.record(at: root + "/file-1"))
+            XCTAssertEqual(result.record(at: replaced.path), replaced)
+            XCTAssertEqual(result.totals(at: root), store.totals(at: root))
+            XCTAssertEqual(result.totals(at: added.path)?.fileCount, 1)
+        }
+
+        // Retain the exact parent block from the larger snapshot in a smaller
+        // one. The moved row now references the first out-of-bounds ID.
+        let larger = try Data(contentsOf: url)
+        let columns = MappedBinaryBase.storedColumns
+        let slot = try XCTUnwrap(columns.firstIndex(of: .parents))
+        func parentColumn(_ data: Data) -> (lengthOffset: Int, bytes: Range<Int>) {
+            data.withUnsafeBytes { buffer in
+                let metadata = [36, 48, 88].reduce(0) { $0 + Int(buffer.loadUnaligned(fromByteOffset: $1, as: UInt32.self)) }
+                let index = MappedBinaryBase.headerSize + metadata
+                func length(_ i: Int) -> Int { Int(buffer.loadUnaligned(fromByteOffset: index + i * 8, as: UInt64.self)) }
+                let start = (0..<slot).reduce(index + columns.count * 8) { $0 + length($1) }
+                return (index + slot * 8, start..<(start + length(slot)))
+            }
+        }
+        let from = parentColumn(larger).bytes.lowerBound
+        let word = larger.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: from, as: UInt32.self) }
+        let length = 4 + Int(word & ~SnapshotBlock.compressedFlag)
+        let target = parentColumn(original)
+        var damaged = original
+        damaged.replaceSubrange(target.bytes, with: larger[from..<(from + length)])
+        withUnsafeBytes(of: UInt64(length)) {
+            damaged.replaceSubrange(target.lengthOffset..<(target.lengthOffset + 8), with: $0)
+        }
+        var digest = SHA256()
+        digest.update(data: damaged.dropFirst(MappedBinaryBase.headerSize))
+        digest.update(data: damaged.prefix(MappedBinaryBase.digestOffset))
+        damaged.replaceSubrange(MappedBinaryBase.digestOffset..<MappedBinaryBase.headerSize, with: Data(digest.finalize()))
+        let smaller = directory.appendingPathComponent("smaller.shidx")
+        try damaged.write(to: smaller)
+        XCTAssertThrowsError(try MappedBinaryBase(url: smaller, reusingValidationFrom: saved.base)) { error in
+            XCTAssertEqual(error.localizedDescription, "Snapshot parent is out of range")
+        }
     }
 
     func testBlockValidationReuseStillRejectsChangedCompressedBytes() throws {
@@ -495,7 +658,16 @@ final class SnapshotDeltaTests: XCTestCase {
     }
 
     func testFullSavePublishesReplayedUpdatesButKeepsFrozenDiskCursor() throws {
+        try checkFullSaveReplay(updateCount: 64)
+    }
+
+    func testSingleChangeAlsoReplaysOffTheIndexQueue() throws {
+        try checkFullSaveReplay(updateCount: 1)
+    }
+
+    private func checkFullSaveReplay(updateCount: Int) throws {
         let store = try makeBase()
+        let lastPath = root + "/file-\(updateCount)"
         let log = directory.appendingPathComponent("background-replay.jsonl")
         let recorder = try DiagnosticsRecorder(url: log)
         let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: volume, diagnostics: recorder)
@@ -512,7 +684,7 @@ final class SnapshotDeltaTests: XCTestCase {
             while !controller.currentStatus().isSaving && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
             XCTAssertTrue(controller.currentStatus().isSaving)
             controller.withStore { live in
-                for i in 1...64 {
+                for i in 1...updateCount {
                     XCTAssertTrue(live.apply(record("file-\(i)", fileID: UInt64(10 + i), bytes: 43)))
                 }
                 live.setLastEventID(105)
@@ -524,14 +696,14 @@ final class SnapshotDeltaTests: XCTestCase {
         recorder.flush()
         let entries = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
         let save = try XCTUnwrap(entries.first(where: { $0.contains("\"category\":\"save\"") }))
-        XCTAssertTrue(save.contains("\"backgroundReplayCount\":\"64\""))
+        XCTAssertTrue(save.contains("\"backgroundReplayCount\":\"\(updateCount)\""))
         XCTAssertTrue(save.contains("\"installed\":\"true\""))
         XCTAssertEqual(controller.currentStatus().checkpointEventID, 70)
         XCTAssertEqual(try reopen().lastEventID, 70)
-        XCTAssertEqual(try reopen().record(at: root + "/file-64")?.logicalSize, 1)
+        XCTAssertEqual(try reopen().record(at: lastPath)?.logicalSize, 1)
         controller.withStore { live in
             XCTAssertEqual(live.lastEventID, 105)
-            XCTAssertEqual(live.record(at: root + "/file-64")?.logicalSize, 43)
+            XCTAssertEqual(live.record(at: lastPath)?.logicalSize, 43)
         }
         try controller.flushCheckpoint()
         let resumed = try reopen()

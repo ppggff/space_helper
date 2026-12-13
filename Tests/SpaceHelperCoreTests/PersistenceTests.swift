@@ -1,4 +1,5 @@
 import XCTest
+import os
 @testable import SpaceHelperCore
 
 final class PersistenceTests: XCTestCase {
@@ -191,6 +192,57 @@ final class PersistenceTests: XCTestCase {
         try controller.saveSnapshot(to: snapshotURL)
         XCTAssertTrue(snapshotContains(second.path, at: snapshotURL))
         controller.stop()
+    }
+
+    func testStoppedCalibrationCannotInstallOrClearItsSuccessor() throws {
+        let root = try XCTUnwrap(temporaryDirectory)
+        let file = root.appendingPathComponent("value")
+        try Data("old".utf8).write(to: file)
+        let store = IndexStore(rootPath: root.path, records: try DirectoryScanner().scan(root: root.path).records)
+        let original = store.records
+        let first = OSAllocatedUnfairLock(initialState: true)
+        let entered = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0), releaseNext = DispatchSemaphore(value: 0)
+        let scanner = DirectoryScanner(excludedPaths: [], scanStartedObserver: {
+            let release = first.withLock { isFirst in
+                defer { isFirst = false }
+                return isFirst ? releaseFirst : releaseNext
+            }
+            entered.signal()
+            _ = release.wait(timeout: .now() + 10)
+        }, scanFinishedObserver: nil)
+        let controller = IndexController(rootPath: root.path, store: store, scanner: scanner)
+        defer { releaseFirst.signal(); releaseNext.signal(); controller.stop() }
+        try Data("new value".utf8).write(to: file)
+        let stopped = expectation(description: "stopped scan returned")
+        DispatchQueue.global(qos: .utility).async {
+            defer { stopped.fulfill() }
+            do {
+                let installed = try controller.rebuild()
+                XCTAssertFalse(installed)
+            } catch { XCTFail("Stopping calibration reported an error: \(error)") }
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        controller.stop()
+        XCTAssertFalse(controller.currentStatus().isRebuilding)
+
+        let completed = expectation(description: "successor installed")
+        DispatchQueue.global(qos: .utility).async {
+            defer { completed.fulfill() }
+            do {
+                let installed = try controller.rebuild()
+                XCTAssertTrue(installed)
+            } catch { XCTFail("Second calibration failed: \(error)") }
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        releaseFirst.signal()
+        wait(for: [stopped], timeout: 5)
+        XCTAssertTrue(controller.currentStatus().isRebuilding)
+        XCTAssertEqual(controller.withStore { $0.records }, original)
+        releaseNext.signal()
+        wait(for: [completed], timeout: 5)
+        XCTAssertFalse(controller.currentStatus().isRebuilding)
+        XCTAssertEqual(store.record(at: file.path), try DirectoryScanner().metadata(at: file.path))
     }
 
     func testBackgroundRebuildAllowsQueriesAndChangesBeforeInstall() throws {

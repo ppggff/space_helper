@@ -2,6 +2,43 @@ import XCTest
 @testable import SpaceHelperCore
 
 final class CompactColumnsTests: XCTestCase {
+    func testLookupRecencyMatchesWeightedOrderAndReusesSlots() throws {
+        let limit = 11
+        var cache = LookupRecency(limit: limit)
+        var order: [UInt32] = []
+        var slots: [UInt32: Int] = [:]
+        func cost(_ id: UInt32) -> Int { id.isMultiple(of: 3) ? 2 : 1 }
+        for step in 0..<4_096 {
+            if step == 2_000 {
+                cache.removeAll()
+                order.removeAll()
+                slots.removeAll()
+            }
+            let id = UInt32((step * 103 + step / 11) % (step.isMultiple(of: 4) ? 3 : 29))
+            if let slot = slots[id] {
+                order.removeAll { $0 == id }
+                if step.isMultiple(of: 5) {
+                    cache.remove(slot, cost: cost(id))
+                    slots.removeValue(forKey: id)
+                    continue
+                }
+                cache.touch(slot)
+            } else {
+                let slot = cache.insert(id, cost: cost(id))
+                XCTAssertTrue((1...limit + 1).contains(slot))
+                XCTAssertFalse(slots.values.contains(slot))
+                slots[id] = slot
+            }
+            order.append(id)
+            while order.reduce(0, { $0 + cost($1) }) > limit {
+                let oldest = order.removeFirst()
+                XCTAssertEqual(cache.victim, oldest)
+                cache.remove(try XCTUnwrap(slots.removeValue(forKey: oldest)), cost: cost(oldest))
+            }
+            XCTAssertNil(cache.victim)
+        }
+    }
+
     func testDirectoryInodesDeduplicatesAcrossGrowthAndIntegerWidths() {
         let upper = UInt64(UInt32.max) + 1
         let special: [UInt64] = [0, 1, upper - 1, upper, upper + 1, UInt64.max]
@@ -45,6 +82,28 @@ final class CompactColumnsTests: XCTestCase {
         XCTAssertEqual(reversedRows, Array(directoryRows.reversed()))
         XCTAssertEqual(reversedRanks, Array(directoryRows.indices.reversed()))
 
+    }
+
+    func testReusingRankAndIntegerPrefixesKeepsTailIndependent() {
+        var ranks = DirectoryRanks()
+        for row in 0..<513 { ranks.append(isDirectory: row.isMultiple(of: 3)) }
+        var shorter = ranks.prefix(rows: 256)
+        XCTAssertEqual(shorter.directoryCount, 86)
+        shorter.append(isDirectory: true)
+        XCTAssertEqual(shorter[256], 86)
+        XCTAssertEqual(ranks[256], -1)
+        XCTAssertEqual(shorter.rank(before: 257), 87)
+
+        let values = [UInt64](repeating: 97, count: 256) + (0..<512).map { UInt64($0) * 10_000_000 }
+        var column = SnapshotResidentColumn()
+        values.withUnsafeBytes { column.append($0, as: UInt64.self) }
+        for cut in [0, 256, 512, 768] {
+            var prefix = column.prefix(rows: cut)
+            let suffix = [UInt64.max, 0, 42]
+            suffix.withUnsafeBytes { prefix.append($0, as: UInt64.self) }
+            XCTAssertEqual((0..<(cut + suffix.count)).map { prefix[$0] }, Array(values.prefix(cut)) + suffix)
+        }
+        XCTAssertEqual(values.indices.map { column[$0] }, values)
     }
 
     func testLargeColumnGrowthAndMutationPreserveFrozenRows() {

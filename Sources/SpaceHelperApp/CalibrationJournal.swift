@@ -36,6 +36,16 @@ struct CalibrationJournal: Codable, Sendable {
         return lastFullCalibrationDate.map { date.timeIntervalSince($0) >= interval } ?? true
     }
 
+    // The snapshot and the scheduling journal are independent. History replay may
+    // finish after start() returns. Never replace an existing retry or partial scan.
+    func restorableFullDate(from status: MonitoringStatus, at now: Date) -> Date? {
+        guard lastFullCalibrationDate == nil, lastPartialCalibrationDate == nil, nextFullCalibrationDate == nil,
+              status.isWatching, status.isCaughtUp, status.eventQueueCaughtUp,
+              !status.isWaitingForStartupHistory, !status.isRebuilding, !status.hasIncompleteSubtrees,
+              let date = status.lastCalibrationDate, date <= now else { return nil }
+        return date
+    }
+
     func isRisky(_ metadata: FileMetadata) -> Bool {
         localRecords[String(metadata.identity.fileID)]?.isRisky ?? false
     }

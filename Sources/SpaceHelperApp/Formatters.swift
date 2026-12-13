@@ -1,8 +1,32 @@
 import Foundation
+import os
+
+// A change in the panel total can redraw every percentage while most row
+// sizes stay the same. Keep exact values separate for each display locale.
+private final class ByteCountLabels: Sendable {
+    private let labels = OSAllocatedUnfairLock(initialState: [Int64: String]())
+    private let locale: Locale
+
+    init(locale: Locale) { self.locale = locale }
+
+    func label(for bytes: Int64) -> String {
+        if let cached = labels.withLock({ $0[bytes] }) { return cached }
+        let label = bytes.formatted(.byteCount(style: .file, spellsOutZero: false).locale(locale))
+        labels.withLock {
+            if $0.count >= 512 { $0.removeAll(keepingCapacity: true) }
+            $0[bytes] = label
+        }
+        return label
+    }
+}
 
 extension InterfaceLanguage {
+    private static let englishByteLabels = ByteCountLabels(locale: InterfaceLanguage.english.locale)
+    private static let chineseByteLabels = ByteCountLabels(locale: InterfaceLanguage.simplifiedChinese.locale)
+
     func bytes(_ value: Int64) -> String {
-        max(0, value).formatted(.byteCount(style: .file, spellsOutZero: false).locale(locale))
+        let labels = self == .english ? Self.englishByteLabels : Self.chineseByteLabels
+        return labels.label(for: max(0, value))
     }
 
     func signedBytes(_ value: Int64) -> String {

@@ -6,6 +6,18 @@ struct DirectoryRanks {
     private(set) var count = 0
     private(set) var directoryCount = 0
 
+    func prefix(rows: Int) -> Self {
+        precondition(rows.isMultiple(of: 32) && rows <= count)
+        var result = Self()
+        result.count = rows
+        result.directoryCount = rank(before: rows)
+        result.tail = UInt64(result.directoryCount) << 32
+        words.withUnsafeBufferPointer {
+            result.words.append(contentsOf: UnsafeBufferPointer(rebasing: $0.prefix(rows / 32)))
+        }
+        return result
+    }
+
     mutating func reserveCapacity(_ minimum: Int) {
         words.reserveCapacity((minimum + 31) / 32)
     }

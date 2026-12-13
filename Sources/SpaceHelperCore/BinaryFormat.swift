@@ -170,20 +170,53 @@ final class MappedBinaryBase {
         let address = UnsafeRawPointer(raw)
         do {
             let layout = try Layout(address: address, count: byteCount)
-            var kinds = Data(capacity: (layout.records + 3) / 4)
+            var kinds = Data()
             var nameOffsets = SnapshotResidentColumn()
             var parents = SnapshotResidentColumn()
             var devices = SnapshotResidentColumn()
             var inodes = SnapshotResidentColumn()
             var ranks = DirectoryRanks()
-            nameOffsets.reserveCapacity(layout.records)
-            parents.reserveCapacity(layout.records)
-            inodes.reserveCapacity(layout.records)
-            ranks.reserveCapacity(layout.records)
             var end: UInt32 = 0
             try Self.validateColdBlocks(layout.columns, address: address, byteCount: byteCount, previous: previous)
             for column in Self.storedColumns where column.loadsAtOpen {
-                for block in layout.columns[Int(column.rawValue)] {
+                let blocks = layout.columns[Int(column.rawValue)]
+                var first = 0
+                // Old parent IDs were validated against the old row count.
+                // A smaller snapshot must recheck them against the new bound.
+                if let previous, column != .parents || layout.records >= previous.recordCount {
+                    let old = previous.columns[Int(column.rawValue)]
+                    while first < blocks.count, first < old.count,
+                          previous.matches(old[first], blocks[first], at: address) {
+                        first += 1
+                    }
+                    if first > 0 {
+                        let rows = first == blocks.count ? layout.records : first * (column.blockBytes / column.stride)
+                        let complete = rows == previous.recordCount
+                        switch column {
+                        case .nameLengths:
+                            nameOffsets = complete ? previous.nameOffsets : previous.nameOffsets.prefix(rows: rows)
+                            end = previous.nameOffset(rows)
+                        case .parents: parents = complete ? previous.parents : previous.parents.prefix(rows: rows)
+                        case .deviceIDs: devices = complete ? previous.devices : previous.devices.prefix(rows: rows)
+                        case .fileIDs: inodes = complete ? previous.inodes : previous.inodes.prefix(rows: rows)
+                        case .kinds:
+                            kinds = complete ? previous.kinds : previous.kinds.subdata(in: 0..<(rows / 4))
+                            ranks = complete ? previous.directoryRanks : previous.directoryRanks.prefix(rows: rows)
+                        default: preconditionFailure("Unexpected resident column")
+                        }
+                    }
+                }
+                guard first < blocks.count else { continue }
+                switch column {
+                case .nameLengths: nameOffsets.reserveCapacity(layout.records)
+                case .parents: parents.reserveCapacity(layout.records)
+                case .fileIDs: inodes.reserveCapacity(layout.records)
+                case .kinds:
+                    kinds.reserveCapacity((layout.records + 3) / 4)
+                    ranks.reserveCapacity(layout.records)
+                default: break
+                }
+                for block in blocks[first...] {
                     let data = try block.decode(from: address, column: column)
                     switch column {
                     case .nameLengths:
@@ -261,6 +294,11 @@ final class MappedBinaryBase {
         }
     }
 
+    private func matches(_ old: SnapshotBlockLocation, _ new: SnapshotBlockLocation, at source: UnsafeRawPointer) -> Bool {
+        old.compressed == new.compressed && old.decodedBytes == new.decodedBytes && old.storedBytes == new.storedBytes
+            && memcmp(address + old.offset, source + new.offset, new.storedBytes) == 0
+    }
+
     private static func validateColdBlocks(
         _ columns: [[SnapshotBlockLocation]], address: UnsafeRawPointer, byteCount: Int, previous: MappedBinaryBase?
     ) throws {
@@ -275,8 +313,7 @@ final class MappedBinaryBase {
                     let old = oldBlocks[index]
                     // The whole new file was authenticated above. Reuse the
                     // decode check only for identical bytes in this column.
-                    if old.compressed, old.decodedBytes == block.decodedBytes, old.storedBytes == block.storedBytes,
-                       memcmp(previous.address + old.offset, address + block.offset, block.storedBytes) == 0 {
+                    if previous.matches(old, block, at: address) {
                         return nil
                     }
                 }
@@ -468,6 +505,20 @@ final class MappedBinaryBase {
         }
     }
 
+    // Partial spans generally left this block in cache. Never decompress a
+    // block for the comparison, particularly after a deletion shifts the rows.
+    func copyCachedBlock(_ column: BinaryColumn, at index: Int, matching bytes: UnsafeRawBufferPointer,
+                         to write: (UnsafeRawBufferPointer) throws -> Void) rethrows -> Bool {
+        let locations = columns[Int(column.rawValue)]
+        guard locations.indices.contains(index) else { return false }
+        let block = locations[index]
+        guard block.compressed, block.decodedBytes == bytes.count,
+              let data = blockCache.cached(column, index: block.cacheIndex),
+              data.withUnsafeBytes({ memcmp($0.baseAddress!, bytes.baseAddress!, bytes.count) == 0 }) else { return false }
+        try write(.init(start: address + block.offset - 4, count: block.storedBytes + 4))
+        return true
+    }
+
     private func block(_ column: BinaryColumn, at index: Int) -> Data {
         let location = columns[Int(column.rawValue)][index]
         return blockCache.data(for: column, index: location.cacheIndex) {
@@ -598,6 +649,10 @@ private final class SnapshotBlockCache {
 
     private let lock = NSLock()
     private var entries = [[Entry]](repeating: [], count: BinaryColumn.allCases.count + 1)
+
+    func cached(_ column: BinaryColumn, index: Int) -> Data? {
+        lock.withLock { entries[Int(column.rawValue)].first { $0.index == index }?.data }
+    }
 
     func data(for column: BinaryColumn, index: Int, decode: () -> Data) -> Data {
         let key = Int(column.rawValue)

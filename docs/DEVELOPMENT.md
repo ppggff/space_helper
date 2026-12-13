@@ -114,6 +114,19 @@ Scripts/run_startup_volume_test.sh 300
 
 `--query` 可省略。输出扫描 JSON 和每次搜索耗时。完整基准脚本为 `Scripts/run_benchmarks.sh [fixture] [runs] [directories] [files-per-directory]`，默认生成 256×390 文件；百万级复现使用 `Scripts/run_benchmarks.sh benchmarks/fixtures/synthetic-1m 2 1000 1000`。
 
+对比两个已构建版本的日常事件处理开销，传入各自的 `Contents/MacOS/space-helper-app` 可执行文件。先构建用于生成初始索引的 CLI。
+
+```sh
+swift build -c release --product space-helper
+python3 Scripts/measure_event_cpu.py "$BASELINE" "$CANDIDATE" --seconds 25
+```
+
+脚本创建 128 个目录、每目录 384 个文件的临时数据集。两个应用通过 `--test-api` 读取同一份刚生成、没有独立校准记录的快照，各用独立状态接收真实文件事件。两边追平后开始计时，分别测量隐藏窗口刚启动的一段时间、继续静置、每秒两次分散写入、每秒集中写入 64 和 128 个文件、前台模型每秒集中写入 64 个文件、保持前台模型静置。第二轮交换启动顺序并重新扫描。
+
+输出逐行 JSON，CPU 以单核为 100%，每秒采样一次物理内存。用 `proc_pid_rusage` 的指令计数差除以阶段耗时，作为主频波动时的辅助指标。系统没有返回指令数时该字段为 `null`。每段检查追平状态、记录数和分配量，并报告游标是否相同，最后核对所有根目录行。此测试不渲染窗口。默认两轮计时共 350 秒，生成数据和等待追平另计。
+
+加 `--restart` 可在首个测量阶段结束后让两个实例分别停止并重新打开刚保存的索引，再测其余阶段。用这个选项对比已有校准计划的情况时，应给第一阶段留出足够时间完成启动工作。
+
 去重口径偏差使用 `Scripts/measure_clone_bias.sh [SIZE_MB] [WORK_DIR]`：在独立目录构造无共享、hard link、整文件 clone、partial clone 和混合家族五种数据集，用卷可用空间差作为物理占用真值，输出 raw / 去重后 / 可释放三个口径的误差 CSV 到 `benchmarks/results/clone-bias-*.csv`（不提交）。
 
 驻留采样使用 `Scripts/measure_watch.sh ROOT SNAPSHOT [SECONDS] [--exclude PATH ...]`，结果写入不提交的 `benchmarks/results/watch-*.csv`，字段为秒数、RSS KiB 和 VSZ KiB。该脚本会构建 Release 并运行真实监听，采样 CSV 自动排除。
@@ -214,6 +227,7 @@ Scripts/
   generate_benchmark_fixture.py
   run_benchmarks.sh
   measure_watch.sh
+  measure_event_cpu.py
   run_soak.sh
   run_startup_volume_test.sh  # 启动卷诊断、资源采样和快照重启
   package_app.sh
@@ -299,7 +313,7 @@ docs/
 - 加载验证只读映射的 SHA-256、块尺寸和记录引用。父记录、名称偏移和身份列按组缩窄驻留，其他列按需解码并限制缓存大小。
 - `firstChildByParent` 使用按 record ID 直接索引的 `Int32` 数组；纯 mmap 基线重建走无 override/tombstone 字典检查的专用路径。
 - 基线元数据修改进入 `overrides`，目录汇总修改进入 `totalsOverrides`。
-- 完整定时保存通过 `copyForSnapshot` 冻结写时复制视图，在索引队列外完成写入、校验、映射及子项链和身份索引的构建。队列内只回放冻结以来实际提交的新增、更新、删除和移动，然后接管新基线。切换保留实时覆盖状态、校准时间及已确认的事件游标。
+- 完整定时保存通过 `copyForSnapshot` 冻结写时复制视图，在索引队列外完成写入、校验、映射及子项链和身份索引的构建。后台取出已提交的并发变更并按原顺序回放到尚未发布的新基线，即使只有一条也交给后台处理。切换时在索引队列内验证保存代次和日志，只补齐随后提交的变更。切换保留实时覆盖状态、校准时间及已确认的事件游标。
 - 超过 16,384 个变更工作单位、基线已被替换或回放失败时保留实时索引。磁盘文件仍是冻结时刻的一致快照。放弃安装后的后台压缩重试至少间隔 30 秒，退出时仍保存当前状态。
 - 普通周期保存等待事件队列、延迟任务和深扫稳定；恢复/深扫期间只保留保存意图。overlay 超限仍可强制后台保存，显式和停止保存不等待空闲。
 - 默认保存间隔为 300 秒，overlay 压力上限为 100,000 次新增/删除/覆盖/汇总变更；使用 `overlayMutationCount`，不能只统计 appended。
@@ -309,7 +323,8 @@ docs/
 - 保存仅写存活记录并重映射 parent ID。当前读写 V6。`MonitoringStatus` 提供读取、写入、校验、发布耗时和最近全量校准时间。
 - 对解码后至少 1 MiB 的当前格式基线，常规保存及退出优先原子替换同目录的 `.shidx.delta`。其中包括自基线以来的累计变更、覆盖范围、校准日期和已核对游标。超限时写完整基线。备份最新状态需在应用退出后一起复制基线和增量。详细格式与故障恢复见 [二进制索引格式](BINARY_FORMAT.md)。
 - `recordCount` 使用随 append/delete/rebuild 同步维护的 O(1) 存活计数，禁止在每批事件或 UI 读取时全量扫描。
-- 每个索引的目录名称缓存分两组。子项不超过 32 个的目录最多缓存 768 个，其余目录最多缓存 256 个。目录跨过阈值时迁移分组，重建基线时清空。不得用无界全路径字典替代。
+- 每个索引的目录名称缓存分两组。小目录共享 1,536 个名额，至多 8 项的目录占 1 个名额，9 至 32 项占 2 个，小目录合计至多 24,576 行。更大的目录最多缓存 256 个。每组用 `LookupRecency` 维护访问顺序，淘汰时直接取最久未使用的目录。目录跨过阈值时调整，重建基线时清空。不得用无界全路径字典替代。
+- 直接事件按基线行号缓存最近两批已核对的原始属性，每批最多 1,024 行。缓存不保留路径，覆盖记录优先，切换基线时清空。整页目录核对绕过此缓存。没有深扫、且涉及 32 至 1,024 个父目录时，先按行号预读尚未缓存的父目录属性，实际读取文件系统与应用变更的顺序不变。
 - 当前目录页只跟踪可能影响本页的变更。移动同时检查来源和目标，上级目录被替换、增量超过 128 个工作单位或影响超过 32 行时退回整页读取。
 - 目录核对每批最多 4,096 行。只有当前批实际涉及的大小列数据块超过单列缓存容量时，才按存储顺序预读本批剩余行。应用变更前仍按实时名称检查行号和覆盖状态。批量删除只复用同级链的前驱提示，事件、历史与保存日志顺序保持一致。
 - `records`、`orderedRecords`、`totals`、`children` 是兼容和测试用的物化视图。生产热路径使用 `record(at:)`、`totals(at:)`、`childPaths(at:)` 和 `search`，避免全量分配；搜索和计数直接跳过 tombstone，不创建完整 `liveRecordIDs`。
