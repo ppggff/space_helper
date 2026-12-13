@@ -646,7 +646,7 @@ public final class IndexController: @unchecked Sendable {
             lastSaveTime = Date()
             status.completedSaveCount += 1
             recordSaveDiagnostics(writeMilliseconds: result.writeMilliseconds, mapMilliseconds: result.mapMilliseconds,
-                                  revision: checkpoint.revision, installed: false)
+                                  revision: checkpoint.revision, installed: false, installReason: "termination")
             return (result.base, checkpoint.changes)
         }
     }
@@ -1104,7 +1104,10 @@ public final class IndexController: @unchecked Sendable {
         }
         let result = try snapshotStore.write(snapshotStore.makeSnapshot(from: store, fsEventsUUID: uuid), to: snapshotURL)
         let publishStarted = Date()
-        if installBase { store.installSavedBase(IndexStore(mappedBase: result.base)) }
+        var installReason: String?
+        let installed = installBase && store.installSavedBase(IndexStore(mappedBase: result.base)) {
+            installReason = $0.rawValue
+        }
         lastSavedRevision = store.revision
         lastSavedEventID = store.lastEventID
         lastSaveTime = Date()
@@ -1116,7 +1119,8 @@ public final class IndexController: @unchecked Sendable {
         status.lastSavePublishDurationMilliseconds = Date().timeIntervalSince(publishStarted) * 1000
         status.completedSaveCount += 1
         recordSaveDiagnostics(writeMilliseconds: result.writeMilliseconds, mapMilliseconds: result.mapMilliseconds,
-                              revision: store.revision, installed: installBase)
+                              revision: store.revision, installed: installed,
+                              installReason: installBase ? installReason : "termination")
     }
 
     private func deltaForSave(volumeUUID: String?) -> SnapshotDelta? {
@@ -1135,7 +1139,7 @@ public final class IndexController: @unchecked Sendable {
         status.lastSavePublishDurationMilliseconds = 0
         status.completedSaveCount += 1
         recordSaveDiagnostics(writeMilliseconds: status.lastSaveWriteMilliseconds, mapMilliseconds: 0,
-                              revision: revision, installed: false, format: "delta")
+                              revision: revision, installed: false, format: "delta", installReason: "delta")
     }
 
     private var hasUnsettledEventWork: Bool {
@@ -1201,7 +1205,7 @@ public final class IndexController: @unchecked Sendable {
         let delta = deltaForSave(volumeUUID: uuid)
         let snapshot = snapshotStore.makeFrozenSnapshot(from: store, fsEventsUUID: uuid)
         let savedEventID = snapshot.lastEventID
-        let changes = store.beginSaveChanges()
+        let changes = store.beginSaveChanges(coalesceUpdates: true)
         saveGeneration &+= 1
         let saveGeneration = saveGeneration
         let checkpoint = InFlightCheckpoint(url: snapshotURL, generation: saveGeneration, revision: revision,
@@ -1232,7 +1236,7 @@ public final class IndexController: @unchecked Sendable {
                     }
                     return
                 }
-                let result = try self.snapshotStore.write(snapshot, to: snapshotURL)
+                let result = try self.snapshotStore.write(snapshot, to: snapshotURL, background: true)
                 checkpoint.commit.withLock { $0 = .full(result) }
                 checkpoint.written.leave()
                 if checkpoint.skipPreparation.isCancelled {
@@ -1240,34 +1244,49 @@ public final class IndexController: @unchecked Sendable {
                     return
                 }
                 let prepareStarted = Date()
-                let prepared = IndexStore(mappedBase: result.base)
+                let prepared = IndexStore(backgroundSave: result)
                 let prepareMilliseconds = Date().timeIntervalSince(prepareStarted) * 1000
                 // Stop and rebuild may wait on saveGroup from the index queue.
                 // Release it before obtaining the replay prefix. From this point
                 // the worker owns only an unpublished index, with no more writes.
                 self.saveGroup.leave()
-                var replay = self.queue.sync { () -> IndexStore.SaveReplay? in
-                    guard saveGeneration == self.saveGeneration, self.snapshotURL == snapshotURL else { return nil }
-                    return self.store.prepareSaveReplay(onto: prepared, changes: changes)
+                var replay: IndexStore.SaveReplay?
+                var replayMilliseconds = 0.0
+                // One catch-up pass can take a substantial tail off the read
+                // queue. Bound the passes so a continuous stream cannot delay
+                // publication indefinitely. The queue commits any final tail.
+                for _ in 0..<2 {
+                    guard var next = self.queue.sync(execute: { () -> IndexStore.SaveReplay? in
+                        guard saveGeneration == self.saveGeneration, self.snapshotURL == snapshotURL else { return nil }
+                        return self.store.prepareSaveReplay(onto: prepared, changes: changes, after: replay)
+                    }) else { break }
+                    let replayStarted = ProcessInfo.processInfo.systemUptime
+                    next.run()
+                    replayMilliseconds += (ProcessInfo.processInfo.systemUptime - replayStarted) * 1000
+                    replay = next
+                    if !next.succeeded { break }
                 }
-                let replayStarted = ProcessInfo.processInfo.systemUptime
-                replay?.run()
-                let replayMilliseconds = (ProcessInfo.processInfo.systemUptime - replayStarted) * 1000
                 let publishQueuedAt = Date()
-                self.queue.async { [replay] in
+                self.queue.async { [replay, replayMilliseconds] in
                     let publishStarted = Date()
                     guard saveGeneration == self.saveGeneration else { return }
                     self.inFlightCheckpoint = nil
                     self.saveInProgress = false
                     var installed = false
+                    var installReason: String?
+                    let remaining = max(0, changes.count - (replay?.count ?? 0))
                     if self.snapshotURL == snapshotURL {
                         let unchanged = self.store.revision == revision
-                        installed = self.store.installSavedBase(prepared, changes: changes, replayed: replay)
+                        installed = self.store.installSavedBase(prepared, changes: changes, replayed: replay) {
+                            installReason = $0.rawValue
+                        }
                         self.compactionRetryDate = installed ? .distantPast : Date().addingTimeInterval(30)
                         self.lastSavedEventID = savedEventID
                         self.lastSavedRevision = unchanged && installed ? self.store.revision : revision
                         self.lastSaveTime = Date()
                         self.status.lastCalibrationDate = self.store.lastCalibrationDate
+                    } else {
+                        installReason = "targetChanged"
                     }
                     self.status.lastSaveWriteMilliseconds = result.writeMilliseconds
                     self.status.lastSaveMapMilliseconds = result.mapMilliseconds
@@ -1276,7 +1295,8 @@ public final class IndexController: @unchecked Sendable {
                     self.status.lastSavePublishDurationMilliseconds = Date().timeIntervalSince(publishStarted) * 1000
                     self.recordSaveDiagnostics(writeMilliseconds: result.writeMilliseconds, mapMilliseconds: result.mapMilliseconds,
                                                revision: revision, prepareMilliseconds: prepareMilliseconds, installed: installed,
-                                               replayCount: replay?.count ?? 0, replayMilliseconds: replayMilliseconds)
+                                               replayCount: replay?.count ?? 0, replayMilliseconds: replayMilliseconds,
+                                               installReason: installReason, journalWork: changes.work, remaining: remaining)
                     self.scheduleSaveLocked()
                 }
             } catch {
@@ -1294,13 +1314,16 @@ public final class IndexController: @unchecked Sendable {
 
     private func recordSaveDiagnostics(writeMilliseconds: Double, mapMilliseconds: Double, revision: UInt64,
                                        prepareMilliseconds: Double = 0, installed: Bool = true, format: String = "full",
-                                       replayCount: Int = 0, replayMilliseconds: Double = 0) {
+                                       replayCount: Int = 0, replayMilliseconds: Double = 0,
+                                       installReason: String? = nil, journalWork: Int = 0, remaining: Int = 0) {
         var event = DiagnosticsEvent(category: "save")
         event.records = store.recordCount
         event.revision = revision
         event.durationMilliseconds = writeMilliseconds
         event.queueWaitMilliseconds = mapMilliseconds
         event.details = ["format": format, "completedSaves": String(status.completedSaveCount), "installed": String(installed),
+                         "installReason": installReason ?? "installed", "journalWork": String(journalWork),
+                         "publishReplayCount": String(remaining),
                          "prepareMilliseconds": String(prepareMilliseconds),
                          "backgroundReplayCount": String(replayCount), "backgroundReplayMilliseconds": String(replayMilliseconds),
                          "publishWaitMilliseconds": String(status.lastSavePublishQueueWaitMilliseconds),
@@ -1970,14 +1993,16 @@ public final class IndexController: @unchecked Sendable {
         let previous = store.prepareUpdates(ordered) { $0.metadata }
         let applyStart = mark()
         let installedAt = Date()
+        var siblings: IndexStore.EventParent?
         for (path, metadata, _) in ordered {
-            if let parent = PathRules.parentOfNormalizedPath(path) {
+            let parent = PathRules.parentOfNormalizedPath(path)
+            if let parent {
                 parentPaths.insert(parent)
                 recentDirectoryWork[parent] = installedAt
             }
             if let metadata {
-                if !store.apply(metadata, previous: previous) {
-                    deepPaths.insert(PathRules.parentOfNormalizedPath(path) ?? store.rootPath)
+                if !store.applyEvent(metadata, parentPath: parent, siblings: &siblings, previous: previous) {
+                    deepPaths.insert(parent ?? store.rootPath)
                 } else if metadata.kind != .directory, store.coverage.retryPaths[path] != nil {
                     replaceIssues(under: path)
                 }

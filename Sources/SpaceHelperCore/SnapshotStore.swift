@@ -34,6 +34,7 @@ public enum SnapshotError: Error, LocalizedError {
 
 struct SnapshotWriteResult {
     let base: MappedBinaryBase
+    let indexes: IndexStore.SavedIndexes?
     let writeMilliseconds: Double
     let mapMilliseconds: Double
 }
@@ -54,7 +55,7 @@ public struct SnapshotStore {
         snapshot.store.installSavedBase(IndexStore(mappedBase: result.base))
     }
 
-    func write(_ snapshot: IndexSnapshot, to url: URL) throws -> SnapshotWriteResult {
+    func write(_ snapshot: IndexSnapshot, to url: URL, background: Bool = false) throws -> SnapshotWriteResult {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let temporary = directory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
@@ -62,7 +63,7 @@ public struct SnapshotStore {
             let writeStarted = Date()
             let previous = try writeBinary(snapshot, to: temporary)
             let mapStarted = Date()
-            let base = try MappedBinaryBase(url: temporary, reusingValidationFrom: previous)
+            let base = try MappedBinaryBase(url: temporary, reusingValidationFrom: previous, background: background)
             let mapMilliseconds = Date().timeIntervalSince(mapStarted) * 1000
             try withCheckpointDirectoryLock(url) {
                 guard rename(temporary.path, url.path) == 0 else {
@@ -75,6 +76,7 @@ public struct SnapshotStore {
             let writeMilliseconds = Date().timeIntervalSince(writeStarted) * 1000 - mapMilliseconds
             return SnapshotWriteResult(
                 base: base,
+                indexes: background ? snapshot.store.savedIndexes() : nil,
                 writeMilliseconds: writeMilliseconds,
                 mapMilliseconds: mapMilliseconds
             )
@@ -256,6 +258,7 @@ struct MappedSnapshotRows {
     let base: MappedBinaryBase
     let rows: [Span]
     let residentRows: [Span]
+    let changedColumns: Set<BinaryColumn>
     let directories: [Span]
     let appendedRows: [UInt32]
     let appendedDirectories: [UInt32]
@@ -287,7 +290,8 @@ struct MappedSnapshotRows {
     ) throws {
         let stride = column.stride
         // The name bytes themselves may differ even at identical lengths.
-        let spans = column.isTotals ? directories : (column.loadsAtOpen ? residentRows : rows)
+        let hasOverrides = column == .names || changedColumns.contains(column)
+        let spans = column.isTotals ? directories : (hasOverrides ? rows : residentRows)
         for span in spans {
             switch span {
             case .unchanged(let rows):

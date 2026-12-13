@@ -472,6 +472,45 @@ final class ValidationTests: XCTestCase {
         }
     }
 
+    func testMappedFileBurstInSiblingDirectoriesMatchesFreshScan() throws {
+        let root = temporaryDirectory.appendingPathComponent("tree")
+        let first = root.appendingPathComponent("one")
+        let other = root.appendingPathComponent("two")
+        for directory in [first, other] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for i in 0..<64 { try Data([1]).write(to: directory.appendingPathComponent("row-\(i)")) }
+        }
+        let store = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+        let snapshots = SnapshotStore()
+        let url = temporaryDirectory.appendingPathComponent("initial.shidx")
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: nil), to: url)
+        let controller = IndexController(rootPath: root.path, store: store)
+        var events: [FileSystemEvent] = []
+        for i in 0..<64 {
+            let source = first.appendingPathComponent("row-\(i)")
+            let destination = other.appendingPathComponent("new-\(i)")
+            let replaced = other.appendingPathComponent("row-\(i)")
+            try FileManager.default.moveItem(at: source, to: destination)
+            try Data(repeating: 2, count: 100 + i).write(to: replaced, options: .atomic)
+            try Data(repeating: 3, count: 200 + i).write(to: source)
+            for file in [destination, replaced, source] {
+                events.append(FileSystemEvent(path: file.path, flags: UInt32(kFSEventStreamEventFlagItemModified),
+                                              eventID: UInt64(events.count + 1)))
+            }
+        }
+        controller.process(events)
+        let fresh = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+        // Directory enumeration and a single-path stat can return different
+        // directory link counts. Files must still match in every field.
+        XCTAssertEqual(store.recordCount, fresh.recordCount)
+        for (path, expected) in fresh.records {
+            XCTAssertTrue(try XCTUnwrap(store.record(at: path)).isSemanticallyEqual(to: expected), path)
+        }
+        XCTAssertEqual(store.totals, fresh.totals)
+        XCTAssertEqual(store.lastEventID, UInt64(events.count))
+        XCTAssertTrue(controller.currentStatus().eventQueueCaughtUp)
+    }
+
     func testRepeatedWritesUseLatestOnDiskState() throws {
         let file = temporaryDirectory.appendingPathComponent("log.txt")
         let controller = IndexController(rootPath: temporaryDirectory.path)

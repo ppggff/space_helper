@@ -156,7 +156,7 @@ final class MappedBinaryBase {
     let directoryRanks: DirectoryRanks
     private let blockCache = SnapshotBlockCache()
 
-    init(url: URL, reusingValidationFrom previous: MappedBinaryBase? = nil) throws {
+    init(url: URL, reusingValidationFrom previous: MappedBinaryBase? = nil, background: Bool = false) throws {
         let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
@@ -177,7 +177,8 @@ final class MappedBinaryBase {
             var inodes = SnapshotResidentColumn()
             var ranks = DirectoryRanks()
             var end: UInt32 = 0
-            try Self.validateColdBlocks(layout.columns, address: address, byteCount: byteCount, previous: previous)
+            try Self.validateColdBlocks(layout.columns, address: address, byteCount: byteCount,
+                                        previous: previous, background: background)
             for column in Self.storedColumns where column.loadsAtOpen {
                 let blocks = layout.columns[Int(column.rawValue)]
                 var first = 0
@@ -300,7 +301,8 @@ final class MappedBinaryBase {
     }
 
     private static func validateColdBlocks(
-        _ columns: [[SnapshotBlockLocation]], address: UnsafeRawPointer, byteCount: Int, previous: MappedBinaryBase?
+        _ columns: [[SnapshotBlockLocation]], address: UnsafeRawPointer, byteCount: Int,
+        previous: MappedBinaryBase?, background: Bool
     ) throws {
         let blocks = storedColumns.filter { !$0.loadsAtOpen }.flatMap { column in
             let slot = Int(column.rawValue)
@@ -321,7 +323,9 @@ final class MappedBinaryBase {
             }
         }
         guard !blocks.isEmpty else { return }
-        let workerCount = byteCount >= 16 * 1024 * 1024 ? min(4, blocks.count) : 1
+        // Periodic checkpoints already run on a utility worker alongside
+        // live events. Keep the same validation but reserve fan-out for open.
+        let workerCount = !background && byteCount >= 16 * 1024 * 1024 ? min(4, blocks.count) : 1
         let failure = OSAllocatedUnfairLock<Error?>(initialState: nil)
         // The read-only mapping stays alive until all validators return.
         let input = UncheckedTransfer(address)

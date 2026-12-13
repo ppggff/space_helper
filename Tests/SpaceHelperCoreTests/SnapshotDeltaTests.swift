@@ -19,11 +19,12 @@ final class SnapshotDeltaTests: XCTestCase {
         try FileManager.default.removeItem(at: directory)
     }
 
-    private func record(_ name: String, fileID: UInt64 = 1, bytes: UInt64 = 1, directory: Bool = false) -> FileMetadata {
+    private func record(_ name: String, fileID: UInt64 = 1, bytes: UInt64 = 1, directory: Bool = false,
+                        links: UInt32 = 1) -> FileMetadata {
         FileMetadata(path: name.isEmpty ? root : root + "/" + name, name: name,
                      identity: FileIdentity(deviceID: -7, fileID: fileID), physicalDeviceID: 1,
                      kind: directory ? .directory : .file, logicalSize: bytes, allocatedSize: bytes,
-                     dataAllocatedSize: bytes, linkCount: 1, cloneID: nil, cloneReferenceCount: 0,
+                     dataAllocatedSize: bytes, linkCount: links, cloneID: nil, cloneReferenceCount: 0,
                      flags: 0, extendedFlags: 0, modificationSeconds: 1, modificationNanoseconds: 0)
     }
 
@@ -43,6 +44,125 @@ final class SnapshotDeltaTests: XCTestCase {
         let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: volume)
         controller.configurePersistence(at: url, options: PersistenceOptions(interval: interval))
         return controller
+    }
+
+    func testPreparedReplacementsAndRenamesKeepSiblingOrderAndReplay() throws {
+        let store = try makeBase()
+        let reference = try reopen()
+        let writer = controller(store)
+        let updates = (1...96).map { i in
+            i.isMultiple(of: 3)
+                ? record("file-\(i)", fileID: UInt64(20_000 + i), bytes: 37)
+                : record("moved-\(i)", fileID: UInt64(10 + i), bytes: 48)
+        }
+        let prepared = try XCTUnwrap(store.prepareUpdates(updates) { $0 })
+        // Invalidate one prepared source, move an adjacent sibling first and
+        // leave several stale predecessor hints behind.
+        let extra = [record("file-1", fileID: 11, bytes: 512),
+                     record("intermediate", fileID: 12, bytes: 300)]
+        for row in extra + updates.reversed() {
+            XCTAssertTrue(store.apply(row, previous: prepared))
+            XCTAssertTrue(reference.apply(row))
+        }
+        XCTAssertEqual(store.directoryContents(at: root), reference.directoryContents(at: root))
+        XCTAssertEqual(store.totals, reference.totals)
+        store.setLastEventID(88)
+        writer.stop()
+        let restored = try reopen()
+        XCTAssertEqual(restored.lastEventID, 88)
+        XCTAssertTrue(restored.records == reference.records)
+        XCTAssertEqual(restored.totals, reference.totals)
+    }
+
+    func testPreparedRenameFollowsAMovedParentAndReusedSourcePath() throws {
+        let parent = record("before", fileID: 2, directory: true)
+        let rows = (1...64).map { record("before/file-\($0)", fileID: UInt64(10 + $0)) }
+        let store = IndexStore(rootPath: root, records: [record("", directory: true), parent] + rows)
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
+        let moved = (1...64).map { record("after/new-\($0)", fileID: UInt64(10 + $0), bytes: 9) }
+        let prepared = try XCTUnwrap(store.prepareUpdates(moved) { $0 })
+        let after = record("after", fileID: 2, directory: true)
+        XCTAssertTrue(store.apply(after))
+        XCTAssertTrue(store.apply(record("after/file-1", fileID: 300, bytes: 77)))
+        for item in moved { XCTAssertTrue(store.apply(item, previous: prepared)) }
+        let expected = IndexStore(rootPath: root, records: [record("", directory: true), after,
+                                                            record("after/file-1", fileID: 300, bytes: 77)] + moved)
+        XCTAssertTrue(store.records == expected.records)
+        XCTAssertEqual(store.totals, expected.totals)
+    }
+
+    func testRepeatedScatteredListingTracksOverridesRemovalsAndNewBase() throws {
+        let folder = record("hot", fileID: 2, directory: true)
+        let archives = record("archive", fileID: 3, directory: true)
+        let column = BinaryColumn.logicalSizes
+        let width = column.blockBytes / column.stride
+        let blocks = MappedBinaryBase.cachedBlocksPerColumn + 1
+        var all = [record("", directory: true), folder, archives]
+        var items: [FileMetadata] = []
+        for block in 0..<blocks {
+            for offset in 0..<16 {
+                let i = block * 16 + offset
+                let item = record("hot/row-\(i)", fileID: UInt64(i + 100))
+                items.append(item)
+                all.append(item)
+            }
+            for i in 0..<(width - 16) {
+                let id = width * block + i
+                all.append(record("archive/pad-\(id)", fileID: UInt64(10_000 + id)))
+            }
+        }
+        let store = IndexStore(rootPath: root, records: all)
+        func save() throws {
+            try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
+        }
+        var removed: [String] = []
+        func reconcile() throws {
+            try store.reconcileChildren(of: folder.path, with: items, didRemove: { removed.append($0) },
+                                        needsDeepScan: { _ in XCTFail("Unexpected directory change") })
+        }
+        try save()
+        let initial = store.revision
+        try reconcile()
+        try reconcile()
+        XCTAssertEqual(store.revision, initial)
+        XCTAssertTrue(store.apply(record("hot/row-0", fileID: 100, bytes: 99)))
+        items[1] = record("hot/row-1", fileID: 500, bytes: 123)
+        let deleted = items.removeLast()
+        try reconcile()
+        XCTAssertEqual(removed, [deleted.path])
+        XCTAssertEqual(store.record(at: items[0].path), items[0])
+        XCTAssertEqual(store.record(at: items[1].path), items[1])
+        XCTAssertNil(store.record(at: deleted.path))
+        try save()
+        // Reusing a stale row from the previous base would incorrectly
+        // classify this reversal as a no-op.
+        items[1] = record("hot/row-1", fileID: 101)
+        items.append(record("hot/row-\(items.count)", fileID: 501, bytes: 55))
+        try reconcile()
+        XCTAssertEqual(removed, [deleted.path])
+        for item in items { XCTAssertEqual(store.record(at: item.path), item) }
+        let revision = store.revision
+        try reconcile()
+        XCTAssertEqual(store.revision, revision)
+    }
+
+    func testWarmListingKeepsRemovalOrderForSparseAndLargeChanges() throws {
+        let folder = record("", directory: true)
+        let files = (1...300).map { record("item-\($0)", fileID: UInt64($0 + 20)) }
+        for count in [1, 8, 128, 129] {
+            let store = IndexStore(rootPath: root, records: [folder] + files)
+            XCTAssertEqual(store.record(at: files[0].path), files[0])
+            let removed = Set(files.dropFirst(10).prefix(count).map(\.path))
+            let remaining = files.filter { !removed.contains($0.path) }
+            let expected = store.directoryContents(at: root).map(\.id).filter(removed.contains)
+            var actual: [String] = []
+            try store.reconcileChildren(of: root, with: remaining, didRemove: { actual.append($0) },
+                                        needsDeepScan: { _ in XCTFail("Unexpected directory change") })
+            XCTAssertEqual(actual, expected)
+            let fresh = IndexStore(rootPath: root, records: [folder] + remaining)
+            XCTAssertEqual(store.directoryContents(at: root), fresh.directoryContents(at: root))
+            XCTAssertEqual(store.totals, fresh.totals)
+        }
     }
 
     func testMappedListingUsesLiveNamesAcrossPreparedBatches() throws {
@@ -369,6 +489,110 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertEqual(try reopen().recordCount, 11001)
     }
 
+    func testBackgroundIndexReuseMatchesDiskOrderAndIsolatesLaterChanges() throws {
+        let first = record("first", fileID: 42, links: 2)
+        let last = record("last", fileID: 42, links: 2)
+        let live = IndexStore(rootPath: root, records: [record("", directory: true), first, last])
+        try snapshots.save(snapshots.makeSnapshot(from: live, fsEventsUUID: volume), to: url)
+        XCTAssertTrue(live.apply(record("first", fileID: 42, bytes: 77, links: 2)))
+        XCTAssertEqual(live.identityToPath[first.identity], first.path)
+        XCTAssertTrue(live.insert(record("folder", fileID: 2, directory: true)))
+        XCTAssertTrue(live.insert(record("folder/nested", fileID: 3)))
+        let frozen = snapshots.makeFrozenSnapshot(from: live, fsEventsUUID: volume)
+        XCTAssertTrue(live.insert(record("folder/tail", fileID: 4)))
+        let result = try snapshots.write(frozen, to: url, background: true)
+        XCTAssertNotNil(result.indexes)
+        let prepared = IndexStore(backgroundSave: result)
+        let reopened = try reopen()
+        XCTAssertEqual(prepared.identityToPath[first.identity], last.path)
+        XCTAssertEqual(prepared.identityToPath, reopened.identityToPath)
+        XCTAssertEqual(prepared.children, reopened.children)
+        XCTAssertEqual(prepared.records, reopened.records)
+        XCTAssertEqual(prepared.totals, reopened.totals)
+        XCTAssertTrue(prepared.remove(at: root + "/folder/nested"))
+        XCTAssertNotNil(live.record(at: root + "/folder/nested"))
+        XCTAssertNotNil(live.record(at: root + "/folder/tail"))
+        XCTAssertEqual(live.identityToPath[first.identity], first.path)
+        XCTAssertEqual(IndexStore(backgroundSave: result).records, reopened.records)
+    }
+
+    func testBackgroundSaveRebuildsIdentitiesForAnUnindexedScanBatch() throws {
+        let store = try makeBase(count: 64)
+        let added = root + "/new-from-scan"
+        try Data([1, 2, 3]).write(to: URL(fileURLWithPath: added))
+        let scanner = DirectoryScanner()
+        let item = try XCTUnwrap(scanner.metadata(at: added))
+        _ = try scanner.scan(root: root, onRoot: { _ in }) { batch, _ in
+            _ = store.appendInitialIndexedBatch(batch, parent: store.rootID, indexIdentities: false)
+        }
+        XCTAssertNotNil(store.record(at: added))
+        XCTAssertNil(store.identityToPath[item.identity])
+        let frozen = snapshots.makeFrozenSnapshot(from: store, fsEventsUUID: volume)
+        let result = try snapshots.write(frozen, to: url, background: true)
+        XCTAssertNil(result.indexes)
+        let prepared = IndexStore(backgroundSave: result)
+        XCTAssertEqual(prepared.identityToPath[item.identity], added)
+        XCTAssertEqual(prepared.identityToPath, try reopen().identityToPath)
+    }
+
+    func testBackgroundIndexReuseRejectsRemappedReorderedAndReplacedRows() throws {
+        for change in 0..<3 {
+            let live = try makeBase(count: 64)
+            let first = root + "/file-1"
+            switch change {
+            case 0: XCTAssertTrue(live.remove(at: first))
+            case 1: XCTAssertTrue(live.apply(record("moved", fileID: 11)))
+            default: XCTAssertTrue(live.apply(record("file-1", fileID: 10_001)))
+            }
+            let frozen = snapshots.makeFrozenSnapshot(from: live, fsEventsUUID: volume)
+            let result = try snapshots.write(frozen, to: url, background: true)
+            XCTAssertNil(result.indexes)
+            let prepared = IndexStore(backgroundSave: result)
+            let reopened = try reopen()
+            XCTAssertEqual(prepared.identityToPath, reopened.identityToPath)
+            XCTAssertEqual(prepared.children, reopened.children)
+            XCTAssertEqual(prepared.records, live.records)
+            XCTAssertEqual(prepared.totals, live.totals)
+        }
+    }
+
+    func testBackgroundRewritesKeepEveryChangedColumnAndPairedValues() throws {
+        let store = try makeBase()
+        let old = try XCTUnwrap(store.record(at: root + "/file-1"))
+        let changed = FileMetadata(
+            path: old.path, identity: old.identity, physicalDeviceID: 3, kind: old.kind,
+            logicalSize: 123, allocatedSize: 8192, dataAllocatedSize: old.dataAllocatedSize,
+            linkCount: 2, cloneID: 3421, cloneReferenceCount: 3, flags: 128, extendedFlags: 2,
+            modificationSeconds: 5678, modificationNanoseconds: 90
+        )
+        XCTAssertTrue(store.apply(changed))
+        let frozen = snapshots.makeFrozenSnapshot(from: store, fsEventsUUID: volume)
+        XCTAssertTrue(store.apply(old))
+        let result = try snapshots.write(frozen, to: url, background: true)
+        let prepared = IndexStore(backgroundSave: result)
+        XCTAssertEqual(prepared.record(at: old.path), changed)
+        XCTAssertEqual(try reopen().record(at: old.path), changed)
+        XCTAssertEqual(prepared.totals, frozen.store.totals)
+        XCTAssertEqual(store.record(at: old.path), old)
+
+        // A changed reference with an unchanged paired value must still
+        // produce the new XOR word. Other cold columns can be copied as-is.
+        let replacement = FileMetadata(
+            path: old.path, identity: FileIdentity(deviceID: old.identity.deviceID, fileID: 100_000),
+            physicalDeviceID: changed.physicalDeviceID, kind: changed.kind,
+            logicalSize: changed.logicalSize, allocatedSize: changed.allocatedSize,
+            dataAllocatedSize: 2048, linkCount: changed.linkCount, cloneID: changed.cloneID,
+            cloneReferenceCount: changed.cloneReferenceCount, flags: changed.flags,
+            extendedFlags: changed.extendedFlags, modificationSeconds: changed.modificationSeconds,
+            modificationNanoseconds: changed.modificationNanoseconds
+        )
+        XCTAssertTrue(prepared.apply(replacement))
+        try snapshots.save(snapshots.makeSnapshot(from: prepared, fsEventsUUID: volume), to: url)
+        let restored = try reopen()
+        XCTAssertEqual(restored.record(at: old.path), replacement)
+        XCTAssertEqual(restored.totals, prepared.totals)
+    }
+
     func testOnlyCachedIdenticalDecodedBytesCanReuseAnEncodedBlock() throws {
         _ = try makeBase()
         let previous = try MappedBinaryBase(url: url)
@@ -661,6 +885,82 @@ final class SnapshotDeltaTests: XCTestCase {
         try checkFullSaveReplay(updateCount: 64)
     }
 
+    func testBackgroundSaveSealsCoalescedUpdatesAtBothReplayBoundaries() throws {
+        let live = try makeBase()
+        let target = try reopen()
+        let journal = live.beginSaveChanges(limit: 5, coalesceUpdates: true)
+        func update(_ bytes: UInt64) {
+            XCTAssertTrue(live.apply(record("file-1", fileID: 11, bytes: bytes)))
+        }
+        for bytes in 2...17_000 { update(UInt64(bytes)) }
+        XCTAssertTrue(journal.isValid)
+        XCTAssertEqual(journal.count, 1)
+        var first = try XCTUnwrap(live.prepareSaveReplay(onto: target, changes: journal))
+        update(17_001)
+        update(17_002)
+        first.run()
+        XCTAssertEqual(target.record(at: root + "/file-1")?.logicalSize, 17_000)
+        var second = try XCTUnwrap(live.prepareSaveReplay(onto: target, changes: journal, after: first))
+        XCTAssertEqual(second.count, 2)
+        update(17_003)
+        second.run()
+        XCTAssertEqual(target.record(at: root + "/file-1")?.logicalSize, 17_002)
+        XCTAssertTrue(live.remove(at: root + "/file-1"))
+        XCTAssertTrue(live.insert(record("file-1", fileID: 90_001, bytes: 51)))
+        XCTAssertEqual(journal.count, 5)
+        let final = live.records
+        let totals = live.totals
+        XCTAssertTrue(live.installSavedBase(target, changes: journal, replayed: second))
+        XCTAssertTrue(live.records == final)
+        XCTAssertEqual(live.totals, totals)
+    }
+
+    func testBackgroundCheckpointReportsOverflowWithoutPublishingStaleData() throws {
+        let live = try makeBase()
+        let log = directory.appendingPathComponent("save-overflow.jsonl")
+        let recorder = try DiagnosticsRecorder(url: log)
+        let controller = IndexController(rootPath: root, store: live, savedFSEventsUUID: volume, diagnostics: recorder)
+        defer { controller.stop() }
+        try withCheckpointDirectoryLock(url) {
+            controller.withStore {
+                XCTAssertTrue($0.insert(record("trigger", fileID: 100_000)))
+                $0.setLastEventID(61)
+            }
+            controller.configurePersistence(at: url, options: PersistenceOptions(interval: 3600, overlayLimit: 1))
+            let deadline = Date().addingTimeInterval(5)
+            while !controller.currentStatus().isSaving && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+            XCTAssertTrue(controller.currentStatus().isSaving)
+            controller.withStore { store in
+                // Repeated structural mutations must not be folded together.
+                let row = record("transient", fileID: 100_001)
+                for _ in 0..<8192 {
+                    XCTAssertTrue(store.insert(row))
+                    XCTAssertTrue(store.remove(at: row.path))
+                }
+                XCTAssertTrue(store.insert(row))
+                store.setLastEventID(75)
+            }
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while controller.currentStatus().isSaving && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertFalse(controller.currentStatus().isSaving)
+        recorder.flush()
+        let entries = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+        let save = try XCTUnwrap(entries.first { $0.contains("\"category\":\"save\"") })
+        XCTAssertTrue(save.contains("\"installReason\":\"journalOverflow\""))
+        XCTAssertTrue(save.contains("\"installed\":\"false\""))
+        XCTAssertTrue(save.contains("\"journalWork\":\"16385\""))
+        XCTAssertEqual(try reopen().lastEventID, 61)
+        controller.withStore {
+            XCTAssertEqual($0.lastEventID, 75)
+            XCTAssertNotNil($0.record(at: root + "/transient"))
+        }
+        try controller.flushCheckpoint()
+        let restored = try reopen()
+        XCTAssertEqual(restored.lastEventID, 75)
+        XCTAssertNotNil(restored.record(at: root + "/transient"))
+    }
+
     func testSingleChangeAlsoReplaysOffTheIndexQueue() throws {
         try checkFullSaveReplay(updateCount: 1)
     }
@@ -698,6 +998,7 @@ final class SnapshotDeltaTests: XCTestCase {
         let save = try XCTUnwrap(entries.first(where: { $0.contains("\"category\":\"save\"") }))
         XCTAssertTrue(save.contains("\"backgroundReplayCount\":\"\(updateCount)\""))
         XCTAssertTrue(save.contains("\"installed\":\"true\""))
+        XCTAssertTrue(save.contains("\"installReason\":\"installed\""))
         XCTAssertEqual(controller.currentStatus().checkpointEventID, 70)
         XCTAssertEqual(try reopen().lastEventID, 70)
         XCTAssertEqual(try reopen().record(at: lastPath)?.logicalSize, 1)
