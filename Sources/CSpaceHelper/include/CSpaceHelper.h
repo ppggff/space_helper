@@ -126,6 +126,17 @@ typedef struct {
 } SHPartialTotals;
 int SHStartupDirectory(uint64_t inode, char *path, size_t capacity);
 int SHMeasureTotals(const char *path, uint64_t inode, SHPartialTotals *totals);
+// Optional process-local observer. The name is valid only during the callback.
+typedef void (*SHMeasuredEntry)(void *context, uint64_t parent, const char *name,
+                               uint64_t inode, int64_t bytes, uint64_t links, int directory);
+int SHMeasureIndexed(const char *path, uint64_t inode, SHPartialTotals *totals,
+                     SHMeasuredEntry observe, void *context, uint64_t deadline);
+typedef struct {
+    uint64_t parent, inode;
+    int64_t bytes;
+} SHFileReading;
+// An absent leaf has inode zero. Missing parents and ambiguous objects are errors.
+int SHReadMeasuredFile(const char *root, uint64_t inode, const char *relative, SHFileReading *reading);
 int SHRegisterTrustedTree(const char *path, uint32_t owner, unsigned ownedComponents);
 void SHRequireTrustedDirectories(int32_t device);
 int SHCheckTrustedRoot(const char *path);

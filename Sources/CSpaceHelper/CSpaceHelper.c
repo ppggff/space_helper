@@ -828,7 +828,7 @@ static void SHMissing(SHPartialTotals *t, uint64_t parent, const char *name) {
 }
 
 static int SHWalkTotals(int fd, dev_t device, ino_t inode, unsigned depth,
-                        uint64_t deadline, SHPartialTotals *t) {
+                        uint64_t deadline, SHPartialTotals *t, SHMeasuredEntry observe, void *context) {
     struct stat identity;
     if (fstat(fd, &identity)) { int e = errno; close(fd); return e; }
     if (identity.st_dev != device || identity.st_ino != inode ||
@@ -855,13 +855,15 @@ static int SHWalkTotals(int fd, dev_t device, ino_t inode, unsigned depth,
                 t->files == INT64_MAX) { result = EOVERFLOW; break; }
             t->bytes += entry.st_blocks * 512;
             t->files++;
+            if (observe) observe(context, inode, name, entry.st_ino, entry.st_blocks * 512, entry.st_nlink, 0);
         } else if (S_ISDIR(entry.st_mode)) {
             if (depth >= 80 || (entry.st_flags & SF_DATALESS)) {
                 SHMissing(t, inode, name);
                 continue;
             }
+            if (observe) observe(context, inode, name, entry.st_ino, 0, 0, 1);
             int sub = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            int error = sub < 0 ? errno : SHWalkTotals(sub, device, entry.st_ino, depth + 1, deadline, t);
+            int error = sub < 0 ? errno : SHWalkTotals(sub, device, entry.st_ino, depth + 1, deadline, t, observe, context);
             if (error == EMFILE || error == ENFILE || error == ETIMEDOUT || error == EOVERFLOW) {
                 result = error;
                 break;
@@ -873,12 +875,66 @@ static int SHWalkTotals(int fd, dev_t device, ino_t inode, unsigned depth,
     return result;
 }
 
-int SHMeasureTotals(const char *path, uint64_t inode, SHPartialTotals *totals) {
+int SHMeasureIndexed(const char *path, uint64_t inode, SHPartialTotals *totals,
+                     SHMeasuredEntry observe, void *context, uint64_t deadline) {
     struct stat root;
     if (stat("/", &root)) return errno;
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
     if (fd < 0) return errno;
     *totals = (SHPartialTotals){0};
-    return SHWalkTotals(fd, root.st_dev, inode, 0,
-                        clock_gettime_nsec_np(CLOCK_MONOTONIC) + UINT64_C(15000000000), totals);
+    return SHWalkTotals(fd, root.st_dev, inode, 0, deadline, totals, observe, context);
+}
+
+int SHMeasureTotals(const char *path, uint64_t inode, SHPartialTotals *totals) {
+    return SHMeasureIndexed(path, inode, totals, NULL, NULL,
+                            clock_gettime_nsec_np(CLOCK_MONOTONIC) + UINT64_C(15000000000));
+}
+
+// A file event is a hint, never a pathname to open directly. Pin each directory
+// relative to the previously verified descriptor. Never open the leaf itself.
+int SHReadMeasuredFile(const char *root, uint64_t inode, const char *relative, SHFileReading *reading) {
+    char components[PATH_MAX];
+    if (!relative || !*relative || *relative == '/' ||
+        strlcpy(components, relative, sizeof(components)) >= sizeof(components)) return EINVAL;
+    struct stat startup, dir, entry;
+    if (stat("/", &startup)) return errno;
+    int fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    int result = 0;
+    char *tail = components;
+    for (unsigned depth = 0; ; depth++) {
+        if (fstat(fd, &dir)) { result = errno; break; }
+        if (dir.st_dev != startup.st_dev || dir.st_ino != inode || (dir.st_flags & SF_DATALESS)) {
+            result = ESTALE;
+            break;
+        }
+        char *name = strsep(&tail, "/");
+        if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) { result = EINVAL; break; }
+        if (fstatat(fd, name, &entry, AT_SYMLINK_NOFOLLOW)) {
+            result = errno;
+            if (!tail && result == ENOENT) {
+                *reading = (SHFileReading){.parent = inode};
+                result = 0;
+            }
+            break;
+        }
+        if (entry.st_dev != startup.st_dev || (entry.st_flags & SF_FIRMLINK)) { result = EXDEV; break; }
+        if (!tail) {
+            if (!S_ISREG(entry.st_mode) || entry.st_nlink != 1 || !entry.st_ino) { result = EFTYPE; break; }
+            if (entry.st_blocks < 0 || entry.st_blocks > INT64_MAX / 512) { result = EOVERFLOW; break; }
+            *reading = (SHFileReading){.parent = inode, .inode = entry.st_ino, .bytes = entry.st_blocks * 512};
+            break;
+        }
+        if (depth >= 80 || !S_ISDIR(entry.st_mode) || (entry.st_flags & SF_DATALESS)) {
+            result = EINVAL;
+            break;
+        }
+        int next = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0) { result = errno; break; }
+        close(fd);
+        fd = next;
+        inode = entry.st_ino;
+    }
+    close(fd);
+    return result;
 }

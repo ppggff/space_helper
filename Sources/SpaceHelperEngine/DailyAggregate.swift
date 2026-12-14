@@ -4,30 +4,52 @@ import Foundation
 import SpaceHelperCore
 import SpaceHelperProtocol
 
-/// Confined to the privileged endpoint's serial queue. Cached state is
-/// volatile, bounded, and contains no child paths or per-directory locks.
+/// Confined to the privileged endpoint's serial queue. The bounded index
+/// is process-local. No child identifiers or event paths are returned over XPC.
 package final class DailyAggregate {
     private struct Sample {
         let value: TreeSize
         let signature: UInt64
         let missing: UInt64
-        var validUntil: TimeInterval
+        let validUntil: TimeInterval
         var lastUse: TimeInterval
+        var index: RestrictedFileIndex?
+        var changes: RestrictedChanges
+    }
+
+    private struct Scan {
+        let totals: SHPartialTotals
+        let index: RestrictedFileIndex?
+        // An incremental read must never postpone the periodic full check.
+        let previousExpiry: TimeInterval?
+    }
+
+    private struct Patch {
+        let index: RestrictedFileIndex
+        let files: Set<String>
+        let validUntil: TimeInterval
     }
     private var cache = [RestrictedRoot: Sample]()
     private let storage: String
+    private let indexLimit: Int
+    private static let totalLimit = 262_144
+    private(set) var incrementalRefreshes = 0
+    private(set) var fullMeasurements = 0
+    private var lastSweep: TimeInterval = 0
     private var watcher: FSEventsWatcher?
     private var lastRequest = ProcessInfo.processInfo.systemUptime
 
     package typealias Reply = (Result<TreeSize, RestrictedFailure>) -> Void
     private final class Job {
         var replies: [Reply] = []
-        var invalidated = false
+        var changes = RestrictedChanges()
+        var reserved = 0
     }
     private var jobs = [RestrictedRoot: Job]()
     private let workers: OperationQueue
 
-    package init(storage: String, workers: OperationQueue = OperationQueue()) {
+    package init(storage: String, workers: OperationQueue = OperationQueue(), indexLimit: Int = 131_072) {
+        self.indexLimit = max(0, min(indexLimit, Self.totalLimit))
         self.storage = storage
         self.workers = workers
         workers.qualityOfService = .utility
@@ -55,9 +77,16 @@ package final class DailyAggregate {
     func invalidate(_ batch: [FileSystemEvent]) {
         guard !cache.isEmpty || !jobs.isEmpty else { return }
         let paths = Set(cache.keys.map(\.path)).union(jobs.keys.map(\.path))
-        let changed = SharedFSEvents.route(batch, roots: paths)
-        for key in cache.keys where changed[key.path] != nil { cache[key]?.validUntil = 0 }
-        for (key, job) in jobs where changed[key.path] != nil { job.invalidated = true }
+        // Different monitored locations can have overlapping candidates.
+        let changed = SharedFSEvents.route(batch, roots: paths, includeAncestors: true)
+        for key in cache.keys where jobs[key] == nil {
+            guard let events = changed[key.path] else { continue }
+            if cache[key]?.index == nil { cache[key]?.changes.requireRebuild() }
+            else { cache[key]?.changes.append(events, under: key.path) }
+        }
+        for (key, job) in jobs {
+            if let events = changed[key.path] { job.changes.append(events, under: key.path) }
+        }
     }
 
     private func resolve(inode: UInt64, device: Int32, proof: Data) throws -> RestrictedRoot {
@@ -87,6 +116,10 @@ package final class DailyAggregate {
 
     private func verifiedRoot(inode: UInt64, device: Int32, proof: Data) throws -> RestrictedRoot {
         lastRequest = ProcessInfo.processInfo.systemUptime
+        if lastRequest - lastSweep >= 60 {
+            lastSweep = lastRequest
+            cache = cache.filter { lastRequest - $0.value.lastUse < 60 }
+        }
         do { return try resolve(inode: inode, device: device, proof: proof) }
         catch {
             if let key = cache.keys.first(where: { $0.inode == inode }) { cache[key] = nil }
@@ -114,19 +147,20 @@ package final class DailyAggregate {
         }
         let job = Job()
         job.replies = [reply]
+        let patch = takePatch(root)
+        job.reserved = patch?.index.count ?? 0
+        let limit = watcher == nil ? 0 : indexLimit
         jobs[root] = job
         let operation = BlockOperation { [weak self, weak job] in
             guard let job else { return }
-            let result: Result<SHPartialTotals, RestrictedFailure> = DispatchTime.now() + .seconds(15) < deadline
-                ? Self.scan(root) : .failure(.catchingUp)
+            let result: Result<Scan, RestrictedFailure> = DispatchTime.now() + .seconds(15) < deadline
+                ? Self.scan(root, patch: patch, limit: limit) : .failure(.catchingUp)
             owner.async { [weak self] in
                 guard let self, self.jobs[root] === job else { return }
                 self.jobs[root] = nil
                 let value: Result<TreeSize, RestrictedFailure>
                 do {
-                    let size = try self.publish(result, root: root)
-                    if job.invalidated { self.cache[root]?.validUntil = 0 }
-                    value = .success(size)
+                    value = .success(try self.publish(result, root: root, changes: job.changes))
                 } catch { value = .failure(error as? RestrictedFailure ?? .unavailable) }
                 job.replies.forEach { $0(value) }
             }
@@ -136,34 +170,55 @@ package final class DailyAggregate {
             guard let self, let job, self.jobs[root] === job else { return }
             self.jobs[root] = nil
             operation?.cancel()
+            self.cache[root] = nil
             job.replies.forEach { $0(.failure(.catchingUp)) }
         }
     }
 
     private func cached(_ root: RestrictedRoot) -> TreeSize? {
         let now = ProcessInfo.processInfo.systemUptime
-        guard let sample = cache[root], sample.validUntil > now, watcher != nil else { return nil }
+        guard let sample = cache[root], sample.changes.isEmpty, sample.validUntil > now, watcher != nil else { return nil }
         cache[root]?.lastUse = now
         return sample.value
     }
 
-    private static func scan(_ root: RestrictedRoot) -> Result<SHPartialTotals, RestrictedFailure> {
-        var result = SHPartialTotals()
-        let code = SHMeasureTotals(root.path, root.inode, &result)
-        return code == 0 ? .success(result) : .failure(failure(code))
+    private func takePatch(_ root: RestrictedRoot) -> Patch? {
+        guard watcher != nil, let sample = cache[root], let index = sample.index else { return nil }
+        // Transfer ownership to one job. A timeout or error cannot leave
+        // partially updated rows available to the next request.
+        cache[root]?.index = nil
+        guard !sample.changes.rebuild, !sample.changes.files.isEmpty,
+              sample.validUntil > ProcessInfo.processInfo.systemUptime else { return nil }
+        return Patch(index: index, files: sample.changes.files, validUntil: sample.validUntil)
+    }
+
+    private static func scan(_ root: RestrictedRoot, patch: Patch?, limit: Int) -> Result<Scan, RestrictedFailure> {
+        let deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 15_000_000_000
+        if let patch, patch.validUntil > ProcessInfo.processInfo.systemUptime,
+           let totals = patch.index.refresh(root, files: patch.files, deadline: deadline) {
+            return .success(Scan(totals: totals, index: patch.index, previousExpiry: patch.validUntil))
+        }
+        var totals = SHPartialTotals()
+        let index = limit > 0 ? RestrictedFileIndex(limit: limit) : nil
+        let code = index?.build(root, totals: &totals, deadline: deadline)
+            ?? SHMeasureIndexed(root.path, root.inode, &totals, nil, nil, deadline)
+        guard code == 0 else { return .failure(failure(code)) }
+        return .success(Scan(totals: totals, index: index?.usable == true ? index : nil, previousExpiry: nil))
     }
 
     func measure(inode: UInt64, device: Int32, proof: Data) throws -> TreeSize {
         let root = try verifiedRoot(inode: inode, device: device, proof: proof)
         if let value = cached(root) { return value }
-        return try publish(Self.scan(root), root: root)
+        let scan = Self.scan(root, patch: takePatch(root), limit: watcher == nil ? 0 : indexLimit)
+        return try publish(scan, root: root, changes: RestrictedChanges())
     }
 
-    private func publish(_ scan: Result<SHPartialTotals, RestrictedFailure>, root: RestrictedRoot) throws -> TreeSize {
+    private func publish(_ scan: Result<Scan, RestrictedFailure>, root: RestrictedRoot,
+                         changes: RestrictedChanges) throws -> TreeSize {
         let now = ProcessInfo.processInfo.systemUptime
-        let result: SHPartialTotals
+        let measured: Scan
         do {
-            result = try scan.get()
+            measured = try scan.get()
             guard try resolve(inode: root.inode, device: root.device, proof: root.proof) == root else {
                 throw RestrictedFailure.catchingUp
             }
@@ -171,6 +226,7 @@ package final class DailyAggregate {
             cache[root] = nil
             throw error
         }
+        let result = measured.totals
         // A completely unreadable tree is not an observed zero.
         guard result.missing == 0 || result.files > 0 else {
             cache[root] = nil
@@ -189,8 +245,16 @@ package final class DailyAggregate {
                 cache[oldest.key] = nil
             }
         }
+        if measured.previousExpiry == nil { fullMeasurements += 1 } else { incrementalRefreshes += 1 }
+        var index = measured.index
+        if let count = index?.count {
+            let reserved = jobs.values.reduce(0) { $0 + $1.reserved }
+            let existing = cache.values.reduce(0) { $0 + ($1.index?.count ?? 0) }
+            if existing + reserved + count > Self.totalLimit { index = nil }
+        }
         cache[root] = Sample(value: value, signature: result.signature, missing: result.missing,
-                             validUntil: now + 60, lastUse: now)
+                             validUntil: measured.previousExpiry ?? now + 60, lastUse: now,
+                             index: index, changes: changes)
         return value
     }
 }

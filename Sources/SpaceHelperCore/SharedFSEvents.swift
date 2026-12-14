@@ -67,7 +67,7 @@ package final class SharedFSEvents {
         for (root, batch) in batches { targets[root]?.1(batch) }
     }
 
-    package static func route(_ events: [FileSystemEvent], roots: Set<String>) -> [String: [FileSystemEvent]] {
+    package static func route(_ events: [FileSystemEvent], roots: Set<String>, includeAncestors: Bool = false) -> [String: [FileSystemEvent]] {
         var result = [String: [FileSystemEvent]]()
         for event in events {
             let path = PathRules.canonicalEventPath(PathRules.normalize(event.path), under: "/")
@@ -83,7 +83,7 @@ package final class SharedFSEvents {
             while true {
                 if roots.contains(cursor) {
                     result[cursor, default: []].append(.init(path: path, flags: event.flags, eventID: event.eventID))
-                    break
+                    if !includeAncestors { break }
                 }
                 guard let parent = PathRules.parentOfNormalizedPath(cursor) else { break }
                 cursor = parent
