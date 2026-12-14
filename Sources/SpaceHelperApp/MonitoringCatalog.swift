@@ -387,7 +387,7 @@ final class MonitoringCatalog: ObservableObject {
             currentModel?.updateVolumeCapacity()
         }
         let preference = statusItemPreferences
-        if preference.usesDisk {
+        if preference.isVisible && preference.usesDisk {
             let id = statusDiskID(for: preference)
             if (id != selectedID || locations.first(where: { $0.id == id })?.isDisk == false),
                locations.first(where: { $0.id == id })?.isMounted == true { models[id]?.updateVolumeCapacity() }

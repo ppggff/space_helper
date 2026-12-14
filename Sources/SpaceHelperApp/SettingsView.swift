@@ -593,19 +593,36 @@ struct SettingsView: View {
 
     private var statusItemCard: some View {
         let preferences = catalog.statusItemPreferences
-        let metrics = preferences.metrics
-        let readings = catalog.statusItemReadings
         return settingsSection(header: {
             HStack {
                 Text(language.text("菜单栏")).font(zoom.formTitle)
                 Spacer()
-                StatusItemPreview(graphic: StatusItemGraphic(preferences: preferences, readings: readings))
-                    .equatable()
-                    .accessibilityLabel(language.text("菜单栏预览"))
-                    .accessibilityValue(readings.summary(in: language))
-                    .accessibilityIdentifier("status-item-preview")
+                if preferences.isVisible {
+                    let readings = catalog.statusItemReadings
+                    StatusItemPreview(graphic: StatusItemGraphic(preferences: preferences, readings: readings))
+                        .equatable()
+                        .accessibilityLabel(language.text("菜单栏预览"))
+                        .accessibilityValue(readings.summary(in: language))
+                        .accessibilityIdentifier("status-item-preview")
+                }
             }
         }) {
+            switchRow("在菜单栏中显示", isOn: $catalog.statusItemPreferences.isVisible)
+                .accessibilityIdentifier("show-menu-bar-item")
+            if preferences.isVisible {
+                statusItemOptions
+            } else {
+                Text(language.text("菜单栏图标和数字已隐藏。点击 Dock 中的 Space Helper 可打开主窗口。"))
+                    .font(zoom.formDetail).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var statusItemOptions: some View {
+        let preferences = catalog.statusItemPreferences
+        let metrics = preferences.metrics
+        return Group {
             settingRow("图标") {
                 Picker(language.text("图标"), selection: $catalog.statusItemPreferences.selectedIcon) {
                     ForEach(StatusItemPreferences.Icon.allCases, id: \.self) { icon in

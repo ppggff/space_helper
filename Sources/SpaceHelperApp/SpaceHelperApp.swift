@@ -33,10 +33,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            statusItemController?.openMainWindow()
+        guard let statusItemController else { return true }
+        // A panel such as the updater can be visible while the main window is closed.
+        let main = sender.windows.first { $0.identifier?.rawValue == "main" }
+        if main?.isMiniaturized == true {
+            statusItemController.openMainWindow()
+        } else if main?.isVisible != true {
+            statusItemController.openMonitoring()
+        } else {
+            return true
         }
-        return true
+        return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

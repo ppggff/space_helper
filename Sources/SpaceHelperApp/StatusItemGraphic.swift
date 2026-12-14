@@ -253,7 +253,7 @@ extension StatusItemGraphic {
         }
         let legacy = Data(#"{"first":"diskUsage","icon":"disk","display":1,"second":"locationRate"}"#.utf8)
         var preferences = try JSONDecoder().decode(StatusItemPreferences.self, from: legacy)
-        guard preferences.selectedIcon == .disk, preferences.metrics == [.diskUsage] else {
+        guard preferences.isVisible, preferences.selectedIcon == .disk, preferences.metrics == [.diskUsage] else {
             throw SelfTest.Failure("Legacy menu bar settings did not load")
         }
         preferences.display = .iconOnly
@@ -265,6 +265,12 @@ extension StatusItemGraphic {
         guard restored == preferences, restored.usesDisk, restored.metrics.isEmpty else {
             throw SelfTest.Failure("Ring-only display lost its disk source")
         }
+        preferences.isVisible = false
+        var hidden = try JSONDecoder().decode(StatusItemPreferences.self, from: JSONEncoder().encode(preferences))
+        guard !hidden.isVisible else { throw SelfTest.Failure("Menu bar visibility was not saved") }
+        hidden.isVisible = true
+        guard hidden == restored else { throw SelfTest.Failure("Hiding the menu bar item changed its configuration") }
+        preferences = restored
         let empty = StatusItemReadings()
         let sample = StatusItemReadings(total: 500, free: 40, size: 999_000_000, rate: -999_000_000)
         guard sample.usage == 92, empty.usage == nil,

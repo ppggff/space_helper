@@ -4,7 +4,7 @@ import Combine
 @MainActor
 final class StatusItemController: NSObject, NSMenuDelegate {
     private let catalog: MonitoringCatalog
-    private let statusItem: NSStatusItem
+    private var statusItem: NSStatusItem?
     private let reopenWindow: () -> Void
     private let showMonitoring: () -> Void
     private let showSettings: () -> Void
@@ -23,17 +23,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         self.showMonitoring = showMonitoring
         self.showSettings = showSettings
         self.addLocation = addLocation
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
 
         menu.delegate = self
-        if let button = statusItem.button {
-            button.imagePosition = .imageOnly
-            button.imageScaling = .scaleNone
-            button.target = self
-            button.action = #selector(activateStatusItem(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        }
         catalog.refreshStatusItemCapacity()
         refresh()
         catalog.statusItemUpdates.sink { [weak self] in self?.refresh() }.store(in: &subscriptions)
@@ -88,7 +80,27 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     private func refresh() {
-        guard let button = statusItem.button else { return }
+        guard catalog.statusItemPreferences.isVisible else {
+            if let statusItem {
+                NSStatusBar.system.removeStatusItem(statusItem)
+                self.statusItem = nil
+                presentation = nil
+                lastReadings = nil
+            }
+            return
+        }
+        if statusItem == nil {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            if let button = item.button {
+                button.imagePosition = .imageOnly
+                button.imageScaling = .scaleNone
+                button.target = self
+                button.action = #selector(activateStatusItem(_:))
+                button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            }
+            statusItem = item
+        }
+        guard let statusItem, let button = statusItem.button else { return }
         let readings = catalog.statusItemReadings
         let next = StatusItemGraphic(preferences: catalog.statusItemPreferences, readings: readings)
         if next != presentation {
@@ -126,7 +138,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         openMainWindow()
     }
 
-    @objc private func openMonitoring() {
+    @objc func openMonitoring() {
         guard !catalog.isTerminating else { return }
         showMonitoring()
         openMainWindow()
@@ -139,6 +151,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     deinit {
-        NSStatusBar.system.removeStatusItem(statusItem)
+        if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
     }
 }

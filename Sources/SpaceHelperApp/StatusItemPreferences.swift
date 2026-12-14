@@ -77,6 +77,13 @@ struct StatusItemPreferences: Codable, Equatable {
         static let unavailable = Reading(number: "—", unit: "")
     }
 
+    // Missing in older settings. Keep the user's icon and readings while hidden.
+    private var hidden: Bool?
+    var isVisible: Bool {
+        get { hidden != true }
+        set { hidden = newValue ? nil : true }
+    }
+
     // Keep the original icon and display fields readable by older builds.
     private var icon: Icon = .treemap
     private var iconStyle: Icon?

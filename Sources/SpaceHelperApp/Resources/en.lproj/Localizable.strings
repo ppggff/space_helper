@@ -444,6 +444,8 @@
 "设置…" = "Settings…";
 "Space Helper 菜单栏菜单" = "Space Helper Menu";
 "菜单栏" = "Menu Bar";
+"在菜单栏中显示" = "Show in Menu Bar";
+"菜单栏图标和数字已隐藏。点击 Dock 中的 Space Helper 可打开主窗口。" = "The menu bar icon and readings are hidden. Click Space Helper in the Dock to open the main window.";
 "图标" = "Icon";
 "仅图标" = "Icon Only";
 "图标和一行数字" = "Icon and One Line";
