@@ -72,33 +72,44 @@ def release_url(version, name):
 
 def release_environment():
     env = {k: v for k, v in os.environ.items() if not k.startswith("SPACE_HELPER_")}
-    env.update(SPACE_HELPER_DAILY_MONITOR="1", SPACE_HELPER_RESTRICTED_MONITOR="0")
+    env.update(SPACE_HELPER_DAILY_MONITOR="1", SPACE_HELPER_RESTRICTED_MONITOR="1")
     return env
 
 
 def verify_components(app, values):
     contents = app / "Contents"
     library = contents / "Library"
-    if (values.get("SpaceHelperDailyMonitor") is not True or "SpaceHelperRestrictedMonitor" in values
-            or "SpaceHelperPreviewDataDirectory" in values
-            or any(os.path.lexists(library / part) for part in ("LaunchDaemons", "Helpers"))
-            or any(contents.rglob("space-helper-privileged*"))):
-        raise ValueError("Public builds must include the user agent only.")
-    agent = BUNDLE_ID + ".indexer"
-    jobs = library / "LaunchAgents"
-    if not jobs.is_dir() or jobs.is_symlink() or sorted(p.name for p in jobs.iterdir()) != [agent + ".plist"]:
-        raise ValueError("Unexpected public launch agent list.")
-    job = plistlib.loads((jobs / (agent + ".plist")).read_bytes())
-    programs = list((contents / "MacOS").glob("space-helper-indexer*"))
-    if len(programs) != 1 or programs[0].is_symlink() or not os.access(programs[0], os.X_OK):
-        raise ValueError("Expected one executable user agent.")
-    revision = digest(programs[0])[:16]
-    if (job.get("Label") != agent + ".r" + revision or job.get("MachServices") != {agent: True}
-            or job.get("AssociatedBundleIdentifiers") != [BUNDLE_ID]
-            or job.get("BundleProgram") != "Contents/MacOS/space-helper-indexer-" + revision
-            or programs[0].name != "space-helper-indexer-" + revision):
-        raise ValueError("User agent configuration does not match the signed executable.")
-    run("codesign", "--verify", "--strict", f'-R=identifier "{agent}" and certificate leaf = H"{CERTIFICATE}"', programs[0])
+    if (values.get("SpaceHelperDailyMonitor") is not True
+            or values.get("SpaceHelperRestrictedMonitor") is not True
+            or "SpaceHelperPreviewDataDirectory" in values or library.is_symlink()):
+        raise ValueError("Expected both optional services and no preview data.")
+    for role, folder, directory in (("indexer", "LaunchAgents", contents / "MacOS"),
+                                    ("privileged", "LaunchDaemons", library / "Helpers")):
+        identifier = BUNDLE_ID + "." + role
+        jobs = library / folder
+        plist = jobs / (identifier + ".plist")
+        if (not jobs.is_dir() or jobs.is_symlink() or list(jobs.iterdir()) != [plist]
+                or not plist.is_file() or plist.is_symlink()):
+            raise ValueError(f"Unexpected {folder} configuration.")
+        name = "space-helper-" + role
+        programs = list(contents.rglob(name + "*"))
+        if (len(programs) != 1 or programs[0].parent != directory or directory.is_symlink()
+                or programs[0].is_symlink() or not programs[0].is_file() or not os.access(programs[0], os.X_OK)):
+            raise ValueError(f"Expected one executable for {role}.")
+        program = programs[0]
+        revision = digest(program)[:16]
+        expected = dict(Label=f"{identifier}.r{revision}", MachServices={identifier: True},
+                        AssociatedBundleIdentifiers=[BUNDLE_ID], ExitTimeOut=60,
+                        BundleProgram=str(program.relative_to(app)))
+        if role == "indexer":
+            name += "-" + revision
+            expected.update(RunAtLoad=True, KeepAlive={"SuccessfulExit": False})
+        elif list(directory.iterdir()) != [program]:
+            raise ValueError("Unexpected helper in public build.")
+        if program.name != name or plistlib.loads(plist.read_bytes()) != expected:
+            raise ValueError(f"Unexpected launch configuration for {role}.")
+        run("codesign", "--verify", "--strict",
+            f'-R=identifier "{identifier}" and certificate leaf = H"{CERTIFICATE}"', program)
 
 
 def verify_archive(archive, version, build):
