@@ -3081,11 +3081,16 @@ enum SelfTest {
         guard catalog.searchHistory == expectedSearchHistory else {
             throw Failure("Recent searches did not trim, deduplicate or respect the history limit")
         }
-        guard catalog.dashboardView[.map] == .directory, catalog.dashboardView[.directory] == .directory,
+        guard catalog.dashboardView.stableTrendAxis,
+              catalog.dashboardView.folderRangeMB == 100, catalog.dashboardView.diskRangeMB == 1_000,
+              catalog.dashboardView[.map] == .directory, catalog.dashboardView[.directory] == .directory,
               catalog.dashboardView[.changes] == .disk else {
             throw Failure("The initial dashboard did not combine folder contents with the disk trend")
         }
         catalog.dashboardView[.map] = .disk
+        catalog.dashboardView.stableTrendAxis = false
+        catalog.dashboardView.folderRangeMB = 137
+        catalog.dashboardView.diskRangeMB = 0
         catalog.dashboardView[.changes] = .directory
         catalog.dashboardView.directoryMode = .rapidChanges
         catalog.dashboardView.rapidChangeDirection = .shrinkage
@@ -3174,6 +3179,8 @@ enum SelfTest {
               restored.diagnosticsEnabled,
               restored.searchHistory == expectedSearchHistory,
               restored.selectedID == firstID, restored.dashboardView == expectedDashboardView,
+              !restored.dashboardView.stableTrendAxis, restored.dashboardView.folderRangeMB == 137,
+              restored.dashboardView.diskRangeMB == 0,
               restored.rapidChangeThreshold == customThreshold, restored.spaceMapMinimumMB == 10,
               restored.selectedModel.changeInterval == .sixHours,
               restored.selectedModel.tableSortField == .logical, restored.selectedModel.tableAscending,

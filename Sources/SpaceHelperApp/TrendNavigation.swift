@@ -84,19 +84,44 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
     let live: ClosedRange<Date>
     let earliest: Date
     let height: CGFloat
+    let values: ClosedRange<Double>
+    let kind: TrendAxisRange
+    let initialMB: Binding<Int>?
+    @State private var liveAxis: TrendAxis?
     @ViewBuilder var summary: () -> Summary
-    @ViewBuilder var plot: () -> Plot
+    @ViewBuilder var plot: (TrendAxis?) -> Plot
 
     var body: some View {
+        let browsing = viewport.historical != nil
+        let axisRequest = initialMB.map {
+            TrendAxis.Request(values: values, signed: kind == .folder, initialMB: $0.wrappedValue)
+        }
+        let axis = axisRequest?.fitting(browsing ? nil : liveAxis)
+        let smaller = browsing ? nil : axis.flatMap { axisRequest?.contraction(from: $0) }
         VStack(spacing: zoom.points(2)) {
             HStack(alignment: .top, spacing: zoom.points(6)) {
                 summary()
                     .frame(maxWidth: .infinity, alignment: .leading)
                 TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
             }
-            plot()
+            plot(axis)
                 .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest))
+                .padding(.leading, zoom.points(axis?.gutter ?? 0))
                 .frame(height: height)
+                .overlay(alignment: .bottomLeading) {
+                    if let initialMB, let axis {
+                        TrendAxisMenu(kind: kind, initialMB: initialMB)
+                            .frame(width: zoom.points(axis.gutter))
+                    }
+                }
+        }
+        .onChange(of: browsing ? nil : axis, initial: true) { _, current in
+            if !browsing { liveAxis = current }
+        }
+        .task(id: smaller) {
+            guard let smaller else { return }
+            do { try await Task.sleep(for: .seconds(30), tolerance: .milliseconds(100)) } catch { return }
+            if !Task.isCancelled { liveAxis = smaller }
         }
     }
 }
@@ -155,6 +180,7 @@ final class TrendChartInput {
 }
 
 struct TrendChartInteraction: ViewModifier {
+    @Environment(\.interfaceScale) private var zoom
     @Binding var viewport: TrendViewport
     let live: ClosedRange<Date>
     let earliest: Date
@@ -162,7 +188,7 @@ struct TrendChartInteraction: ViewModifier {
 
     func body(content: Content) -> some View {
         GeometryReader { geometry in
-            let inset = TrendTimeAxis.plotInset
+            let inset = zoom.points(TrendTimeAxis.plotInset)
             let plotWidth = max(1, geometry.size.width - 2 * inset)
             content
                 .frame(width: geometry.size.width, height: geometry.size.height)

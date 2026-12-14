@@ -234,11 +234,13 @@ struct VolumeUsageSection: View {
     let report: VolumeCapacityReport
     let history: VolumeHistoryModel
     let plotHeight: CGFloat
+    let initialMB: Binding<Int>?
 
     var body: some View {
-        VolumeUsagePlot(report: report, history: history, plotHeight: plotHeight) {
+        VolumeUsagePlot(report: report, history: history, plotHeight: plotHeight, initialMB: initialMB) {
             summary
         }
+        .id(ObjectIdentifier(history))
     }
 
     private var summary: some View {
@@ -315,6 +317,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
     let report: VolumeCapacityReport
     let history: VolumeHistoryModel
     let plotHeight: CGFloat
+    let initialMB: Binding<Int>?
     @ViewBuilder var summary: () -> Summary
     @State private var viewport = TrendViewport()
     @State private var historicalTrend: VolumeCapacityTrend?
@@ -332,8 +335,14 @@ private struct VolumeUsagePlot<Summary: View>: View {
         let source = historicalTrend ?? liveTrend
         let displayed = window.map { source.showing($0) } ?? liveTrend
         let loading = window.map { !source.covers($0) } ?? false
-        TrendChartFrame(viewport: $viewport, live: live, earliest: earliest, height: plotHeight, summary: summary) {
-            chart(displayed, isLoading: loading)
+        let values = displayed.segments.joined().lazy.map(\.occupiedBytes)
+        let minimum = values.min() ?? 0
+        let maximum = values.max() ?? 0
+        let scale = VolumeUsageScale(minimum: minimum, maximum: maximum)
+        TrendChartFrame(viewport: $viewport, live: live, earliest: earliest, height: plotHeight,
+                        values: Double(minimum)...Double(maximum), kind: .disk,
+                        initialMB: initialMB, summary: summary) { axis in
+            chart(displayed, isLoading: loading, scale: scale, axis: axis)
         }
         .task(id: request) {
             guard let request else {
@@ -345,14 +354,15 @@ private struct VolumeUsagePlot<Summary: View>: View {
         }
     }
 
-    private func chart(_ trend: VolumeCapacityTrend, isLoading: Bool) -> some View {
+    private func chart(_ trend: VolumeCapacityTrend, isLoading: Bool, scale: VolumeUsageScale, axis: TrendAxis?) -> some View {
         let range = trend.range
         let detail = isLoading ? language.text("正在载入历史")
             : trend.segments.isEmpty ? language.text("此时段无样本")
             : trend.complete ? nil : language.text("部分区间无样本")
         return VStack(spacing: zoom.points(2)) {
             GeometryReader { geometry in
-                plot(range: range, segments: trend.segments, size: geometry.size)
+                plot(range: range, segments: trend.segments, size: geometry.size, scale: scale, axis: axis)
+                    .background(TrendAxisGrid(axis: axis))
             }
             TrendTimeAxis(start: time(range.lowerBound, in: range), end: time(range.upperBound, in: range), detail: detail)
         }
@@ -374,13 +384,15 @@ private struct VolumeUsagePlot<Summary: View>: View {
         return inset + max(0, width - 2 * inset) * fraction
     }
 
-    private func plot(range: ClosedRange<Date>, segments: [[VolumeChartPoint]], size: CGSize) -> some View {
-        let values = segments.joined().map(\.occupiedBytes)
-        let scale = VolumeUsageScale(minimum: values.min() ?? 0, maximum: values.max() ?? 0)
+    private func plot(range: ClosedRange<Date>, segments: [[VolumeChartPoint]], size: CGSize,
+                      scale: VolumeUsageScale, axis: TrendAxis?) -> some View {
         let inset = zoom.points(TrendTimeAxis.plotInset)
+        let vertical = axis == nil ? inset : zoom.points(TrendAxis.verticalInset)
         func position(_ point: VolumeChartPoint) -> CGPoint {
-            CGPoint(x: x(point.date, in: range, width: size.width),
-                    y: inset + max(0, size.height - 2 * inset) * scale.position(of: point.occupiedBytes))
+            let fraction = axis.map { ($0.upper - Double(point.occupiedBytes)) / $0.span }
+                ?? scale.position(of: point.occupiedBytes)
+            return CGPoint(x: x(point.date, in: range, width: size.width),
+                           y: vertical + max(0, size.height - 2 * vertical) * fraction)
         }
         let curves = segments.map { $0.map(position) }
         func select(_ hover: CGFloat?) -> VolumeChartPoint? {
@@ -408,8 +420,10 @@ private struct VolumeUsagePlot<Summary: View>: View {
                 path.move(to: CGPoint(x: inset, y: size.height / 2))
                 path.addLine(to: CGPoint(x: max(inset, size.width - inset), y: size.height / 2))
             }
-            context.stroke(midline, with: .color(.secondary.opacity(0.28)),
-                           style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            if axis == nil {
+                context.stroke(midline, with: .color(.secondary.opacity(0.28)),
+                               style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            }
             for positions in curves {
                 guard let origin = positions.first else { continue }
                 if positions.count == 1 {

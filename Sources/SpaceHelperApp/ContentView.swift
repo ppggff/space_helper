@@ -115,7 +115,8 @@ struct ContentView: View {
                                     style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
                                     minimumMB: $catalog.spaceMapMinimumMB)
             case .changes:
-                ChangeView(model: model, volumeHistory: catalog.selectedVolumeHistory, scope: scope)
+                ChangeView(model: model, volumeHistory: catalog.selectedVolumeHistory, scope: scope,
+                           preferences: $catalog.dashboardView)
             }
         }
     }

@@ -603,6 +603,7 @@ struct ChangeView: View {
     @Bindable var model: IndexViewModel
     let volumeHistory: VolumeHistoryModel
     let scope: Binding<DashboardStorageScope>?
+    @Binding var preferences: DashboardViewPreferences
     @State private var showsHistory = false
     @State private var statuses: [String: ActivityPathStatus] = [:]
 
@@ -656,7 +657,8 @@ struct ChangeView: View {
                             DiskReportContent(history: volumeHistory, interval: model.changeInterval) { volume in
                                 if let volume {
                                     chartAndChanges {
-                                        VolumeUsageSection(report: volume, history: volumeHistory, plotHeight: height)
+                                        VolumeUsageSection(report: volume, history: volumeHistory, plotHeight: height,
+                                                           initialMB: preferences.stableTrendAxis ? $preferences.diskRangeMB : nil)
                                             .id(model.changeInterval)
                                     } changes: {
                                         VolumeChangeHighlight(report: volume)
@@ -667,7 +669,8 @@ struct ChangeView: View {
                             }
                         } else {
                             chartAndChanges {
-                                TrendView(model: model, plotHeight: height) { fileSummary }
+                                TrendView(model: model, plotHeight: height,
+                                          initialMB: preferences.stableTrendAxis ? $preferences.folderRangeMB : nil) { fileSummary }
                                     .id(model.trendIdentity)
                             } changes: {
                                 fileChanges(changes)

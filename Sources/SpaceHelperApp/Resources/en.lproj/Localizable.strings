@@ -445,6 +445,13 @@
 "Space Helper 菜单栏菜单" = "Space Helper Menu";
 "菜单栏" = "Menu Bar";
 "在菜单栏中显示" = "Show in Menu Bar";
+"实时变化图使用稳定纵轴" = "Stable Y-Axis in Live Changes";
+"点击图表左下角的「纵轴」设置初始范围。超出范围时立即调整，波动持续变小 30 秒后收窄。" = "Choose Y-Axis at the bottom left of the chart to set the initial range. The scale adjusts immediately when needed and narrows after 30 seconds of smaller changes.";
+"纵轴" = "Y-Axis";
+"目录纵轴初始范围" = "Initial Folder Range";
+"磁盘纵轴初始跨度" = "Initial Disk Span";
+"请输入 1 至 1,000,000,000 之间的整数。" = "Enter a whole number from 1 to 1,000,000,000.";
+"超出范围时自动扩大，回落后最多收窄至初始范围。" = "The scale expands as needed and never shrinks below your initial range.";
 "菜单栏图标和数字已隐藏。点击 Dock 中的 Space Helper 可打开主窗口。" = "The menu bar icon and readings are hidden. Click Space Helper in the Dock to open the main window.";
 "图标" = "Icon";
 "仅图标" = "Icon Only";

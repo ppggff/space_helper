@@ -65,6 +65,7 @@ enum AppEntry {
             await runDiagnostic {
                 try InterfaceScale.checkZoom()
                 try TrendPointLabelLayout.checkPlacement()
+                try TrendAxis.checkScaling()
                 try SettingsView.checkLayout()
                 try AddMonitoringLocationButton.checkSheetSizing()
                 try StatusItemGraphic.checkLayout()

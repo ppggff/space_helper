@@ -70,6 +70,23 @@ struct DashboardViewPreferences: Codable, Equatable {
     var directoryMode = DirectoryTableMode.contents
     var rapidChangeDirection = RapidChangeDirection.growth
     var rapidChangeSort = RapidChangeSort()
+    private var stableAxis: Bool?
+    var stableTrendAxis: Bool {
+        get { stableAxis ?? true }
+        set { stableAxis = newValue ? nil : false }
+    }
+    // Missing values keep old settings readable. Zero explicitly requests automatic scaling.
+    private var folderAxisMB: Int?
+    private var diskAxisMB: Int?
+    var folderRangeMB: Int {
+        get { TrendAxisRange.folder.validated(folderAxisMB) }
+        set { folderAxisMB = newValue == TrendAxisRange.folder.standard ? nil : newValue }
+    }
+    var diskRangeMB: Int {
+        get { TrendAxisRange.disk.validated(diskAxisMB) }
+        set { diskAxisMB = newValue == TrendAxisRange.disk.standard ? nil : newValue }
+    }
+
     // Some saved layouts predate the individual panel controls.
     private var storageScopes: [DashboardPane: DashboardStorageScope]?
 

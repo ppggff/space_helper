@@ -6,6 +6,7 @@ struct TrendView<Summary: View>: View {
     @Environment(\.interfaceLanguage) private var language
     let model: IndexViewModel
     let plotHeight: CGFloat
+    let initialMB: Binding<Int>?
     @ViewBuilder var summary: () -> Summary
     @State private var viewport = TrendViewport()
     @State private var history: ActivityTrendHistory?
@@ -21,8 +22,14 @@ struct TrendView<Summary: View>: View {
         let live = min(start, end - 1)...end
         let window = viewport.window(live: live, earliest: earliest)
         let visible = window.flatMap { snapshot?.window($0) }
-        TrendChartFrame(viewport: $viewport, live: live, earliest: earliest, height: plotHeight, summary: summary) {
-            chart(visible?.trend ?? current, scale: visible?.scale)
+        let trend = visible?.trend ?? current
+        let range = visible?.scale ?? trend?.points.reduce(0.0...0.0) { range, point in
+            let value = Double(point.netBytes)
+            return min(range.lowerBound, value)...max(range.upperBound, value)
+        }
+        TrendChartFrame(viewport: $viewport, live: live, earliest: earliest, height: plotHeight,
+                        values: range ?? 0...0, kind: .folder, initialMB: initialMB, summary: summary) { axis in
+            chart(trend, scale: range, axis: axis)
                 .accessibilityIdentifier("file-activity-trend")
         }
         .task(id: browsing) {
@@ -35,11 +42,12 @@ struct TrendView<Summary: View>: View {
         }
     }
 
-    @ViewBuilder private func chart(_ trend: ActivityTrend?, scale: ClosedRange<Double>?) -> some View {
-        if let trend {
+    @ViewBuilder private func chart(_ trend: ActivityTrend?, scale: ClosedRange<Double>?, axis: TrendAxis?) -> some View {
+        if let trend, let scale {
             VStack(spacing: zoom.points(2)) {
                 GeometryReader { geometry in
-                    plot(trend, scale: scale, size: geometry.size)
+                    plot(trend, scale: scale, axis: axis, size: geometry.size)
+                        .background(TrendAxisGrid(axis: axis))
                 }
                 TrendTimeAxis(start: time(trend.from, in: trend), end: time(trend.through, in: trend),
                               detail: trend.resolution > 1 ? language.text(trend.resolution == 60 ? "按分钟" : "按小时") : nil)
@@ -56,19 +64,20 @@ struct TrendView<Summary: View>: View {
         }
     }
 
-    private func plot(_ trend: ActivityTrend, scale: ClosedRange<Double>?, size: CGSize) -> some View {
+    private func plot(_ trend: ActivityTrend, scale: ClosedRange<Double>, axis: TrendAxis?, size: CGSize) -> some View {
         let inset = zoom.points(TrendTimeAxis.plotInset)
+        let vertical = axis == nil ? inset : zoom.points(TrendAxis.verticalInset)
         let plotWidth = max(0, size.width - 2 * inset)
-        let plotHeight = max(0, size.height - 2 * inset)
+        let plotHeight = max(0, size.height - 2 * vertical)
         let duration = max(1, trend.through.timeIntervalSince(trend.from))
-        let minimum = scale?.lowerBound ?? Double(trend.points.reduce(Int64(0)) { min($0, $1.netBytes) })
-        let maximum = scale?.upperBound ?? Double(trend.points.reduce(Int64(0)) { max($0, $1.netBytes) })
+        let minimum = axis?.lower ?? scale.lowerBound
+        let maximum = axis?.upper ?? scale.upperBound
         let span = max(1, maximum - minimum)
         func x(_ date: Date) -> CGFloat {
             inset + plotWidth * min(1, max(0, date.timeIntervalSince(trend.from) / duration))
         }
         func y(_ value: Int64) -> CGFloat {
-            inset + plotHeight * (maximum - Double(value)) / span
+            vertical + plotHeight * (maximum - Double(value)) / span
         }
         func stepCurve() -> [CGPoint] {
             var previousY = y(0)
@@ -102,11 +111,13 @@ struct TrendView<Summary: View>: View {
                     .frame(width: x(gap.upperBound) - x(gap.lowerBound), height: size.height)
                     .offset(x: x(gap.lowerBound))
             }
-            Path { path in
-                path.move(to: CGPoint(x: inset, y: y(0)))
-                path.addLine(to: CGPoint(x: inset + plotWidth, y: y(0)))
+            if axis == nil {
+                Path { path in
+                    path.move(to: CGPoint(x: inset, y: y(0)))
+                    path.addLine(to: CGPoint(x: inset + plotWidth, y: y(0)))
+                }
+                .stroke(.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
-            .stroke(.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
             Canvas { context, _ in
                 let paths = Self.stepPaths(trend.points, from: inset, through: inset + plotWidth, x: x, y: y)
                 for sign in [Int64(0), -1, 1] {

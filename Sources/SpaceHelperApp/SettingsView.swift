@@ -588,6 +588,12 @@ struct SettingsView: View {
                 set: { catalog.setLaunchAtLogin($0) }
             ))
             switchRow("启动时显示主窗口", isOn: $catalog.showWindowAtLaunch)
+            Divider()
+            switchRow("实时变化图使用稳定纵轴", isOn: $catalog.dashboardView.stableTrendAxis)
+                .accessibilityIdentifier("stable-trend-axis")
+            Text(language.text("点击图表左下角的「纵轴」设置初始范围。超出范围时立即调整，波动持续变小 30 秒后收窄。"))
+                .font(zoom.formDetail).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
