@@ -119,6 +119,17 @@ typedef struct {
 int SHReadDirectoryWithOptions(const char *path, SHEntryCallback callback, void *context,
                                const SHDirectoryReadOptions *options);
 int SHReadDirectory(const char *path, SHEntryCallback callback, void *context);
+// Set once before starting any worker in the restricted daemon.
+typedef struct {
+    int64_t bytes, files;
+    uint64_t missing, signature;
+} SHPartialTotals;
+int SHStartupDirectory(uint64_t inode, char *path, size_t capacity);
+int SHMeasureTotals(const char *path, uint64_t inode, SHPartialTotals *totals);
+int SHRegisterTrustedTree(const char *path, uint32_t owner, unsigned ownedComponents);
+void SHRequireTrustedDirectories(int32_t device);
+int SHCheckTrustedRoot(const char *path);
+int SHHasNoExtendedACL(int fd);
 int SHReadMetadata(const char *path, SHEntry *entry);
 int SHReadPrivateAllocation(const char *path, int32_t expectedDevice, uint64_t expectedInode,
                             uint64_t *allocated, uint64_t *privateBytes, uint32_t *links);

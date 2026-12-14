@@ -4,6 +4,50 @@ import XCTest
 @testable import SpaceHelperCore
 
 final class ActivityTests: XCTestCase {
+    func testRestrictedActivityBaselineGrowthShrinkAndRestore() throws {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let h = SpaceActivity(root: "/r", now: start)
+        let path = "/r/a/protected"
+        h.observeRestricted(path: path, measured: 19600, indexed: 0, now: start + 1)
+        h.observeRestricted(path: path, measured: 19600, indexed: 0, now: start + 2)
+        XCTAssertEqual(h.persistenceRevision, 0)
+        h.observeRestricted(path: path, measured: 29600, indexed: 0, now: start + 3)
+        h.observeRestricted(path: path, measured: 25600, indexed: 0, now: start + 4)
+        let report = h.report(directory: "/r/a", interval: 60, now: start + 10)
+        XCTAssertEqual(report.children[path], 6000)
+        XCTAssertEqual(report.sources["restricted"], 6000)
+        XCTAssertEqual(report.correction, 0)
+        XCTAssertEqual(report.rootSession, 6000)
+        XCTAssertEqual(report.directoryRate, 600)
+        XCTAssertEqual(report.rootRate, 600)
+        XCTAssertEqual(report.trend?.points.map(\.deltaBytes), [10000, -4000])
+        let archive = h.archive(scope: ["vol"], eventID: 5, records: 1, allocated: 0, now: start + 11)
+        let restored = SpaceActivity(root: "/r", now: start + 12)
+        restored.restore(archive, scope: ["vol"], eventID: 5, records: 1, allocated: 0)
+        restored.observeRestricted(path: path, measured: 90000, indexed: 0, now: start + 13)
+        let old = restored.report(directory: "/r", interval: 3600, now: start + 14)
+        XCTAssertEqual(old.net, 6000)
+        XCTAssertEqual(old.sources["restricted"], 6000)
+        XCTAssertEqual(old.rootSession, 0)
+    }
+
+    func testRestrictedActivityIgnoresOptOutGapsClearAndOrdinaryOverlap() {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let h = SpaceActivity(root: "/r", now: start)
+        let path = "/r/a"
+        h.observeRestricted(path: path, measured: 500, indexed: 100, now: start + 1)
+        h.record([path + "/file": 50], source: .live, now: start + 2)
+        h.observeRestricted(path: path, measured: 550, indexed: 150, now: start + 3)
+        h.retainRestrictedBaselines([])
+        h.observeRestricted(path: path, measured: 800, indexed: 150, now: start + 4)
+        h.observeRestricted(path: path, measured: 1200, indexed: 150, now: start + 90)
+        h.observeRestricted(path: "/other", measured: 100, indexed: 0, now: start + 91)
+        XCTAssertEqual(h.report(directory: "/r", interval: nil, now: start + 92).net, 50)
+        h.clear(now: start + 93)
+        h.observeRestricted(path: path, measured: 2000, indexed: 150, now: start + 94)
+        XCTAssertEqual(h.report(directory: "/r", interval: nil, now: start + 95).net, 0)
+    }
+
     func testStoppedReadingsAreBoundToCheckpointAndNeverBecomeNewLiveSession() throws {
         let start = Date(timeIntervalSince1970: 360_000)
         let now = start + 7
@@ -361,5 +405,23 @@ final class ActivityTests: XCTestCase {
         try fm.removeItem(at: copy)
         try Data("replacement".utf8).write(to: copy)
         XCTAssertThrowsError(try FileSpaceDetail.read(b))
+    }
+}
+
+extension ActivityTests {
+    func testDynamicCoverageAndInodeChangesResetRestrictedBaseline() {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let h = SpaceActivity(root: "/r", now: start)
+        func sample(_ t: Double, _ bytes: Int64, _ generation: UInt64?, _ inode: UInt64 = 11) {
+            h.observeRestricted(path: "/r/new", measured: bytes, indexed: 0,
+                                inode: inode, partialGeneration: generation, now: start + t)
+        }
+        sample(1, 5000, nil)
+        sample(2, 100, 1)
+        sample(3, 125, 1)
+        sample(4, 300, 2)
+        sample(5, 7000, nil)
+        sample(6, 1, nil, 12)
+        XCTAssertEqual(h.report(directory: "/r", interval: nil, now: start + 7).net, 25)
     }
 }

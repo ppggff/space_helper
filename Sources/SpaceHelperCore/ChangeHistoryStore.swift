@@ -1,28 +1,47 @@
 import Foundation
-import SpaceHelperCore
 
-struct StoredChangeHistory: Codable, Sendable {
-    var version = 1
-    var activity: ActivityArchive?
-    var baseID: UUID?
-    var rootSamples: [ChangeSample] = []
-    var directorySamples: [String: [ChangeSample]] = [:]
+package struct ChangeSample: Codable, Sendable {
+    package let date: Date
+    package let allocatedSize: Int64
+    package let directories: [String: Int64]
+
+    package init(date: Date, allocatedSize: Int64, directories: [String: Int64]) {
+        self.date = date
+        self.allocatedSize = allocatedSize
+        self.directories = directories
+    }
 }
 
-enum ChangeHistoryStore {
-    static func activityURL(for snapshot: URL) -> URL {
+package struct StoredChangeHistory: Codable, Sendable {
+    package var version = 1
+    package var activity: ActivityArchive?
+    package var baseID: UUID?
+    package var rootSamples: [ChangeSample] = []
+    package var directorySamples: [String: [ChangeSample]] = [:]
+
+    package init(activity: ActivityArchive? = nil, baseID: UUID? = nil, rootSamples: [ChangeSample] = [],
+                 directorySamples: [String: [ChangeSample]] = [:]) {
+        self.activity = activity
+        self.baseID = baseID
+        self.rootSamples = rootSamples
+        self.directorySamples = directorySamples
+    }
+}
+
+package enum ChangeHistoryStore {
+    package static func activityURL(for snapshot: URL) -> URL {
         snapshot.deletingPathExtension().appendingPathExtension("activity.json")
     }
 
-    static func recentURL(for history: URL) -> URL {
+    package static func recentURL(for history: URL) -> URL {
         history.appendingPathExtension("recent")
     }
 
-    static func legacyURL(for snapshot: URL) -> URL {
+    package static func legacyURL(for snapshot: URL) -> URL {
         snapshot.deletingPathExtension().appendingPathExtension("history.json")
     }
 
-    static func migrate(_ history: StoredChangeHistory, into activity: SpaceActivity, root: String) {
+    package static func migrate(_ history: StoredChangeHistory, into activity: SpaceActivity, root: String) {
         let tracked = Set(history.directorySamples.keys).union([root])
         func importSamples(_ samples: [ChangeSample], parent: String, includeParent: Bool) {
             var previous: Int64?
@@ -55,7 +74,7 @@ enum ChangeHistoryStore {
         return history
     }
 
-    static func load(from url: URL) -> StoredChangeHistory? {
+    package static func load(from url: URL) -> StoredChangeHistory? {
         writeQueue.sync {
             guard var base = read(url) else { return nil }
             if let id = base.baseID, let original = base.activity,
@@ -68,10 +87,11 @@ enum ChangeHistoryStore {
     }
 
     // Only accessed on writeQueue. A new session always establishes its own base.
-    final class Writer: @unchecked Sendable {
+    package final class Writer: @unchecked Sendable {
+        package init() {}
         private var base: (id: UUID, hour: Int)?
 
-        func save(_ archive: ActivityArchive, to url: URL, periodic: Bool) throws {
+        package func save(_ archive: ActivityArchive, to url: URL, periodic: Bool) throws {
             try writeQueue.sync {
                 let recent = recentURL(for: url)
                 if periodic, let base, archive.hour == base.hour, FileManager.default.fileExists(atPath: url.path) {
@@ -87,13 +107,13 @@ enum ChangeHistoryStore {
         }
     }
 
-    static func saveSync(_ history: StoredChangeHistory, to url: URL) throws {
+    package static func saveSync(_ history: StoredChangeHistory, to url: URL) throws {
         try writeQueue.sync {
             try write(history, to: url)
         }
     }
 
-    static func delete(at url: URL) {
+    package static func delete(at url: URL) {
         writeQueue.sync {
             try? FileManager.default.removeItem(at: url)
             try? FileManager.default.removeItem(at: recentURL(for: url))

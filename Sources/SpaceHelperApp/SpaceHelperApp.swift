@@ -43,6 +43,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard terminationPanel == nil else { return .terminateLater }
         let language = AppEntry.catalog.interfaceLanguage
         pendingTerminationWork = AppEntry.catalog.beginTermination()
+        if DailyConnection.connected && (updates.installingUpdate || !UserDefaults.standard.bool(forKey: DailyConnection.preference)) {
+            let directory = AppEntry.settingsURL.deletingLastPathComponent()
+            pendingTerminationWork.append {
+                try await DailyConnection.stopAgent(directory: directory)
+            }
+        }
+        if updates.installingUpdate && DailyConnection.restrictedAvailable {
+            pendingTerminationWork.append { try await DailyConnection.unregisterDaemon() }
+        }
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 328, height: 72),
                             styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = "Space Helper"

@@ -610,7 +610,7 @@ final class ValidationTests: XCTestCase {
 
     func testCanonicalEventPathMapsDataVolumeToVisibleRoot() {
         XCTAssertEqual(PathRules.canonicalEventPath("/System/Volumes/Data/Users/test/file", under: "/"), "/Users/test/file")
-        XCTAssertEqual(PathRules.canonicalEventPath("/System/Volumes/Data", under: "/"), "/")
+        XCTAssertEqual(PathRules.canonicalEventPath("/System/Volumes/Data", under: "/"), StartupLayout.data)
         XCTAssertEqual(PathRules.canonicalEventPath("/System/Volumes/Data/file", under: "/tmp/root"), "/System/Volumes/Data/file")
     }
 

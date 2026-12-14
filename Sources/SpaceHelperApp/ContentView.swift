@@ -150,7 +150,18 @@ private struct FolderFooter: View {
                 footerValue(language.text(model.statusMessage), width: 142)
             }
             footerValue(language.text("\(model.recordsCount) 条"), width: 76)
-            issueButton(.permissions, count: model.permissionIssueCount, width: 80, tint: .orange)
+            if !model.restrictedSizes.isEmpty {
+                Button { issueDetail = .permissions } label: {
+                    Text(language.text("受限 \(model.permissionIssueCount)"))
+                        .foregroundStyle(.orange).lineLimit(1).monospacedDigit()
+                }
+                .buttonStyle(BrowseButtonStyle(tint: .orange))
+                .frame(width: zoom.points(80), alignment: .leading)
+                .help(language.text("查看访问受限的路径") + " · " + model.restrictedSummary(in: language))
+                .accessibilityIdentifier("restricted-results")
+            } else {
+                issueButton(.permissions, count: model.permissionIssueCount, width: 80, tint: .orange)
+            }
             issueButton(.errors, count: errors, width: 64, tint: .red)
             AllocationProbeCountButton(probes: probes, locationID: location.id,
                                        isMonitoring: model.isMonitoring) {
@@ -193,11 +204,21 @@ private struct DirectoryMetrics: View {
 
     var body: some View {
         let totals = model.currentDirectoryTotals
+        let supplemented = model.restrictedSizes.keys.contains {
+            PathRules.contains($0.path, under: model.currentDirectoryPath)
+        }
+        let partial = model.restrictedSizes.contains {
+            $0.value.partialGeneration != nil && PathRules.contains($0.key.path, under: model.currentDirectoryPath)
+        }
         return HStack(spacing: zoom.points(7)) {
             MetricView(
-                title: language.text("当前目录占用"),
+                title: language.text(supplemented ? "仅普通索引去重" : "当前目录占用"),
                 value: totals.map { language.bytes($0.uniqueAllocatedSize) } ?? "—",
-                detail: totals.map { language.text("去重估算 · 按路径 \(language.bytes($0.allocatedSize))") } ?? language.text("正在读取索引")
+                detail: totals.map {
+                    partial ? language.text("含部分统计 · 按路径 ≥\(language.bytes($0.allocatedSize))")
+                        : supplemented ? language.text("含受限汇总 · 按路径 \(language.bytes($0.allocatedSize))")
+                        : language.text("去重估算 · 按路径 \(language.bytes($0.allocatedSize))")
+                } ?? language.text("正在读取索引")
             )
             .help(totals.map { language.text("逻辑大小 \(language.bytes($0.logicalSize))") } ?? language.text("正在读取索引"))
             DiskAvailabilityMetric(history: history, interval: model.changeInterval,

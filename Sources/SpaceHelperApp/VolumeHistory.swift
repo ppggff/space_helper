@@ -63,7 +63,7 @@ struct VolumeCapacitySample: Codable, Equatable, Sendable {
     }
 }
 
-struct VolumeChartPoint: Equatable, Sendable {
+struct VolumeChartPoint: Codable, Equatable, Sendable {
     let date: Date
     let occupiedBytes: Int64
     var isInterpolated = false
@@ -147,7 +147,7 @@ private struct VolumeMinute: Codable, Sendable {
     }
 }
 
-struct VolumeCapacityReport: Equatable, Sendable {
+struct VolumeCapacityReport: Codable, Equatable, Sendable {
     let from: Date
     let latest: VolumeCapacitySample
     let latestOccupiedBytes: Int64?
@@ -158,7 +158,7 @@ struct VolumeCapacityReport: Equatable, Sendable {
     let complete: Bool
 }
 
-struct VolumeCapacityTrend: Equatable, Sendable {
+struct VolumeCapacityTrend: Codable, Equatable, Sendable {
     static let maximumSampleGap: TimeInterval = 90
     let range: ClosedRange<Date>
     let segments: [[VolumeChartPoint]]
@@ -206,7 +206,12 @@ final class VolumeHistoryModel: ObservableObject {
     private(set) var historyStart: Date?
     private let diagnostics: VolumeDiagnostics
 
-    init(diagnostics: VolumeDiagnostics) { self.diagnostics = diagnostics }
+    private let remoteID: UUID?
+
+    init(diagnostics: VolumeDiagnostics, remoteID: UUID? = nil) {
+        self.diagnostics = diagnostics
+        self.remoteID = remoteID
+    }
 
     func update(_ current: [ChangeInterval: VolumeCapacityReport], historyStart: Date?) {
         self.historyStart = historyStart
@@ -214,7 +219,11 @@ final class VolumeHistoryModel: ObservableObject {
     }
 
     func trend(in range: ClosedRange<Date>) async -> VolumeCapacityTrend? {
-        await diagnostics.trend(in: range)
+        if DailyConnection.connected {
+            return try? await DailyConnection.send(.init(op: .capacity, id: remoteID, from: range.lowerBound,
+                                                        through: range.upperBound)).volumeTrend
+        }
+        return await diagnostics.trend(in: range)
     }
 }
 
@@ -276,6 +285,11 @@ final class VolumeHistory {
 
     func flush() {
         flush(through: Int.max)
+    }
+
+    func commit() throws {
+        flush()
+        if !pending.isEmpty { throw CocoaError(.fileWriteUnknown) }
     }
 
     private func flush(through lastKey: Int) {

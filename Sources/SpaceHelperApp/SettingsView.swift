@@ -1,6 +1,8 @@
 import AppKit
 import SwiftUI
 import SpaceHelperCore
+import SpaceHelperProtocol
+import ServiceManagement
 
 struct SettingsView: View {
     @Environment(\.interfaceScale) private var zoom
@@ -19,6 +21,12 @@ struct SettingsView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
     @ObservedObject var updates: AppUpdates
+    @AppStorage(DailyConnection.preference) private var backgroundMonitor = false
+    @State private var daemonStatus = SMAppService.Status.notRegistered
+    @State private var confirmingDaemon = false
+    @State private var showingRestrictedScope = false
+    @State private var changingDaemon = false
+    @State private var daemonError: String?
     @State private var page = Page.locations
     @State private var targetID: UUID?
     @State private var errorMessage: String.LocalizationValue?
@@ -77,6 +85,8 @@ struct SettingsView: View {
                     allocationProbeSettingsCard
                 } trailing: {
                     diskAccessCard
+                    if DailyConnection.available { backgroundCard }
+                    if DailyConnection.restrictedAvailable { restrictedCard }
                     diagnosticsCard
                 }
             }
@@ -219,6 +229,120 @@ struct SettingsView: View {
         case .denied: return "受保护文件读取被拒绝"
         case .inconclusive: return "尚未确认受保护文件访问"
         case .granted: return nil
+        }
+    }
+
+    private var backgroundCard: some View {
+        settingsSection(language.text("后台监控")) {
+            switchRow("独立后台服务", isOn: $backgroundMonitor)
+                .disabled(changingDaemon || (backgroundMonitor && daemonRegistered))
+            if let message = catalog.connectionProblem {
+                Text(message).foregroundStyle(.orange).font(zoom.formDetail)
+                Button(language.text("立即重连")) { catalog.retryRemoteSampling() }
+            } else {
+                HStack {
+                    Text(language.text(DailyConnection.connected ? "后台服务已连接" : "当前由应用监控"))
+                    if let pid = catalog.servicePID { Text("PID " + String(pid)).monospacedDigit() }
+                }.font(zoom.formDetail)
+            }
+            Text(language.text("更改将在下次打开应用时生效。退出界面后，后台服务继续记录磁盘容量和已启用的文件夹。停止文件监控不会停止容量采样。"))
+                .font(zoom.formDetail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let message = DailyConnection.launchNote {
+                Text(message).font(zoom.formDetail).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            if DailyConnection.agent.status == .requiresApproval {
+                Button(language.text("打开登录项与扩展")) { SMAppService.openSystemSettingsLoginItems() }
+            }
+        }
+    }
+
+    private var daemonRegistered: Bool {
+        daemonStatus == .enabled || daemonStatus == .requiresApproval
+    }
+
+    private var restrictedCard: some View {
+        settingsSection(language.text("受限目录统计")) {
+            if daemonStatus == .requiresApproval {
+                Text(language.text("等待管理员批准 · 批准后自动开始统计")).foregroundStyle(.orange)
+                Button(language.text("打开登录项与扩展")) { SMAppService.openSystemSettingsLoginItems() }
+            } else if daemonStatus == .enabled && catalog.restrictedMonitoring {
+                if let model = catalog.currentModel, model.isMonitoring, !model.restrictedSizes.isEmpty {
+                    Text(model.restrictedSummary(in: language)).foregroundStyle(.green)
+                } else {
+                    Text(language.text("已启用 · 在「访问受限」中查看汇总"))
+                }
+            } else {
+                Text(language.text("未启用")).foregroundStyle(.secondary)
+            }
+            if daemonStatus != .enabled {
+                Text(language.text("点系统通知，或进入「系统设置 → 通用 → 登录项与扩展」，允许 Space Helper 的后台项目 space-helper-privileged。无需给它添加完全磁盘访问权限。"))
+                    .font(zoom.formDetail).fixedSize(horizontal: false, vertical: true)
+            }
+            Text(language.text("在主窗口点「访问受限」查看每项占用和文件数。首次读数只作基线，之后的差额计入净变化和趋势。"))
+                .font(zoom.formDetail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            let scope = catalog.currentModel?.restrictedCandidatesForDisplay.map(\.path).sorted() ?? []
+            Button(language.text("查看统计范围（\(scope.count) 项）")) { showingRestrictedScope = true }
+                .popover(isPresented: $showingRestrictedScope) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: zoom.points(5)) {
+                            Text(language.text("当前监控位置中普通索引被拒绝的目录会自动加入。只统计启动卷，部分结果以 ≥ 标注。"))
+                                .fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary)
+                            ForEach(scope, id: \.self) { path in
+                                Text(verbatim: path).textSelection(.enabled)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                    }.font(zoom.formDetail).frame(width: 500, height: 350)
+                }
+            if !DailyConnection.connected || !backgroundMonitor {
+                Text(language.text("请先启用独立后台服务并重新打开应用。")).font(zoom.formDetail)
+            }
+            if !daemonRegistered || (daemonStatus == .enabled && !catalog.restrictedMonitoring) {
+                Button(language.text(daemonStatus == .enabled ? "启动受限目录统计" : "启用受限目录统计…")) {
+                    confirmingDaemon = true
+                }
+                .accessibilityIdentifier("enable-restricted-monitoring")
+                .disabled(!DailyConnection.connected || !backgroundMonitor || catalog.settingsReadFailed)
+            }
+            if daemonRegistered || catalog.restrictedMonitoring {
+                Button(language.text("停用并移除特权服务")) { changeDaemon(false) }
+            }
+            if let daemonError {
+                Text(daemonError).font(zoom.formDetail).foregroundStyle(.red).textSelection(.enabled)
+            }
+        }
+        .disabled(changingDaemon)
+        .onAppear { daemonStatus = DailyConnection.daemon.status }
+        .task(id: daemonStatus.rawValue) {
+            while daemonStatus == .requiresApproval && !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                daemonStatus = DailyConnection.daemon.status
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            daemonStatus = DailyConnection.daemon.status
+        }
+        .confirmationDialog(language.text("允许安装系统级统计服务？"), isPresented: $confirmingDaemon, titleVisibility: .visible) {
+            Button(language.text("继续启用")) { changeDaemon(true) }
+            Button(language.text("取消"), role: .cancel) {}
+        } message: {
+            Text(language.text("请批准 Space Helper 的 space-helper-privileged。它以 root 身份自动统计启动卷上普通索引无法读取的目录，包括新增目录、用户目录和敏感系统目录。只返回占用、文件数和覆盖状态，不读取文件内容。退出应用后仍有效，可在此停用。"))
+        }
+    }
+
+    private func changeDaemon(_ enable: Bool) {
+        guard !changingDaemon else { return }
+        changingDaemon = true
+        daemonError = nil
+        Task {
+            let service = DailyConnection.daemon
+            defer { daemonStatus = service.status; changingDaemon = false }
+            do {
+                if enable { try DailyConnection.ensureDaemon() }
+                try await catalog.setRestrictedMonitoring(enable)
+                if enable && service.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            } catch { daemonError = error.localizedDescription }
         }
     }
 

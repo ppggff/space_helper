@@ -7,20 +7,51 @@ import SpaceHelperCore
 @MainActor
 enum AppEntry {
     private static let previewDirectory: URL? = {
-        guard let path = Bundle.main.object(forInfoDictionaryKey: "SpaceHelperPreviewDataDirectory") as? String,
+        guard let path = DailyConnection.bundle.object(forInfoDictionaryKey: "SpaceHelperPreviewDataDirectory") as? String,
               path.hasPrefix("/") else { return nil }
         return URL(fileURLWithPath: path, isDirectory: true)
     }()
-    private static let settingsURL = previewDirectory?.appendingPathComponent("settings.json")
+    static let settingsURL = previewDirectory?.appendingPathComponent("settings.json")
         ?? MonitoringCatalog.defaultSettingsURL
+    #if SPACE_HELPER_INDEXER
+    static func main() {
+        do { try DailyHost.run(settings: settingsURL) }
+        catch { exit(EXIT_FAILURE) }
+    }
+    #else
     static let catalog = MonitoringCatalog(settingsURL: settingsURL, migrateLegacyDefaults: previewDirectory == nil)
     private static var dataLock: ApplicationDataLock?
+    private static var clientLock: ApplicationDataLock?
 
-    static func main() async {
+    static func main() {
+        // Do not enter AppKit's event loop from a resumed MainActor job. It
+        // would keep the main dispatch queue occupied for the life of the app.
+        var launch: Bool?
+        Task { @MainActor in
+            launch = await prepare()
+            CFRunLoopStop(CFRunLoopGetMain())
+        }
+        while launch == nil { CFRunLoopRun() }
+        if launch == true {
+            if previewDirectory == nil { catalog.restoreRestrictedMonitoring() }
+            catalog.restoreLiveDiagnostics()
+            catalog.restoreMonitoring()
+            SpaceHelperApp.main()
+        }
+    }
+
+    private static func prepare() async -> Bool {
         if CommandLine.arguments.dropFirst().first == "--test-api" {
             await runDiagnostic { try await TestAPI.run(arguments: Array(CommandLine.arguments.dropFirst(2))) }
         } else if CommandLine.arguments.dropFirst().first == "--live-diagnostics" {
             await runDiagnostic { try LiveDiagnostics.runCommand(Array(CommandLine.arguments.dropFirst(2))) }
+        } else if CommandLine.arguments.contains("--check-background-access") {
+            await runDiagnostic {
+                guard DailyConnection.available, let previewDirectory,
+                      !FileManager.default.fileExists(atPath: settingsURL.path),
+                      previewDirectory.lastPathComponent == "access-probe" else { throw POSIXError(.EINVAL) }
+                try await DailyConnection.checkIsolatedAccess()
+            }
         } else if CommandLine.arguments.contains("--check-disk-access") {
             let status = DiskAccessSettings.probe()
             let label: String
@@ -45,17 +76,39 @@ enum AppEntry {
                   CommandLine.arguments.indices.contains(index + 1) {
             await runDiagnostic { try await SelfTest.benchmark(root: CommandLine.arguments[index + 1]) }
         } else {
-            await runApplication()
+            return await acquireApplicationLocks()
         }
+        return false
     }
 
-    private static func runApplication() async {
+    private static func acquireApplicationLocks() async -> Bool {
         do {
             // Acquire the lock before constructing the catalog or opening an index.
-            guard let lock = try ApplicationDataLock.acquire(in: settingsURL.deletingLastPathComponent()) else {
+            let directory = settingsURL.deletingLastPathComponent()
+            if DailyConnection.available {
+                guard let lock = try ApplicationDataLock.acquire(in: directory, name: "client.lock") else {
+                    await reopenRunningInstance()
+                    return false
+                }
+                clientLock = lock
+                await DailyConnection.connectIfRequested()
+            }
+            if DailyConnection.connected {
+                // This process owns only the UI lock. The launch agent owns instance.lock.
+                return true
+            }
+            // launchd may still be reaping the previous writer after unregistering.
+            var writer = try ApplicationDataLock.acquire(in: directory)
+            if DailyConnection.available, writer == nil {
+                for _ in 0..<40 where writer == nil {
+                    try await Task.sleep(for: .milliseconds(100))
+                    writer = try ApplicationDataLock.acquire(in: directory)
+                }
+            }
+            guard let lock = writer else {
                 FileHandle.standardError.write(Data("Space Helper is already using this data directory.\n".utf8))
                 await reopenRunningInstance()
-                return
+                return false
             }
             dataLock = lock
         } catch {
@@ -73,9 +126,7 @@ enum AppEntry {
             }
             exit(EXIT_FAILURE)
         }
-        catalog.restoreLiveDiagnostics()
-        catalog.restoreMonitoring()
-        SpaceHelperApp.main()
+        return true
     }
 
     private static func reopenRunningInstance() async {
@@ -100,5 +151,5 @@ enum AppEntry {
             exit(EXIT_FAILURE)
         }
     }
-
+    #endif
 }

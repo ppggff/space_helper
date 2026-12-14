@@ -5,6 +5,8 @@ import Observation
 import ServiceManagement
 import SwiftUI
 import SpaceHelperCore
+import SpaceHelperEngine
+import SpaceHelperProtocol
 
 private struct ContentSnapshot: Sendable {
     let requestUptime: TimeInterval
@@ -205,7 +207,7 @@ final class IndexViewModel {
         set {
             guard changeInterval != newValue else { return }
             viewPreferences.changeInterval = newValue
-            updateChangeMetrics()
+            if connectedID != nil { refresh() } else { updateChangeMetrics() }
         }
     }
     // Folder dashboards already display the shared volume sample. Keep a local
@@ -312,6 +314,14 @@ final class IndexViewModel {
     private(set) var hasIncompleteSubtrees = false
     private(set) var launchAtLogin = false
 
+    var backgroundID: UUID?
+    private var connectedID: UUID? { isMonitoring ? backgroundID : nil }
+    private var remoteSession: UUID?
+    private(set) var restrictedSizes: [RestrictedRoot: TreeSize] = [:]
+    private(set) var restrictedCandidatesForDisplay: Set<RestrictedRoot> = []
+    private(set) var restrictedFailures: [RestrictedRoot: RestrictedFailure] = [:]
+    private var remoteEarliest: Date?
+    private var remoteHistory: ActivityReport?
     private var controller: IndexController?
     private let diagnosticRecorder: DiagnosticsRecorder?
     private var diagnostics: DiagnosticsRecorder? {
@@ -385,7 +395,7 @@ final class IndexViewModel {
         max(0, totalCapacity - availableCapacity)
     }
 
-    var canCalibrate: Bool { controller != nil && startupTask == nil && !isPresentingPreviousIndex && isMonitoring && !isStopping && !isCalibrating }
+    var canCalibrate: Bool { (controller != nil || connectedID != nil && !isStarting) && startupTask == nil && !isPresentingPreviousIndex && isMonitoring && !isStopping && !isCalibrating }
 
     var indexedSpaceDetail: String {
         Self.indexedSpaceDetail(issueCount: issueCount, hasIncompleteSubtrees: hasIncompleteSubtrees)
@@ -575,6 +585,15 @@ final class IndexViewModel {
         isMonitoring = true
         isLoading = true
         errorText = nil
+        if backgroundID != nil {
+            self.activity = nil
+            remoteSession = nil
+            remoteHistory = nil
+            remoteEarliest = nil
+            scheduleRefresh()
+            refresh()
+            return
+        }
         // Start validating the checkpoint while SwiftUI builds the first window.
         let selfExclusions = configuredExcludedPaths
         let latency = fseventsLatency
@@ -586,8 +605,11 @@ final class IndexViewModel {
             let saved = try? snapshots.load(from: snapshotURL, expectedRoot: normalized,
                                             diagnostics: recorder?.isEnabled == true ? recorder : nil)
             var savedExclusions = reuseSnapshotExclusions ? (saved?.excludedPaths ?? []) : []
-            // Root controllers add this alias themselves after normalizing exclusions.
-            if normalized == "/" { savedExclusions.remove("/System/Volumes/Data") }
+            // Never re-normalize physical exclusions into their visible firmlinks.
+            if normalized == "/" {
+                savedExclusions.remove(StartupLayout.data)
+                savedExclusions.subtract(StartupLayout.duplicateRoots)
+            }
             let controller = IndexController(rootPath: normalized, store: saved.map { snapshots.store(from: $0) },
                                              savedFSEventsUUID: saved?.fsEventsUUID,
                                              excludedPaths: scannerExclusions.union(savedExclusions),
@@ -749,6 +771,10 @@ final class IndexViewModel {
 
     func stopMonitoring(keepingResults: Bool = false, at stopDate: Date = Date()) {
         guard !isStopping, isMonitoring || isStarting || !keepingResults && controller != nil else { return }
+        if connectedID != nil {
+            stopRemote(keepingResults: keepingResults, at: stopDate)
+            return
+        }
         isStopping = true
         isStarting = false
         statusMessage = "正在停止并保存"
@@ -871,6 +897,7 @@ final class IndexViewModel {
     }
 
     func coverageIssues() async -> [ScanIssue] {
+        if let id = connectedID { return (try? await DailyConnection.send(.init(op: .coverage, id: id)).issues) ?? [] }
         guard let controller else { return [] }
         return await Task.detached(priority: .utility) { controller.coverageIssues() }.value
     }
@@ -884,6 +911,7 @@ final class IndexViewModel {
             controller?.releaseNameSearchResources()
         }
         if refreshTimer != nil { scheduleRefresh() }
+        if connectedID != nil { refresh(); return }
         if controller != nil, startupTask == nil || isPresentingPreviousIndex {
             refresh()
             if visible && isMonitoring { poll() }
@@ -902,7 +930,7 @@ final class IndexViewModel {
         await contentTask?.value
     }
 
-    var monitoringStatus: MonitoringStatus? { controller?.currentStatus() }
+    var monitoringStatus: MonitoringStatus? { controller?.currentStatus() ?? cachedMonitoringStatus?.status }
 
     private func updateBrowsedDirectory() {
         guard let controller, isMonitoring else { return }
@@ -929,6 +957,7 @@ final class IndexViewModel {
     }
 
     private func refreshContent(userInitiated: Bool) {
+        if let id = connectedID { refreshRemote(id: id, requested: userInitiated); return }
         updateBrowsedDirectory()
         guard let controller, startupTask == nil || isPresentingPreviousIndex else {
             isLoading = isMonitoring
@@ -1062,6 +1091,17 @@ final class IndexViewModel {
 
     // Prepare the destination without changing the visible directory or its live index subscription.
     func prepareSwipe(to path: String) async -> SwipeDestination? {
+        if let id = connectedID {
+            let order = directoryOrder, identity = trendIdentity, interval = changeInterval
+            guard windowVisible, query.isEmpty,
+                  let page = try? await DailyConnection.send(.init(op: .page, id: id, directory: path, interval: interval.seconds)),
+                  let rows = page.rows, let report = page.history, !Task.isCancelled,
+                  identity == trendIdentity, order == directoryOrder, connectedID == id else { return nil }
+            let content = DirectoryPresentation(rows: rows.sorted(using: order.comparators), totals: page.directoryTotals,
+                                                uncoveredPaths: page.uncovered, changes: report.children,
+                                                interval: interval, revision: page.revision, order: order)
+            return SwipeDestination(path: path, content: content, report: report, sourceIdentity: identity, order: order)
+        }
         guard let controller, let activity, windowVisible, query.isEmpty,
               PathRules.contains(path, under: rootPath) else { return nil }
         let identity = trendIdentity
@@ -1261,6 +1301,13 @@ final class IndexViewModel {
     }
 
     private func calibrate(scope: CalibrationScope) {
+        if let id = connectedID {
+            guard canCalibrate else { return }
+            let target: String?
+            switch scope { case .full: target = nil; case .directory(let path): target = path }
+            remoteCommand(.init(op: .calibrate, id: id, directory: target))
+            return
+        }
         guard let controller, canCalibrate else { return }
         let generation = generation
         let root = rootPath
@@ -1413,7 +1460,7 @@ final class IndexViewModel {
         }
     }
 
-    private func applyContent(_ snapshot: ContentSnapshot, order: DirectoryRowOrder, controller: IndexController, generation: UInt64, queryGeneration: UInt64) {
+    private func applyContent(_ snapshot: ContentSnapshot, order: DirectoryRowOrder, controller: IndexController?, generation: UInt64, queryGeneration: UInt64) {
         guard self.generation == generation,
               self.queryGeneration == queryGeneration,
               snapshot.directoryPath == currentDirectoryPath,
@@ -1477,14 +1524,18 @@ final class IndexViewModel {
 
     func historyReport(at directory: String, interval: ChangeInterval? = nil, now: Date = Date()) -> ActivityReport? {
         guard PathRules.contains(directory, under: rootPath) else { return nil }
+        if connectedID != nil { return directory == currentDirectoryPath ? remoteHistory : nil }
         return activity?.report(directory: directory, interval: (interval ?? changeInterval).seconds, now: stoppedAt ?? now)
     }
 
     func trendHistoryStart(now: Date) -> Date? {
-        activity?.trendHistoryStart(now: stoppedAt ?? now)
+        activity?.trendHistoryStart(now: stoppedAt ?? now) ?? remoteEarliest
     }
 
     func chartHistory(now: Date) async -> ActivityTrendHistory? {
+        if let id = connectedID {
+            return try? await DailyConnection.send(.init(op: .chart, id: id, directory: currentDirectoryPath)).chart
+        }
         guard let activity else { return nil }
         let directory = currentDirectoryPath
         let referenceDate = stoppedAt ?? now
@@ -1496,6 +1547,9 @@ final class IndexViewModel {
     }
 
     func indexedDirectoryTotals(at path: String) async -> DirectoryTotals? {
+        if let id = connectedID {
+            return try? await DailyConnection.send(.init(op: .page, id: id, directory: path, visible: false)).directoryTotals
+        }
         guard let controller, PathRules.contains(path, under: rootPath) else { return nil }
         let totals = await Task.detached(priority: .userInitiated) {
             controller.withPresentationStore { $0.totals(at: path) }
@@ -1503,10 +1557,14 @@ final class IndexViewModel {
         return self.controller === controller ? totals : nil
     }
 
-    func activityPaths(_ paths: [String], includeHistory: Bool) async -> [String: ActivityPathStatus] {
+    func activityPaths(_ paths: [String], includeHistory: Bool, requestedInterval: TimeInterval? = nil) async -> [String: ActivityPathStatus] {
+        if let id = connectedID {
+            return (try? await DailyConnection.send(.init(op: .paths, id: id, interval: changeInterval.seconds,
+                                                         paths: paths, includeHistory: includeHistory)).pathStates) ?? [:]
+        }
         guard let controller, !paths.isEmpty else { return [:] }
         let activity = self.activity
-        let interval = changeInterval.seconds
+        let interval = requestedInterval ?? changeInterval.seconds
         let job = Task.detached(priority: .userInitiated) { () -> [String: ActivityPathStatus] in
             var statuses = controller.withPresentationStore { store in
                 var indexed: [String: ActivityPathStatus] = [:]
@@ -1605,6 +1663,7 @@ final class IndexViewModel {
     }
 
     func clearChangeHistory() {
+        if let id = connectedID { remoteCommand(.init(op: .clear, id: id)); return }
         historyGeneration &+= 1
         let current = historyURL ?? snapshotURLOverride.map(ChangeHistoryStore.activityURL(for:))
         let legacy = legacyHistoryURL ?? snapshotURLOverride.map(ChangeHistoryStore.legacyURL(for:))
@@ -1663,6 +1722,10 @@ final class IndexViewModel {
     }
 
     private func poll() {
+        if let id = connectedID {
+            if contentTask == nil { refreshRemote(id: id, requested: false) }
+            return
+        }
         guard let controller, !isStopping else { return }
         if windowVisible, !isStarting, !isCalibrating, !isPresentingPreviousIndex,
            let sampled = cachedMonitoringStatus?.sampledUptime,
@@ -1979,7 +2042,35 @@ enum SelfTest {
         print("DIRECTORY_SWIPE_BOUNDARIES PASS (root, deepest level and repeated visits)")
     }
 
+    private static func verifyDaemonRegistration() throws {
+        for old in [SMAppService.Status.notRegistered, .notFound, .enabled, .requiresApproval] {
+            var status = old
+            var calls = 0
+            for _ in 0..<2 {
+                try DailyConnection.ensureDaemon(status: { status }) {
+                    calls += 1
+                    status = .enabled
+                }
+            }
+            guard calls == (old == .notRegistered || old == .notFound ? 1 : 0) else {
+                throw Failure("Unexpected daemon registration count")
+            }
+        }
+        var waiting = false
+        try DailyConnection.ensureDaemon(status: { waiting ? .requiresApproval : .notRegistered }) {
+            waiting = true
+            throw ServiceFailure.disconnected
+        }
+        guard waiting else { throw Failure("Expected pending administrator approval") }
+        do {
+            try DailyConnection.ensureDaemon(status: { .notRegistered }) { throw ServiceFailure.disconnected }
+            throw Failure("Registration failure was ignored")
+        } catch ServiceFailure.disconnected {}
+        print("DAEMON_REGISTRATION PASS (upgrade, already active, pending, error)")
+    }
+
     static func run() async throws {
+        try verifyDaemonRegistration()
         try await verifyMonitoringLocations()
         try verifyByteLabels()
         try verifyDirectorySwipeBoundaries()
@@ -3189,5 +3280,247 @@ enum SelfTest {
     private static func milliseconds(since start: ContinuousClock.Instant) -> Double {
         let components = start.duration(to: .now).components
         return (Double(components.seconds) + Double(components.attoseconds) / 1_000_000_000_000_000_000) * 1000
+    }
+}
+
+// MARK: - Signed daily monitor client and read-only service queries
+
+extension IndexViewModel {
+    func finishBackgroundWriter() async throws {
+        // The cancelled start may still be installing its controller. Its last
+        // stop must finish before another controller can open this location.
+        let starting = startupTask
+        let finish = terminationWork()
+        await starting?.value
+        try await finish()
+    }
+
+    func calibrateFromClient(at path: String?) {
+        if let path { calibrate(scope: .directory(path)) } else { calibrate() }
+    }
+
+    func restrictedCandidates() -> Set<RestrictedRoot> {
+        guard isMonitoring, !isStarting, !isStopping, let controller else { return [] }
+        let candidates = controller.withPresentationStore { Overlay.candidates(in: $0, excluding: configuredExcludedPaths) }
+        activity?.retainRestrictedBaselines(Set(candidates.map(\.path)))
+        return candidates
+    }
+
+    func restrictedSummary(in language: InterfaceLanguage) -> String {
+        let bytes = restrictedSizes.values.reduce(Int64(0)) { $0 + $1.bytes }
+        let partial = restrictedSizes.values.filter { $0.partialGeneration != nil }.count
+        if partial > 0 {
+            return language.text("已补充 \(restrictedSizes.count) 项 · ≥\(language.bytes(bytes)) · 部分计入 \(partial) 项")
+        }
+        return language.text("已补充 \(restrictedSizes.count) 项 · \(language.bytes(bytes))")
+    }
+
+    func resetRestrictedBaselines() {
+        activity?.retainRestrictedBaselines([])
+    }
+
+    func observeRestricted(_ tree: RestrictedRoot, sample: TreeSize) {
+        guard isMonitoring, !isStarting, !isStopping, let controller, let activity else { return }
+        controller.withStore { store in
+            guard Overlay.candidate(at: tree.path, in: store, excluding: configuredExcludedPaths) == tree else { return }
+            activity.observeRestricted(path: tree.path, measured: sample.bytes,
+                                       indexed: store.totals(at: tree.path)?.allocatedSize ?? 0,
+                                       inode: tree.inode, partialGeneration: sample.partialGeneration)
+        }
+    }
+
+    func readForClient(_ request: DailyRequest, directory: String, response: DailyResponse,
+                       samples: [RestrictedRoot: TreeSize]? = nil, failures: [RestrictedRoot: RestrictedFailure] = [:]) async throws -> DailyResponse {
+        guard let controller, let activity else { throw DailyFailure(message: "索引暂不可用") }
+        var output = response
+        output.nextCalibration = nextFullCalibrationDate
+        output.lastLocalCalibration = lastLocalCalibrationDate
+        let root = rootPath
+        let exclusions = configuredExcludedPaths
+        return await Task.detached(priority: .userInitiated) { [output] in
+            var value = output
+            if request.op == .chart {
+                value.chart = activity.chartHistory(directory: directory)
+                return value
+            }
+            value.history = activity.report(directory: directory, interval: request.interval, summaryOnly: !request.visible)
+            if request.op == .activity { return value }
+            value.earliest = activity.trendHistoryStart()
+            value.status = controller.currentStatus()
+            controller.withPresentationStore { store in
+                let candidates = samples == nil ? [] : Overlay.candidates(in: store, excluding: exclusions)
+                let overlay = samples.map { Overlay(store: store, samples: $0, candidates: candidates) }
+                if let overlay {
+                    value.restrictedCandidates = candidates
+                    value.restrictedFailures = failures.filter { candidates.contains($0.key) }
+                    value.supplements = overlay.values
+                }
+                func totals(_ path: String) -> DirectoryTotals? {
+                    guard let base = store.totals(at: path) else { return nil }
+                    return overlay?.adjusted(base, at: path, store: store) ?? base
+                }
+                value.rootTotals = totals(root) ?? .zero
+                value.directoryTotals = totals(directory)
+                value.records = store.recordCount
+                value.revision = store.revision
+                guard request.visible else { return }
+                value.uncovered = store.uncoveredPaths(under: directory)
+                if request.knownRevision == store.revision && request.knownSession == value.session &&
+                    (request.knownSupplements ?? [:]) == (value.supplements ?? [:]) { return }
+                if request.search.isEmpty {
+                    value.rows = store.directoryContents(at: directory)
+                } else {
+                    let query = FileSearchQuery(request.search, fuzzy: request.fuzzy)
+                    value.rows = store.activeFileSearch(query, inDirectory: request.scoped ? directory : nil,
+                                                        isCancelled: { false })?.results ?? []
+                }
+                if let overlay, let rows = value.rows { value.rows = overlay.rows(rows, store: store) }
+            }
+            return value
+        }.value
+    }
+
+    func historyForBrowser(directory: String) async -> ActivityReport? {
+        guard let id = connectedID else { return historyReport(at: directory) }
+        return try? await DailyConnection.send(.init(op: .activity, id: id, directory: directory,
+                                                    interval: changeInterval.seconds)).history
+    }
+
+    private func remoteCommand(_ request: DailyRequest) {
+        let token = generation
+        Task {
+            do {
+                _ = try await DailyConnection.send(request)
+                if generation == token { refresh() }
+            } catch {
+                if generation == token { errorText = InterfaceLanguage.message(for: error) }
+            }
+        }
+    }
+
+    private func refreshRemote(id: UUID, requested: Bool) {
+        guard !isStopping else { return }
+        let started = ProcessInfo.processInfo.systemUptime
+        let token = generation
+        let order = directoryOrder
+        let path = currentDirectoryPath
+        let root = rootPath
+        let window = windowVisible
+        let request = DailyRequest(op: .page, id: id, directory: path, search: query, fuzzy: fuzzySearch,
+                                   scoped: searchScope == .directory, visible: window, interval: changeInterval.seconds,
+                                   knownRevision: requested ? nil : lastRevision, knownSession: remoteSession,
+                                   knownSupplements: restrictedSizes)
+        queryGeneration &+= 1
+        let serial = queryGeneration
+        contentTask?.cancel()
+        if requested && window { isLoading = true }
+        contentTask = Task { [weak self] in
+            do {
+                let page = try await DailyConnection.send(request)
+                guard let self, !Task.isCancelled, generation == token, queryGeneration == serial else { return }
+                contentTask = nil
+                if page.warming {
+                    statusMessage = "正在初始化索引"
+                    return
+                }
+                guard page.root == root, let status = page.status, let revision = page.revision else {
+                    throw DailyFailure(message: "后台监控位置不匹配")
+                }
+                if remoteSession != page.session || restrictedSizes != (page.supplements ?? [:]) {
+                    directoryCache.removeAll()
+                }
+                publishIfChanged(page.supplements ?? [:], at: \.restrictedSizes)
+                publishIfChanged(page.restrictedCandidates ?? [], at: \.restrictedCandidatesForDisplay)
+                publishIfChanged(page.restrictedFailures ?? [:], at: \.restrictedFailures)
+                remoteSession = page.session
+                remoteEarliest = page.earliest
+                DailyConnection.pid = page.process
+                isStarting = false
+                isCalibrating = status.isRebuilding
+                viewPreferences.stoppedAt = nil
+                cachedMonitoringStatus = (status, ProcessInfo.processInfo.systemUptime)
+                publishCoverageStatus(status)
+                statusMessage = Self.monitoringStatusMessage(for: status)
+                errorText = Self.monitoringErrorText(for: status)
+                lastCalibrationDate = status.lastCalibrationDate
+                nextFullCalibrationDate = page.nextCalibration
+                lastLocalCalibrationDate = page.lastLocalCalibration
+                lastCalibrationDurationMilliseconds = status.lastRebuildDurationMilliseconds
+                lastCalibrationDirectoryCount = status.lastRebuildDirectoryCount
+                if lastCalibrationDurationMilliseconds > 0 {
+                    lastCalibrationDirectoriesPerSecond = Double(lastCalibrationDirectoryCount) * 1000 / lastCalibrationDurationMilliseconds
+                }
+                if let history = page.history {
+                    remoteHistory = history
+                    lastReportDate = Date()
+                    applyChangeMetrics(history)
+                }
+                if window && page.directoryTotals == nil && path != root && status.eventQueueCaughtUp {
+                    showDirectory(root)
+                    return
+                }
+                guard let rows = page.rows else {
+                    publishIfChanged(page.records, at: \.recordsCount)
+                    publishIfChanged(page.rootTotals ?? .zero, at: \.totals)
+                    isLoading = false
+                    return
+                }
+                var sorted = rows
+                sorted.sort(using: order.comparators)
+                var snapshot = ContentSnapshot(requestUptime: started, revision: revision, recordsCount: page.records,
+                                               rootTotals: page.rootTotals ?? .zero, coveragePaths: page.uncovered,
+                                               currentTotals: page.directoryTotals, calibrationDate: status.lastCalibrationDate,
+                                               directoryPath: path, results: sorted, scannedSearchIndex: nil,
+                                               readDurationMilliseconds: (ProcessInfo.processInfo.systemUptime - started) * 1000)
+                if !request.search.isEmpty {
+                    let search = FileSearchQuery(request.search, fuzzy: request.fuzzy)
+                    for row in sorted { snapshot.searchHighlights[row.id] = search.highlight(for: row.metadata, relativeTo: root) }
+                }
+                applyContent(snapshot, order: order, controller: nil, generation: token, queryGeneration: serial)
+            } catch {
+                guard let self, !Task.isCancelled, generation == token, queryGeneration == serial else { return }
+                contentTask = nil
+                isStarting = false
+                isLoading = false
+                statusMessage = "正在等待监控状态"
+                errorText = InterfaceLanguage.message(for: error)
+            }
+        }
+    }
+
+    private func stopRemote(keepingResults: Bool, at date: Date) {
+        restrictedSizes = [:]
+        restrictedCandidatesForDisplay = []
+        restrictedFailures = [:]
+        generation &+= 1
+        let token = generation
+        isStopping = true
+        isMonitoring = false
+        isStarting = false
+        isLoading = false
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        invalidateContentRequest()
+        statusMessage = "正在停止并保存"
+        if keepingResults { viewPreferences.stoppedAt = date }
+        let stopping = Task<MonitoringStatus?, Never> {
+            do {
+                _ = try await DailyConnection.send(.init(op: .synchronize))
+                return nil
+            } catch {
+                var status = MonitoringStatus()
+                status.lastError = error.localizedDescription
+                return status
+            }
+        }
+        stoppingTask = stopping
+        Task {
+            let status = await stopping.value
+            guard generation == token else { return }
+            remoteHistory = nil
+            remoteSession = nil
+            remoteEarliest = nil
+            finishStop(generation: token, status: status, keepingResults: keepingResults && status == nil)
+        }
     }
 }

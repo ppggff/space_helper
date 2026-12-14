@@ -69,6 +69,10 @@ final class VolumeDiagnostics: @unchecked Sendable {
         }
     }
 
+    func commitHistory() throws {
+        try queue.sync { try history?.commit() }
+    }
+
     func flushHistory() {
         queue.sync { history?.flush() }
     }

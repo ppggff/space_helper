@@ -27,6 +27,7 @@ final class AppUpdates: NSObject, ObservableObject, SPUUpdaterDelegate, @preconc
     private var controller: SPUStandardUpdaterController?
     private var sessionObservation: AnyCancellable?
     private var didRecordCheckResult = false
+    private(set) var installingUpdate = false
     var isConfigured: Bool { controller != nil }
 
     override init() {
@@ -63,6 +64,12 @@ final class AppUpdates: NSObject, ObservableObject, SPUUpdaterDelegate, @preconc
         controller?.updater.updateCheckInterval = interval
     }
 
+    // Sparkle calls this only after the install decision, before requesting
+    // application termination. Downloading or dismissing an update is harmless.
+    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        installingUpdate = true
+    }
+
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
         recordCheck(.updateAvailable(item.displayVersionString))
     }
@@ -72,6 +79,7 @@ final class AppUpdates: NSObject, ObservableObject, SPUUpdaterDelegate, @preconc
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        if error != nil { installingUpdate = false }
         // After Sparkle resolves the check, download and installation errors belong to the update itself.
         guard !didRecordCheckResult else { return }
         if error != nil {

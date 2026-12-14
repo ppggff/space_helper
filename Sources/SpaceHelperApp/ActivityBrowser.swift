@@ -1,7 +1,7 @@
 import SwiftUI
 import SpaceHelperCore
 
-enum ActivityPathStatus: Sendable {
+enum ActivityPathStatus: Codable, Sendable {
     case indexed(FileMetadata)
     case missing(hasChildren: Bool)
     case unindexed(hasChildren: Bool)
@@ -101,6 +101,14 @@ struct ActivityBrowser: View {
     @Environment(\.dismiss) private var dismiss
     @State private var statuses: [String: ActivityPathStatus] = [:]
 
+    @State private var remoteReport: ActivityReport?
+    @State private var showingDetails = false
+    private struct RemoteSelection: Equatable {
+        let directory: String
+        let interval: ChangeInterval
+        let date: Date?
+    }
+
     private struct HistorySelection: Equatable {
         let directory: String
         let interval: ChangeInterval
@@ -108,7 +116,8 @@ struct ActivityBrowser: View {
     }
 
     var body: some View {
-        let report = model.historyReport(at: directory, now: model.lastReportDate ?? Date())
+        let remote = model.backgroundID != nil && model.isMonitoring
+        let report = remote ? remoteReport : model.historyReport(at: directory, now: model.lastReportDate ?? Date())
         let changes = report?.children ?? [:]
         let rows = changes.sorted {
             $0.value.magnitude == $1.value.magnitude ? $0.key < $1.key : $0.value.magnitude > $1.value.magnitude
@@ -126,29 +135,7 @@ struct ActivityBrowser: View {
             DirectoryBreadcrumb(root: model.rootPath, rootName: PathRules.name(of: model.rootPath),
                                 path: directory, trail: trail, model: model, open: browseDirectory)
                 .dashboardCard()
-            if let report {
-                HStack(spacing: zoom.points(8)) {
-                    MetricView(title: language.text("净变化"), value: language.signedBytes(report.net),
-                               detail: language.text(model.changeInterval.label), tint: MetricView.changeTint(report.net),
-                               detailFont: zoom.formDetail)
-                    MetricView(title: language.text("净速率"), value: language.rate(report.directoryRate), detail: language.text("最近 60 秒"), detailFont: zoom.formDetail)
-                }
-                if report.resolution > 1 {
-                    let from = report.from.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: language.locale))
-                    Text(language.text("统计起点 \(from)") + (report.resolution == 3600 ? language.text(" · 按小时汇总") : language.text(" · 按分钟汇总")))
-                        .font(zoom.formDetail).foregroundStyle(.secondary)
-                }
-                if !report.complete {
-                    Text([report.gap ? language.text("含监控中断") : nil, report.incompleteCoverage ? language.text("含未覆盖路径") : nil,
-                          report.limited ? language.text("部分路径只保留上级汇总") : nil, language.text("仅显示已记录时段")].compactMap { $0 }.joined(separator: " · "))
-                        .font(zoom.formDetail).foregroundStyle(.secondary)
-                }
-                ForEach(report.sources.keys.sorted(), id: \.self) { source in
-                    let labels = ["coverage": language.text("权限补读"), "replay": language.text("启动补放"), "calibration": language.text("校准"), "recovery": language.text("恢复重扫")]
-                    Text((labels[source] ?? source) + " " + language.signedBytes(report.sources[source] ?? 0))
-                        .font(zoom.formDetail).foregroundStyle(.secondary)
-                }
-            }
+            if let report { summary(report) }
             FileListSectionHeading(title: language.text("增长与缩小"), count: language.text("\(rows.count) 项"))
             if rows.isEmpty {
                 Text(language.text("没有已记录的子项变化")).font(zoom.formDetail).foregroundStyle(.secondary)
@@ -167,15 +154,74 @@ struct ActivityBrowser: View {
             }
         }
         .padding(zoom.points(FileListLayout.containerInset))
-        .frame(minWidth: zoom.points(520), idealWidth: zoom.points(640), minHeight: zoom.points(380), idealHeight: zoom.points(480), alignment: .topLeading)
+        .frame(minWidth: zoom.points(520), idealWidth: zoom.points(640), minHeight: zoom.points(410), idealHeight: zoom.points(540), alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
+        .task(id: RemoteSelection(directory: directory, interval: model.changeInterval, date: model.lastReportDate)) {
+            guard remote else { return }
+            let report = await model.historyForBrowser(directory: directory)
+            if !Task.isCancelled { remoteReport = report }
+        }
         .task(id: HistorySelection(directory: directory, interval: model.changeInterval, changes: changes)) {
             let resolved = await model.activityPaths(rows.map(\.key), includeHistory: true)
             if !Task.isCancelled { statuses = resolved }
         }
     }
 
+    private func summary(_ report: ActivityReport) -> some View {
+        let notes = details(report)
+        return HStack(spacing: zoom.points(10)) {
+            Text(language.text("净变化")).foregroundStyle(.secondary)
+            Text(language.signedBytes(report.net)).foregroundStyle(MetricView.changeTint(report.net))
+                .font(zoom.formBody.bold()).monospacedDigit()
+            Divider().frame(height: zoom.points(14))
+            Text(language.text("净速率")).foregroundStyle(.secondary)
+            Text(language.rate(report.directoryRate)).font(zoom.formBody.bold()).monospacedDigit()
+                .help(language.text("最近 60 秒"))
+            Spacer(minLength: 0)
+            Button { showingDetails.toggle() } label: {
+                Label(language.text("统计详情"), systemImage: report.complete ? "info.circle" : "exclamationmark.circle")
+                    .foregroundStyle(report.complete ? Color.accentColor : .orange)
+            }
+            .buttonStyle(.plain)
+            .help(notes.joined(separator: "\n"))
+            .accessibilityIdentifier("activity-details")
+            .popover(isPresented: $showingDetails) {
+                VStack(alignment: .leading, spacing: zoom.points(6)) {
+                    Text(language.text("统计详情")).font(zoom.formTitle)
+                    ForEach(notes, id: \.self) { note in
+                        Text(note).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .font(zoom.formDetail).frame(width: zoom.points(290), alignment: .leading)
+                .padding(zoom.points(12))
+            }
+        }
+        .font(zoom.formDetail).lineLimit(1).padding(zoom.points(8)).nativeGroupBackground()
+    }
+
+    private func details(_ report: ActivityReport) -> [String] {
+        let from = report.from.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: language.locale))
+        let resolution = report.resolution == 3600 ? language.text(" · 按小时汇总") :
+            report.resolution == 60 ? language.text(" · 按分钟汇总") : ""
+        var notes = [language.text("统计起点 \(from)") + resolution, language.text("净速率") + " · " + language.text("最近 60 秒")]
+        if !report.complete {
+            notes.append([report.gap ? language.text("含监控中断") : nil,
+                          report.incompleteCoverage ? language.text("含未覆盖路径") : nil,
+                          report.limited ? language.text("部分路径只保留上级汇总") : nil,
+                          language.text("仅显示已记录时段")].compactMap { $0 }.joined(separator: " · "))
+        }
+        let labels = ["coverage": language.text("权限补读"), "replay": language.text("启动补放"),
+                      "calibration": language.text("校准"), "recovery": language.text("恢复重扫"),
+                      "allocationProbe": language.text("复测发现"), "restricted": language.text("受限目录")]
+        for key in report.sources.keys.sorted() {
+            guard let value = report.sources[key], value != 0 else { continue }
+            notes.append((labels[key] ?? language.text("其他")) + " " + language.signedBytes(value))
+        }
+        return notes
+    }
+
     private func browseDirectory(_ path: String) {
+        remoteReport = nil
         trail.visit(directory)
         trail.visit(path)
         directory = path

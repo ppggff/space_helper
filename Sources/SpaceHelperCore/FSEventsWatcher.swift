@@ -47,6 +47,7 @@ private final class FSEventsContext {
             guard let path = paths[index] as? String else { continue }
             latestEventID = max(latestEventID, ids[index])
             var absolute = volumeRelative && !path.hasPrefix("/") ? "/" + path : path
+            if volumeRelative && !absolute.isEmpty { absolute = StartupLayout.deviceEvent(absolute) }
             if !aliases.isEmpty {
                 let physical = PathRules.canonicalEventPath(absolute, under: "/")
                 if let alias = aliases.first(where: { PathRules.contains(physical, under: $0.physical) }) {
@@ -73,21 +74,28 @@ public final class FSEventsWatcher: FileSystemWatching {
     private let paths: [String]
     private let sinceWhen: UInt64
     private let latency: CFTimeInterval
+    private let watchRoots: Bool
     private let context: FSEventsContext
     private let queue = DispatchQueue(label: "space-helper.fsevents", qos: .utility)
     private let lifecycleLock = NSLock()
     private var stream: FSEventStreamRef?
 
-    public init(
+    public convenience init(
         paths: [String],
         sinceWhen: UInt64 = UInt64(kFSEventStreamEventIdSinceNow),
         latency: CFTimeInterval = FSEventsWatcher.defaultLatency,
         handler: @escaping ([FileSystemEvent]) -> Void
     ) {
+        self.init(paths: paths, sinceWhen: sinceWhen, latency: latency, watchRoots: true, handler: handler)
+    }
+
+    init(paths: [String], sinceWhen: UInt64, latency: CFTimeInterval, watchRoots: Bool,
+         handler: @escaping ([FileSystemEvent]) -> Void) {
+        self.watchRoots = watchRoots
         // Subscribe to the actual directory even when a component such as
         // /var or /tmp is a symlink. Keep the requested spelling in the index.
         self.paths = paths.map { path in
-            guard path != "/", let resolved = realpath(path, nil) else { return path }
+            guard watchRoots, path != "/", let resolved = realpath(path, nil) else { return path }
             defer { free(resolved) }
             return String(cString: resolved)
         }
@@ -127,7 +135,7 @@ public final class FSEventsWatcher: FileSystemWatching {
         }
         let flags = UInt32(
             kFSEventStreamCreateFlagFileEvents |
-            kFSEventStreamCreateFlagWatchRoot |
+            (watchRoots ? kFSEventStreamCreateFlagWatchRoot : 0) |
             kFSEventStreamCreateFlagFullHistory |
             kFSEventStreamCreateFlagUseCFTypes |
             kFSEventStreamCreateFlagNoDefer

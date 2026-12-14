@@ -17,6 +17,13 @@ DEFAULT_IDENTITY="SpaceHelper Local Signing"
 INFO_PLIST="$PROJECT_ROOT/Resources/SpaceHelperApp-Info.plist"
 
 cd "$PROJECT_ROOT"
+if [[ "${SPACE_HELPER_RESTRICTED_MONITOR:-0}" == 1 ]]; then
+    if [[ "${SPACE_HELPER_DAILY_MONITOR:-0}" != 1 || -n "${SPACE_HELPER_PREVIEW_DATA_DIR:-}" ]]; then
+        echo '受限目录统计仅支持带普通后台服务的日用包。' >&2
+        exit 1
+    fi
+    export SPACE_HELPER_RESTRICTED_MONITOR=1
+fi
 # Swift Build can use the deployment target as the linked SDK version.
 # macOS uses the linked SDK version to select SwiftUI compatibility behavior.
 MIN_MACOS_VERSION="$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$INFO_PLIST")"
@@ -99,6 +106,38 @@ if [ -n "$IDENTITY" ] && [ "$IDENTITY" != '-' ]; then
 else
     SIGN=(codesign --force --sign -)
     SIGNING_MODE="adhoc"
+fi
+
+if [[ "${SPACE_HELPER_DAILY_MONITOR:-0}" == 1 ]]; then
+    if [[ "$SIGNING_MODE" != certificate ]]; then
+        echo '独立后台服务需要固定签名证书。' >&2
+        exit 1
+    fi
+    identifier="$(plutil -extract CFBundleIdentifier raw "$CONTENTS/Info.plist")"
+    plutil -insert SpaceHelperDailyMonitor -bool true "$CONTENTS/Info.plist"
+    if [[ "${SPACE_HELPER_RESTRICTED_MONITOR:-0}" == 1 ]]; then
+        [[ "$identifier" == "com.spacehelper.SpaceHelper" ]] || exit 1
+        plutil -insert SpaceHelperRestrictedMonitor -bool true "$CONTENTS/Info.plist"
+        mkdir -p "$CONTENTS/Library/Helpers"
+        daemon="$CONTENTS/Library/Helpers/space-helper-privileged"
+        cp .build/release/space-helper-privileged "$daemon"
+        xcrun strip -S "$daemon"
+        "${SIGN[@]}" --options runtime --identifier "$identifier.privileged" "$daemon"
+        python3 Scripts/monitor_service.py "$APP_DIR" "$identifier" privileged
+        plutil -lint "$CONTENTS/Library/LaunchDaemons/$identifier.privileged.plist"
+    fi
+    indexer="$CONTENTS/MacOS/space-helper-indexer"
+    # shellcheck disable=SC2086
+    SPACE_HELPER_INDEXER_ONLY=1 swift build -c release ${SWIFT_FLAGS:-} --product space-helper-indexer
+    cp .build/release/space-helper-indexer "$indexer"
+    xcrun strip -S "$indexer"
+    if otool -L "$indexer" | grep -q 'Sparkle.framework'; then
+        echo 'The background service must not link Sparkle.' >&2
+        exit 1
+    fi
+    "${SIGN[@]}" --options runtime --identifier "$identifier.indexer" "$indexer"
+    python3 Scripts/monitor_service.py "$APP_DIR" "$identifier" indexer
+    plutil -lint "$CONTENTS/Library/LaunchAgents/$identifier.indexer.plist"
 fi
 
 FRAMEWORK="$CONTENTS/Frameworks/Sparkle.framework"

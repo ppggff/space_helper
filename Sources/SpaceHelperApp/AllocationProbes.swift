@@ -10,7 +10,7 @@ struct AllocationProbeSettings: Codable, Equatable, Sendable {
     var budget: Int { min(512, max(1, filesPerRound)) }
 }
 
-struct AllocationProbeRow: Identifiable, Equatable {
+struct AllocationProbeRow: Identifiable, Equatable, Codable, Sendable {
     var id: String { path }
     let path: String
     let logical: UInt64
@@ -131,6 +131,11 @@ final class AllocationProbes: ObservableObject {
             let discovered = Set(controllers.keys)
             if discovered != self.discoveredLocations { self.discoveredLocations = discovered }
         }
+    }
+
+    func publishRemote(_ remote: [UUID: [AllocationProbeRow]], discovered: Set<UUID>) {
+        if rows != remote { rows = remote }
+        if discoveredLocations != discovered { discoveredLocations = discovered }
     }
 
     func stop() {

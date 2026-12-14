@@ -137,7 +137,7 @@ def prepared_artifacts(args, commit, notes):
         run("tar", "-xf", tree, "-C", source)
         product = work / "product"
         env = os.environ.copy()
-        env.update(SPACE_HELPER_BUILD_DIR=str(product), SPACE_HELPER_VERSION=args.version,
+        env.update(SPACE_HELPER_BUILD_DIR=str(product), SPACE_HELPER_DAILY_MONITOR="1", SPACE_HELPER_VERSION=args.version,
                    SPACE_HELPER_BUILD=str(args.build), SPACE_HELPER_UPDATE_FEED=FEED,
                    SPACE_HELPER_UPDATE_KEY=PUBLIC_KEY, SIGN_IDENTITY="SpaceHelper Local Signing",
                    SIGN_KEYCHAIN=str(Path.home() / "Library/Keychains/login.keychain-db"))

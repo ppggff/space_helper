@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import SwiftUI
+import ServiceManagement
 
 struct MainWindowView: View {
     @Environment(\.interfaceScale) private var zoom
@@ -12,10 +13,7 @@ struct MainWindowView: View {
     @State private var searchExpanded = false
     @State private var searchFocusRequest = 0
 
-    enum Section {
-        case monitoring
-        case settings
-    }
+    typealias Section = CatalogSection
 
     var body: some View {
         let layout = MonitoringToolbarLayout(
@@ -29,6 +27,30 @@ struct MainWindowView: View {
                 ContentView(catalog: catalog, model: model)
             } else {
                 emptyMonitoring
+            }
+        }
+        .safeAreaInset(edge: .top) {
+            if let issue = catalog.connectionProblem {
+                HStack {
+                    Label(language.text("后台连接中断，正在重试"), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange).help(issue)
+                    Spacer()
+                    Button(language.text("立即重连")) { catalog.retryRemoteSampling() }
+                    Button(language.text("后台监控设置")) { selectedSection = .settings }
+                }
+                .padding(.horizontal).padding(.vertical, 6).background(.bar)
+            } else if catalog.restrictedApprovalNeeded {
+                HStack {
+                    Text(language.text("请在登录项与扩展中允许 Space Helper 的 space-helper-privileged，批准后自动恢复。"))
+                    Spacer()
+                    Button(language.text("打开登录项与扩展")) { SMAppService.openSystemSettingsLoginItems() }
+                }.padding(8).background(.bar)
+            } else if let error = catalog.restrictedRegistrationError {
+                HStack {
+                    Text(language.text("受限目录统计未能恢复")).help(error)
+                    Spacer()
+                    Button(language.text("重试")) { catalog.restoreRestrictedMonitoring() }
+                }.padding(8).background(.bar)
             }
         }
         .toolbar {

@@ -2,7 +2,7 @@ import CSpaceHelper
 import Darwin
 import Foundation
 
-public struct ScanIssue: Sendable, Equatable {
+public struct ScanIssue: Codable, Sendable, Equatable {
     public let path: String
     public let code: Int32
 
@@ -490,11 +490,11 @@ public struct DirectoryScanner {
         // scheduled. Only parents of exclusions need to decode every name.
         var exclusionParents = Set(excludedPaths.compactMap { PathRules.parent(of: $0) })
         exclusionParents.formUnion(inclusionAncestors)
-        if root == "/" { exclusionParents.insert("/System/Volumes") }
+        if root == "/" { exclusionParents.formUnion(StartupLayout.duplicateParents) }
         let rootIsExcluded = excludedPaths.contains { PathRules.contains(root, under: $0) }
         func exclusionCheck(in parent: String) -> ((String) -> Bool)? {
             guard rootIsExcluded || exclusionParents.contains(parent) else { return nil }
-            return { path in self.isExcluded(path) || (root == "/" && path == "/System/Volumes/Data") }
+            return { path in self.isExcluded(path) || (root == "/" && StartupLayout.duplicateRoots.contains(path)) }
         }
         let nativeStop = cancellation == nil && shouldStop != nil ? batchStopCallback : nil
         let readers = ScanReaders()

@@ -6,6 +6,8 @@ import Foundation
 import ServiceManagement
 import SpaceHelperCore
 
+enum CatalogSection { case monitoring, settings }
+
 struct MonitorLocation: Codable, Identifiable, Equatable {
     enum Kind: String, Codable {
         case startupVolume
@@ -84,11 +86,12 @@ enum FileEventLatency: Int, CaseIterable {
     var seconds: TimeInterval { TimeInterval(rawValue) / 1_000 }
 }
 
-private struct StoredMonitoringSettings: Codable {
+struct StoredMonitoringSettings: Codable {
     var locations: [MonitorLocation]
     var selectedID: UUID
     var activeIDs: Set<UUID>
     var fileMonitoringRequested: Bool?
+    var restrictedMonitoring: Bool?
     var archivedFolderGroups: [MonitorLocation]?
     var pendingRemovalIDs: Set<UUID>?
     var showWindowAtLaunch: Bool
@@ -266,12 +269,12 @@ final class MonitoringCatalog: ObservableObject {
     private var models: [UUID: IndexViewModel] = [:]
     private var locationViews: [String: LocationViewPreferences] = [:]
     private var pendingLocationViewSave: Task<Void, Never>?
-    private(set) var windowSection: MainWindowView.Section? = .monitoring
+    private(set) var windowSection: CatalogSection? = .monitoring
     private var modelUpdateScheduled = false
     private var lastStoppingFiles = false
     let statusItemUpdates = PassthroughSubject<Void, Never>()
 
-    func setWindowSection(_ section: MainWindowView.Section?) {
+    func setWindowSection(_ section: CatalogSection?) {
         guard windowSection != section else { return }
         windowSection = section
         updatePresentation()
@@ -294,6 +297,60 @@ final class MonitoringCatalog: ObservableObject {
     private var pendingFolderStarts: Set<UUID> = []
     private var archivedFolderGroups: [MonitorLocation] = []
     private var pendingRemovalIDs = Set<UUID>()
+    private var remoteSampler: Task<Void, Never>?
+    @Published private(set) var connectionProblem: String?
+    @Published private(set) var servicePID: Int32?
+    @Published private(set) var restrictedMonitoring = false
+    @Published private(set) var restrictedApprovalNeeded = false
+    @Published private(set) var restrictedRegistrationError: String?
+
+    func restoreRestrictedMonitoring() {
+        guard DailyConnection.restrictedAvailable, DailyConnection.connected, restrictedMonitoring,
+              !settingsReadFailed, !isTerminating else { return }
+        do {
+            try DailyConnection.ensureDaemon()
+            restrictedRegistrationError = nil
+        } catch { restrictedRegistrationError = error.localizedDescription }
+        checkRestrictedApproval()
+    }
+
+    private func checkRestrictedApproval() {
+        guard restrictedMonitoring && DailyConnection.restrictedAvailable else {
+            if restrictedApprovalNeeded { restrictedApprovalNeeded = false }
+            return
+        }
+        let status = DailyConnection.daemon.status
+        let pending = status == .requiresApproval
+        if restrictedApprovalNeeded != pending { restrictedApprovalNeeded = pending }
+        if status == .enabled, restrictedRegistrationError != nil { restrictedRegistrationError = nil }
+    }
+
+    func setRestrictedMonitoring(_ enabled: Bool) async throws {
+        guard DailyConnection.restrictedAvailable, !isTerminating, !settingsReadFailed else {
+            throw DailyFailure(message: "无法更改受限目录统计设置")
+        }
+        if enabled {
+            // This flag records the user's explicit request. macOS gates the
+            // daemon until approved, even if approval happens after UI exit.
+            let status = DailyConnection.daemon.status
+            guard DailyConnection.connected, status == .enabled || status == .requiresApproval else {
+                throw DailyFailure(message: "系统服务尚未注册")
+            }
+        }
+        let previous = restrictedMonitoring
+        restrictedMonitoring = enabled
+        guard saveSettings() else {
+            restrictedMonitoring = previous
+            throw DailyFailure(message: "无法保存受限目录统计设置")
+        }
+        restrictedRegistrationError = nil
+        checkRestrictedApproval()
+        if !enabled { try await DailyConnection.unregisterDaemon() }
+        if DailyConnection.connected {
+            _ = try await DailyConnection.send(.init(op: .synchronize))
+            for model in models.values where model.isMonitoring { model.refresh() }
+        }
+    }
     private var ruleRestarts: [UUID: Task<Void, Never>] = [:]
 
     var selectedModel: IndexViewModel {
@@ -407,6 +464,7 @@ final class MonitoringCatalog: ObservableObject {
         }
         if var stored = loaded {
             stored.migrateLegacyMonitoring(in: dataDirectory)
+            restrictedMonitoring = stored.restrictedMonitoring == true
             pendingRemovalIDs = stored.pendingRemovalIDs ?? []
             var replacements: [UUID: UUID] = [:]
             archivedFolderGroups = (stored.archivedFolderGroups ?? []) + stored.locations.filter {
@@ -484,14 +542,58 @@ final class MonitoringCatalog: ObservableObject {
                                                notifications.publisher(for: NSWorkspace.didRenameVolumeNotification))
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshMountedDisks() }
-        volumeDiagnostics.start(retentionDays: historyRetentionDays, diagnosticsEnabled: diagnosticsEnabled) { [weak self] reports, historyStart, jump in
-            Task { @MainActor in
-                guard let self, !self.isTerminating else { return }
-                self.volumeHistory.update(reports, historyStart: historyStart)
-                self.statusItemUpdates.send(())
-                self.allocationProbes.tick(controllers: self.models.compactMapValues(\.allocationProbeController),
-                                           settings: self.allocationProbeSettings, urgent: jump)
+        if DailyConnection.connected {
+            retryRemoteSampling()
+        } else {
+            volumeDiagnostics.start(retentionDays: historyRetentionDays, diagnosticsEnabled: diagnosticsEnabled) { [weak self] reports, historyStart, jump in
+                Task { @MainActor in
+                    guard let self, !self.isTerminating else { return }
+                    self.volumeHistory.update(reports, historyStart: historyStart)
+                    self.statusItemUpdates.send(())
+                    self.allocationProbes.tick(controllers: self.models.compactMapValues(\.allocationProbeController),
+                                               settings: self.allocationProbeSettings, urgent: jump)
+                }
             }
+        }
+    }
+
+    func retryRemoteSampling() {
+        guard DailyConnection.connected, !isTerminating else { return }
+        remoteSampler?.cancel()
+        remoteSampler = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let delay = await self?.readRemoteSamples() else { return }
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            }
+        }
+    }
+
+    private func readRemoteSamples() async -> Int {
+        checkRestrictedApproval()
+        do {
+            let result = try await DailyConnection.send(.init(op: .capacity))
+            guard !isTerminating, !Task.isCancelled else { return 5 }
+            if servicePID != result.process || connectionProblem != nil {
+                servicePID = result.process
+                connectionProblem = nil
+                for model in models.values where model.isMonitoring { model.refresh() }
+            }
+            if let primary = result.primaryCapacity {
+                volumeHistory.update(primary.reports, historyStart: primary.earliest)
+            }
+            for (id, current) in result.otherCapacity ?? [:] where activeCapacityIDs.contains(id) {
+                diskHistory[id]?.model.update(current.reports, historyStart: current.earliest)
+            }
+            statusItemUpdates.send(())
+            if let probes = try? await DailyConnection.send(.init(op: .probes)), !Task.isCancelled, !isTerminating {
+                allocationProbes.publishRemote(probes.probeRows, discovered: probes.discovered)
+            }
+            return result.primaryCapacity == nil ? 1 : 5
+        } catch {
+            guard !Task.isCancelled, !isTerminating else { return 5 }
+            servicePID = nil
+            connectionProblem = error.localizedDescription
+            return 2
         }
     }
 
@@ -676,6 +778,7 @@ final class MonitoringCatalog: ObservableObject {
 
     func prepareForTermination() {
         if pendingLocationViewSave != nil { saveSettings() }
+        remoteSampler?.cancel()
         diskNotifications?.cancel()
         stopLiveDiagnostics()
         allocationProbes.stop()
@@ -690,6 +793,7 @@ final class MonitoringCatalog: ObservableObject {
     func beginTermination() -> [@Sendable () async throws -> Void] {
         isTerminating = true
         if pendingLocationViewSave != nil { saveSettings() }
+        remoteSampler?.cancel()
         diskNotifications?.cancel()
         stopLiveDiagnostics()
         allocationProbes.stop()
@@ -697,7 +801,7 @@ final class MonitoringCatalog: ObservableObject {
         for task in ruleRestarts.values { task.cancel() }
         let volumes = [volumeDiagnostics] + diskHistory.values.map(\.diagnostics)
         for sampler in diskHistory.values { sampler.diagnostics.stop() }
-        return models.values.map { $0.terminationWork() } + [{ for sampler in volumes { sampler.flushHistory() } }]
+        return models.values.map { $0.terminationWork() } + [{ for sampler in volumes { try sampler.commitHistory() } }]
     }
 
     @discardableResult
@@ -772,6 +876,14 @@ final class MonitoringCatalog: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(20))
             }
             guard let self, !isTerminating, pendingRemovalIDs.contains(id), models[id] == nil else { return }
+            if DailyConnection.connected {
+                do { _ = try await DailyConnection.send(.init(op: .synchronize)) }
+                catch {
+                    currentModel?.reportConfigurationError("索引清理失败，将在下次启动时重试")
+                    return
+                }
+                guard !isTerminating, pendingRemovalIDs.contains(id), models[id] == nil else { return }
+            }
             let snapshot = snapshotURL(for: id)
             let history = ChangeHistoryStore.activityURL(for: snapshot)
             let files = [snapshot, SnapshotStore.deltaURL(for: snapshot), history,
@@ -860,6 +972,11 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     private func exclusions(for location: MonitorLocation) -> Set<String> {
+        Self.exclusions(for: location, settings: settingsURL)
+    }
+
+    static func exclusions(for location: MonitorLocation, settings settingsURL: URL) -> Set<String> {
+        let dataDirectory = settingsURL.deletingLastPathComponent()
         var paths = Set(location.excludedPaths)
         let root = PathRules.normalize(location.path)
         let support = PathRules.normalize(dataDirectory.path)
@@ -867,7 +984,7 @@ final class MonitoringCatalog: ObservableObject {
             paths.insert(support)
         } else {
             paths.insert(settingsURL.path)
-            let snapshots = PathRules.normalize(snapshotURL(for: location.id).deletingLastPathComponent().path)
+            let snapshots = PathRules.normalize(dataDirectory.appendingPathComponent("locations").path)
             if snapshots != root, PathRules.contains(snapshots, under: root) { paths.insert(snapshots) }
         }
         return paths
@@ -890,13 +1007,14 @@ final class MonitoringCatalog: ObservableObject {
             diagnosticRecorder: recorder,
             viewPreferences: locationViews[location.id.uuidString] ?? LocationViewPreferences()
         )
+        if DailyConnection.connected && !location.isDisk { model.backgroundID = location.id }
         model.rootPath = location.path
         if !location.isDisk { model.capacityHistory = volumeHistory }
         if location.kind == .disk {
             let directory = dataDirectory.appendingPathComponent("DiskHistory/\(location.id.uuidString)")
             let diagnostics = VolumeDiagnostics(url: diagnosticsDirectory.appendingPathComponent("disk-\(location.id.uuidString).jsonl"),
                                                 historyDirectory: directory, mountPath: location.path, volumeUUID: location.volumeUUID)
-            diskHistory[location.id] = (diagnostics, VolumeHistoryModel(diagnostics: diagnostics))
+            diskHistory[location.id] = (diagnostics, VolumeHistoryModel(diagnostics: diagnostics, remoteID: location.id))
         }
         models[location.id] = model
         model.setWindowVisible(windowSection == .monitoring && location.id == selectedID)
@@ -916,7 +1034,7 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     private func startVolumeHistory(for id: UUID) {
-        guard let history = diskHistory[id] else { return }
+        guard !DailyConnection.connected, let history = diskHistory[id] else { return }
         history.diagnostics.start(retentionDays: historyRetentionDays, diagnosticsEnabled: false) {
             [weak self, weak model = history.model] reports, historyStart, _ in
             Task { @MainActor in
@@ -928,6 +1046,7 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     func clearDiagnostics() async throws {
+        if DailyConnection.connected { _ = try await DailyConnection.send(.init(op: .clearDiagnostics)) }
         let recorders = Array(diagnosticRecorders.values)
         let volumes = volumeDiagnostics
         let directory = diagnosticsDirectory
@@ -1019,6 +1138,7 @@ final class MonitoringCatalog: ObservableObject {
             selectedID: selectedID,
             activeIDs: activeIDs,
             fileMonitoringRequested: fileMonitoringRequested,
+            restrictedMonitoring: restrictedMonitoring ? true : nil,
             archivedFolderGroups: archivedFolderGroups.isEmpty ? nil : archivedFolderGroups,
             pendingRemovalIDs: pendingRemovalIDs.isEmpty ? nil : pendingRemovalIDs,
             showWindowAtLaunch: showWindowAtLaunch,
@@ -1052,7 +1172,7 @@ final class MonitoringCatalog: ObservableObject {
         }
     }
 
-    private static func loadSettings(from url: URL) throws -> StoredMonitoringSettings? {
+    static func loadSettings(from url: URL) throws -> StoredMonitoringSettings? {
         let data: Data
         do { data = try Data(contentsOf: url) }
         catch CocoaError.fileReadNoSuchFile { return nil }

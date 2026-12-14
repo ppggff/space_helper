@@ -263,7 +263,7 @@ public struct DirectoryTotals: Codable, Equatable, Sendable {
     }
 }
 
-public struct SearchResult: Sendable, Identifiable, Equatable {
+public struct SearchResult: Codable, Sendable, Identifiable, Equatable {
     public var id: String { metadata.path }
     public let metadata: FileMetadata
     public let totals: DirectoryTotals?
@@ -317,9 +317,14 @@ public enum PathRules {
     }
 
     private static func startupPath(_ path: String) -> String {
-        let data = "/System/Volumes/Data"
-        if path == data { return "/" }
-        let visible = path.hasPrefix(data + "/") ? String(path.dropFirst(data.count)) : path
+        var visible = StartupLayout.logical(path)
+        // Device events for the temporary directory can combine the mount
+        // prefix with a logical /var, /tmp or /etc alias.
+        if visible.hasPrefix(StartupLayout.data + "/var/") ||
+            visible.hasPrefix(StartupLayout.data + "/tmp/") ||
+            visible.hasPrefix(StartupLayout.data + "/etc/") {
+            visible = String(visible.dropFirst(StartupLayout.data.count))
+        }
         // /var, /tmp and /etc themselves are symlink records. Only their
         // descendants have corresponding records under /private in a root scan.
         if visible.hasPrefix("/var/") || visible.hasPrefix("/tmp/") || visible.hasPrefix("/etc/") {

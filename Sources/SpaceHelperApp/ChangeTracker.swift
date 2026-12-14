@@ -1,3 +1,4 @@
+import SpaceHelperCore
 import Foundation
 
 enum ChangeInterval: String, CaseIterable, Codable {
@@ -30,12 +31,6 @@ enum ChangeInterval: String, CaseIterable, Codable {
     var usesPersistentHistory: Bool {
         (seconds ?? 0) > 3600
     }
-}
-
-struct ChangeSample: Codable, Sendable {
-    let date: Date
-    let allocatedSize: Int64
-    let directories: [String: Int64]
 }
 
 struct ChangeTracker {

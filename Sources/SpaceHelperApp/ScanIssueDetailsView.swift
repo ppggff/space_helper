@@ -1,6 +1,7 @@
 import Darwin
 import SwiftUI
 import SpaceHelperCore
+import SpaceHelperProtocol
 
 enum ScanIssueCategory: String, Identifiable {
     case permissions = "访问受限"
@@ -34,6 +35,135 @@ struct ScanIssueDetailsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var issues: [ScanIssue]?
 
+    private var showResults: Bool { category == .permissions && DailyConnection.restrictedAvailable }
+
+    private enum Column: String {
+        case path, bytes, files, status, reason
+        var numeric: Bool { self == .bytes || self == .files }
+    }
+
+    private enum StateLabel: Int {
+        case included, partial, measuring, catchingUp, incomplete, unreadable, policy, subtreePolicy, unavailable, idle
+
+        var label: String.LocalizationValue {
+            switch self {
+            case .included: "已计入"
+            case .partial: "部分计入"
+            case .measuring: "正在统计…"
+            case .catchingUp: "补扫中"
+            case .incomplete: "扫描不完整"
+            case .unreadable: "系统拒绝读取"
+            case .policy: "校验未通过"
+            case .subtreePolicy: "子目录受限"
+            case .unavailable: "暂不可用"
+            case .idle: "未查询"
+            }
+        }
+
+        var explanation: String.LocalizationValue {
+            switch self {
+            case .included: "已计入按路径分配大小和文件数。"
+            case .partial: "只计入本次可读的文件。≥ 表示已知下限，覆盖范围变化时重新建立基线。"
+            case .measuring, .catchingUp: "等待完整读数，将自动刷新。"
+            case .incomplete: "子目录未完全覆盖，不把部分结果当作总量。"
+            case .unreadable: "系统服务无法打开该目录或其上级。"
+            case .policy: "目录身份、路径或所在卷未通过检查，或属于监控服务自身。"
+            case .subtreePolicy: "子目录未通过安全校验，已跳过整项，避免计入不完整的总量。"
+            case .unavailable: "服务暂不可用或索引尚未就绪，将自动重试。"
+            case .idle: "统计未启用，或此路径不符合当前监控位置的查询条件。"
+            }
+        }
+    }
+
+    private struct Row {
+        let issue: ScanIssue
+        let size: TreeSize?
+        let state: StateLabel
+        let reason: String
+    }
+
+    @State private var sort: Column = .status
+    @State private var ascending = true
+
+    private func select(_ column: Column) {
+        ascending = sort == column ? !ascending : !column.numeric
+        sort = column
+    }
+
+    private func title(_ key: String.LocalizationValue, _ column: Column) -> String {
+        language.text(key) + (column == sort ? (ascending ? " ↑" : " ↓") : "")
+    }
+
+    private func heading(_ key: String.LocalizationValue, _ column: Column, _ width: CGFloat) -> some View {
+        Button { select(column) } label: {
+            FileListCell(value: title(key, column), width: width, tint: column == sort ? .primary : .secondary)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier("issue-sort-" + column.rawValue)
+    }
+
+    private func state(_ tree: RestrictedRoot?, size: TreeSize?) -> StateLabel {
+        guard let tree else { return .idle }
+        if size?.partialGeneration != nil { return .partial }
+        if size != nil { return .included }
+        guard model.restrictedCandidatesForDisplay.contains(tree) else { return .idle }
+        switch model.restrictedFailures[tree] {
+        case .policy: return .policy
+        case .subtreePolicy: return .subtreePolicy
+        case .unreadable: return .unreadable
+        case .incomplete: return .incomplete
+        case .unavailable: return .unavailable
+        case .catchingUp: return .catchingUp
+        case nil: return .measuring
+        }
+    }
+
+    private func ordered(_ issues: [ScanIssue]) -> [Row] {
+        let byPath = Dictionary(uniqueKeysWithValues: model.restrictedCandidatesForDisplay.map { ($0.path, $0) })
+        let rows = issues.map { issue in
+            let tree = showResults ? byPath[issue.path] : nil
+            let size = tree.flatMap { model.restrictedSizes[$0] }
+            return Row(issue: issue, size: size, state: state(tree, size: size),
+                       reason: category.reason(for: issue, in: language))
+        }
+        let direction: ComparisonResult = ascending ? .orderedAscending : .orderedDescending
+        return rows.sorted { lhs, rhs in
+            switch sort {
+            case .path: return lhs.issue.path.localizedStandardCompare(rhs.issue.path) == direction
+            case .reason:
+                let order = lhs.reason.localizedStandardCompare(rhs.reason)
+                if order != .orderedSame { return order == direction }
+            case .status:
+                if lhs.state != rhs.state { return ascending == (lhs.state.rawValue < rhs.state.rawValue) }
+            case .bytes, .files:
+                let a = sort == .bytes ? lhs.size?.bytes : lhs.size?.files
+                let b = sort == .bytes ? rhs.size?.bytes : rhs.size?.files
+                if a != b {
+                    guard let a, let b else { return a != nil }
+                    return ascending ? a < b : a > b
+                }
+            }
+            return lhs.issue.path < rhs.issue.path
+        }
+    }
+
+    @ViewBuilder private func resultCells(_ row: Row) -> some View {
+        let prefix = row.size?.partialGeneration == nil ? "" : "≥"
+        FileListCell(value: row.size.map { prefix + language.bytes($0.bytes) } ?? "—", width: 82)
+        FileListCell(value: row.size.map { prefix + $0.files.formatted(.number.locale(language.locale)) } ?? "—", width: 68)
+        FileListCell(value: language.text(row.state.label), width: 104,
+                     tint: row.state == .included ? .green : row.state.rawValue < StateLabel.idle.rawValue ? .orange : .secondary)
+            .help(language.text(row.state.explanation))
+    }
+
+    private var summaryHelp: String {
+        let counts = Dictionary(grouping: model.restrictedCandidatesForDisplay) {
+            state($0, size: model.restrictedSizes[$0])
+        }
+        return counts.keys.sorted { $0.rawValue < $1.rawValue }.map {
+            language.text($0.label) + " " + String(counts[$0]?.count ?? 0)
+        }.joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: zoom.points(8)) {
             HStack {
@@ -46,20 +176,34 @@ struct ScanIssueDetailsView: View {
             if category == .errors, let message = model.errorText {
                 Text(language.text(message)).font(zoom.formDetail).foregroundStyle(.red).textSelection(.enabled)
             }
+            if category == .permissions, DailyConnection.restrictedAvailable {
+                let count = model.restrictedCandidatesForDisplay.count
+                Text(model.restrictedSummary(in: language) + " · " + language.text("动态候选 \(count) 项"))
+                    .font(zoom.formDetail).foregroundStyle(.secondary)
+                    .help(summaryHelp)
+                    .accessibilityIdentifier("restricted-summary")
+            }
             FileListSectionHeading(title: language.text("路径"), count: issues.map { language.text("\($0.count) 项") })
             if let issues {
                 if issues.isEmpty {
                     Text(language.text("暂无待处理路径")).font(zoom.formDetail).foregroundStyle(.secondary)
                 } else {
-                    FileListTable(title: language.text("路径"), columns: {
-                        FileListCell(value: language.text("原因"), width: 172, tint: .secondary)
+                    FileListTable(title: title("路径", .path), titleAction: { select(.path) }, columns: {
+                        if showResults {
+                            heading("已分配", .bytes, 82)
+                            heading("文件数", .files, 68)
+                            heading("补充统计", .status, 104)
+                        }
+                        heading("原因", .reason, 152)
                     }) {
-                        ForEach(issues, id: \.path) { issue in
+                        ForEach(ordered(issues), id: \.issue.path) { row in
+                            let issue = row.issue
                             FileListRow(name: PathRules.name(of: issue.path), detail: issue.path) {
-                                FileListCell(value: category.reason(for: issue, in: language), width: 172, tint: .secondary)
+                                if showResults { resultCells(row) }
+                                FileListCell(value: row.reason, width: 152, tint: .secondary)
                             }
                             .textSelection(.enabled)
-                            .help(issue.path)
+                            .help(showResults ? issue.path + "\n" + language.text(row.state.explanation) : issue.path)
                             .pathContextMenu(issue.path, canReveal: issue.code != ENOENT)
                         }
                     }
@@ -69,8 +213,9 @@ struct ScanIssueDetailsView: View {
             }
         }
         .padding(zoom.points(FileListLayout.containerInset))
-        .frame(minWidth: zoom.points(520), idealWidth: zoom.points(650), minHeight: zoom.points(320), idealHeight: zoom.points(410), alignment: .topLeading)
+        .frame(minWidth: zoom.points(showResults ? 680 : 520), idealWidth: zoom.points(showResults ? 840 : 650), minHeight: zoom.points(320), idealHeight: zoom.points(410), alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
+        .onAppear { if !showResults { sort = .path } }
         .task(id: model.coverageRevision) {
             let allIssues = await model.coverageIssues()
             if !Task.isCancelled { issues = allIssues.filter(category.includes) }

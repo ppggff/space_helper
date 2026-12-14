@@ -211,6 +211,11 @@ public final class IndexStore {
             }
         }
     }
+    package func accessDenied(at path: String) -> Bool {
+        guard let code = coverage.retryPaths[path] else { return false }
+        return code == EACCES || code == EPERM
+    }
+
     public func uncoveredPaths(under directory: String) -> [String] {
         coverage.retryPaths.keys.filter {
             PathRules.contains($0, under: directory) || PathRules.contains(directory, under: $0)

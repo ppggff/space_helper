@@ -1,6 +1,9 @@
 #include "include/CSpaceHelper.h"
 
 #include <sys/attr.h>
+#include <limits.h>
+#include <sys/unistd.h>
+#include <sys/acl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/vnode.h>
@@ -155,9 +158,114 @@ int SHReadDirectory(const char *path, SHEntryCallback callback, void *context) {
 
 enum { SHDirectoryBufferSize = 256 * 1024 };
 
+// This process-wide restriction is only enabled by the dedicated daemon,
+// before it starts any threads. Never relax it for a per-request operation.
+static int trustedOnly;
+static int32_t trustedDevice;
+// A mode check alone misses additional write grants in extended ACLs.
+// A protected directory with an unfamiliar ACL is deliberately skipped.
+int SHHasNoExtendedACL(int fd) {
+    acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+    if (!acl) return errno == ENOENT;
+    acl_free(acl);
+    return 0;
+}
+void SHRequireTrustedDirectories(int32_t device) {
+    trustedDevice = device;
+    trustedOnly = 1;
+}
+
+// Installed once from the signed program before it starts its worker threads.
+// No path, uid or ownership rule can be supplied by an XPC request.
+typedef struct {
+    char path[PATH_MAX];
+    size_t length;
+    uid_t owner;
+    unsigned ownedComponents;
+} SHTrustedTree;
+static SHTrustedTree trustedTrees[256];
+static size_t treeCount;
+
+static const SHTrustedTree *SHTreeForPath(const char *path) {
+    for (size_t i = 0; i < treeCount; ++i) {
+        const SHTrustedTree *tree = &trustedTrees[i];
+        if (!strncmp(path, tree->path, tree->length) &&
+            (path[tree->length] == 0 || path[tree->length] == '/')) return tree;
+    }
+    return NULL;
+}
+
+int SHRegisterTrustedTree(const char *path, uint32_t owner, unsigned ownedComponents) {
+    if (trustedOnly || treeCount >= 256 || !path || path[0] != '/' || !path[1] ||
+        strlen(path) >= PATH_MAX || strstr(path, "//") || path[strlen(path)-1] == '/' ||
+        ((owner == 0) != (ownedComponents == 0)) || ownedComponents > 2 ||
+        SHTreeForPath(path)) return EINVAL;
+    size_t length = strlen(path);
+    for (size_t i = 0; i < treeCount; ++i)
+        if (!strncmp(path, trustedTrees[i].path, length) && trustedTrees[i].path[length] == '/') return EINVAL;
+    SHTrustedTree *tree = &trustedTrees[treeCount++];
+    memcpy(tree->path, path, length + 1);
+    tree->length = length;
+    tree->owner = owner;
+    tree->ownedComponents = ownedComponents;
+    return 0;
+}
+
+// Open each component relative to the verified parent. Never first resolve
+// links and then reopen a path chosen by an account that owns a cache.
+static int SHOpenChecked(const char *path, int parentOnly) {
+    const SHTrustedTree *tree = SHTreeForPath(path);
+    if (!tree || strlen(path) >= PATH_MAX) { errno = EFTYPE; return -1; }
+    const char *end = parentOnly ? strrchr(path, '/') : path + strlen(path);
+    const char *owned = path + tree->length;
+    for (unsigned i = 0; i < tree->ownedComponents; ++i) {
+        while (owned > path && owned[-1] != '/') --owned;
+        if (owned <= path + 1) { errno = EFTYPE; return -1; }
+        --owned;
+    }
+    int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    for (const char *p = path; p < end;) {
+        const char *next = strchr(p + 1, '/');
+        if (!next) next = end;
+        size_t count = next - p - 1;
+        if (!count || count > NAME_MAX || (count == 1 && p[1] == '.') ||
+            (count == 2 && p[1] == '.' && p[2] == '.')) {
+            close(fd); errno = EFTYPE; return -1;
+        }
+        char name[NAME_MAX + 1];
+        memcpy(name, p + 1, count);
+        name[count] = 0;
+        int child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int error = errno;
+        close(fd);
+        if (child < 0) { errno = error; return -1; }
+        fd = child;
+        struct stat st;
+        if (fstat(fd, &st) != 0) { error = errno; close(fd); errno = error; return -1; }
+        uid_t expected = p < owned ? 0 : tree->owner;
+        int rootChild = p >= path + tree->length && st.st_uid == 0;
+        if (st.st_dev != trustedDevice || (st.st_uid != expected && !rootChild) ||
+            (st.st_mode & (S_IWGRP | S_IWOTH)) || !SHHasNoExtendedACL(fd)) {
+            close(fd); errno = EFTYPE; return -1;
+        }
+        p = next;
+    }
+    return fd;
+}
+
+int SHCheckTrustedRoot(const char *path) {
+    const SHTrustedTree *tree = SHTreeForPath(path);
+    if (!trustedOnly || !tree || strcmp(tree->path, path) != 0) return EFTYPE;
+    int fd = SHOpenChecked(path, 0);
+    if (fd < 0) return errno;
+    close(fd);
+    return 0;
+}
+
 static int SHReadDirectoryUsingBuffer(const char *path, SHEntryCallback callback, void *context,
                                       const SHDirectoryReadOptions *options, uint8_t *buffer, int useMountStatus) {
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = trustedOnly ? SHOpenChecked(path, 0) : open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return errno;
     size_t remaining = options ? options->limit : SIZE_MAX;
     if (options) {
@@ -267,6 +375,7 @@ int SHReadDirectoryWithOptions(const char *path, SHEntryCallback callback, void 
 // Read a single coherent metadata record. Never follow the selected entry to a replacement.
 int SHReadPrivateAllocation(const char *path, int32_t expectedDevice, uint64_t expectedInode,
                             uint64_t *allocated, uint64_t *privateBytes, uint32_t *links) {
+    if (trustedOnly) return EACCES;
     struct attrlist request = { .bitmapcount = ATTR_BIT_MAP_COUNT,
         .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID,
         .fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE, .forkattr = ATTR_CMNEXT_PRIVATESIZE };
@@ -296,15 +405,30 @@ int SHReadMetadata(const char *path, SHEntry *entry) {
     memset(entry, 0, sizeof(*entry));
     entry->linkCount = 1;
     struct stat status;
-    if (lstat(path, &status) != 0) return errno;
+    int parent = AT_FDCWD;
+    const char *name = path;
+    if (trustedOnly) {
+        const SHTrustedTree *tree = SHTreeForPath(path);
+        if (!tree) return EFTYPE;
+        int isRoot = path[tree->length] == 0;
+        name = isRoot ? "." : strrchr(path, '/') + 1;
+        if (!isRoot && (!*name || !strcmp(name, ".") || !strcmp(name, ".."))) return EFTYPE;
+        parent = SHOpenChecked(path, !isRoot);
+        if (parent < 0) return errno;
+        if (fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW) != 0) {
+            int error = errno; close(parent); return error;
+        }
+        if (status.st_dev != trustedDevice) { close(parent); return EXDEV; }
+    } else if (lstat(path, &status) != 0) return errno;
     SHFillFromStat(entry, &status);
 
     struct attrlist attributes = SHAttributes(0);
     uint8_t buffer[512];
-    if (getattrlist(path, &attributes, buffer, sizeof(buffer),
-                    FSOPT_NOFOLLOW | FSOPT_PACK_INVAL_ATTRS | FSOPT_ATTR_CMN_EXTENDED) != 0) {
-        return 0;
-    }
+    unsigned int flags = FSOPT_NOFOLLOW | FSOPT_PACK_INVAL_ATTRS | FSOPT_ATTR_CMN_EXTENDED;
+    int result = trustedOnly ? getattrlistat(parent, name, &attributes, buffer, sizeof(buffer), flags)
+                             : getattrlist(path, &attributes, buffer, sizeof(buffer), flags);
+    if (trustedOnly) close(parent);
+    if (result != 0) return 0;
     uint32_t length = 0;
     memcpy(&length, buffer, sizeof(length));
     if (length < 28 || length > sizeof(buffer)) return 0;
@@ -437,7 +561,10 @@ SHDirectoryReader *SHDirectoryReaderCreate(const char *root) {
     SHDirectoryReader *reader = calloc(1, sizeof(SHDirectoryReader));
     if (!reader) return NULL;
     struct statfs fs;
-    if (statfs(root, &fs) == 0) reader->useMountStatus = strcmp(fs.f_fstypename, "apfs") == 0;
+    int fd = trustedOnly ? SHOpenChecked(root, 0) : -1;
+    int result = trustedOnly ? (fd < 0 ? -1 : fstatfs(fd, &fs)) : statfs(root, &fs);
+    if (fd >= 0) close(fd);
+    if (result == 0) reader->useMountStatus = strcmp(fs.f_fstypename, "apfs") == 0;
     reader->builder.batch.directoryRows = reader->directoryRows;
     return reader;
 }
@@ -668,4 +795,90 @@ size_t SHNonASCIIPackedNames(const uint8_t *names, SHPackedNameOffsets offsets, 
         position = row < endRow ? SHNameOffset(offsets, row) : endByte;
     }
     return matches;
+}
+
+// Daily service: resolve only on the startup filesystem. No caller-supplied
+// pathname, filenames or file contents cross the privileged interface.
+#include <sys/fsgetpath.h>
+#include <dirent.h>
+#include <time.h>
+
+int SHStartupDirectory(uint64_t inode, char *path, size_t capacity) {
+    struct statfs fs;
+    struct stat root, st;
+    if (inode <= 2 || !path || capacity < PATH_MAX) return EINVAL;
+    if (stat("/", &root) || statfs("/", &fs)) return errno;
+    if (fsgetpath(path, capacity, &fs.f_fsid, inode) < 0) return errno;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    int error = fstat(fd, &st) ? errno : 0;
+    close(fd);
+    if (error) return error;
+    if (st.st_dev != root.st_dev || st.st_ino != inode || !S_ISDIR(st.st_mode)) return ESTALE;
+    if (st.st_flags & SF_DATALESS) return EPERM;
+    return 0;
+}
+
+static void SHMissing(SHPartialTotals *t, uint64_t parent, const char *name) {
+    // Order-independent coverage signature, kept inside the service.
+    uint64_t h = parent ^ UINT64_C(14695981039346656037);
+    for (; *name; name++) h = (h ^ (unsigned char)*name) * UINT64_C(1099511628211);
+    t->missing++;
+    t->signature += h;
+}
+
+static int SHWalkTotals(int fd, dev_t device, ino_t inode, unsigned depth,
+                        uint64_t deadline, SHPartialTotals *t) {
+    struct stat identity;
+    if (fstat(fd, &identity)) { int e = errno; close(fd); return e; }
+    if (identity.st_dev != device || identity.st_ino != inode ||
+        (identity.st_flags & SF_DATALESS)) { close(fd); return ESTALE; }
+    DIR *dir = fdopendir(fd);
+    if (!dir) { int e = errno; close(fd); return e; }
+    int result = 0;
+    for (;;) {
+        if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= deadline) { result = ETIMEDOUT; break; }
+        errno = 0;
+        struct dirent *de = readdir(dir);
+        if (!de) { result = errno; break; }
+        const char *name = de->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        struct stat entry;
+        if (fstatat(fd, name, &entry, AT_SYMLINK_NOFOLLOW)) {
+            if (errno != ENOENT) SHMissing(t, inode, name);
+            continue;
+        }
+        if (entry.st_dev != device || (entry.st_flags & SF_FIRMLINK)) {
+            SHMissing(t, inode, name);
+        } else if (S_ISREG(entry.st_mode)) {
+            if (entry.st_blocks < 0 || entry.st_blocks > (INT64_MAX - t->bytes) / 512 ||
+                t->files == INT64_MAX) { result = EOVERFLOW; break; }
+            t->bytes += entry.st_blocks * 512;
+            t->files++;
+        } else if (S_ISDIR(entry.st_mode)) {
+            if (depth >= 80 || (entry.st_flags & SF_DATALESS)) {
+                SHMissing(t, inode, name);
+                continue;
+            }
+            int sub = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            int error = sub < 0 ? errno : SHWalkTotals(sub, device, entry.st_ino, depth + 1, deadline, t);
+            if (error == EMFILE || error == ENFILE || error == ETIMEDOUT || error == EOVERFLOW) {
+                result = error;
+                break;
+            }
+            if (error && error != ENOENT) SHMissing(t, inode, name);
+        }
+    }
+    closedir(dir);
+    return result;
+}
+
+int SHMeasureTotals(const char *path, uint64_t inode, SHPartialTotals *totals) {
+    struct stat root;
+    if (stat("/", &root)) return errno;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    *totals = (SHPartialTotals){0};
+    return SHWalkTotals(fd, root.st_dev, inode, 0,
+                        clock_gettime_nsec_np(CLOCK_MONOTONIC) + UINT64_C(15000000000), totals);
 }

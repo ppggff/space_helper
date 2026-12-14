@@ -14,7 +14,7 @@ public struct StartupHistoryProgress: Codable, Sendable, Equatable {
     public internal(set) var verifiedUptime: TimeInterval?
 }
 
-public struct MonitoringStatus: Sendable, Equatable {
+public struct MonitoringStatus: Codable, Sendable, Equatable {
     public var isWatching = false
     public var isCaughtUp = false
     public var eventQueueCaughtUp = false
@@ -296,6 +296,16 @@ public final class IndexController: @unchecked Sendable {
         )
     }
 
+    // A late subscriber cannot rewind a shared live stream. Register before
+    // scanning and reconcile the saved tree with events buffered during scan.
+    package convenience init(rootPath: String, store: IndexStore, excludedPaths: Set<String>,
+                             sharedEvents: SharedFSEvents) {
+        self.init(rootPath: rootPath, store: store, savedFSEventsUUID: nil,
+                  scanner: DirectoryScanner(), snapshotStore: SnapshotStore(),
+                  excludedPaths: excludedPaths, latency: FSEventsWatcher.defaultLatency, diagnostics: nil,
+                  watcherFactory: { path, _, _, handler in sharedEvents.subscription(path, handler: handler) })
+    }
+
     init(
         rootPath: String,
         store: IndexStore?,
@@ -322,7 +332,7 @@ public final class IndexController: @unchecked Sendable {
         var exclusions = Set(scanner.excludedPaths.union(excludedPaths).map {
             PathRules.canonicalEventPath(PathRules.normalize($0), under: normalized)
         })
-        if normalized == "/" { exclusions.insert("/System/Volumes/Data") }
+        if normalized == "/" { exclusions.formUnion(StartupLayout.duplicateRoots) }
         self.scanner = DirectoryScanner(
             excludedPaths: exclusions,
             includedRoots: Set(scanner.includedRoots.map { PathRules.canonicalEventPath($0, under: normalized) }),
@@ -433,7 +443,8 @@ public final class IndexController: @unchecked Sendable {
     /// Verify the short registration boundary for small trees without polling in steady state.
     private func verifyNewRootAfterRegistration() {
         let root = store.rootPath
-        guard watcher is FSEventsWatcher, store.recordCount <= 256, root != "/" else { return }
+        guard watcher is FSEventsWatcher || watcher is SharedFSEvents.Subscription,
+              store.recordCount <= 256, root != "/" else { return }
         var info = stat()
         guard lstat(root, &info) == 0,
               Date().timeIntervalSince1970 - Double(info.st_birthtimespec.tv_sec) < 30 else { return }

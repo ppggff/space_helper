@@ -1,7 +1,7 @@
 import Foundation
 
 public enum ActivitySource: String, Codable, Sendable {
-    case live, replay, calibration, coverage, recovery, allocationProbe
+    case live, replay, calibration, coverage, recovery, allocationProbe, restricted
 }
 
 /// Deltas are inclusive at each path. Parent totals remain usable when fine detail is compacted.
@@ -31,7 +31,11 @@ public struct ActivityBucket: Codable, Sendable {
 
     func children(of path: String) -> [String] { childrenByParent[path] ?? [] }
 
-    func correction(_ path: String) -> Int64 { sources.values.reduce(0) { $0 + ($1[path] ?? 0) } }
+    // Continuous restricted samples are live observations with a source label.
+    // Replay, reconciliation and sparse-file probes remain outside live rates.
+    func correction(_ path: String) -> Int64 {
+        sources.reduce(0) { $0 + ($1.key == ActivitySource.restricted.rawValue ? 0 : ($1.value[path] ?? 0)) }
+    }
 
     mutating func add(_ path: String, bytes: Int64, source: ActivitySource) {
         if paths[path] == nil, let parent = PathRules.parentOfNormalizedPath(path) {
@@ -120,13 +124,13 @@ public struct ActivityArchive: Codable, Sendable {
     }
 }
 
-public struct ActivityTrendPoint: Equatable, Sendable {
+public struct ActivityTrendPoint: Codable, Equatable, Sendable {
     public let date: Date
     public let deltaBytes: Int64
     public let netBytes: Int64
 }
 
-public struct ActivityTrend: Equatable, Sendable {
+public struct ActivityTrend: Codable, Equatable, Sendable {
     public let from: Date
     public let through: Date
     public let resolution: Int
@@ -135,7 +139,7 @@ public struct ActivityTrend: Equatable, Sendable {
 }
 
 /// Immutable, single-directory data for one trip through the history chart.
-public struct ActivityTrendHistory: Sendable {
+public struct ActivityTrendHistory: Codable, Sendable {
     public let earliest: Date
     public let through: Date
     let secondsFrom: Date
@@ -197,7 +201,7 @@ public struct ActivityTrendHistory: Sendable {
     }
 }
 
-public struct ActivityReport: Sendable {
+public struct ActivityReport: Codable, Sendable {
     public var net: Int64 = 0
     public var sources: [String: Int64] = [:]
     public var correction: Int64 = 0
@@ -233,6 +237,8 @@ public final class SpaceActivity: @unchecked Sendable {
     private var skipStartupCorrections = false
     private var hasShortHistory = true
     private var revision: UInt64 = 0
+    // Session-only baselines. Never infer a delta across a restart or opt-out.
+    private var restrictedBaselines: [String: (bytes: Int64, date: Date, inode: UInt64, generation: UInt64?)] = [:]
     public var persistenceRevision: UInt64 { lock.withLock { revision } }
     public var shortHistoryAvailable: Bool { lock.withLock { hasShortHistory } }
 
@@ -341,6 +347,7 @@ public final class SpaceActivity: @unchecked Sendable {
 
     public func clear(now: Date = Date()) {
         lock.withLock {
+            restrictedBaselines.removeAll()
             revision &+= 1
             began = now
             started = now
@@ -379,6 +386,35 @@ public final class SpaceActivity: @unchecked Sendable {
         return lock.withLock { modifiedAt < started }
     }
 
+    package func retainRestrictedBaselines(_ paths: Set<String>) {
+        lock.withLock {
+            restrictedBaselines = restrictedBaselines.filter { paths.contains($0.key) }
+        }
+    }
+
+    /// Only the part missing from the ordinary index contributes to activity.
+    /// An unavailable sample is not zero. A long interruption starts a new baseline.
+    package func observeRestricted(path: String, measured: Int64, indexed: Int64, inode: UInt64 = 0,
+                                   partialGeneration: UInt64? = nil, now: Date = Date()) {
+        guard measured >= 0, indexed >= 0, path != root, PathRules.contains(path, under: root) else { return }
+        let bytes = measured - indexed
+        lock.withLock {
+            let previous = restrictedBaselines.updateValue((bytes, now, inode, partialGeneration), forKey: path)
+            guard let previous, previous.inode == inode, previous.generation == partialGeneration,
+                  now >= previous.date, now.timeIntervalSince(previous.date) <= 60 else { return }
+            let (delta, overflow) = bytes.subtractingReportingOverflow(previous.bytes)
+            guard !overflow, delta != 0 else { return }
+            var totals = [String: Int64]()
+            var item = path
+            while true {
+                totals[item] = delta
+                guard item != root, let parent = PathRules.parentOfNormalizedPath(item) else { break }
+                item = parent
+            }
+            recordLocked(totals, source: .restricted, limited: false, now: now)
+        }
+    }
+
     /// Called once per committed batch. A move's two sides share one observation time.
     func record(_ changes: [String: Int64], source: ActivitySource, limited: Bool = false, now: Date = Date()) {
         guard !changes.isEmpty else { return }
@@ -393,9 +429,11 @@ public final class SpaceActivity: @unchecked Sendable {
         }
         // No changed bytes, including an unchanged full calibration, means no observation.
         guard totals.values.contains(where: { $0 != 0 }) else { return }
+        lock.withLock { recordLocked(totals, source: source, limited: limited, now: now) }
+    }
+
+    private func recordLocked(_ totals: [String: Int64], source: ActivitySource, limited: Bool, now: Date) {
         let second = Int(now.timeIntervalSince1970)
-        lock.lock()
-        defer { lock.unlock() }
         if skipStartupCorrections && (source == .replay || source == .recovery) { return }
         revision &+= 1
         if lastSecond / 3600 != second / 3600 { prune(at: second) }

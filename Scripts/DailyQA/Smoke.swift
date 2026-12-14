@@ -1,0 +1,155 @@
+// Only added to a scratch QA build with a unique bundle ID and generated data paths.
+import Foundation
+import ServiceManagement
+import SpaceHelperCore
+import SpaceHelperProtocol
+
+@MainActor enum DailySmoke {
+    static func check(_ ok: Bool, _ name: String) throws {
+        guard ok else { throw DailyFailure(message: name) }
+    }
+
+    static func wait(_ name: String, _ done: () -> Bool) async throws {
+        let start = Date()
+        while !done() {
+            if Date().timeIntervalSince(start) > 24 { throw DailyFailure(message: "Timed out: " + name) }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    static func run(_ action: String, settings: URL) async throws {
+        guard DailyConnection.client.hasPrefix("com.spacehelper.DailyQA."),
+              settings.path.hasPrefix(qaRoot + "/") else { throw DailyFailure(message: "QA isolation") }
+        let agent = DailyConnection.agent
+        if action == "clean" {
+            if agent.status == .enabled || agent.status == .requiresApproval { try await agent.unregister() }
+            return
+        }
+        let root = qaRoot + "/first"
+        if action != "seed" && action != "local" {
+            UserDefaults.standard.set(true, forKey: DailyConnection.preference)
+            await DailyConnection.connectIfRequested()
+            try check(DailyConnection.connected, "service: " + (DailyConnection.launchNote ?? "?"))
+            try check(try ApplicationDataLock.acquire(in: settings.deletingLastPathComponent()) == nil, "exclusive writer")
+        }
+        if action == "drain" {
+            UserDefaults.standard.set(false, forKey: DailyConnection.preference)
+            await DailyConnection.connectIfRequested()
+            try check(agent.status != .enabled, "unregister")
+            UserDefaults.standard.removePersistentDomain(forName: DailyConnection.client)
+            return
+        }
+        if ["restricted", "growth", "partial", "incomplete", "disabled"].contains(action) {
+            let options = try JSONDecoder().decode(StoredMonitoringSettings.self, from: Data(contentsOf: settings))
+            guard let id = options.locations.first(where: { $0.path == qaRoot + "/second" })?.id else {
+                throw DailyFailure(message: "missing restricted fixture")
+            }
+            _ = try await DailyConnection.send(.init(op: .synchronize))
+            let partial = action == "partial"
+            let enabled = action == "restricted" || action == "growth" || partial
+            let files: Int64 = partial ? 2 : enabled ? 4 : 0
+            let expectedSize: Int64 = partial ? 65536 : action == "growth" ? 196608 : enabled ? 131072 : 0
+            for _ in 0..<80 {
+                let page = try await DailyConnection.send(.init(op: .page, id: id, interval: 60))
+                if page.rootTotals?.fileCount == files + 1,
+                   page.rootTotals?.allocatedSize == 8192 + expectedSize {
+                    let row = page.rows?.first(where: { $0.id == SystemTree.audit.path })
+                    if partial {
+                        try check(page.supplements?.values.first?.partialGeneration == 1, "partial coverage")
+                    }
+                    if action == "incomplete" {
+                        try check(page.restrictedFailures?.first { $0.key.path == SystemTree.audit.path }?.value == .incomplete, "partial scan reason")
+                    } else if action == "disabled" {
+                        try check(page.restrictedFailures == nil, "disabled retains a failure")
+                    }
+                    let delta: Int64 = action == "restricted" ? 0 : 65536
+                    try check((page.history?.sources["restricted"] ?? 0) == delta, "restricted source")
+                    try check((page.history?.children[SystemTree.audit.path] ?? 0) == delta, "restricted propagation")
+                    if action == "growth" {
+                        try check(page.history?.trend?.points.last?.netBytes == delta, "restricted trend")
+                        try check((page.history?.rootRate ?? 0) > 0, "restricted rate")
+                    }
+                    try check(page.supplements?.first { $0.key.path == SystemTree.audit.path }?.value.files == (enabled ? files : nil), "restricted summary")
+                    try check(row?.totals?.allocatedSize == expectedSize, "restricted row")
+                    try check(page.uncovered.contains(SystemTree.audit.path), "still restricted")
+                    let search = try await DailyConnection.send(.init(op: .page, id: id, search: "denied"))
+                    try check(search.rows?.first?.totals?.fileCount == files, "restricted search")
+                    print("DAILY PASS", action)
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            throw DailyFailure(message: "restricted totals timeout")
+        }
+        let catalog = MonitoringCatalog(settingsURL: settings, migrateLegacyDefaults: false, diskAccessProbe: { .granted })
+        catalog.setWindowSection(.monitoring)
+        if action == "seed" {
+            let id = try catalog.addLocation(path: root)
+            _ = try catalog.addLocation(path: qaRoot + "/second", selectAfterAdding: false)
+            catalog.select(id)
+            catalog.setExcludedPaths([root + "/ignored"], id: id)
+            try check(catalog.startFolderMonitoring(), "start")
+        } else { catalog.restoreMonitoring() }
+        let first = try requireModel(catalog, root)
+        let second = try requireModel(catalog, qaRoot + "/second")
+        let id = catalog.enabledFileLocations.first(where: { $0.path == root })!.id
+        let expected: Int64 = action == "seed" || action == "attach" ? 2 : 3
+        try await wait("initial contents") {
+            first.isMonitoring && !first.isStarting && first.totals.fileCount == expected && second.totals.fileCount == 1
+        }
+        try check(first.results.count == Int(expected) && !first.results.contains { $0.id.hasSuffix("ignored") }, "exclusions")
+        if DailyConnection.connected {
+            let report = try await DailyConnection.send(.init(op: .page, id: id, directory: root, interval: 3600))
+            try check(report.status?.mappedByteCount ?? 0 > 0, "daily checkpoint not reused")
+            print("DAILY SESSION", report.process, report.session!.uuidString)
+        }
+        first.openDirectory(root + "/folder")
+        try await wait("browse") { !first.isLoading && first.results.count == 1 }
+        first.query = "needle"
+        first.searchScope = .directory
+        first.refresh()
+        try await wait("search") { !first.isLoading && first.results.first?.id.hasSuffix("needle.txt") == true }
+        try check(first.results[0].displayAllocatedSize > 0, "search allocation")
+        first.query = ""
+        first.goToParent()
+        try await wait("back") { !first.isLoading && first.currentDirectoryPath == root }
+        let paths = await first.activityPaths([root + "/folder/needle.txt"], includeHistory: true)
+        try check(paths.count == 1, "path details")
+        if DailyConnection.connected {
+            try await wait("service volume reports") { catalog.volumeHistory.reports[.minute] != nil }
+            guard let latest = catalog.volumeHistory.reports[.minute]?.latest.date else {
+                throw DailyFailure(message: "missing remote volume sample")
+            }
+            let marker = settings.deletingLastPathComponent().appendingPathComponent("sample-date")
+            if action == "attach" {
+                try JSONEncoder().encode(latest).write(to: marker)
+            } else if action == "verify" {
+                let earlier = try JSONDecoder().decode(Date.self, from: Data(contentsOf: marker))
+                try check(latest > earlier, "no new sample while detached")
+                let trend = await catalog.volumeHistory.trend(in: earlier...latest)
+                try check((trend?.segments.flatMap { $0 }.count ?? 0) >= 2, "missing trend while detached")
+                print("DAILY CAPACITY PASS")
+            }
+        }
+        if action == "verify" {
+            let history = await first.historyForBrowser(directory: root)
+            try check((history?.rootSession ?? 0) > 0, "change while detached")
+            try check(await first.chartHistory(now: Date()) != nil, "chart")
+            try check(await first.indexedDirectoryTotals(at: root + "/folder")?.fileCount == 1, "indexed totals")
+            first.calibrateCurrentDirectory()
+            try await wait("calibration") { first.lastCalibrationDirectoryCount > 0 }
+            catalog.stopFolderMonitoring()
+            try await wait("saved results") { !first.isStopping && !second.isStopping && first.canBrowseIndex }
+            try check(catalog.startFolderMonitoring(), "restart")
+            try await wait("restarted") { !first.isStarting && first.totals.fileCount == 3 && second.totals.fileCount == 1 }
+        }
+        for save in catalog.beginTermination() { try await save() }
+        print("DAILY PASS", action)
+    }
+
+    private static func requireModel(_ catalog: MonitoringCatalog, _ path: String) throws -> IndexViewModel {
+        guard let location = catalog.enabledFileLocations.first(where: { $0.path == path }),
+              let model = catalog.model(for: location.id) else { throw DailyFailure(message: "missing location") }
+        return model
+    }
+}

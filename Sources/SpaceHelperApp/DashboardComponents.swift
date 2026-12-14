@@ -696,13 +696,15 @@ struct ChangeView: View {
 
     private var fileSummary: some View {
         let probed = model.activitySources[ActivitySource.allocationProbe.rawValue] ?? 0
+        let restricted = model.activitySources[ActivitySource.restricted.rawValue] ?? 0
         let reconciled = model.activityCorrection - probed
         let notes = [model.pastCoverageIncomplete ? language.text("区间覆盖不完整")
                         : (model.uncoveredPaths.isEmpty ? nil : language.text("当前目录含未覆盖路径")),
                      model.activityGap ? language.text("区间含监控中断") : nil,
                      model.activityLimited ? language.text("部分明细已汇总") : nil,
                      reconciled == 0 ? nil : language.text("其中对账补齐 \(language.signedBytes(reconciled))"),
-                     probed == 0 ? nil : language.text("复测发现 \(language.signedBytes(probed))")]
+                     probed == 0 ? nil : language.text("复测发现 \(language.signedBytes(probed))"),
+                     restricted == 0 ? nil : language.text("受限目录 \(language.signedBytes(restricted))")]
             .compactMap { $0 }
         let detail = notes.isEmpty ? nil : notes.joined(separator: " · ")
         let help = (notes + (probed == 0 ? [] : [language.text("复测差额计入发现时刻，实际变化可能发生在两次读取之间。")])

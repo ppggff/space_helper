@@ -12,6 +12,7 @@ struct FileListTable<Columns: View, Rows: View>: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.displayScale) private var displayScale
     let title: String
+    var titleAction: (() -> Void)? = nil
     @ViewBuilder var columns: Columns
     @ViewBuilder var rows: Rows
 
@@ -19,9 +20,15 @@ struct FileListTable<Columns: View, Rows: View>: View {
         let shape = RoundedRectangle(cornerRadius: 8)
         VStack(spacing: 0) {
             HStack(spacing: zoom.points(FileListLayout.columnSpacing)) {
-                Text(title)
-                    .padding(.leading, zoom.points(FileListLayout.iconWidth + FileListLayout.columnSpacing))
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Group {
+                    if let titleAction {
+                        Button(action: titleAction) {
+                            Text(title).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityIdentifier("issue-sort-path")
+                    } else {
+                        Text(title).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }.padding(.leading, zoom.points(FileListLayout.iconWidth + FileListLayout.columnSpacing))
                 columns
             }
             .font(zoom.formDetail)

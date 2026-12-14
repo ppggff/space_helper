@@ -393,7 +393,8 @@ final class PersistenceTests: XCTestCase {
             controller.process([FileSystemEvent(path: file.path, flags: 0x1000, eventID: 11)])
             eventGroup.leave()
         }
-        XCTAssertTrue(waitUntil { store.record(at: file.path)?.logicalSize == 64 })
+        // Even a lookup updates the child cache. Serialize with the concurrent event.
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: file.path)?.logicalSize == 64 } })
         XCTAssertEqual(controller.currentStatus().completedSaveCount, 1)
         allowScan.signal()
         XCTAssertEqual(scanGroup.wait(timeout: .now() + 5), .success)
