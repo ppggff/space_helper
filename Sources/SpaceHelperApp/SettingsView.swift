@@ -27,7 +27,8 @@ struct SettingsView: View {
     @State private var showingRestrictedScope = false
     @State private var changingDaemon = false
     @State private var daemonError: String?
-    @State private var page = Page.locations
+    @State private var page: Page
+    @State private var initialTarget: MonitoringSettingsTarget?
     @State private var targetID: UUID?
     @State private var errorMessage: String.LocalizationValue?
     @State private var selectedExclusion: String?
@@ -41,7 +42,9 @@ struct SettingsView: View {
     private let updateCheckIntervals: [TimeInterval] = [1, 6, 12, 24, 48].map { $0 * 3_600 }
     private var pageInset: CGFloat { zoom.points(16) }
 
-    init(catalog: MonitoringCatalog, updates: AppUpdates) {
+    init(catalog: MonitoringCatalog, updates: AppUpdates, target: MonitoringSettingsTarget? = nil) {
+        _page = State(initialValue: target == nil ? .locations : .advanced)
+        _initialTarget = State(initialValue: target)
         self.catalog = catalog
         self.updates = updates
         _targetID = State(initialValue: catalog.fileLocations.first(where: { $0.id == catalog.selectedID })?.id
@@ -79,15 +82,24 @@ struct SettingsView: View {
                     statusItemCard
                 }
             case .advanced:
-                adaptivePage {
-                    fileEventsCard
-                    automaticSettingsCard
-                    allocationProbeSettingsCard
-                } trailing: {
-                    diskAccessCard
-                    if DailyConnection.available { backgroundCard }
-                    if DailyConnection.restrictedAvailable { restrictedCard }
-                    diagnosticsCard
+                ScrollViewReader { proxy in
+                    adaptivePage {
+                        fileEventsCard
+                        automaticSettingsCard
+                        allocationProbeSettingsCard
+                    } trailing: {
+                        diskAccessCard.id(MonitoringSettingsTarget.diskAccess)
+                        if DailyConnection.available { backgroundCard.id(MonitoringSettingsTarget.background) }
+                        if DailyConnection.restrictedAvailable { restrictedCard.id(MonitoringSettingsTarget.restricted) }
+                        diagnosticsCard
+                    }
+                    .task {
+                        guard let target = initialTarget else { return }
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo(target, anchor: .top)
+                        initialTarget = nil
+                    }
                 }
             }
         }

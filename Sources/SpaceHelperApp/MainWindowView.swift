@@ -10,6 +10,7 @@ struct MainWindowView: View {
     @ObservedObject var updates: AppUpdates
     @Binding var selectedSection: Section
     @Binding var showsAddLocation: Bool
+    @State private var settingsTarget: MonitoringSettingsTarget?
     @State private var searchExpanded = false
     @State private var searchFocusRequest = 0
 
@@ -22,9 +23,12 @@ struct MainWindowView: View {
         )
         return ScaledWindowContent(scale: catalog.interfaceScale) {
             if selectedSection == .settings {
-                SettingsView(catalog: catalog, updates: updates)
+                SettingsView(catalog: catalog, updates: updates, target: settingsTarget)
             } else if let model = catalog.currentModel {
-                ContentView(catalog: catalog, model: model)
+                ContentView(catalog: catalog, model: model) { target in
+                    settingsTarget = target
+                    selectedSection = .settings
+                }
             } else {
                 emptyMonitoring
             }
@@ -85,6 +89,7 @@ struct MainWindowView: View {
         .onAppear { catalog.setWindowSection(selectedSection) }
         .onDisappear { catalog.setWindowSection(nil) }
         .onChange(of: selectedSection) { _, section in
+            if section == .monitoring { settingsTarget = nil }
             if catalog.windowSection != nil { catalog.setWindowSection(section) }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)

@@ -42,7 +42,7 @@ struct AllocationProbeList: View {
                 }
                 Spacer()
                 Button(language.text("完成")) { dismiss() }
-                    .keyboardShortcut(.defaultAction)
+                    .keyboardShortcut(.cancelAction)
                     .sheetHeaderControl(zoom)
             }
             if model.isMonitoring && probes.discoveredLocations.contains(location.id) {

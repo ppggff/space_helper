@@ -310,6 +310,7 @@ final class IndexViewModel {
     private(set) var errorText: String.LocalizationValue? { didSet { catalogUpdates.send(()) } }
     private(set) var issueCount = 0
     private(set) var permissionIssueCount = 0
+    var scanErrorCount: Int { max(issueCount - permissionIssueCount, errorText == nil ? 0 : 1) }
     private(set) var coverageRevision: UInt64 = 0
     private(set) var hasIncompleteSubtrees = false
     private(set) var launchAtLogin = false
@@ -1905,7 +1906,7 @@ fileprivate extension IndexViewModel {
         status.issueCounts = [EACCES: 7, EPERM: 4, EIO: 1]
         status.totalIssueCount = 12
         model.publishCoverageStatus(status)
-        guard model.restrictedCounts(in: .simplifiedChinese) == "受限 11 · 已补充 0" else {
+        guard model.scanErrorCount == 1, model.restrictedCounts(in: .simplifiedChinese) == "受限 11 · 已补充 0" else {
             throw SelfTest.Failure("Restricted count included non-permission errors")
         }
         model.restrictedSizes = [
@@ -1922,6 +1923,12 @@ fileprivate extension IndexViewModel {
         guard model.restrictedCounts(in: .english) == "Restricted 11 · Measured 0" else {
             throw SelfTest.Failure("Cleared measurements still appear in the footer")
         }
+        status.issueCounts[EIO] = nil
+        status.totalIssueCount = 11
+        model.publishCoverageStatus(status)
+        guard model.scanErrorCount == 0 else { throw SelfTest.Failure("Permissions counted as scan errors") }
+        model.reportConfigurationError("fixture")
+        guard model.scanErrorCount == 1 else { throw SelfTest.Failure("A global error must be discoverable") }
         print("RESTRICTED_COUNTS PASS (uncovered, denied, zero-byte, partial and cleared measurements)")
     }
 
@@ -2162,6 +2169,7 @@ enum SelfTest {
         try AllocationProbes.verifyRoundBudget()
         try SpaceMapSummary.verifyMinimumSize()
         try IndexViewModel.verifyRestrictedCounts()
+        try RestrictedGuidance.verifyRouting()
         try verifyDetailTables()
         try verifyRapidMinimum()
         var swipe = DirectorySwipeGesture()

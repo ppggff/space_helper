@@ -3,7 +3,6 @@ import SwiftUI
 import SpaceHelperCore
 
 private struct QueryTimingLabel: View {
-    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @State private var milliseconds: Double = 0
     let updates: AnyPublisher<Double, Never>
@@ -12,7 +11,7 @@ private struct QueryTimingLabel: View {
         let duration = milliseconds > 0 ? UIFormat.milliseconds(milliseconds) : "—"
         let title = language.text("查询 \(duration)")
         Text(title).lineLimit(1).minimumScaleFactor(0.8)
-            .frame(maxWidth: zoom.points(72), alignment: .leading).help(title)
+            .help(title)
             .onReceive(updates) { if milliseconds != $0 { milliseconds = $0 } }
     }
 }
@@ -43,6 +42,8 @@ struct ContentView: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var catalog: MonitoringCatalog
     let model: IndexViewModel
+    let openSettings: (MonitoringSettingsTarget) -> Void
+    @State private var pendingSettings: MonitoringSettingsTarget?
     @State private var issueDetail: ScanIssueCategory?
     @State private var probeLocation: MonitorLocation?
 
@@ -79,8 +80,15 @@ struct ContentView: View {
         .onChange(of: model.query) { model.refresh() }
         .onChange(of: model.fuzzySearch) { if !model.query.isEmpty { model.refresh() } }
         .onChange(of: model.searchScope) { if !model.query.isEmpty { model.refresh() } }
-        .sheet(item: $issueDetail) { category in
-            ScanIssueDetailsView(model: model, category: category).scaleAppSheet()
+        .sheet(item: $issueDetail, onDismiss: {
+            guard let target = pendingSettings else { return }
+            pendingSettings = nil
+            openSettings(target)
+        }) { category in
+            ScanIssueDetailsView(model: model, category: category, catalog: catalog) { target in
+                pendingSettings = target
+                issueDetail = nil
+            }.scaleAppSheet()
         }
         .sheet(item: $probeLocation) { location in
             if let model = catalog.model(for: location.id) {
@@ -139,16 +147,33 @@ private struct FolderFooter: View {
     @Binding var probeLocation: MonitorLocation?
 
     var body: some View {
-        let errors = max(model.issueCount - model.permissionIssueCount, model.errorText == nil ? 0 : 1)
+        ViewThatFits(in: .horizontal) {
+            line(compact: false)
+            line(compact: true)
+        }
+    }
+
+    private func line(compact: Bool) -> some View {
+        let errors = model.scanErrorCount
         let calibrationTime = model.lastCalibrationDurationMilliseconds > 0 ? UIFormat.milliseconds(model.lastCalibrationDurationMilliseconds) : "—"
         let stopTime = model.stoppedAt?.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale))
-        return HStack(spacing: zoom.points(language == .english ? 4 : 6)) {
+        return HStack(spacing: 0) {
             if let stopTime, !model.isStopping {
-                footerValue(language.text("已停止 · \(stopTime)"), width: 160)
+                footerValue(language.text("已停止 · \(stopTime)"))
             } else {
-                footerValue(language.text(model.statusMessage), width: 142).layoutPriority(1)
+                footerValue(language.text(model.statusMessage)).layoutPriority(1)
             }
-            footerValue(language.text("\(model.recordsCount) 条"), width: 83).layoutPriority(1)
+            gap
+            if compact {
+                let count = model.recordsCount.formatted(.number.locale(language.locale))
+                Label(count, systemImage: "doc.on.doc")
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .accessibilityLabel(language.text("\(model.recordsCount) 条"))
+                    .help(language.text("\(model.recordsCount) 条"))
+            } else {
+                footerValue(language.text("\(model.recordsCount) 条"))
+            }
+            gap
             Button { issueDetail = .permissions } label: {
                 Text(model.restrictedCounts(in: language))
                     .foregroundStyle(model.permissionIssueCount > 0 ? Color.orange : Color.secondary)
@@ -158,6 +183,7 @@ private struct FolderFooter: View {
             .disabled(model.permissionIssueCount == 0)
             .help(language.text("查看访问受限的路径") + " · " + model.restrictedSummary(in: language))
             .accessibilityIdentifier("restricted-results")
+            gap
             Button { issueDetail = .errors } label: {
                 Text(language.text(ScanIssueCategory.errors.label) + " " + errors.formatted(.number.locale(language.locale)))
                     .lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(errors > 0 ? Color.red : Color.secondary)
@@ -165,14 +191,24 @@ private struct FolderFooter: View {
             .buttonStyle(BrowseButtonStyle(tint: .red))
             .disabled(errors == 0)
             .help(language.text("查看错误路径"))
+            .accessibilityIdentifier("scan-errors")
+            gap
             AllocationProbeCountButton(probes: probes, locationID: location.id,
                                        isMonitoring: model.isMonitoring) {
                 probeLocation = location
             }
+            gap
             QueryTimingLabel(updates: model.queryTimingUpdates)
-            footerValue(language.text("校准 \(calibrationTime)"), width: 83).layoutPriority(1)
-
-            Spacer(minLength: 0)
+            gap
+            if compact {
+                Label(calibrationTime, systemImage: "checkmark.circle")
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .accessibilityLabel(language.text("校准 \(calibrationTime)"))
+                    .help(language.text("校准 \(calibrationTime)"))
+            } else {
+                footerValue(language.text("校准 \(calibrationTime)"))
+            }
+            gap
             Text(language.text("只读")).fixedSize()
         }
         .font(zoom.caption2.monospacedDigit())
@@ -180,9 +216,10 @@ private struct FolderFooter: View {
         .padding(.horizontal, zoom.points(2))
     }
 
-    private func footerValue(_ value: String, width: CGFloat) -> some View {
-        Text(value).lineLimit(1).minimumScaleFactor(0.8)
-            .frame(maxWidth: zoom.points(width), alignment: .leading).help(value)
+    private var gap: some View { Spacer(minLength: zoom.points(4)) }
+
+    private func footerValue(_ value: String) -> some View {
+        Text(value).lineLimit(1).minimumScaleFactor(0.8).help(value)
     }
 }
 

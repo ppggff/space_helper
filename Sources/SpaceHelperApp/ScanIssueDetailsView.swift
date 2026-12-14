@@ -1,5 +1,6 @@
 import Darwin
 import SwiftUI
+import ServiceManagement
 import SpaceHelperCore
 import SpaceHelperProtocol
 
@@ -27,11 +28,73 @@ enum ScanIssueCategory: String, Identifiable {
     }
 }
 
+enum MonitoringSettingsTarget: Hashable {
+    case diskAccess, background, restricted
+}
+
+enum RestrictedGuidance {
+    case diskAccess, background, relaunch, approval, enable, restore, active
+
+    static func resolve(access: DiskAccessStatus, requested: Bool, connected: Bool,
+                        enabled: Bool, pending: Bool, failed: Bool) -> Self {
+        if !access.isGranted { return .diskAccess }
+        if !requested { return .background }
+        if !connected { return .relaunch }
+        if pending { return .approval }
+        if failed { return .restore }
+        return enabled ? .active : .enable
+    }
+
+    static func verifyRouting() throws {
+        let cases: [(DiskAccessStatus, Bool, Bool, Bool, Bool, Bool, Self, MonitoringSettingsTarget?)] = [
+            (.denied, true, true, true, false, false, .diskAccess, .diskAccess),
+            (.granted, false, false, false, false, false, .background, .background),
+            (.granted, true, false, false, false, false, .relaunch, .background),
+            (.granted, true, true, true, true, false, .approval, nil),
+            (.granted, true, true, false, false, false, .enable, .restricted),
+            (.granted, true, true, true, false, true, .restore, .restricted),
+            (.granted, true, true, true, false, false, .active, .restricted)
+        ]
+        for (access, requested, connected, enabled, pending, failed, expected, destination) in cases {
+            let advice = resolve(access: access, requested: requested, connected: connected,
+                                 enabled: enabled, pending: pending, failed: failed)
+            guard advice == expected, advice.target == destination,
+                  InterfaceLanguage.english.text(advice.message) != InterfaceLanguage.simplifiedChinese.text(advice.message)
+            else { throw SelfTest.Failure("Unexpected restricted guidance for \(expected)") }
+        }
+        print("RESTRICTED_GUIDANCE PASS (settings destinations, approval and active service)")
+    }
+
+    var message: String.LocalizationValue {
+        switch self {
+        case .diskAccess: "请先检查 Space Helper 的完全磁盘访问权限，然后重新验证。"
+        case .background: "要补充受限目录的占用和文件数，请先启用独立后台服务。"
+        case .relaunch: "独立后台服务尚未连接。请检查后台设置，从菜单栏退出并重新打开 Space Helper。"
+        case .approval: "请在「登录项与扩展」中允许「Space Helper」，批准后自动开始统计。"
+        case .enable: "启用受限目录统计，可补充启动卷上符合条件的目录占用和文件数。"
+        case .restore: "受限目录统计未能恢复，请检查服务状态。"
+        case .active: "受限目录统计已启用。补充占用不会补全文件索引，这些路径仍计入「未覆盖」。"
+        }
+    }
+
+    var target: MonitoringSettingsTarget? {
+        switch self {
+        case .diskAccess: .diskAccess
+        case .background, .relaunch: .background
+        case .enable, .restore, .active: .restricted
+        case .approval: nil
+        }
+    }
+}
+
 struct ScanIssueDetailsView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let model: IndexViewModel
     let category: ScanIssueCategory
+    @ObservedObject var catalog: MonitoringCatalog
+    let openSettings: (MonitoringSettingsTarget) -> Void
+    @AppStorage(DailyConnection.preference) private var backgroundRequested = false
     @Environment(\.dismiss) private var dismiss
     @State private var issues: [ScanIssue]?
 
@@ -143,6 +206,28 @@ struct ScanIssueDetailsView: View {
         }.joined(separator: " · ")
     }
 
+    private var guidance: RestrictedGuidance {
+        .resolve(access: catalog.diskAccessStatus, requested: backgroundRequested,
+                 connected: DailyConnection.connected, enabled: catalog.restrictedMonitoring,
+                 pending: catalog.restrictedApprovalNeeded, failed: catalog.restrictedRegistrationError != nil)
+    }
+
+    private func suggestion(_ advice: RestrictedGuidance) -> some View {
+        HStack(spacing: zoom.points(8)) {
+            Text(language.text(advice.message))
+                .font(zoom.formDetail).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let target = advice.target {
+                Button(language.text(advice == .active ? "查看设置" : "前往设置")) { openSettings(target) }
+                    .accessibilityIdentifier("restricted-open-settings")
+            } else {
+                Button(language.text("打开登录项与扩展")) { SMAppService.openSystemSettingsLoginItems() }
+                    .accessibilityIdentifier("restricted-open-login-items")
+            }
+        }
+        .controlSize(zoom.smallControl)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: zoom.points(8)) {
             HStack {
@@ -155,12 +240,17 @@ struct ScanIssueDetailsView: View {
             if category == .errors, let message = model.errorText {
                 Text(language.text(message)).font(zoom.formDetail).foregroundStyle(.red).textSelection(.enabled)
             }
-            if category == .permissions, DailyConnection.restrictedAvailable {
-                let count = model.restrictedCandidatesForDisplay.count
-                Text(model.restrictedSummary(in: language) + " · " + language.text("动态候选 \(count) 项"))
-                    .font(zoom.formDetail).foregroundStyle(.secondary)
-                    .help(summaryHelp)
-                    .accessibilityIdentifier("restricted-summary")
+            if showResults {
+                if guidance == .active {
+                    let count = model.restrictedCandidatesForDisplay.count
+                    Text(model.restrictedSummary(in: language) + " · " + language.text("动态候选 \(count) 项"))
+                        .font(zoom.formDetail).foregroundStyle(.secondary)
+                        .help(summaryHelp)
+                        .accessibilityIdentifier("restricted-summary")
+                }
+                if catalog.fileMonitoringRequested && !catalog.settingsReadFailed {
+                    suggestion(guidance)
+                }
             }
             FileListSectionHeading(title: language.text("路径"), count: issues.map { language.text("\($0.count) 项") })
             if let issues {

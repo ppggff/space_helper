@@ -563,3 +563,12 @@
 "当前监控位置中普通索引被拒绝的目录会自动加入。只统计启动卷，部分结果以 ≥ 标注。" = "Denied directories in this location are added automatically. Startup volume only. Partial measurements use ≥.";
 "如系统提示，请在「登录项与扩展」中允许「Space Helper」。特权服务以 root 身份自动统计启动卷上普通索引无法读取的目录，包括新增目录、用户目录和敏感系统目录。只返回占用、文件数和覆盖状态，不读取文件内容。退出应用后仍有效，可在此停用。" = "If prompted, allow Space Helper in Login Items & Extensions. The privileged service runs as root and automatically measures inaccessible folders on the startup disk, including new, user and sensitive system folders. It reads no file contents and returns only sizes, file counts and coverage. It stays enabled after you quit. You can disable it here.";
 "目录身份、路径或所在卷未通过检查，或属于监控服务自身。" = "Directory identity, path or volume validation failed, or this is the monitor’s own storage.";
+"请先检查 Space Helper 的完全磁盘访问权限，然后重新验证。" = "Check Full Disk Access for Space Helper, then verify access again.";
+"要补充受限目录的占用和文件数，请先启用独立后台服务。" = "Enable the separate monitoring service first to measure space and file counts in restricted folders.";
+"独立后台服务尚未连接。请检查后台设置，从菜单栏退出并重新打开 Space Helper。" = "The service isn’t connected. Check background settings, then quit Space Helper from the menu bar and reopen it.";
+"请在「登录项与扩展」中允许「Space Helper」，批准后自动开始统计。" = "Allow Space Helper in Login Items & Extensions. Measurements start automatically after approval.";
+"启用受限目录统计，可补充启动卷上符合条件的目录占用和文件数。" = "Enable Restricted Folder Statistics to see space and file counts for eligible folders on the startup disk.";
+"受限目录统计未能恢复，请检查服务状态。" = "Restricted folder statistics could not resume. Check the service status.";
+"受限目录统计已启用。补充占用不会补全文件索引，这些路径仍计入「未覆盖」。" = "Restricted Folder Statistics is on. Measured paths still count as uncovered because the file index remains incomplete.";
+"查看设置" = "View Settings";
+"前往设置" = "Go to Settings";
