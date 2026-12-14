@@ -198,7 +198,7 @@ enum DailyConnection {
             }
             if job.status == .notRegistered || job.status == .notFound { try job.register() }
             guard job.status == .enabled else {
-                launchNote = "请在系统设置的登录项与扩展中允许后台项目，然后重新打开应用。"
+                launchNote = "请先在「系统设置 → 通用 → 登录项与扩展」中允许「Space Helper」，再从菜单栏退出并重新打开应用。"
                 return
             }
             let result = try await probeWithRetry()

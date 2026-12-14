@@ -12,6 +12,18 @@ struct SpaceMapDetailsView: View {
     var hasFilteredItems = false
     let close: () -> Void
 
+    enum Column { case name, allocated }
+    @State private var sort = FileListSort<Column>(field: .allocated, ascending: false)
+
+    // The map already supplies rows in descending order of allocated size.
+    static func ordered(_ rows: [SearchResult], by sort: FileListSort<Column>) -> [SearchResult] {
+        switch sort.field {
+        case .allocated: return sort.ascending ? Array(rows.reversed()) : rows
+        case .name:
+            return rows.sorted { sort.namePrecedes($0.metadata.name, $1.metadata.name, tie: $0.id < $1.id) }
+        }
+    }
+
     var body: some View {
         let current = selected.flatMap { item in model.results.first { $0.id == item.id } }
         return VStack(alignment: .leading, spacing: zoom.points(10)) {
@@ -60,10 +72,14 @@ struct SpaceMapDetailsView: View {
                     .foregroundStyle(.secondary)
             } else {
                 Text(language.text("\(rows.count) 项")).font(zoom.formDetail).foregroundStyle(.secondary)
-                FileListTable(title: language.text("名称"), columns: {
-                    FileListCell(value: language.text("已分配"), width: 72, tint: .secondary)
+                FileListTable(title: {
+                    FileListHeading(label: "名称", field: .name, sort: $sort, ascendingFirst: true,
+                                    identifier: "space-map-sort-name")
+                }, columns: {
+                    FileListHeading(label: "已分配", field: .allocated, sort: $sort, width: 72,
+                                    identifier: "space-map-sort-allocated")
                 }) {
-                    ForEach(rows) { item in
+                    ForEach(Self.ordered(rows, by: sort)) { item in
                         Button {
                             guard startsBrowseClick() else { return }
                             if item.metadata.kind != .directory { selected = item }

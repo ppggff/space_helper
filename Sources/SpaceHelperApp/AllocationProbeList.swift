@@ -12,9 +12,26 @@ struct AllocationProbeList: View {
     @State private var page = 0
     private let pageSize = 80
 
+    enum Column: String { case name, logical, allocated, last, next, status }
+    @State private var sort = FileListSort<Column>(field: .name)
+
+    static func ordered(_ rows: [AllocationProbeRow], by sort: FileListSort<Column>) -> [AllocationProbeRow] {
+        rows.sorted { a, b in
+            switch sort.field {
+            case .name: return sort.namePrecedes(PathRules.name(of: a.path), PathRules.name(of: b.path), tie: a.path < b.path)
+            case .logical: return sort.precedes(a.logical, b.logical, tie: a.path < b.path)
+            case .allocated: return sort.precedes(a.allocated, b.allocated, tie: a.path < b.path)
+            case .last: return sort.precedes(a.lastAttempt, b.lastAttempt, tie: a.path < b.path)
+            case .next: return sort.precedes(a.nextAttempt, b.nextAttempt, tie: a.path < b.path)
+            case .status: return sort.precedes(a.probeStatus.rawValue, b.probeStatus.rawValue, tie: a.path < b.path)
+            }
+        }
+    }
+
     var body: some View {
         let allRows = probes.rows[location.id] ?? []
-        let rows = filter.isEmpty ? allRows : allRows.filter { $0.path.localizedStandardContains(filter) }
+        let filtered = filter.isEmpty ? allRows : allRows.filter { $0.path.localizedStandardContains(filter) }
+        let rows = Self.ordered(filtered, by: sort)
         let lastPage = max(0, (rows.count - 1) / pageSize)
         let visiblePage = min(page, lastPage)
         VStack(alignment: .leading, spacing: zoom.points(10)) {
@@ -43,12 +60,12 @@ struct AllocationProbeList: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    FileListTable(title: language.text("名称"), columns: {
-                        header("逻辑", width: 72)
-                        header("已分配", width: 72)
-                        header("上次复测", width: 84)
-                        header("预计下次", width: 84)
-                        header("状态", width: 72)
+                    FileListTable(title: { header("名称", .name) }, columns: {
+                        header("逻辑", .logical, width: 72)
+                        header("已分配", .allocated, width: 72)
+                        header("上次复测", .last, width: 84)
+                        header("预计下次", .next, width: 84)
+                        header("状态", .status, width: 72)
                     }) {
                         ForEach(rows.dropFirst(visiblePage * pageSize).prefix(pageSize)) { row in rowView(row) }
                     }
@@ -78,12 +95,15 @@ struct AllocationProbeList: View {
         }
         .padding(zoom.points(FileListLayout.containerInset))
         .frame(minWidth: zoom.points(730), idealWidth: zoom.points(850), minHeight: zoom.points(340), idealHeight: zoom.points(450))
+        .onChange(of: sort) { page = 0 }
         .onChange(of: filter) { page = 0 }
         .onChange(of: lastPage) { _, limit in page = min(page, limit) }
     }
 
-    private func header(_ label: String.LocalizationValue, width: CGFloat) -> some View {
-        FileListCell(value: language.text(label), width: width, tint: .secondary)
+    private func header(_ label: String.LocalizationValue, _ column: Column, width: CGFloat? = nil) -> some View {
+        FileListHeading(label: label, field: column, sort: $sort, width: width,
+                        ascendingFirst: column == .name || column == .next || column == .status,
+                        identifier: "probe-sort-" + column.rawValue)
     }
 
     private func rowView(_ row: AllocationProbeRow) -> some View {
@@ -92,7 +112,7 @@ struct AllocationProbeList: View {
             FileListCell(value: language.bytes(Int64(clamping: row.allocated)), width: 72)
             FileListCell(value: row.lastAttempt.map(time) ?? "—", width: 84)
             FileListCell(value: time(row.nextAttempt), width: 84)
-            FileListCell(value: language.text(row.unreadable ? "暂不可读" : (row.lastAttempt == nil ? "待复测" : "已复测")),
+            FileListCell(value: language.text(row.probeStatus.label),
                          width: 72, tint: row.unreadable ? .orange : .secondary)
         }
         .help(row.path)
@@ -104,4 +124,20 @@ struct AllocationProbeList: View {
         return date.formatted(Date.FormatStyle(date: showDate ? .abbreviated : .omitted,
                                                time: .shortened, locale: language.locale))
     }
+}
+
+private extension AllocationProbeRow {
+    enum Status: Int {
+        case queued, checked, unreadable
+
+        var label: String.LocalizationValue {
+            switch self {
+            case .queued: "待复测"
+            case .checked: "已复测"
+            case .unreadable: "暂不可读"
+            }
+        }
+    }
+
+    var probeStatus: Status { unreadable ? .unreadable : (lastAttempt == nil ? .queued : .checked) }
 }

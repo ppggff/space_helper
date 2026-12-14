@@ -442,7 +442,7 @@ struct SpaceMapView: View {
                 Text(language.text("已隐藏 \(summary.hiddenCount) 项 · 共 \(language.bytes(summary.hiddenAllocated))"))
                     .font(zoom.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
-            SpaceMapMinimumPicker(minimumMB: $minimumMB)
+            MinimumSizePicker(purpose: .spaceMap, minimumMB: $minimumMB)
         }
         .frame(height: footerHeight)
     }
@@ -769,12 +769,12 @@ struct DirectoryTableView: View {
     var rapidChangeSort: Binding<RapidChangeSort> = .constant(RapidChangeSort())
 
     private func rapidResults(from rows: [SearchResult], changes: [String: Int64]) -> [SearchResult] {
-        let minimum = rapidChangeThreshold.wrappedValue.bytes
+        let threshold = rapidChangeThreshold.wrappedValue
         let direction = rapidChangeDirection.wrappedValue
         guard !changes.isEmpty else { return [] }
         let matches = rows.compactMap { result -> (result: SearchResult, magnitude: UInt64)? in
             guard result.metadata.kind == .directory, let delta = changes[result.id],
-                  direction.includes(delta), delta.magnitude >= minimum else { return nil }
+                  threshold.includes(delta, direction: direction) else { return nil }
             return (result, delta.magnitude)
         }
         let sort = rapidChangeSort.wrappedValue

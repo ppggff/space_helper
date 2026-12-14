@@ -234,8 +234,11 @@ struct SettingsView: View {
 
     private var backgroundCard: some View {
         settingsSection(language.text("后台监控")) {
-            switchRow("独立后台服务", isOn: $backgroundMonitor)
-                .disabled(changingDaemon || (backgroundMonitor && daemonRegistered))
+            VStack(alignment: .leading, spacing: zoom.points(4)) {
+                switchRow("独立后台服务", isOn: $backgroundMonitor)
+                    .disabled(changingDaemon || (backgroundMonitor && daemonRegistered))
+                BackgroundServiceNotice(requested: backgroundMonitor, connected: DailyConnection.connected)
+            }
             if let message = catalog.connectionProblem {
                 Text(message).foregroundStyle(.orange).font(zoom.formDetail)
                 Button(language.text("立即重连")) { catalog.retryRemoteSampling() }
@@ -245,10 +248,11 @@ struct SettingsView: View {
                     if let pid = catalog.servicePID { Text("PID " + String(pid)).monospacedDigit() }
                 }.font(zoom.formDetail)
             }
-            Text(language.text("更改将在下次打开应用时生效。退出界面后，后台服务继续记录磁盘容量和已启用的文件夹。停止文件监控不会停止容量采样。"))
+            Text(language.text("启用后，退出应用仍会记录磁盘容量和文件夹变化。停止文件夹监控后，磁盘容量仍会采样。"))
                 .font(zoom.formDetail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let message = DailyConnection.launchNote {
-                Text(message).font(zoom.formDetail).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                Text(language.text(String.LocalizationValue(message)))
+                    .font(zoom.formDetail).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if DailyConnection.agent.status == .requiresApproval {
                 Button(language.text("打开登录项与扩展")) { SMAppService.openSystemSettingsLoginItems() }
@@ -275,7 +279,7 @@ struct SettingsView: View {
                 Text(language.text("未启用")).foregroundStyle(.secondary)
             }
             if daemonStatus != .enabled {
-                Text(language.text("点系统通知，或进入「系统设置 → 通用 → 登录项与扩展」，允许 Space Helper 的后台项目 space-helper-privileged。无需给它添加完全磁盘访问权限。"))
+                Text(language.text("如需批准，请点系统通知，或在「系统设置 → 通用 → 登录项与扩展」中打开「Space Helper」的开关。无需另给特权服务完全磁盘访问权限。"))
                     .font(zoom.formDetail).fixedSize(horizontal: false, vertical: true)
             }
             Text(language.text("在主窗口点「访问受限」查看每项占用和文件数。首次读数只作基线，之后的差额计入净变化和趋势。"))
@@ -294,7 +298,8 @@ struct SettingsView: View {
                     }.font(zoom.formDetail).frame(width: 500, height: 350)
                 }
             if !DailyConnection.connected || !backgroundMonitor {
-                Text(language.text("请先启用独立后台服务并重新打开应用。")).font(zoom.formDetail)
+                Text(language.text("请先在上方启用独立后台服务，等到显示“后台服务已连接”后再开启统计。"))
+                    .font(zoom.formDetail).fixedSize(horizontal: false, vertical: true)
             }
             if !daemonRegistered || (daemonStatus == .enabled && !catalog.restrictedMonitoring) {
                 Button(language.text(daemonStatus == .enabled ? "启动受限目录统计" : "启用受限目录统计…")) {
@@ -325,7 +330,7 @@ struct SettingsView: View {
             Button(language.text("继续启用")) { changeDaemon(true) }
             Button(language.text("取消"), role: .cancel) {}
         } message: {
-            Text(language.text("请批准 Space Helper 的 space-helper-privileged。它以 root 身份自动统计启动卷上普通索引无法读取的目录，包括新增目录、用户目录和敏感系统目录。只返回占用、文件数和覆盖状态，不读取文件内容。退出应用后仍有效，可在此停用。"))
+            Text(language.text("如系统提示，请在「登录项与扩展」中允许「Space Helper」。特权服务以 root 身份自动统计启动卷上普通索引无法读取的目录，包括新增目录、用户目录和敏感系统目录。只返回占用、文件数和覆盖状态，不读取文件内容。退出应用后仍有效，可在此停用。"))
         }
     }
 
@@ -759,7 +764,7 @@ struct SettingsView: View {
         .accessibilityIdentifier("file-event-latency")
     }
 
-    static func checkGeneralPickerWidths() throws {
+    static func checkLayout() throws {
         for language in InterfaceLanguage.allCases {
             let languageWidth = pickerWidth(languagePicker(language, selection: .constant(language)), language: language)
             let appearanceWidth = pickerWidth(appearancePicker(language, selection: .constant(.system)), language: language)
@@ -768,8 +773,24 @@ struct SettingsView: View {
                   (45...160).contains(latencyWidth) else {
                 throw SelfTest.Failure("Settings pickers are not compact (\(language.rawValue): \(languageWidth), \(appearanceWidth), \(latencyWidth) pt)")
             }
+            for scale in InterfaceScale.allCases {
+                let width = scale.points(450)
+                func height(requested: Bool, connected: Bool) -> CGFloat {
+                    NSHostingView(rootView: BackgroundServiceNotice(requested: requested, connected: connected)
+                        .environment(\.interfaceLanguage, language)
+                        .environment(\.interfaceScale, scale)
+                        .frame(width: width)).fittingSize.height
+                }
+                for connected in [false, true] {
+                    let steady = height(requested: connected, connected: connected)
+                    let pending = height(requested: !connected, connected: connected)
+                    guard steady > 0, pending > steady, pending <= scale.points(100) else {
+                        throw SelfTest.Failure("Background notice layout (\(language.rawValue), \(scale.label)): \(steady), \(pending)")
+                    }
+                }
+            }
         }
-        print("SETTINGS_LAYOUT PASS (language, appearance and file event latency pickers)")
+        print("SETTINGS_LAYOUT PASS (pickers and background service notices in both languages at every zoom level)")
     }
 
     private static func pickerWidth(_ picker: some View, language: InterfaceLanguage) -> CGFloat {
@@ -915,6 +936,33 @@ struct SettingsView: View {
         panel.allowsMultipleSelection = false
         panel.prompt = prompt
         return panel
+    }
+}
+
+private struct BackgroundServiceNotice: View {
+    @Environment(\.interfaceLanguage) private var language
+    @Environment(\.interfaceScale) private var zoom
+    let requested: Bool
+    let connected: Bool
+
+    var body: some View {
+        let pending = requested != connected
+        HStack(alignment: .firstTextBaseline, spacing: zoom.points(5)) {
+            Image(systemName: pending ? "arrow.clockwise.circle.fill" : "info.circle")
+                .foregroundStyle(pending ? Color.orange : Color.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: zoom.points(2)) {
+                if pending {
+                    Text(language.text(requested ? "独立后台服务尚未启用" : "独立后台服务尚未停用"))
+                        .font(zoom.formTitle)
+                }
+                Text(language.text("更改后，请从菜单栏选择「Space Helper → 退出 Space Helper」，再重新打开应用。"))
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(zoom.formDetail)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("background-service-relaunch")
     }
 }
 

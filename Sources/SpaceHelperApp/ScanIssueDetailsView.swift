@@ -82,23 +82,11 @@ struct ScanIssueDetailsView: View {
         let reason: String
     }
 
-    @State private var sort: Column = .status
-    @State private var ascending = true
+    @State private var sort = FileListSort<Column>(field: .status)
 
-    private func select(_ column: Column) {
-        ascending = sort == column ? !ascending : !column.numeric
-        sort = column
-    }
-
-    private func title(_ key: String.LocalizationValue, _ column: Column) -> String {
-        language.text(key) + (column == sort ? (ascending ? " ↑" : " ↓") : "")
-    }
-
-    private func heading(_ key: String.LocalizationValue, _ column: Column, _ width: CGFloat) -> some View {
-        Button { select(column) } label: {
-            FileListCell(value: title(key, column), width: width, tint: column == sort ? .primary : .secondary)
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityIdentifier("issue-sort-" + column.rawValue)
+    private func heading(_ key: String.LocalizationValue, _ column: Column, _ width: CGFloat? = nil) -> some View {
+        FileListHeading(label: key, field: column, sort: $sort, width: width,
+                        ascendingFirst: !column.numeric, identifier: "issue-sort-" + column.rawValue)
     }
 
     private func state(_ tree: RestrictedRoot?, size: TreeSize?) -> StateLabel {
@@ -125,24 +113,15 @@ struct ScanIssueDetailsView: View {
             return Row(issue: issue, size: size, state: state(tree, size: size),
                        reason: category.reason(for: issue, in: language))
         }
-        let direction: ComparisonResult = ascending ? .orderedAscending : .orderedDescending
         return rows.sorted { lhs, rhs in
-            switch sort {
-            case .path: return lhs.issue.path.localizedStandardCompare(rhs.issue.path) == direction
-            case .reason:
-                let order = lhs.reason.localizedStandardCompare(rhs.reason)
-                if order != .orderedSame { return order == direction }
-            case .status:
-                if lhs.state != rhs.state { return ascending == (lhs.state.rawValue < rhs.state.rawValue) }
-            case .bytes, .files:
-                let a = sort == .bytes ? lhs.size?.bytes : lhs.size?.files
-                let b = sort == .bytes ? rhs.size?.bytes : rhs.size?.files
-                if a != b {
-                    guard let a, let b else { return a != nil }
-                    return ascending ? a < b : a > b
-                }
+            let a = lhs.issue.path, b = rhs.issue.path
+            switch sort.field {
+            case .path: return sort.namePrecedes(a, b, tie: a < b)
+            case .reason: return sort.namePrecedes(lhs.reason, rhs.reason, tie: a < b)
+            case .status: return sort.precedes(lhs.state.rawValue, rhs.state.rawValue, tie: a < b)
+            case .bytes: return sort.precedes(lhs.size?.bytes, rhs.size?.bytes, tie: a < b)
+            case .files: return sort.precedes(lhs.size?.files, rhs.size?.files, tie: a < b)
             }
-            return lhs.issue.path < rhs.issue.path
         }
     }
 
@@ -188,7 +167,7 @@ struct ScanIssueDetailsView: View {
                 if issues.isEmpty {
                     Text(language.text("暂无待处理路径")).font(zoom.formDetail).foregroundStyle(.secondary)
                 } else {
-                    FileListTable(title: title("路径", .path), titleAction: { select(.path) }, columns: {
+                    FileListTable(title: { heading("路径", .path) }, columns: {
                         if showResults {
                             heading("已分配", .bytes, 82)
                             heading("文件数", .files, 68)
@@ -215,7 +194,7 @@ struct ScanIssueDetailsView: View {
         .padding(zoom.points(FileListLayout.containerInset))
         .frame(minWidth: zoom.points(showResults ? 680 : 520), idealWidth: zoom.points(showResults ? 840 : 650), minHeight: zoom.points(320), idealHeight: zoom.points(410), alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
-        .onAppear { if !showResults { sort = .path } }
+        .onAppear { if !showResults { sort.field = .path } }
         .task(id: model.coverageRevision) {
             let allIssues = await model.coverageIssues()
             if !Task.isCancelled { issues = allIssues.filter(category.includes) }

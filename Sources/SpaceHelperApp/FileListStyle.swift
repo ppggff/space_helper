@@ -8,11 +8,60 @@ enum FileListLayout {
     static let searchLocationWidth: CGFloat = 52
 }
 
-struct FileListTable<Columns: View, Rows: View>: View {
+struct FileListSort<Field: Equatable>: Equatable {
+    var field: Field
+    var ascending = true
+
+    mutating func select(_ next: Field, ascendingFirst: Bool) {
+        ascending = next == field ? !ascending : ascendingFirst
+        field = next
+    }
+
+    // Missing measurements stay below real values in both directions.
+    func precedes<Value: Comparable>(_ a: Value?, _ b: Value?, tie: @autoclosure () -> Bool) -> Bool {
+        guard a != b else { return tie() }
+        guard let a, let b else { return a != nil }
+        return ascending ? a < b : a > b
+    }
+
+    func namePrecedes(_ a: String, _ b: String, tie: @autoclosure () -> Bool) -> Bool {
+        let result = a.localizedStandardCompare(b)
+        return result == .orderedSame ? tie() : result == (ascending ? .orderedAscending : .orderedDescending)
+    }
+}
+
+struct FileListHeading<Field: Equatable>: View {
+    @Environment(\.interfaceLanguage) private var language
+    let label: String.LocalizationValue
+    let field: Field
+    @Binding var sort: FileListSort<Field>
+    var width: CGFloat? = nil
+    var ascendingFirst = false
+    let identifier: String
+
+    var body: some View {
+        let active = sort.field == field
+        let title = language.text(label) + (active ? (sort.ascending ? " ↑" : " ↓") : "")
+        Button { sort.select(field, ascendingFirst: ascendingFirst) } label: {
+            Group {
+                if let width {
+                    FileListCell(value: title, width: width, tint: active ? .primary : .secondary)
+                } else {
+                    Text(title).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                        .foregroundStyle(active ? Color.primary : Color.secondary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+struct FileListTable<Title: View, Columns: View, Rows: View>: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.displayScale) private var displayScale
-    let title: String
-    var titleAction: (() -> Void)? = nil
+    @ViewBuilder var title: Title
     @ViewBuilder var columns: Columns
     @ViewBuilder var rows: Rows
 
@@ -20,15 +69,7 @@ struct FileListTable<Columns: View, Rows: View>: View {
         let shape = RoundedRectangle(cornerRadius: 8)
         VStack(spacing: 0) {
             HStack(spacing: zoom.points(FileListLayout.columnSpacing)) {
-                Group {
-                    if let titleAction {
-                        Button(action: titleAction) {
-                            Text(title).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityIdentifier("issue-sort-path")
-                    } else {
-                        Text(title).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }.padding(.leading, zoom.points(FileListLayout.iconWidth + FileListLayout.columnSpacing))
+                title.padding(.leading, zoom.points(FileListLayout.iconWidth + FileListLayout.columnSpacing))
                 columns
             }
             .font(zoom.formDetail)

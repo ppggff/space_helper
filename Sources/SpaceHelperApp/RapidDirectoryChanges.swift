@@ -14,10 +14,19 @@ struct RapidChangeSort: Codable, Equatable {
     }
 }
 
-enum RapidChangeThreshold: Int, CaseIterable {
-    case mb250 = 250, mb500 = 500, gb1 = 1_000, gb2 = 2_000
+struct RapidChangeThreshold: RawRepresentable, Equatable {
+    static let presets = [100, 250, 500, 1_000, 2_000]
+    static let mb500 = Self(rawValue: 500)!
+    let rawValue: Int
 
-    var bytes: UInt64 { UInt64(rawValue) * 1_000_000 }
+    init?(rawValue: Int) {
+        guard MinimumMegabytes.range.contains(rawValue) else { return nil }
+        self.rawValue = rawValue
+    }
+
+    func includes(_ delta: Int64, direction: RapidChangeDirection) -> Bool {
+        direction.includes(delta) && delta.magnitude >= UInt64(rawValue) * 1_000_000
+    }
 }
 
 enum RapidChangeDirection: String, CaseIterable, Codable {
@@ -49,16 +58,10 @@ struct RapidChangeFilters: View {
 
     var body: some View {
         HStack(spacing: zoom.points(6)) {
-            Text(language.text("门槛"))
-            Picker(language.text("净变化门槛"), selection: $threshold) {
-                ForEach(RapidChangeThreshold.allCases, id: \.self) { threshold in
-                    Text(language.bytes(Int64(threshold.bytes))).tag(threshold)
-                }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .controlSize(zoom.smallControl)
-            .accessibilityIdentifier("rapid-change-threshold")
+            MinimumSizePicker(purpose: .rapidChanges, minimumMB: Binding(
+                get: { threshold.rawValue },
+                set: { if let value = RapidChangeThreshold(rawValue: $0) { threshold = value } }
+            ))
             HStack(spacing: zoom.points(3)) {
                 ForEach(RapidChangeDirection.allCases, id: \.self) { choice in
                     let selected = direction == choice

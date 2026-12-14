@@ -1,23 +1,35 @@
 import SwiftUI
 
-struct SpaceMapMinimumPicker: View {
+enum MinimumMegabytes {
+    static let range = 0...1_000_000_000
+
+    static func parse(_ draft: String) -> Int? {
+        guard let value = Int(draft.trimmingCharacters(in: .whitespacesAndNewlines)),
+              range.contains(value) else { return nil }
+        return value
+    }
+}
+
+struct MinimumSizePicker: View {
+    enum Purpose { case spaceMap, rapidChanges }
+    let purpose: Purpose
     @Environment(\.interfaceLanguage) private var language
     @Environment(\.interfaceScale) private var zoom
     @Binding var minimumMB: Int
     @State private var editing = false
     @State private var draft = ""
     @FocusState private var focused: Bool
-    private let presets = [0, 1, 10, 100]
+    private var presets: [Int] {
+        purpose == .spaceMap ? [0, 1, 10, 100] : RapidChangeThreshold.presets
+    }
 
     private func label(_ value: Int) -> String {
-        value == 0 ? language.text("不限") : "\(value) MB"
+        if value == 0 { return language.text("不限") }
+        if purpose == .rapidChanges && value.isMultiple(of: 1_000) { return "\(value / 1_000) GB" }
+        return "\(value) MB"
     }
 
-    private var validMinimum: Int? {
-        guard let value = Int(draft.trimmingCharacters(in: .whitespacesAndNewlines)),
-              (0...1_000_000_000).contains(value) else { return nil }
-        return value
-    }
+    private var validMinimum: Int? { MinimumMegabytes.parse(draft) }
 
     var body: some View {
         HStack(spacing: zoom.points(5)) {
@@ -47,17 +59,22 @@ struct SpaceMapMinimumPicker: View {
             .fixedSize()
             .frame(minWidth: zoom.points(76), alignment: .trailing)
             .layoutPriority(1)
-            .accessibilityLabel(language.text("最小显示占用"))
+            .accessibilityLabel(language.text(purpose == .spaceMap ? "最小显示占用" : "净变化门槛"))
             .accessibilityValue(label(minimumMB))
-            .accessibilityIdentifier("space-map-minimum")
+            .accessibilityIdentifier(purpose == .spaceMap ? "space-map-minimum" : "rapid-change-threshold")
             .popover(isPresented: $editing) {
                 VStack(alignment: .leading, spacing: zoom.points(10)) {
                     Text(language.text("自定义门槛（MB）")).font(zoom.formTitle)
                     TextField(language.text("自定义门槛（MB）"), text: $draft)
                         .textFieldStyle(.roundedBorder)
                         .focused($focused)
-                        .accessibilityIdentifier("space-map-custom-minimum")
+                        .accessibilityIdentifier(purpose == .spaceMap ? "space-map-custom-minimum" : "rapid-change-custom-minimum")
                         .onSubmit { apply() }
+                    if validMinimum == nil {
+                        Text(language.text("请输入 0 至 1,000,000,000 之间的整数。"))
+                            .font(zoom.formDetail).foregroundStyle(.secondary)
+                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                    }
                     HStack {
                         Spacer()
                         Button(language.text("取消")) { editing = false }.keyboardShortcut(.cancelAction)
@@ -74,7 +91,9 @@ struct SpaceMapMinimumPicker: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .layoutPriority(1)
-        .help(language.text("按文件或文件夹的已分配空间筛选。总占用和占比仍按完整数据计算。"))
+        .help(language.text(purpose == .spaceMap
+            ? "按文件或文件夹的已分配空间筛选。总占用和占比仍按完整数据计算。"
+            : "显示净增长或净缩小达到门槛的子目录。输入 0 可显示所有有变化的子目录。"))
     }
 
     private func apply() {

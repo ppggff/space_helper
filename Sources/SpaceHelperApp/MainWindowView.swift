@@ -41,7 +41,7 @@ struct MainWindowView: View {
                 .padding(.horizontal).padding(.vertical, 6).background(.bar)
             } else if catalog.restrictedApprovalNeeded {
                 HStack {
-                    Text(language.text("请在登录项与扩展中允许 Space Helper 的 space-helper-privileged，批准后自动恢复。"))
+                    Text(language.text("请在「登录项与扩展」中允许「Space Helper」，批准后将自动恢复受限目录统计。"))
                     Spacer()
                     Button(language.text("打开登录项与扩展")) { SMAppService.openSystemSettingsLoginItems() }
                 }.padding(8).background(.bar)

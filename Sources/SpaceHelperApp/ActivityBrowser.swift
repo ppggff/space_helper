@@ -102,6 +102,19 @@ struct ActivityBrowser: View {
     @State private var statuses: [String: ActivityPathStatus] = [:]
 
     @State private var remoteReport: ActivityReport?
+    enum Column { case magnitude, name, change }
+    @State private var sort = FileListSort<Column>(field: .magnitude, ascending: false)
+
+    static func ordered(_ changes: [String: Int64], by sort: FileListSort<Column>) -> [(key: String, value: Int64)] {
+        changes.sorted { a, b in
+            switch sort.field {
+            case .magnitude: return sort.precedes(a.value.magnitude, b.value.magnitude, tie: a.key < b.key)
+            case .name: return sort.namePrecedes(PathRules.name(of: a.key), PathRules.name(of: b.key), tie: a.key < b.key)
+            case .change: return sort.precedes(a.value, b.value, tie: a.key < b.key)
+            }
+        }
+    }
+
     @State private var showingDetails = false
     private struct RemoteSelection: Equatable {
         let directory: String
@@ -119,9 +132,7 @@ struct ActivityBrowser: View {
         let remote = model.backgroundID != nil && model.isMonitoring
         let report = remote ? remoteReport : model.historyReport(at: directory, now: model.lastReportDate ?? Date())
         let changes = report?.children ?? [:]
-        let rows = changes.sorted {
-            $0.value.magnitude == $1.value.magnitude ? $0.key < $1.key : $0.value.magnitude > $1.value.magnitude
-        }
+        let rows = Self.ordered(changes, by: sort)
         VStack(alignment: .leading, spacing: zoom.points(8)) {
             HStack {
                 Text(language.text("全部变化")).font(zoom.formTitle).fixedSize()
@@ -140,8 +151,12 @@ struct ActivityBrowser: View {
             if rows.isEmpty {
                 Text(language.text("没有已记录的子项变化")).font(zoom.formDetail).foregroundStyle(.secondary)
             } else {
-                FileListTable(title: language.text("名称"), columns: {
-                    FileListCell(value: language.text("净变化"), width: 90, tint: .secondary)
+                FileListTable(title: {
+                    FileListHeading(label: "名称", field: .name, sort: $sort, ascendingFirst: true,
+                                    identifier: "activity-sort-name")
+                }, columns: {
+                    FileListHeading(label: "净变化", field: .change, sort: $sort, width: 90,
+                                    identifier: "activity-sort-change")
                 }) {
                     ForEach(rows, id: \.key) { row in
                         ActivityPathRow(path: row.key, delta: row.value, status: statuses[row.key], model: model,

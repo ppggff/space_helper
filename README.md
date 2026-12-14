@@ -2,11 +2,13 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Space Helper is a read-only disk space monitor for macOS. It reads disk capacity directly, indexes names in the folders you select, and uses FSEvents to track what grows and shrinks. Browse space usage, search the index, and review changes from a native SwiftUI window.
+Space Helper shows how much space your Mac is using and which folders have grown or shrunk. View startup disk usage immediately, or index selected folders to search by name and path, explore a treemap, and follow changes as they happen. Space Helper leaves the files it monitors untouched.
+
+[What’s new in 0.2.0](docs/releases/0.2.0.md) · [Install](#install) · [First steps](#first-steps) · [Background monitoring](#background-monitoring) · [Updates](#updates-and-removal)
 
 ![Space Helper dashboard with a treemap, a disk used-space trend, and recent folder changes in a sample workspace](docs/images/dashboard.png)
 
-## Install and update
+## Install
 
 The release supports Apple Silicon Macs running macOS 14 or later.
 
@@ -16,28 +18,81 @@ brew install --cask ppggff/tap/space-helper
 
 For a manual install, download the ZIP from the [latest GitHub release](https://github.com/ppggff/space_helper/releases/latest), extract it, and drag `Space Helper.app` into Applications.
 
-1. **Open the app for the first time.** Releases are signed with the project's self-signed certificate and are currently distributed without Apple notarization. Download only from the sources above. If macOS reports that it cannot verify the developer, try opening the app first, then choose **Open Anyway** for Space Helper in **System Settings → Privacy & Security**. This grants an exception for the app. You can leave your certificate trust settings as they are. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
-2. **View disk capacity or start monitoring folders.** When no folders are enabled, the main window shows startup disk capacity. Add and enable individual folders in Settings, then use **Start Folder Monitoring** to track them together. For file monitoring, enable `Space Helper.app` in **System Settings → Privacy & Security → Full Disk Access**. Quit and reopen the app if macOS asks. You can recheck from the permission prompt or **Settings → Advanced → Disk Access**.
-3. **Check for updates.** Open **Settings → General → Software Update** to see the time and result of the last check or click **Check Now**. Automatic checks are on by default and run every 24 hours. You can change the interval or turn off automatic checks and continue checking manually.
+Releases are signed with the project's self-signed certificate and are currently distributed without Apple notarization. Download only from the sources above. If macOS reports that it cannot verify the developer, try opening the app first, then choose **Open Anyway** for Space Helper in **System Settings → Privacy & Security**. This grants an exception for the app. You can leave your certificate trust settings as they are. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
 
-![Software Update settings showing the 24-hour interval, an example check result, and the Check Now button](docs/images/software-update.png)
+## First steps
 
-You can also choose **Check for Updates…** from the **Space Helper** menu or click **Update Available** at the top of the main window when it appears. Follow Sparkle’s prompts to download, install, and relaunch. If your older local build predates the updater, quit it and install the current release at the same location once.
+| What you want to see | Where to start |
+| --- | --- |
+| How full is my disk? | Open the app. Disk capacity and its history are available without adding a folder or granting Full Disk Access. |
+| Which folders are growing? | Choose **Add Custom Location…** or open **Settings → Monitoring Location**. Enable the folders you want and click **Start** in the title bar. |
+| What changed after I quit the app? | Enable the [separate monitoring service](#background-monitoring) before quitting. |
+| How much space is in a folder I can’t open? | [Restricted Folder Statistics](#restricted-folder-statistics) can measure eligible folders on the startup disk. |
+
+**For folder monitoring**, give `Space Helper.app` **Full Disk Access** in **System Settings → Privacy & Security**. Reopen the app if macOS asks, then click **Verify Again** or use **Settings → Advanced → Disk Access**.
+
+**Start** and **Stop** apply to all enabled folders. Switch between them at the upper left. Stopping leaves the last index available to browse and keeps disk capacity sampling active. When monitoring the startup disk, Space Helper includes directories found only on the Data volume and avoids counting their mapped counterparts twice.
 
 ## Explore the dashboard
 
-- **Browse by size.** Open folders as the first scan discovers them. Switch the space distribution panel between bars and a treemap. Select a file to highlight it, or open a folder to drill down.
-- **Search by name or path.** Press `/` to focus search and `Esc` to leave it. Search the whole location or the current folder and its descendants. Separate words with spaces, use `/` for path components, and put a phrase in quotes to keep its spaces. Enable fuzzy search to match abbreviations such as `shl` for `SpaceHelper`. Prefix a word with `=` to require a contiguous match.
-- **Track what changed.** Open a file or folder from the growth and shrinkage lists. Use **View All Changes** to browse recent or historical changes, including paths that have been removed or moved. The trend shows cumulative net changes over the selected interval.
-- **Compare disk and folder usage.** The dashboard shows folder usage, net change, and net rate alongside free disk space. When multiple folders are enabled, use the menu in the upper left to switch between them. Click the icon beside a panel title to switch that panel between disk and folder data. In **Live Changes**, switching views keeps the same time range. The disk chart shows used space from filesystem capacity and free-space readings. The line rises as usage grows and falls as space is freed. The summary shows current usage, the net change, and peak usage.
-- **Monitor while the window is closed.** Add or disable locations in Settings. Closing the main window leaves monitoring running. Click the menu bar item to open the main window or right-click it for **Settings…**. Under **Settings → General → Menu Bar**, preview a disk usage ring, other icons or just numbers, with up to two fixed-width readings. Use **Minimum** below the folder space chart to filter small entries without changing totals. Use `⌘+`, `⌘−`, and `⌘0` to change interface zoom, or `⌘Q` to quit the client. Drag panel titles and dividers to rearrange the dashboard.
-- **Keep monitoring after quitting.** Turn on **Settings → Advanced → Background Monitoring → Separate monitoring service** and relaunch. Once connected, the service records disk capacity and changes in monitored folders even after you quit.
-- **Measure restricted folders.** With the separate service connected, you can enable **Restricted Folder Statistics** in **Advanced**. If prompted, approve Space Helper’s `space-helper-privileged` in **System Settings → General → Login Items & Extensions**. This system service measures eligible folders on the startup disk, including newly discovered user and sensitive system folders. It returns allocated space, file counts and coverage without reading file contents. Both services are off by default.
-- **Update or uninstall.** In-app updates handle the service handoff. Before replacing the app manually (including via Homebrew) or uninstalling, choose **Disable and Remove Privileged Service** if enabled, then turn off the separate monitoring service. Quit and relaunch to confirm monitoring has returned to the app, then quit again.
+- **Find large items.** Browse folders during the first scan. Switch between bars and a treemap, then click a folder to drill down. **Minimum** hides small entries without changing totals. Swipe horizontally in the folder list or space chart to move along the breadcrumb trail.
+- **Investigate changes.** In **Live Changes**, switch between disk and folder views without losing the time range. The disk chart shows used space. The folder chart shows cumulative net change. **View All Changes** lets you drill into growth and shrinkage, including items that have moved or disappeared.
+- **Spot large swings.** In **Folder and Changes**, choose **Rapid Changes** to filter subfolders by growth or shrinkage. Choose 100 MB, 250 MB, 500 MB, 1 GB or 2 GB, or select **Custom** and enter whole megabytes. Enter `0` to include any change in the selected direction. The space chart has its own minimum.
+- **Adjust the layout.** Drag panel titles to rearrange panels and dividers to resize them. Use `⌘+`, `⌘−` and `⌘0` to zoom from 90% to 150% or reset to 100%. The window expands when the layout needs more room.
+- **Use the menu bar.** Click to reopen the window or right-click for settings. Preview a disk usage ring, icons or up to two lines of numbers in **Settings → General → Menu Bar**.
+
+Click a column heading in a detail table to sort it. Click again to reverse the order. **All Changes** starts with the largest changes by magnitude. Click **Net Change** to sort by signed value.
+
+### Search by name or path
+
+Press `⌘F` or `/`, then choose the entire location or the current folder and its descendants. The **Search Results** panel shows the scope and number of matches displayed. Click a column heading to sort the displayed results (up to 100). Press `Esc` to leave the search field.
+
+| Query | Match |
+| --- | --- |
+| `report 2026` | Both words in any order, with at least one in the item name |
+| `"final report"` | A phrase with its space preserved |
+| `src/config` | A path such as `App/src/internal/config.swift` |
+| `shl` | `SpaceHelper` with fuzzy matching enabled |
+| `=config bak` | A contiguous `config` even when fuzzy matching is enabled for `bak` |
 
 ![Space Helper search showing matching files and folders, highlighted names, and their containing folders](docs/images/search.png)
 
-**How space is counted.** Allocated size is counted for each path. Deduplicated and reclaimable sizes are estimates based on hard-link and APFS clone metadata. Partially shared blocks can affect the estimates. Free space comes directly from the filesystem. The dashboard reports inaccessible paths and errors separately.
+## Background monitoring
+
+**Closing the window** keeps monitoring active. **Quitting the app** stops it by default. Both services below are optional and off by default.
+
+To keep recording after you quit, enable **Settings → Advanced → Background Monitoring → Separate monitoring service**. Choose **Space Helper → Quit Space Helper** from the menu bar, then reopen the app and check for **Background service connected**. If macOS requests approval, turn on **Space Helper** in **System Settings → General → Login Items & Extensions**, then quit and reopen the app.
+
+### Restricted Folder Statistics
+
+1. Once connected, open **Settings → Advanced → Restricted Folder Statistics**. **View eligible folders** lists candidates for the current location.
+2. Choose **Enable Restricted Folder Statistics…**. If administrator approval is requested, click the notification or turn on **Space Helper** in **System Settings → General → Login Items & Extensions**. Measurement starts automatically after approval. You don’t need to add the helper to Full Disk Access.
+3. The status bar shows how many paths are **Restricted** and how many of those have been **Measured**, including partial readings. Click the counts to sort by **Allocated** or **Files**. **Reason** explains why the regular index could not read the path. **Measurement** shows whether the service obtained a usable result.
+
+The service runs as root on demand. It checks newly discovered restricted folders in monitored locations on the startup disk, including user and sensitive system folders. It returns allocated bytes, file counts and coverage. It does not read file contents or send back a list of child names. [How the services work](docs/DAILY_MONITOR.md) (Chinese)
+
+| Result | How to read it |
+| --- | --- |
+| Included | The measurement replaces the regular index’s contribution for that subtree in path totals. |
+| Partial · ≥ | Only readable files are counted. The number is a lower bound. |
+| — | No usable measurement yet. Check the status for pending work, denied access or a failed check. |
+
+The first measurement sets a baseline. Later comparable changes appear in trends. The **Uncovered** count tracks paths that the regular index could not fully read. A measured folder can still count as uncovered because its contents may remain unsearchable.
+
+**Why totals differ.** Allocated space counts each path separately, even when multiple paths refer to the same file. Restricted measurements contribute to this total and to file counts. Deduplicated and reclaimable estimates use the regular index’s hard-link and APFS clone metadata. Partially shared blocks can affect these estimates. Disk free space comes directly from the filesystem.
+
+## Updates and removal
+
+- **In-app update.** Choose **Space Helper → Check for Updates…** or **Settings → General → Software Update → Check Now**. Follow the prompts to install and relaunch. The updater coordinates both services and preserves your choices. macOS may ask for approval again.
+- **Automatic checks.** The default interval is 24 hours. Change the interval or disable checks in **Software Update**. You can still check manually and see the last check’s time and result.
+- **Manual replacement, Homebrew upgrade or uninstall.** If the privileged service is registered, choose **Disable and Remove Privileged Service** first. If the separate service is on, turn it off, quit from the menu bar, reopen the app, and confirm **Monitoring in the app**. Quit before replacing or removing the app. For older builds without an updater, install the new app in the same location.
+
+<details>
+<summary>Software Update settings</summary>
+
+![Software Update settings showing the 24-hour interval, an example check result, and the Check Now button](docs/images/software-update.png)
+
+</details>
 
 ## Startup and diagnostics
 
@@ -55,13 +110,17 @@ Scripts/package_app.sh
 open "build/Space Helper.app"
 ```
 
-The CLI can scan, search, and verify an index independently. Use a folder that your shell can access.
+The default local package runs monitoring in the app. Building the optional services requires a stable signing identity and the [service build options](docs/DAILY_MONITOR.md#构建与验收) (Chinese).
+
+The CLI can scan, search, and verify an index independently. This example indexes the repository’s `Sources` folder and compares the saved snapshot with a fresh scan. The snapshot stays in a temporary directory.
 
 ```sh
 swift build -c release --product space-helper
-.build/release/space-helper scan /path/to/folder --output /tmp/space-helper.shidx
-.build/release/space-helper search /tmp/space-helper.shidx filename
-.build/release/space-helper verify /tmp/space-helper.shidx /path/to/folder
+sample_dir="$(mktemp -d)"
+snapshot="$sample_dir/sample.shidx"
+.build/release/space-helper scan "$PWD/Sources" --output "$snapshot"
+.build/release/space-helper search "$snapshot" ChangeTracker
+.build/release/space-helper verify "$snapshot" "$PWD/Sources"
 ```
 
 ## Headless test API

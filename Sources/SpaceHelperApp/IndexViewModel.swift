@@ -1899,6 +1899,32 @@ extension SearchResult {
 }
 
 fileprivate extension IndexViewModel {
+    static func verifyRestrictedCounts() throws {
+        let model = IndexViewModel(snapshotURL: FileManager.default.temporaryDirectory.appendingPathComponent("counts.shidx"))
+        var status = MonitoringStatus()
+        status.issueCounts = [EACCES: 7, EPERM: 4, EIO: 1]
+        status.totalIssueCount = 12
+        model.publishCoverageStatus(status)
+        guard model.restrictedCounts(in: .simplifiedChinese) == "受限 11 · 已补充 0" else {
+            throw SelfTest.Failure("Restricted count included non-permission errors")
+        }
+        model.restrictedSizes = [
+            RestrictedRoot(path: "/fixture/empty", inode: 1, device: 1): TreeSize(bytes: 0, files: 0),
+            RestrictedRoot(path: "/fixture/partial", inode: 2, device: 1): TreeSize(bytes: 4096, files: 1, partialGeneration: 1)
+        ]
+        guard model.issueCount == 12,
+              model.restrictedCounts(in: .simplifiedChinese) == "受限 11 · 已补充 2",
+              model.restrictedCounts(in: .english) == "Restricted 11 · Measured 2",
+              model.restrictedSummary(in: .simplifiedChinese).contains("部分计入 1") else {
+            throw SelfTest.Failure("Restricted totals must include zero-byte and partial measurements")
+        }
+        model.restrictedSizes.removeAll()
+        guard model.restrictedCounts(in: .english) == "Restricted 11 · Measured 0" else {
+            throw SelfTest.Failure("Cleared measurements still appear in the footer")
+        }
+        print("RESTRICTED_COUNTS PASS (uncovered, denied, zero-byte, partial and cleared measurements)")
+    }
+
     func checkHistoryResponsiveness() async throws {
         guard let historyURL else { throw SelfTest.Failure("Missing history URL") }
         var enqueued = false
@@ -1960,6 +1986,58 @@ enum SelfTest {
         init(_ description: String) { self.description = description }
     }
 
+    private static func verifyDetailTables() throws {
+        let now = Date()
+        var probes: [AllocationProbeRow] = []
+        for i in 0...100 {
+            let last: Date? = i == 0 ? nil : now.addingTimeInterval(Double(i))
+            let next = now.addingTimeInterval(-Double(i))
+            let row = AllocationProbeRow(path: "/fixture/item-\(i)", logical: UInt64(100 - i),
+                                         allocated: UInt64(i), lastAttempt: last, nextAttempt: next,
+                                         unreadable: i == 100)
+            probes.append(row)
+        }
+        func ordered(_ field: AllocationProbeList.Column, ascending: Bool) -> [AllocationProbeRow] {
+            AllocationProbeList.ordered(probes, by: .init(field: field, ascending: ascending))
+        }
+        guard ordered(.name, ascending: true) == probes,
+              ordered(.logical, ascending: false) == probes,
+              ordered(.allocated, ascending: false).prefix(80).last == probes[21],
+              ordered(.last, ascending: false).last == probes[0],
+              ordered(.last, ascending: true).first == probes[1],
+              ordered(.next, ascending: true).first == probes[100],
+              ordered(.status, ascending: false).first == probes[100] else {
+            throw Failure("Probe sorting lost numeric, chronological or missing-value order")
+        }
+        let changes: [String: Int64] = ["/item-2": -90, "/item-10": 10, "/item-3": -5]
+        var sort = FileListSort<ActivityBrowser.Column>(field: .magnitude, ascending: false)
+        func values() -> [Int64] { ActivityBrowser.ordered(changes, by: sort).map(\.value) }
+        guard values() == [-90, 10, -5] else { throw Failure("Default activity order changed") }
+        sort.select(.change, ascendingFirst: false)
+        guard values() == [10, -5, -90] else { throw Failure("Signed growth order") }
+        sort.select(.change, ascendingFirst: false)
+        guard values() == [-90, -5, 10] else { throw Failure("Signed shrinkage order") }
+        sort.select(.name, ascendingFirst: true)
+        guard values() == [-90, -5, 10] else { throw Failure("Activity name order") }
+        print("DETAIL_SORT PASS (probe columns, pagination boundary, missing dates, signed changes and names)")
+    }
+
+    private static func verifyRapidMinimum() throws {
+        guard RapidChangeThreshold.presets == [100, 250, 500, 1_000, 2_000],
+              let threshold = RapidChangeThreshold(rawValue: 100),
+              threshold.includes(100_000_000, direction: .growth),
+              threshold.includes(-100_000_000, direction: .shrinkage),
+              !threshold.includes(-100_000_000, direction: .growth),
+              !threshold.includes(99_999_999, direction: .all),
+              RapidChangeThreshold(rawValue: 0)?.includes(1, direction: .all) == true,
+              RapidChangeThreshold(rawValue: 0)?.includes(0, direction: .all) == false,
+              RapidChangeThreshold(rawValue: Int.max) == nil,
+              MinimumMegabytes.parse(" 137 ") == 137,
+              ["", "-1", "1.5", "1000000001", "1GB"].allSatisfy({ MinimumMegabytes.parse($0) == nil })
+        else { throw Failure("Rapid change size threshold or custom input validation failed") }
+        print("RAPID_MINIMUM PASS (presets, inclusive growth and shrinkage, custom input and limits)")
+    }
+
     private static func verifyDirectoryOrdering(directory: FileMetadata) throws {
         func row(_ i: Int, size: Int64) -> SearchResult {
             let name = "item-\(i)"
@@ -1968,6 +2046,12 @@ enum SelfTest {
                                                                           fileCount: size, directoryCount: 0))
         }
         let source = (0..<300).map { row($0, size: Int64($0)) }
+        let mapRows = SpaceMapSummary(rows: source, minimumAllocated: 0).ordered
+        guard SpaceMapDetailsView.ordered(mapRows, by: .init(field: .allocated, ascending: false)) == mapRows,
+              SpaceMapDetailsView.ordered(mapRows, by: .init(field: .allocated)) == source,
+              SpaceMapDetailsView.ordered(mapRows, by: .init(field: .name)) == source else {
+            throw Failure("Space map detail order lost sizes or natural names")
+        }
         for field in [DirectorySort.name, .allocated, .logical, .files] {
             for ascending in [false, true] {
                 let comparators = [field.comparator(ascending: ascending), KeyPathComparator<SearchResult>(\.metadata.path)]
@@ -2077,6 +2161,9 @@ enum SelfTest {
         try VolumeHistory.verifyPersistence()
         try AllocationProbes.verifyRoundBudget()
         try SpaceMapSummary.verifyMinimumSize()
+        try IndexViewModel.verifyRestrictedCounts()
+        try verifyDetailTables()
+        try verifyRapidMinimum()
         var swipe = DirectorySwipeGesture()
         swipe.add(horizontal: 2, vertical: 5, naturalScrolling: true)
         swipe.add(horizontal: 13, vertical: 3, naturalScrolling: true)
@@ -3001,7 +3088,11 @@ enum SelfTest {
         catalog.dashboardView.directoryMode = .rapidChanges
         catalog.dashboardView.rapidChangeDirection = .shrinkage
         catalog.dashboardView.rapidChangeSort.select(.name)
-        catalog.rapidChangeThreshold = .gb1
+        guard let customThreshold = RapidChangeThreshold(rawValue: 137) else {
+            throw Failure("A custom rapid change threshold was rejected")
+        }
+        catalog.rapidChangeThreshold = customThreshold
+        catalog.spaceMapMinimumMB = 10
         let expectedDashboardView = catalog.dashboardView
         catalog.setExcludedPaths([], id: firstID)
         guard await wait(until: { selectedModel.canCalibrate && selectedModel.recordsCount == 5 }) else {
@@ -3081,7 +3172,7 @@ enum SelfTest {
               restored.diagnosticsEnabled,
               restored.searchHistory == expectedSearchHistory,
               restored.selectedID == firstID, restored.dashboardView == expectedDashboardView,
-              restored.rapidChangeThreshold == .gb1,
+              restored.rapidChangeThreshold == customThreshold, restored.spaceMapMinimumMB == 10,
               restored.selectedModel.changeInterval == .sixHours,
               restored.selectedModel.tableSortField == .logical, restored.selectedModel.tableAscending,
               restored.selectedModel.searchScope == .directory, restored.selectedModel.fuzzySearch,
@@ -3304,6 +3395,10 @@ extension IndexViewModel {
         let candidates = controller.withPresentationStore { Overlay.candidates(in: $0, excluding: configuredExcludedPaths) }
         activity?.retainRestrictedBaselines(Set(candidates.map(\.path)))
         return candidates
+    }
+
+    func restrictedCounts(in language: InterfaceLanguage) -> String {
+        language.text("受限 \(permissionIssueCount) · 已补充 \(restrictedSizes.count)")
     }
 
     func restrictedSummary(in language: InterfaceLanguage) -> String {

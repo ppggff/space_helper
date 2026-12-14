@@ -11,13 +11,13 @@ private struct QueryTimingLabel: View {
     var body: some View {
         let duration = milliseconds > 0 ? UIFormat.milliseconds(milliseconds) : "—"
         let title = language.text("查询 \(duration)")
-        Text(title).lineLimit(1).frame(width: zoom.points(72), alignment: .leading).help(title)
+        Text(title).lineLimit(1).minimumScaleFactor(0.8)
+            .frame(maxWidth: zoom.points(72), alignment: .leading).help(title)
             .onReceive(updates) { if milliseconds != $0 { milliseconds = $0 } }
     }
 }
 
 private struct AllocationProbeCountButton: View {
-    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var probes: AllocationProbes
     let locationID: UUID
@@ -30,12 +30,11 @@ private struct AllocationProbeCountButton: View {
             : "—"
         let title = language.text("复测文件 \(count)")
         Button(action: open) {
-            Text(title).lineLimit(1)
+            Text(title).lineLimit(1).minimumScaleFactor(0.85)
         }
         .buttonStyle(BrowseButtonStyle())
         .help(language.text("查看复测文件清单"))
         .accessibilityIdentifier("allocation-probe-count")
-        .frame(width: zoom.points(104), alignment: .leading)
     }
 }
 
@@ -143,34 +142,38 @@ private struct FolderFooter: View {
         let errors = max(model.issueCount - model.permissionIssueCount, model.errorText == nil ? 0 : 1)
         let calibrationTime = model.lastCalibrationDurationMilliseconds > 0 ? UIFormat.milliseconds(model.lastCalibrationDurationMilliseconds) : "—"
         let stopTime = model.stoppedAt?.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale))
-        return HStack(spacing: zoom.points(6)) {
+        return HStack(spacing: zoom.points(language == .english ? 4 : 6)) {
             if let stopTime, !model.isStopping {
                 footerValue(language.text("已停止 · \(stopTime)"), width: 160)
             } else {
-                footerValue(language.text(model.statusMessage), width: 142)
+                footerValue(language.text(model.statusMessage), width: 142).layoutPriority(1)
             }
-            footerValue(language.text("\(model.recordsCount) 条"), width: 76)
-            if !model.restrictedSizes.isEmpty {
-                Button { issueDetail = .permissions } label: {
-                    Text(language.text("受限 \(model.permissionIssueCount)"))
-                        .foregroundStyle(.orange).lineLimit(1).monospacedDigit()
-                }
-                .buttonStyle(BrowseButtonStyle(tint: .orange))
-                .frame(width: zoom.points(80), alignment: .leading)
-                .help(language.text("查看访问受限的路径") + " · " + model.restrictedSummary(in: language))
-                .accessibilityIdentifier("restricted-results")
-            } else {
-                issueButton(.permissions, count: model.permissionIssueCount, width: 80, tint: .orange)
+            footerValue(language.text("\(model.recordsCount) 条"), width: 83).layoutPriority(1)
+            Button { issueDetail = .permissions } label: {
+                Text(model.restrictedCounts(in: language))
+                    .foregroundStyle(model.permissionIssueCount > 0 ? Color.orange : Color.secondary)
+                    .fixedSize()
             }
-            issueButton(.errors, count: errors, width: 64, tint: .red)
+            .buttonStyle(BrowseButtonStyle(tint: .orange))
+            .disabled(model.permissionIssueCount == 0)
+            .help(language.text("查看访问受限的路径") + " · " + model.restrictedSummary(in: language))
+            .accessibilityIdentifier("restricted-results")
+            Button { issueDetail = .errors } label: {
+                Text(language.text(ScanIssueCategory.errors.label) + " " + errors.formatted(.number.locale(language.locale)))
+                    .lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(errors > 0 ? Color.red : Color.secondary)
+            }
+            .buttonStyle(BrowseButtonStyle(tint: .red))
+            .disabled(errors == 0)
+            .help(language.text("查看错误路径"))
             AllocationProbeCountButton(probes: probes, locationID: location.id,
                                        isMonitoring: model.isMonitoring) {
                 probeLocation = location
             }
             QueryTimingLabel(updates: model.queryTimingUpdates)
-            footerValue(language.text("校准 \(calibrationTime)"), width: 72)
+            footerValue(language.text("校准 \(calibrationTime)"), width: 83).layoutPriority(1)
+
             Spacer(minLength: 0)
-            Text(language.text("只读"))
+            Text(language.text("只读")).fixedSize()
         }
         .font(zoom.caption2.monospacedDigit())
         .foregroundStyle(.secondary)
@@ -178,21 +181,8 @@ private struct FolderFooter: View {
     }
 
     private func footerValue(_ value: String, width: CGFloat) -> some View {
-        Text(value).lineLimit(1).frame(width: zoom.points(width), alignment: .leading).help(value)
-    }
-
-    private func issueButton(_ category: ScanIssueCategory, count: Int, width: CGFloat, tint: Color) -> some View {
-        Button {
-            issueDetail = category
-        } label: {
-            Text(language.text(category.label) + " " + count.formatted(.number.locale(language.locale)))
-                .lineLimit(1)
-                .foregroundStyle(count > 0 ? tint : .secondary)
-        }
-        .buttonStyle(BrowseButtonStyle(tint: tint))
-        .disabled(count == 0)
-        .help(category == .permissions ? language.text("查看访问受限的路径") : language.text("查看错误路径"))
-        .frame(width: zoom.points(width), alignment: .leading)
+        Text(value).lineLimit(1).minimumScaleFactor(0.8)
+            .frame(maxWidth: zoom.points(width), alignment: .leading).help(value)
     }
 }
 
