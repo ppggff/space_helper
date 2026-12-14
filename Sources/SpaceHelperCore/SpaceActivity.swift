@@ -218,6 +218,51 @@ public struct ActivityReport: Codable, Sendable {
     public var incompleteCoverage = false
 }
 
+/// One retained time window. Descend through the history's parent index only
+/// after the whole interval has been summed for the current level.
+package struct DirectoryActivityWindow: Sendable {
+    fileprivate let directory: String
+    fileprivate let children: [String: Int64]
+    fileprivate let buckets: [ActivityBucket]
+
+    private func changes(under parent: String) -> [String: Int64] {
+        var values = [String: Int64]()
+        for bucket in buckets {
+            for child in bucket.children(of: parent) {
+                values[child, default: 0] += bucket.paths[child] ?? 0
+            }
+        }
+        return values
+    }
+
+    package func deepest(in store: IndexStore, matching: (Int64) -> Bool) -> [String: Int64] {
+        guard PathRules.contains(directory, under: store.rootPath) else { return [:] }
+        // Old rows retained under an unreadable directory are not live detail.
+        var cursor = directory
+        while true {
+            if store.accessDenied(at: cursor) { return [:] }
+            guard cursor != store.rootPath, let parent = PathRules.parentOfNormalizedPath(cursor) else { break }
+            cursor = parent
+        }
+        var output = [String: Int64]()
+        var stack = [(directory, Int64(0))]
+        while let (parent, net) = stack.popLast() {
+            if Task.isCancelled { return [:] }
+            var found = false
+            if !store.accessDenied(at: parent) {
+                let level = parent == directory ? children : changes(under: parent)
+                for (path, delta) in level where delta != 0 && matching(delta) {
+                    guard store.kind(at: path) == .directory else { continue }
+                    stack.append((path, delta))
+                    found = true
+                }
+            }
+            if !found && parent != directory { output[parent] = net }
+        }
+        return output
+    }
+}
+
 public final class SpaceActivity: @unchecked Sendable {
     private let lock = NSLock()
     private let root: String
@@ -571,7 +616,20 @@ public final class SpaceActivity: @unchecked Sendable {
                              points: points, gaps: chartGaps)
     }
 
+    package func directoryWindow(directory: String, interval: TimeInterval?, now: Date) -> DirectoryActivityWindow {
+        var buckets = [ActivityBucket]()
+        let selected = readReport(directory: directory, interval: interval, summaryOnly: false, now: now) {
+            buckets.append($0)
+        }
+        return DirectoryActivityWindow(directory: directory, children: selected.children, buckets: buckets)
+    }
+
     public func report(directory: String, interval: TimeInterval?, summaryOnly: Bool = false, now: Date = Date()) -> ActivityReport {
+        readReport(directory: directory, interval: interval, summaryOnly: summaryOnly, now: now) { _ in }
+    }
+
+    private func readReport(directory: String, interval: TimeInterval?, summaryOnly: Bool, now: Date,
+                            includeBucket: (ActivityBucket) -> Void) -> ActivityReport {
         let (seconds, minutes, hours, session, gaps, unavailable, currentIssues, started, began, retentionDays, archivedStartMinute) =
             lock.withLock { (self.seconds, self.minutes, self.hours, self.session, self.gaps, self.unavailable,
                              self.currentIssues, self.started, self.began, self.retentionDays, self.archivedStartMinute) }
@@ -589,6 +647,7 @@ public final class SpaceActivity: @unchecked Sendable {
         if summaryOnly { return result }
         result.complete = interval.map { now.timeIntervalSince(started) >= $0 } ?? true
         func include(_ bucket: ActivityBucket) {
+            includeBucket(bucket)
             result.net += bucket.paths[directory] ?? 0
             result.correction += bucket.correction(directory)
             for (source, paths) in bucket.sources { result.sources[source, default: 0] += paths[directory] ?? 0 }

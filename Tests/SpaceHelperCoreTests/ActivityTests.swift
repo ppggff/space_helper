@@ -458,3 +458,48 @@ extension ActivityTests {
         }
     }
 }
+
+extension ActivityTests {
+    func testDeepestDirectoryChangesPruneBeforeDescending() {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        let paths = ["", "/a", "/a/mid", "/a/mid/leaf", "/a/side", "/a/offset",
+                     "/a/offset/up", "/a/offset/down", "/b", "/b/plus", "/b/minus",
+                     "/small", "/small/up", "/small/down", "/sum", "/sum/one", "/sum/two",
+                     "/lost", "/lost/sub", "/protected", "/protected/stale", "/file"]
+        let store = IndexStore(rootPath: "/r", records: paths.enumerated().map { index, path in
+            FileMetadata(path: "/r" + path, name: "", identity: FileIdentity(deviceID: 1, fileID: UInt64(index + 1)),
+                         physicalDeviceID: 1, kind: path == "/file" ? .file : .directory, logicalSize: 0,
+                         allocatedSize: 0, dataAllocatedSize: 0, linkCount: 1, cloneID: nil, cloneReferenceCount: 1,
+                         flags: 0, extendedFlags: 0, modificationSeconds: 0, modificationNanoseconds: 0)
+        })
+        history.record(["/r/a/mid/leaf/f": 120, "/r/a/side/f": 100, "/r/a/offset/up/f": 991,
+                        "/r/b/plus/f": 300, "/r/small/up/f": 555, "/r/sum/one/f": 60, "/r/sum/two/f": 60,
+                        "/r/lost/sub/f": -200, "/r/protected/stale/f": 105, "/r/file": 800, "/r/deleted/f": -500],
+                       source: .live, now: start + 55)
+        history.record(["/r/b/minus/f": -300, "/r/small/down/f": -456, "/r/a/offset/down/f": -991],
+                       source: .live, now: start + 65)
+        store.recordScanCoverage(excludedPaths: [], issues: [.init(path: "/r/protected", code: EACCES)], since: 1)
+        let expected: [String: Int64] = ["/r/a/mid/leaf": 120, "/r/a/side": 100, "/r/sum": 120,
+                                         "/r/lost/sub": -200, "/r/protected": 105]
+        for interval: TimeInterval? in [60, 3600, 43200, nil] {
+            let window = history.directoryWindow(directory: "/r", interval: interval, now: start + 70)
+            var checked = Set<Int64>()
+            XCTAssertEqual(window.deepest(in: store) { checked.insert($0); return $0.magnitude >= 100 }, expected)
+            XCTAssertTrue(checked.isDisjoint(with: [991, -991, 300, -300, 555, -456]))
+            XCTAssertEqual(window.deepest(in: store) { $0 >= 100 }, expected.filter { $0.value > 0 })
+            XCTAssertEqual(window.deepest(in: store) { $0 <= -100 }, ["/r/lost/sub": -200])
+            let any = window.deepest(in: store) { _ in true }
+            XCTAssertNil(any["/r/b/plus"])
+            XCTAssertNil(any["/r/a/offset/up"])
+            XCTAssertEqual(any["/r/small/up"], 555)
+            XCTAssertEqual(any["/r/sum/one"], 60)
+        }
+        let inside = history.directoryWindow(directory: "/r/b", interval: 60, now: start + 70)
+        XCTAssertEqual(inside.deepest(in: store) { _ in true }, ["/r/b/plus": 300, "/r/b/minus": -300])
+        let denied = history.directoryWindow(directory: "/r/protected", interval: nil, now: start + 70)
+        XCTAssertTrue(denied.deepest(in: store) { _ in true }.isEmpty)
+        let later = history.directoryWindow(directory: "/r", interval: 60, now: start + 120)
+        XCTAssertEqual(later.deepest(in: store) { $0 < 0 }["/r/b/minus"], -300)
+    }
+}

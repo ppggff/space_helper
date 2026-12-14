@@ -768,27 +768,6 @@ struct DirectoryTableView: View {
     var rapidChangeDirection: Binding<RapidChangeDirection> = .constant(.growth)
     var rapidChangeSort: Binding<RapidChangeSort> = .constant(RapidChangeSort())
 
-    private func rapidResults(from rows: [SearchResult], changes: [String: Int64]) -> [SearchResult] {
-        let threshold = rapidChangeThreshold.wrappedValue
-        let direction = rapidChangeDirection.wrappedValue
-        guard !changes.isEmpty else { return [] }
-        let matches = rows.compactMap { result -> (result: SearchResult, magnitude: UInt64)? in
-            guard result.metadata.kind == .directory, let delta = changes[result.id],
-                  threshold.includes(delta, direction: direction) else { return nil }
-            return (result, delta.magnitude)
-        }
-        let sort = rapidChangeSort.wrappedValue
-        let comparator = sort.field.comparator(ascending: sort.ascending)
-        return matches.sorted { lhs, rhs in
-            if sort.field == .change {
-                if lhs.magnitude == rhs.magnitude { return lhs.result.id < rhs.result.id }
-                return sort.ascending ? lhs.magnitude < rhs.magnitude : lhs.magnitude > rhs.magnitude
-            }
-            let comparison = comparator.compare(lhs.result, rhs.result)
-            return comparison == .orderedSame ? lhs.result.id < rhs.result.id : comparison == .orderedAscending
-        }.map(\.result)
-    }
-
     private func sortButton(_ field: DirectorySort, showsRapid: Bool) -> some View {
         let active = showsRapid ? rapidChangeSort.wrappedValue.field : model.tableSortField
         let ascending = showsRapid ? rapidChangeSort.wrappedValue.ascending : model.tableAscending
@@ -843,38 +822,41 @@ struct DirectoryTableView: View {
                         }
                     }
                 } else if isSearching || model.hasDirectoryContents && model.currentDirectoryTotals != nil {
-                    let changes = isSearching ? [:] : model.directoryChanges
-                    let rows = showsRapid ? model.rapidRows(threshold: rapidChangeThreshold.wrappedValue,
-                                                           direction: rapidChangeDirection.wrappedValue,
-                                                           sort: rapidChangeSort.wrappedValue,
-                                                           compute: rapidResults) : model.tableResults
-                    directoryList(rows, changes: changes, compact: compact, isSearching: isSearching,
-                                  showsRapid: showsRapid, total: total, isPreview: false)
-                        .id(model.currentDirectoryPath)
+                    if showsRapid {
+                        VStack(spacing: zoom.points(4)) {
+                            let threshold = rapidChangeThreshold.wrappedValue
+                            let direction = rapidChangeDirection.wrappedValue
+                            RapidChangeList(model: model, threshold: threshold, direction: direction,
+                                            sort: rapidChangeSort) { rows, changes in
+                                fileTable(rows, changes: changes, compact: compact, isSearching: false,
+                                          showsRapid: true, total: total, isPreview: false)
+                            }
+                            .id(model.trendIdentity + [String(threshold.rawValue), direction.rawValue])
+                            RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection)
+                        }
+                    } else {
+                        fileTable(model.tableResults, changes: isSearching ? [:] : model.directoryChanges,
+                                  compact: compact, isSearching: isSearching, showsRapid: false,
+                                  total: total, isPreview: false)
+                            .id(model.currentDirectoryPath)
+                    }
                 } else {
                     DirectoryMonitoringPlaceholder(isMonitoring: model.isMonitoring,
                                                    didReadDirectory: model.hasDirectoryContents)
                 }
             } preview: { content in
-                if let content, let totals = content.totals {
+                if showsRapid {
+                    // A swipe preview has only immediate children. Never show those
+                    // as deep matches or start a query for an uncommitted swipe.
+                    ProgressView().controlSize(zoom.smallControl)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let content, let totals = content.totals {
                     let changes = content.interval == model.changeInterval ? content.changes : [:]
-                    let rows = showsRapid ? rapidResults(from: content.rows, changes: changes) : model.tableRows(for: content)
-                    directoryList(rows, changes: changes, compact: compact, isSearching: false, showsRapid: showsRapid,
-                                  total: max(1, totals.allocatedSize), isPreview: true)
+                    fileTable(model.tableRows(for: content), changes: changes, compact: compact, isSearching: false,
+                              showsRapid: false, total: max(1, totals.allocatedSize), isPreview: true)
                 } else {
                     DirectoryMonitoringPlaceholder(isMonitoring: model.isMonitoring, didReadDirectory: content != nil)
                 }
-            }
-        }
-    }
-
-    private func directoryList(_ rows: [SearchResult], changes: [String: Int64], compact: Bool,
-                               isSearching: Bool, showsRapid: Bool, total: Int64, isPreview: Bool) -> some View {
-        VStack(spacing: zoom.points(4)) {
-            fileTable(rows, changes: changes, compact: compact, isSearching: isSearching,
-                      showsRapid: showsRapid, total: total, isPreview: isPreview)
-            if showsRapid {
-                RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection)
             }
         }
     }
@@ -919,7 +901,8 @@ struct DirectoryTableView: View {
                                         delta: changes[result.id] ?? 0,
                                         isSelected: model.locatedPath == result.id,
                                         searchLocation: isSearching ? model.relativePath(result.id) : nil,
-                                        searchHighlight: isSearching ? model.searchHighlights[result.id] : nil
+                                        searchHighlight: isSearching ? model.searchHighlights[result.id] : nil,
+                                        rapidMode: showsRapid ? directoryMode : nil
                                     ).equatable()
                                 }
                             }
@@ -952,6 +935,7 @@ private struct DirectoryRowView: View, Equatable {
     let isSelected: Bool
     let searchLocation: String?
     let searchHighlight: FileSearchHighlight?
+    var rapidMode: Binding<DirectoryTableMode>? = nil
     var isPreview = false
 
     @Environment(\.colorScheme) private var colorScheme
@@ -961,6 +945,12 @@ private struct DirectoryRowView: View, Equatable {
         lhs.result == rhs.result && lhs.model === rhs.model && lhs.compact == rhs.compact && lhs.isPreview == rhs.isPreview
             && lhs.share == rhs.share && lhs.delta == rhs.delta && lhs.isSelected == rhs.isSelected
             && lhs.searchLocation == rhs.searchLocation && lhs.searchHighlight == rhs.searchHighlight
+            && (lhs.rapidMode != nil) == (rhs.rapidMode != nil)
+    }
+
+    private func activateRow() {
+        model.select(result.metadata)
+        rapidMode?.wrappedValue = .contents
     }
 
     private func dedupTooltip(allocated: String) -> String {
@@ -970,7 +960,11 @@ private struct DirectoryRowView: View, Equatable {
     }
 
     @ViewBuilder private var rowName: some View {
-        if searchLocation == nil {
+        if rapidMode != nil {
+            let base = model.currentDirectoryPath == "/" ? "/" : model.currentDirectoryPath + "/"
+            let path = result.id.hasPrefix(base) ? String(result.id.dropFirst(base.count)) : result.id
+            Text(verbatim: path).lineLimit(1).truncationMode(.middle)
+        } else if searchLocation == nil {
             Text(result.metadata.name).lineLimit(1).truncationMode(.middle)
         } else {
             let hit = searchHighlight
@@ -1072,8 +1066,8 @@ private struct DirectoryRowView: View, Equatable {
                 .contentShape(Rectangle())
                 .onHover { hovering = $0 }
                 .help(dedupTooltip(allocated: allocated))
-                .onTapGesture { if startsBrowseClick() { model.select(result.metadata) } }
-                .accessibilityAction { model.select(result.metadata) }
+                .onTapGesture { if startsBrowseClick() { activateRow() } }
+                .accessibilityAction { activateRow() }
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
                 .pathContextMenu(for: result.metadata, model: model)
         }

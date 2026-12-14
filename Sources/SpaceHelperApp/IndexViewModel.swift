@@ -223,7 +223,7 @@ final class IndexViewModel {
     private(set) var changeRatePerSecond: Double = 0 { didSet { catalogUpdates.send(()) } }
     private(set) var directoryTrend: ActivityTrend?
     private(set) var directoryChanges: [String: Int64] = [:] {
-        didSet { rapidCache = nil; updateChangeOrder() }
+        didSet { updateChangeOrder() }
     }
     private(set) var hasFullChangeHistory = false
     private var directoryHistory = DirectoryNavigationHistory()
@@ -251,16 +251,12 @@ final class IndexViewModel {
     private(set) var results: [SearchResult] = [] {
         didSet {
             mapCache = nil
-            rapidCache = nil
             updateChangeOrder()
         }
     }
     private(set) var locatedPath: String?
     private var changeOrderedResults: [SearchResult]?
     @ObservationIgnored private var mapCache: (minimum: Int64, summary: SpaceMapSummary)?
-    @ObservationIgnored private var rapidCache: (threshold: RapidChangeThreshold, direction: RapidChangeDirection,
-                                                 sort: RapidChangeSort, rows: [SearchResult])?
-
     func mapSummary(minimumAllocated: Int64) -> SpaceMapSummary {
         // Register the input even on a cache hit. A new page invalidates the
         // summary before SwiftUI draws it, without a second state update.
@@ -271,16 +267,6 @@ final class IndexViewModel {
         return summary
     }
 
-    func rapidRows(threshold: RapidChangeThreshold, direction: RapidChangeDirection, sort: RapidChangeSort,
-                   compute: ([SearchResult], [String: Int64]) -> [SearchResult]) -> [SearchResult] {
-        let currentRows = results, changes = directoryChanges
-        if let cache = rapidCache, cache.threshold == threshold, cache.direction == direction, cache.sort == sort {
-            return cache.rows
-        }
-        let rows = compute(currentRows, changes)
-        rapidCache = (threshold, direction, sort, rows)
-        return rows
-    }
     var tableResults: [SearchResult] { changeOrderedResults ?? results }
     var tableSortField: DirectorySort { sortField == .change && !query.isEmpty ? .allocated : sortField }
     var tableAscending: Bool { sortField == tableSortField && ascending }
@@ -2053,6 +2039,14 @@ enum SelfTest {
                                                                           fileCount: size, directoryCount: 0))
         }
         let source = (0..<300).map { row($0, size: Int64($0)) }
+        let a = SearchResult(metadata: directory.replacing(path: "/a/z", name: "z"), totals: source[1].totals)
+        let b = SearchResult(metadata: directory.replacing(path: "/b/a", name: "a"), totals: source[2].totals)
+        let rapid = RapidChangePage(rows: [b, a], changes: [a.id: -200, b.id: 100])
+        guard rapid.ordered(by: .init()).rows == [a, b],
+              rapid.ordered(by: .init(field: .name, ascending: true)).rows == [a, b],
+              rapid.ordered(by: .init(field: .allocated, ascending: false)).rows == [b, a] else {
+            throw Failure("Rapid change order lost magnitude, relative path or allocated size")
+        }
         let mapRows = SpaceMapSummary(rows: source, minimumAllocated: 0).ordered
         guard SpaceMapDetailsView.ordered(mapRows, by: .init(field: .allocated, ascending: false)) == mapRows,
               SpaceMapDetailsView.ordered(mapRows, by: .init(field: .allocated)) == source,
@@ -3481,6 +3475,38 @@ extension IndexViewModel {
             }
             return value
         }.value
+    }
+
+    // Only the visible Rapid Changes panel asks for this result. The regular
+    // page, charts and directory summaries remain single-level queries.
+    func rapidPage(directory: String, interval: TimeInterval?, threshold: RapidChangeThreshold,
+                   direction: RapidChangeDirection, samples: [RestrictedRoot: TreeSize]? = nil) async throws -> RapidChangePage {
+        if let id = connectedID {
+            let reply = try await DailyConnection.send(.init(op: .rapid, id: id, directory: directory, interval: interval,
+                                                             rapidMinimumMB: threshold.rawValue, rapidDirection: direction))
+            guard reply.root == rootPath, let page = reply.rapid else { throw ServiceFailure.busy }
+            return page
+        }
+        guard let controller, let activity else { throw ServiceFailure.busy }
+        let now = stoppedAt ?? Date()
+        let exclusions = configuredExcludedPaths
+        let work = Task.detached(priority: .userInitiated) {
+            let window = activity.directoryWindow(directory: directory, interval: interval, now: now)
+            try Task.checkCancellation()
+            return controller.withPresentationStore { store -> RapidChangePage in
+                let deltas = window.deepest(in: store) { threshold.includes($0, direction: direction) }
+                var rows = deltas.keys.compactMap { path -> SearchResult? in
+                    guard let metadata = store.record(at: path), let totals = store.totals(at: path) else { return nil }
+                    return SearchResult(metadata: metadata, totals: totals)
+                }
+                if let samples, !samples.isEmpty, !rows.isEmpty {
+                    let overlay = Overlay(store: store, samples: samples, excluding: exclusions)
+                    rows = overlay.rows(rows, store: store)
+                }
+                return RapidChangePage(rows: rows, changes: deltas)
+            }
+        }
+        return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }
 
     func historyForBrowser(directory: String) async -> ActivityReport? {

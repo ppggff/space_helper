@@ -93,7 +93,7 @@ struct MinimumSizePicker: View {
         .layoutPriority(1)
         .help(language.text(purpose == .spaceMap
             ? "按文件或文件夹的已分配空间筛选。总占用和占比仍按完整数据计算。"
-            : "显示净增长或净缩小达到门槛的子目录。输入 0 可显示所有有变化的子目录。"))
+            : "只沿净变化符合方向和门槛的分支深入，显示每条分支最深的达标目录。输入 0 仍会跳过增减抵消的分支。"))
     }
 
     private func apply() {

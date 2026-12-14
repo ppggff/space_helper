@@ -97,6 +97,11 @@ import SpaceHelperProtocol
                     if action == "growth" {
                         try check(page.history?.trend?.points.last?.netBytes == delta, "restricted trend")
                         try check((page.history?.rootRate ?? 0) > 0, "restricted rate")
+                        let result = try await DailyConnection.send(.init(op: .rapid, id: id, directory: qaRoot + "/second",
+                                                                          interval: 60, rapidMinimumMB: 0, rapidDirection: .growth))
+                        try check(result.rapid?.changes[SystemTree.audit.path] == delta &&
+                                  result.rapid?.rows.first?.id == SystemTree.audit.path &&
+                                  result.rapid?.rows.first?.totals?.allocatedSize == expectedSize, "restricted rapid changes")
                     }
                     try check(page.supplements?.first { $0.key.path == SystemTree.audit.path }?.value.files == (enabled ? files : nil), "restricted summary")
                     try check(row?.totals?.allocatedSize == expectedSize, "restricted row")
@@ -144,6 +149,21 @@ import SpaceHelperProtocol
         try await wait("back") { !first.isLoading && first.currentDirectoryPath == root }
         let paths = await first.activityPaths([root + "/folder/needle.txt"], includeHistory: true)
         try check(paths.count == 1, "path details")
+        if action == "verify" || action == "local" {
+            let branch = root + "/folder/" + action
+            let leaf = branch + "/leaf"
+            try FileManager.default.createDirectory(atPath: leaf, withIntermediateDirectories: true)
+            try Data(repeating: 1, count: 32768).write(to: URL(fileURLWithPath: leaf + "/file"))
+            try await wait("deep change") { first.totals.fileCount == expected + 1 }
+            let rapid = try await first.rapidPage(directory: root, interval: 60, threshold: RapidChangeThreshold(rawValue: 0)!,
+                                                  direction: .growth)
+            try check(rapid.rows.map(\.id) == [leaf] && (rapid.changes[leaf] ?? 0) > 0, "deepest directory only")
+            let large = try await first.rapidPage(directory: root, interval: 60, threshold: .mb500, direction: .all)
+            try check(large.rows.isEmpty, "rapid threshold")
+            try FileManager.default.removeItem(atPath: branch)
+            try await wait("deep cleanup") { first.totals.fileCount == expected }
+            print("DAILY PASS deepest", action)
+        }
         if DailyConnection.connected {
             try await wait("service volume reports") { catalog.volumeHistory.reports[.minute] != nil }
             guard let latest = catalog.volumeHistory.reports[.minute]?.latest.date else {

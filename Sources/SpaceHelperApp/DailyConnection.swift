@@ -11,7 +11,7 @@ import SpaceHelperProtocol
 
 struct DailyRequest: Codable, Sendable {
     enum Operation: String, Codable {
-        case probe, synchronize, page, chart, activity, paths, coverage, calibrate, clear, probes, drain, capacity, clearDiagnostics
+        case probe, synchronize, page, chart, activity, rapid, paths, coverage, calibrate, clear, probes, drain, capacity, clearDiagnostics
     }
     var version = 1
     var op: Operation
@@ -29,6 +29,8 @@ struct DailyRequest: Codable, Sendable {
     var knownSupplements: [RestrictedRoot: TreeSize]?
     var from: Date?
     var through: Date?
+    var rapidMinimumMB: Int?
+    var rapidDirection: RapidChangeDirection?
 }
 
 struct DailyResponse: Codable, Sendable {
@@ -45,6 +47,7 @@ struct DailyResponse: Codable, Sendable {
     var rootTotals: DirectoryTotals?
     var directoryTotals: DirectoryTotals?
     var rows: [SearchResult]?
+    var rapid: RapidChangePage?
     var uncovered: [String] = []
     var history: ActivityReport?
     var earliest: Date?

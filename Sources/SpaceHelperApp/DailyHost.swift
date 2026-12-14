@@ -222,6 +222,14 @@ final class DailyHost {
         case .clear: model.clearChangeHistory()
         case .paths: response.pathStates = await model.activityPaths(request.paths, includeHistory: request.includeHistory,
                                                                     requestedInterval: request.interval)
+        case .rapid:
+            guard let minimum = request.rapidMinimumMB.flatMap(RapidChangeThreshold.init(rawValue:)),
+                  let direction = request.rapidDirection,
+                  ChangeInterval.allCases.contains(where: { $0.seconds == request.interval })
+            else { throw ServiceFailure.invalid }
+            response.rapid = try await model.rapidPage(directory: path, interval: request.interval,
+                                                       threshold: minimum, direction: direction,
+                                                       samples: restrictedEnabled ? restricted.samples : nil)
         case .page, .chart, .activity:
             return try await model.readForClient(request, directory: path, response: response,
                                                  samples: restrictedEnabled ? restricted.samples : nil,
