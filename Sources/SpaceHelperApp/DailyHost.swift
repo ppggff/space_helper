@@ -14,7 +14,16 @@ final class DailyHost {
         let latency: TimeInterval
         let model: IndexViewModel
         let recorder: DiagnosticsRecorder
-        let session = UUID()
+        var session = UUID()
+        var retryAt = Date.distantPast
+        var delay: TimeInterval = 2
+
+        @MainActor mutating func start(at now: Date) {
+            session = UUID()
+            retryAt = now.addingTimeInterval(delay)
+            delay = min(60, delay * 2)
+            model.startMonitoring()
+        }
     }
 
     private let settingsURL: URL
@@ -106,11 +115,18 @@ final class DailyHost {
         var slots = 2 - entries.values.filter { $0.model.isStarting }.count
         for spec in active {
             let id = spec.id
-            if let current = entries[id] {
+            if var current = entries[id] {
                 current.model.updateSettings(calibrationMinutes: options.calibrationMinutes,
                                              historyRetentionDays: options.historyRetentionDays,
                                              lowIOCalibration: options.lowIOCalibration ?? true)
                 current.recorder.setEnabled(options.diagnosticsEnabled ?? false)
+                if current.model.isMonitoring && !current.model.isStarting {
+                    current.delay = 2
+                } else if current.model.canStartMonitoring, slots > 0, force || now >= current.retryAt {
+                    current.start(at: now)
+                    slots -= 1
+                }
+                entries[id] = current
                 continue
             }
             guard slots > 0 else { continue }
@@ -124,9 +140,10 @@ final class DailyHost {
                                        fseventsLatency: latency, excludedPaths: exclusions, diagnosticRecorder: recorder)
             model.rootPath = spec.path
             model.setWindowVisible(false)
-            entries[id] = Location(root: spec.path, exclusions: exclusions, latency: latency, model: model, recorder: recorder)
+            var location = Location(root: spec.path, exclusions: exclusions, latency: latency, model: model, recorder: recorder)
+            location.start(at: now)
+            entries[id] = location
             slots -= 1
-            model.startMonitoring()
         }
     }
 
@@ -161,7 +178,10 @@ final class DailyHost {
         }
         if request.op == .clearDiagnostics {
             try volumes.clearDiagnostics()
-            for entry in entries.values { try entry.recorder.clear() }
+            let recorders = entries.values.map(\.recorder)
+            try DiagnosticsRecorder.clearInactive(in: settingsURL.deletingLastPathComponent().appendingPathComponent("Diagnostics"),
+                                                  prefix: "monitor-", except: recorders)
+            for recorder in recorders { try recorder.clear() }
             return DailyResponse()
         }
         if request.op == .probe || request.op == .synchronize || request.id.map({ entries[$0] == nil }) == true {

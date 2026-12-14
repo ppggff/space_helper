@@ -34,12 +34,13 @@ private final class DailyRestricted: NSObject, ServiceEndpoint, DailyAggregateAP
             reply(0, 0, 0, RestrictedFailure.policy.rawValue)
             return
         }
+        let deadline = DispatchTime.now() + .seconds(32)
         queue.async { [self] in
-            do {
-                let value = try reader.measure(inode: inode, device: device, proof: proof)
-                reply(value.bytes, value.files, value.partialGeneration ?? 0, 0)
-            } catch {
-                reply(0, 0, 0, (error as? RestrictedFailure ?? .unavailable).rawValue)
+            reader.request(inode: inode, device: device, proof: proof, on: queue, deadline: deadline) { result in
+                switch result {
+                case .success(let value): reply(value.bytes, value.files, value.partialGeneration ?? 0, 0)
+                case .failure(let reason): reply(0, 0, 0, reason.rawValue)
+                }
             }
         }
     }

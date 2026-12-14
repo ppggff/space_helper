@@ -12,6 +12,7 @@ enum InterfaceScale: Int, CaseIterable, Codable {
     }
 
     var factor: CGFloat { CGFloat(rawValue) / 100 }
+    var minimumViewport: CGSize { CGSize(width: points(740), height: points(560)) }
     var label: String { "\(rawValue)%" }
 
     func stepped(by amount: Int) -> Self {
@@ -86,8 +87,8 @@ struct ScaledWindowContent<Content: View>: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let width = max(scale.points(740), geometry.size.width)
-            let height = max(scale.points(560), geometry.size.height)
+            let width = max(scale.minimumViewport.width, geometry.size.width)
+            let height = max(scale.minimumViewport.height, geometry.size.height)
             let axes: Axis.Set = [
                 width > geometry.size.width + 0.5 ? .horizontal : [],
                 height > geometry.size.height + 0.5 ? .vertical : []
@@ -101,6 +102,7 @@ struct ScaledWindowContent<Content: View>: View {
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
             .clipped()
         }
+        .background(ZoomWindowAttachment(scale: scale))
         .environment(\.interfaceScale, scale)
     }
 }
@@ -124,6 +126,93 @@ extension InterfaceScale {
             }
             previousWidth = width
         }
+        let frame = NSRect(x: 500, y: 90, width: 800, height: 650)
+        let screen = NSRect(x: 0, y: 0, width: 1320, height: 850)
+        var sizing = ZoomWindowSize()
+        func target(_ rect: NSRect, _ from: Self, _ to: Self) -> NSRect {
+            sizing.target(frame: rect, content: .init(width: rect.width, height: rect.height - 40),
+                          visible: screen, from: from, to: to)
+        }
+        let grown = target(frame, .actual, .largest)
+        guard screen.contains(grown), grown.width == 1110, grown.height == 850,
+              target(grown, .largest, .actual) == frame,
+              target(frame, .actual, .percent105) == frame else {
+            throw SelfTest.Failure("Window zoom exceeded screen or failed to restore size")
+        }
+        var manual = target(frame, .actual, .largest)
+        manual.size.width = 950
+        guard target(manual, .largest, .actual).width == 950 else {
+            throw SelfTest.Failure("Zoom reset overrode a manual resize")
+        }
         print("INTERFACE_ZOOM PASS (90–150%, 5% steps, persisted settings and native text sizes)")
+    }
+}
+
+/// Keep the user's size as the floor only while the app is borrowing
+/// extra space. A manual resize establishes a new floor on that axis.
+private struct ZoomWindowSize {
+    private var original: NSRect?
+    private var applied: NSRect?
+
+    mutating func target(frame: NSRect, content: NSSize, visible: NSRect,
+                         from previous: InterfaceScale, to scale: InterfaceScale) -> NSRect {
+        var base = original ?? frame
+        if let applied {
+            if abs(frame.width - applied.width) > 1 { base.size.width = frame.width }
+            if abs(frame.height - applied.height) > 1 { base.size.height = frame.height }
+            if abs(frame.minX - applied.minX) > 1 { base.origin.x = frame.minX }
+            if abs(frame.maxY - applied.maxY) > 1 { base.origin.y = frame.maxY - base.height }
+        }
+        func fit(_ current: CGFloat, _ initial: CGFloat, _ available: CGFloat,
+                 _ needed: CGFloat, _ screen: CGFloat) -> CGFloat {
+            let required = ceil(needed + max(0, current - available))
+            if scale.rawValue > previous.rawValue { return max(current, min(screen, required)) }
+            return min(current, max(initial, required))
+        }
+        let minimum = scale.minimumViewport
+        let width = fit(frame.width, base.width, content.width, minimum.width, visible.width)
+        let height = fit(frame.height, base.height, content.height, minimum.height, visible.height)
+        guard width != frame.width || height != frame.height else { return frame }
+        let x = min(max(visible.minX, base.minX), max(visible.minX, visible.maxX - width))
+        let y = min(max(visible.minY, base.maxY - height), max(visible.minY, visible.maxY - height))
+        let result = NSRect(x: x, y: y, width: width, height: height)
+        original = result.size == base.size ? nil : base
+        applied = original == nil ? nil : result
+        return result
+    }
+}
+
+private struct ZoomWindowAttachment: NSViewRepresentable {
+    let scale: InterfaceScale
+
+    func makeNSView(context: Context) -> Attachment { Attachment() }
+    func updateNSView(_ view: Attachment, context: Context) { view.update(scale) }
+
+    final class Attachment: NSView {
+        private var current: InterfaceScale?
+        private var pending: InterfaceScale?
+        private var sizing = ZoomWindowSize()
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func update(_ scale: InterfaceScale) {
+            guard let current, window != nil else { self.current = scale; return }
+            guard pending != scale else { return }
+            if pending == nil && current == scale { return }
+            pending = scale
+            DispatchQueue.main.async { [weak self] in self?.applyPendingScale() }
+        }
+
+        private func applyPendingScale() {
+            guard let next = pending, let previous = current else { return }
+            pending = nil
+            current = next
+            guard next != previous, let window, let screen = window.screen,
+                  !window.styleMask.contains(.fullScreen), !window.isMiniaturized,
+                  !window.inLiveResize, bounds.width > 0, bounds.height > 0 else { return }
+            let frame = sizing.target(frame: window.frame, content: bounds.size, visible: screen.visibleFrame,
+                                      from: previous, to: next)
+            if frame != window.frame { window.setFrame(frame, display: true) }
+        }
     }
 }

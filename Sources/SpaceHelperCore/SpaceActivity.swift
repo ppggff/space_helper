@@ -238,7 +238,7 @@ public final class SpaceActivity: @unchecked Sendable {
     private var hasShortHistory = true
     private var revision: UInt64 = 0
     // Session-only baselines. Never infer a delta across a restart or opt-out.
-    private var restrictedBaselines: [String: (bytes: Int64, date: Date, inode: UInt64, generation: UInt64?)] = [:]
+    private var restrictedBaselines: [String: (bytes: Int64, indexed: Int64, date: Date, inode: UInt64, generation: UInt64?)] = [:]
     public var persistenceRevision: UInt64 { lock.withLock { revision } }
     public var shortHistoryAvailable: Bool { lock.withLock { hasShortHistory } }
 
@@ -392,6 +392,20 @@ public final class SpaceActivity: @unchecked Sendable {
         }
     }
 
+    /// Consume a supplement once, in the batch which replaces it with ordinary
+    /// rows. The old visible total was indexed + bytes. A partial measurement
+    /// or a different directory cannot establish a comparable before value.
+    func handoffAdjustment(path: String, inode: UInt64, allocated: Int64, complete: Bool) -> Int64? {
+        lock.withLock {
+            guard let prior = restrictedBaselines.removeValue(forKey: path) else { return nil }
+            guard complete, prior.generation == nil, prior.inode == inode,
+                  Date().timeIntervalSince(prior.date) <= 60 else {
+                return allocated - prior.indexed
+            }
+            return prior.bytes
+        }
+    }
+
     /// Only the part missing from the ordinary index contributes to activity.
     /// An unavailable sample is not zero. A long interruption starts a new baseline.
     package func observeRestricted(path: String, measured: Int64, indexed: Int64, inode: UInt64 = 0,
@@ -399,7 +413,7 @@ public final class SpaceActivity: @unchecked Sendable {
         guard measured >= 0, indexed >= 0, path != root, PathRules.contains(path, under: root) else { return }
         let bytes = measured - indexed
         lock.withLock {
-            let previous = restrictedBaselines.updateValue((bytes, now, inode, partialGeneration), forKey: path)
+            let previous = restrictedBaselines.updateValue((bytes, indexed, now, inode, partialGeneration), forKey: path)
             guard let previous, previous.inode == inode, previous.generation == partialGeneration,
                   now >= previous.date, now.timeIntervalSince(previous.date) <= 60 else { return }
             let (delta, overflow) = bytes.subtractingReportingOverflow(previous.bytes)

@@ -30,3 +30,15 @@ final class StartupLayoutTests: XCTestCase {
         XCTAssertFalse(rows.contains(data + "/private"))
     }
 }
+
+extension StartupLayoutTests {
+    func testDeviceRelativeEventsMatchScanKeysUnderSharedAncestors() {
+        for path in ["/usr/other/a", "/System/Library/Other/a", "/usr/localish/deleted", "/.Spotlight-V100/a",
+                     "/usr/local/bin/tool", "/System/Library/Caches/new", "/Users/example/item", "/private/var/a"] {
+            let physical = StartupLayout.data + path
+            let expected = PathRules.canonicalEventPath(physical, under: "/")
+            XCTAssertEqual(PathRules.canonicalEventPath(StartupLayout.deviceEvent(path), under: "/"), expected)
+            XCTAssertEqual(PathRules.canonicalEventPath(StartupLayout.deviceEvent(physical), under: "/"), expected)
+        }
+    }
+}

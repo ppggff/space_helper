@@ -32,6 +32,35 @@ import SpaceHelperProtocol
             try check(DailyConnection.connected, "service: " + (DailyConnection.launchNote ?? "?"))
             try check(try ApplicationDataLock.acquire(in: settings.deletingLastPathComponent()) == nil, "exclusive writer")
         }
+        if action == "retry" {
+            let options = try JSONDecoder().decode(StoredMonitoringSettings.self, from: Data(contentsOf: settings))
+            guard let location = options.locations.first(where: { $0.path == qaRoot + "/retry" }) else {
+                throw DailyFailure(message: "missing retry fixture")
+            }
+            let initial = try await DailyConnection.send(.init(op: .synchronize))
+            var sawFailure = false
+            for _ in 0..<60 {
+                do { _ = try await DailyConnection.send(.init(op: .page, id: location.id)) }
+                catch let failure as DailyFailure where failure.message.contains("启动失败") {
+                    sawFailure = true
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            try check(sawFailure, "missing fixture did not fail")
+            try FileManager.default.createDirectory(atPath: location.path, withIntermediateDirectories: false)
+            try Data([1]).write(to: URL(fileURLWithPath: location.path).appendingPathComponent("restored"))
+            for _ in 0..<160 {
+                if let page = try? await DailyConnection.send(.init(op: .page, id: location.id)),
+                   page.rootTotals?.fileCount == 1 {
+                    try check(page.process == initial.process, "retry replaced the agent")
+                    print("DAILY PASS automatic retry")
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            throw DailyFailure(message: "location did not recover")
+        }
         if action == "drain" {
             UserDefaults.standard.set(false, forKey: DailyConnection.preference)
             await DailyConnection.connectIfRequested()

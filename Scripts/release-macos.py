@@ -70,6 +70,43 @@ def release_url(version, name):
     return f"https://github.com/{REPO}/releases/download/v{version}/{name}"
 
 
+def release_environment():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SPACE_HELPER_")}
+    env.update(SPACE_HELPER_DAILY_MONITOR="1", SPACE_HELPER_RESTRICTED_MONITOR="0")
+    return env
+
+
+def verify_components(app, values):
+    contents = app / "Contents"
+    library = contents / "Library"
+    if (values.get("SpaceHelperDailyMonitor") is not True or "SpaceHelperRestrictedMonitor" in values
+            or "SpaceHelperPreviewDataDirectory" in values
+            or any(os.path.lexists(library / part) for part in ("LaunchDaemons", "Helpers"))
+            or any(contents.rglob("space-helper-privileged*"))):
+        raise ValueError("Public builds must include the user agent only.")
+    agent = BUNDLE_ID + ".indexer"
+    jobs = library / "LaunchAgents"
+    if not jobs.is_dir() or jobs.is_symlink() or sorted(p.name for p in jobs.iterdir()) != [agent + ".plist"]:
+        raise ValueError("Unexpected public launch agent list.")
+    job = plistlib.loads((jobs / (agent + ".plist")).read_bytes())
+    programs = list((contents / "MacOS").glob("space-helper-indexer*"))
+    if len(programs) != 1 or programs[0].is_symlink() or not os.access(programs[0], os.X_OK):
+        raise ValueError("Expected one executable user agent.")
+    revision = digest(programs[0])[:16]
+    if (job.get("Label") != agent + ".r" + revision or job.get("MachServices") != {agent: True}
+            or job.get("AssociatedBundleIdentifiers") != [BUNDLE_ID]
+            or job.get("BundleProgram") != "Contents/MacOS/space-helper-indexer-" + revision
+            or programs[0].name != "space-helper-indexer-" + revision):
+        raise ValueError("User agent configuration does not match the signed executable.")
+    run("codesign", "--verify", "--strict", f'-R=identifier "{agent}" and certificate leaf = H"{CERTIFICATE}"', programs[0])
+
+
+def verify_archive(archive, version, build):
+    with tempfile.TemporaryDirectory(prefix="verify-") as temp:
+        run("ditto", "-x", "-k", archive, temp)
+        verify_bundle(Path(temp) / APP, version, build)
+
+
 def verify_bundle(app, version, build):
     run("codesign", "--verify", "--deep", "--strict", app)
     requirement = subprocess.run(["codesign", "-d", "-r-", app], check=True, text=True,
@@ -80,6 +117,7 @@ def verify_bundle(app, version, build):
     run("lipo", "-verify_arch", "arm64", app / "Contents/MacOS/space-helper-app")
     with (app / "Contents/Info.plist").open("rb") as source:
         values = plistlib.load(source)
+    verify_components(app, values)
     expected = {"CFBundleIdentifier": BUNDLE_ID, "CFBundleVersion": str(build),
                 "CFBundleShortVersionString": version, "SUFeedURL": FEED, "SUPublicEDKey": PUBLIC_KEY}
     if any(values.get(key) != value for key, value in expected.items()):
@@ -126,6 +164,7 @@ def prepared_artifacts(args, commit, notes):
         record = json.loads((destination / "prepared.json").read_text())
         if record != {"inputs": inputs, "sha256": {name: digest(destination / name) for name in artifacts}}:
             raise ValueError("This output directory belongs to different release inputs or changed artifacts.")
+        verify_archive(destination / artifacts[0], args.version, args.build)
         return destination, record["sha256"]
 
     with tempfile.TemporaryDirectory(prefix="prepare-", dir=args.out) as parent:
@@ -136,8 +175,8 @@ def prepared_artifacts(args, commit, notes):
         run("git", "archive", "--format=tar", "--output", tree, commit)
         run("tar", "-xf", tree, "-C", source)
         product = work / "product"
-        env = os.environ.copy()
-        env.update(SPACE_HELPER_BUILD_DIR=str(product), SPACE_HELPER_DAILY_MONITOR="1", SPACE_HELPER_VERSION=args.version,
+        env = release_environment()
+        env.update(SPACE_HELPER_BUILD_DIR=str(product), SPACE_HELPER_VERSION=args.version,
                    SPACE_HELPER_BUILD=str(args.build), SPACE_HELPER_UPDATE_FEED=FEED,
                    SPACE_HELPER_UPDATE_KEY=PUBLIC_KEY, SIGN_IDENTITY="SpaceHelper Local Signing",
                    SIGN_KEYCHAIN=str(Path.home() / "Library/Keychains/login.keychain-db"))
@@ -148,9 +187,7 @@ def prepared_artifacts(args, commit, notes):
         ready.mkdir()
         archive = ready / artifacts[0]
         run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", product / APP, archive)
-        extracted = work / "archive"
-        run("ditto", "-x", "-k", archive, extracted)
-        verify_bundle(extracted / APP, args.version, args.build)
+        verify_archive(archive, args.version, args.build)
         signer = sparkle_signer(work)
         signature = run(signer, "--account", KEY_ACCOUNT, "-p", archive, capture=True).strip()
         run(signer, "--account", KEY_ACCOUNT, "--verify", archive, signature)

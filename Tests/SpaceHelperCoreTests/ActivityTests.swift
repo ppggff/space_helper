@@ -425,3 +425,36 @@ extension ActivityTests {
         XCTAssertEqual(h.report(directory: "/r", interval: nil, now: start + 7).net, 25)
     }
 }
+
+extension ActivityTests {
+    func testRecoveredAccessOnlyRecordsGrowthBeyondTheSupplement() throws {
+        for (measured, partial, fullScan, expected) in [
+            (131072, false, false, 0), (114688, false, false, 16384),
+            (8192, true, false, 0), (131072, false, true, 0), (8192, true, true, 0)
+        ] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let folder = root.appendingPathComponent("parent/denied")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let scanner = DirectoryScanner()
+            let store = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+            let activity = SpaceActivity(root: root.path)
+            store.activity = activity
+            store.recordScanCoverage(excludedPaths: [], issues: [.init(path: folder.path, code: EACCES)], since: 1)
+            let inode = try XCTUnwrap(store.record(at: folder.path)).identity.fileID
+            activity.observeRestricted(path: folder.path, measured: Int64(measured), indexed: 0,
+                                       inode: inode, partialGeneration: partial ? 1 : nil)
+            try Data(repeating: 42, count: 131072).write(to: folder.appendingPathComponent("file"))
+            let replacement = IndexStore(rootPath: root.path, records: try scanner.scan(root: root.path).records)
+            let batch = store.beginActivityBatch(source: .coverage)
+            if fullScan { store.takeContents(from: replacement) }
+            else { XCTAssertTrue(store.reconcileSubtree(from: replacement, at: folder.path)) }
+            store.recordScanCoverage(excludedPaths: [], issues: [], since: 2)
+            store.finishActivityBatch(batch)
+            let report = activity.report(directory: root.path, interval: nil)
+            XCTAssertEqual(report.net, Int64(expected))
+            XCTAssertEqual(report.correction, Int64(expected))
+            XCTAssertEqual(store.totals(at: folder.path)?.allocatedSize, 131072)
+        }
+    }
+}

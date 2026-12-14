@@ -99,6 +99,23 @@ def check_name(path, label, issues):
         issues.append(f"{safe_label(label)}: private data or credential filename")
 
 
+# Exact pre-existing ValidationTests versions inspected for the two synthetic
+# home names. Never exempt a new edit, another file or any other finding.
+REVIEWED_FIXTURES = {
+    "fb3426eb1e70b225009d57c69e7c65d14bc77e52",
+    "d7e9161472cdd736dbe7b701b4a85fdfb3939e3c",
+    "224a9baaf1496aa423b5f961c4c445ba2692179c",
+    "e3f2d13fbd0a037ee63362476f47d6ccaee6ae89",
+    "2a3095660d3da3ed5b78ab9f47ec39e896354eb6",
+}
+
+
+def source_findings(path, blob, label, data, issues):
+    if path == "Tests/SpaceHelperCoreTests/ValidationTests.swift" and blob in REVIEWED_FIXTURES:
+        data = re.sub(rb"/Users/(?:test|alice)(?=/)", b"/Users/example", data)
+    findings(label, data, issues)
+
+
 def check_source(base, commit, issues):
     try:
         git("merge-base", "--is-ancestor", base, commit)
@@ -124,13 +141,13 @@ def check_source(base, commit, issues):
             if kind != b"blob" or mode == b"120000":
                 issues.append(f"{safe_label(label)}: new or changed symlink or submodule")
                 continue
-            if blob in seen:
+            if (path, blob) in seen:
                 continue
-            seen.add(blob)
+            seen.add((path, blob))
             if int(git("cat-file", "-s", blob)) > MAX_FILE:
                 issues.append(f"{safe_label(label)}: file too large for the local scanner")
             else:
-                findings(label, git("cat-file", "blob", blob), issues)
+                source_findings(path, blob.decode(), label, git("cat-file", "blob", blob), issues)
         findings(f"{oid[:12]} commit metadata", git("cat-file", "commit", oid), issues)
     print(f"Source review: {base[:12]}..{commit[:12]} ({len(commits)} commits)", flush=True)
     for path in sorted(paths):

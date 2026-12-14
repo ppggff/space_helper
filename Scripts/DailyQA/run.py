@@ -57,7 +57,7 @@ def prepare(temp):
             '''guard settings.path.hasPrefix(qaRoot + "/") else { throw ServiceFailure.invalid }
         let host = DailyHost(settingsURL: settings, probe: { .granted })''')
     replace(app / "DailyHost.swift", '        let latency = options?.fileEventLatencyMS',
-            '''        guard active.allSatisfy({ [qaRoot + "/first", qaRoot + "/second"].contains($0.path) }) else {
+            '''        guard active.allSatisfy({ [qaRoot + "/first", qaRoot + "/second", qaRoot + "/retry"].contains($0.path) }) else {
             throw ServiceFailure.invalid
         }
         let latency = options?.fileEventLatencyMS''')
@@ -98,12 +98,23 @@ def run(temp, name):
     try:
         denied.chmod(0)
         call("seed")
+        values = json.loads(settings.read_bytes())
+        values["diagnosticsEnabled"] = True
+        settings.write_text(json.dumps(values))
         initial = call("attach")
         (fixture / "first/while-closed.txt").write_bytes(b"q" * 32768)
         time.sleep(12)
         current = call("verify")
         if not initial or current != initial:
             raise RuntimeError("the original monitoring session was replaced")
+        # UI and service must not share a file offset, rotation or deletion.
+        logs = state / "Diagnostics"
+        for prefix in ("ui-monitor-", "monitor-"):
+            records = [json.loads(line) for log in logs.glob(prefix + "*.jsonl")
+                       for line in log.read_bytes().splitlines() if line]
+            if not records or (prefix == "monitor-" and any(row["category"] == "ui_content" for row in records)):
+                raise RuntimeError("Unexpected log ownership: " + prefix)
+        print("DAILY PASS log ownership", flush=True)
         restricted(True)
         call("restricted")
         (fixture / "grow").touch()
@@ -114,6 +125,16 @@ def run(temp, name):
         call("incomplete")
         restricted(False)
         call("disabled")
+        previous = settings.read_bytes()
+        values = json.loads(previous)
+        values["locations"].append(dict(id=str(uuid.uuid4()), path=str(fixture / "retry"),
+                                        kind="customDirectory", isEnabled=True, excludedPaths=[]))
+        tmp = state / "retry.json"
+        tmp.write_text(json.dumps(values))
+        tmp.replace(settings)
+        call("retry")
+        tmp.write_bytes(previous)
+        tmp.replace(settings)
         call("drain")
         call("local")
     finally:

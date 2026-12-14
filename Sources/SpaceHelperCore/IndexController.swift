@@ -1605,6 +1605,7 @@ public final class IndexController: @unchecked Sendable {
         if store.recordCount == 0 { store.activity?.establishBaseline() }
         let previousCalibrationDate = store.lastCalibrationDate
         let peakScanDirectoryPaths = replacement.peakScanDirectoryPaths
+        let recoveryBatch = store.beginActivityBatch(source: .recovery)
         store.takeContents(from: replacement, discardingSource: true, comparison: comparison)
         if !issues.isEmpty {
             store.setLastCalibrationDate(previousCalibrationDate)
@@ -1614,6 +1615,7 @@ public final class IndexController: @unchecked Sendable {
         status.lastRebuildDirectoryCount = progress.directoriesVisited
         status.recoveryCount += 1
         store.recordScanCoverage(excludedPaths: scanner.excludedPaths, issues: issues, since: recoveryStartCursor)
+        store.finishActivityBatch(recoveryBatch)
         publishCoverage()
         status.lastError = nil
 

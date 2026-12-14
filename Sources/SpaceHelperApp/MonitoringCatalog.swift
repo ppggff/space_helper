@@ -991,8 +991,9 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     private func installModel(for location: MonitorLocation) {
+        let prefix = DailyConnection.connected ? "ui-monitor-" : "monitor-"
         let recorder = DiagnosticsRecorder(
-            rotatingAt: diagnosticsDirectory.appendingPathComponent("monitor-\(location.id.uuidString).jsonl"),
+            rotatingAt: diagnosticsDirectory.appendingPathComponent(prefix + "\(location.id.uuidString).jsonl"),
             limitBytes: 8 * 1024 * 1024,
             enabled: diagnosticsEnabled
         )
@@ -1046,26 +1047,19 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     func clearDiagnostics() async throws {
-        if DailyConnection.connected { _ = try await DailyConnection.send(.init(op: .clearDiagnostics)) }
+        let remote = DailyConnection.connected
+        if remote { _ = try await DailyConnection.send(.init(op: .clearDiagnostics)) }
         let recorders = Array(diagnosticRecorders.values)
         let volumes = volumeDiagnostics
         let directory = diagnosticsDirectory
         let locations = snapshotURL(for: selectedID).deletingLastPathComponent()
         try await Task.detached(priority: .utility) {
-            let current = Set(recorders.flatMap { [$0.url, $0.previousURL] }.map(\.path) + volumes.logURLs.map(\.path))
-            let files = FileManager.default
-            for (folder, prefix) in [(directory, "monitor-"), (locations, "diagnostics-")] where files.fileExists(atPath: folder.path) {
-                for file in try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey]) {
-                    let name = file.deletingPathExtension().lastPathComponent
-                    guard file.pathExtension == "jsonl", name.hasPrefix(prefix), !current.contains(file.path) else { continue }
-                    var id = name.dropFirst(prefix.count)
-                    if id.hasSuffix(".previous") { id = id.dropLast(".previous".count) }
-                    guard UUID(uuidString: String(id)) != nil,
-                          try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
-                    try files.removeItem(at: file)
-                }
+            try DiagnosticsRecorder.clearInactive(in: directory, prefix: "ui-monitor-", except: recorders)
+            try DiagnosticsRecorder.clearInactive(in: locations, prefix: "diagnostics-", except: [])
+            if !remote {
+                try DiagnosticsRecorder.clearInactive(in: directory, prefix: "monitor-", except: recorders)
+                try volumes.clear()
             }
-            try volumes.clear()
             for recorder in recorders { try recorder.clear() }
         }.value
     }

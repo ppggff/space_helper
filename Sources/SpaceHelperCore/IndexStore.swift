@@ -140,6 +140,8 @@ public final class IndexStore {
     private var activityBatch: [String: Int64]?
     private var activitySource = ActivitySource.live
     private var activityLimitedBatch = false
+    private var restoredAccess = Set<String>()
+    private var groupedReplacement = false
 
     func beginActivityBatch(source: ActivitySource) -> Bool {
         guard activity != nil, activityBatch == nil else { return false }
@@ -150,9 +152,30 @@ public final class IndexStore {
     }
 
     func finishActivityBatch(_ owner: Bool) {
-        guard owner, let changes = activityBatch else { return }
+        guard owner, var changes = activityBatch else { return }
         activityBatch = nil
-        activity?.record(changes, source: activitySource, limited: activityLimitedBatch)
+        defer { restoredAccess.removeAll(); groupedReplacement = false }
+        guard let activity else { return }
+        for path in restoredAccess where !accessDenied(at: path) {
+            guard let item = record(at: path), item.kind == .directory,
+                  let allocated = totals(at: path)?.allocatedSize,
+                  let adjustment = activity.handoffAdjustment(path: path, inode: item.identity.fileID,
+                      allocated: allocated, complete: uncoveredPaths(under: path).isEmpty) else { continue }
+            // A supplement never attributed bytes to individual children.
+            // Collapse newly discovered rows so the chart cannot show phantom
+            // child growth balanced by an artificial negative parent entry.
+            var key = path
+            if groupedReplacement {
+                while let parent = PathRules.parentOfNormalizedPath(key), parent != rootPath { key = parent }
+            } else {
+                for child in changes.keys where child != path && PathRules.contains(child, under: path) {
+                    let delta = changes.removeValue(forKey: child) ?? 0
+                    changes[key, default: 0] += delta
+                }
+            }
+            changes[key, default: 0] -= adjustment
+        }
+        activity.record(changes, source: activitySource, limited: activityLimitedBatch)
     }
 
     private func noteActivity(_ path: String, _ bytes: Int64) {
@@ -207,7 +230,14 @@ public final class IndexStore {
         didSet {
             if oldValue != coverage {
                 revision &+= 1
-                if oldValue.retryPaths != coverage.retryPaths { activity?.setIssues(Set(coverage.retryPaths.keys)) }
+                if oldValue.retryPaths != coverage.retryPaths {
+                    if activityBatch != nil {
+                        for (path, code) in oldValue.retryPaths where (code == EACCES || code == EPERM) && !accessDenied(at: path) {
+                            restoredAccess.insert(path)
+                        }
+                    }
+                    activity?.setIssues(Set(coverage.retryPaths.keys))
+                }
             }
         }
     }
@@ -791,7 +821,13 @@ public final class IndexStore {
             for row in other.directoryContents(at: rootPath) {
                 corrections[row.metadata.path, default: 0] += row.totals?.allocatedSize ?? DirectoryTotals.file(row.metadata).allocatedSize
             }
-            activity.record(corrections, source: activityBatch == nil ? .recovery : activitySource, limited: true)
+            if activityBatch != nil {
+                groupedReplacement = true
+                activityLimitedBatch = true
+                for (path, delta) in corrections { activityBatch![path, default: 0] += delta }
+            } else {
+                activity.record(corrections, source: .recovery, limited: true)
+            }
         }
         let contentChanged: Bool
         if let comparison, comparison.original == ObjectIdentifier(self), comparison.revision == revision,

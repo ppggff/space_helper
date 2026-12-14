@@ -609,7 +609,7 @@ final class ValidationTests: XCTestCase {
     }
 
     func testCanonicalEventPathMapsDataVolumeToVisibleRoot() {
-        XCTAssertEqual(PathRules.canonicalEventPath("/System/Volumes/Data/Users/test/file", under: "/"), "/Users/test/file")
+        XCTAssertEqual(PathRules.canonicalEventPath("/System/Volumes/Data/Users/example/file", under: "/"), "/Users/example/file")
         XCTAssertEqual(PathRules.canonicalEventPath("/System/Volumes/Data", under: "/"), StartupLayout.data)
         XCTAssertEqual(PathRules.canonicalEventPath("/System/Volumes/Data/file", under: "/tmp/root"), "/System/Volumes/Data/file")
     }
@@ -727,11 +727,11 @@ final class ValidationTests: XCTestCase {
     func testEventJournalPromotesOneLevelInsteadOfJumpingToVolumeRoot() {
         var journal = EventJournal(rootPath: "/", limit: 2)
         journal.append(contentsOf: [
-            FileSystemEvent(path: "/Users/alice/a/one", flags: 0, eventID: 1),
-            FileSystemEvent(path: "/Users/alice/a/two", flags: 0, eventID: 2),
-            FileSystemEvent(path: "/Users/alice/b/three", flags: 0, eventID: 3),
+            FileSystemEvent(path: "/Users/example/a/one", flags: 0, eventID: 1),
+            FileSystemEvent(path: "/Users/example/a/two", flags: 0, eventID: 2),
+            FileSystemEvent(path: "/Users/example/b/three", flags: 0, eventID: 3),
         ])
-        XCTAssertEqual(Set(journal.events.map(\.path)), ["/Users/alice/a", "/Users/alice/b/three"])
+        XCTAssertEqual(Set(journal.events.map(\.path)), ["/Users/example/a", "/Users/example/b/three"])
         XCTAssertEqual(journal.latestEventID, 3)
     }
 
@@ -780,9 +780,9 @@ final class ValidationTests: XCTestCase {
     func testFileOnlyOverflowNeedsOnlyAListingOfTheBusyDirectory() {
         var journal = EventJournal(rootPath: "/", limit: 8)
         let flags = UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile)
-        let paths = ["/Users/alice/a", "/Users/alice/b"] + (0..<8).map { "/Users/alice/project/build/f\($0)" }
+        let paths = ["/Users/example/a", "/Users/example/b"] + (0..<8).map { "/Users/example/project/build/f\($0)" }
         journal.append(contentsOf: paths.enumerated().map { FileSystemEvent(path: $0.element, flags: flags, eventID: UInt64($0.offset + 1)) })
-        XCTAssertEqual(Set(journal.events.map(\.path)), ["/Users/alice/a", "/Users/alice/b", "/Users/alice/project/build"])
+        XCTAssertEqual(Set(journal.events.map(\.path)), ["/Users/example/a", "/Users/example/b", "/Users/example/project/build"])
         XCTAssertEqual(journal.events.first { $0.path.hasSuffix("/build") }?.flags, 0)
     }
 

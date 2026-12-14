@@ -37,14 +37,10 @@ package enum StartupLayout {
         return path
     }
 
-    // A device stream can omit the mount prefix. Top-level names absent
-    // from the sealed root belong to Data, including newly created names
-    // and deletions for which a stat would already fail.
-    private static let startupNames = (try? FileManager.default.contentsOfDirectory(atPath: "/")).map(Set.init)
+    // The stream is relative to the writable startup device. Shared ancestors
+    // such as /usr do not imply that every descendant has a visible firmlink.
     static func deviceEvent(_ path: String) -> String {
-        guard path != "/", let startupNames,
-              let first = path.dropFirst().split(separator: "/", maxSplits: 1).first,
-              !startupNames.contains(String(first)) else { return path }
-        return data + path
+        guard path != "/", !links.isEmpty, !PathRules.contains(path, under: data) else { return path }
+        return logical(data + path)
     }
 }

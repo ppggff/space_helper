@@ -89,3 +89,42 @@ final class DynamicAggregateTests: XCTestCase {
         }
     }
 }
+
+extension DynamicAggregateTests {
+    func testRequestsCoalesceAndExpireWithoutBlockingOwner() throws {
+        try fixture { base, _ in
+            let work = OperationQueue()
+            let owner = DispatchQueue(label: "aggregate.test")
+            let service = DailyAggregate(storage: base.appendingPathComponent("state").path, workers: work)
+            let path = base.appendingPathComponent("probe")
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+            let item = try key(path)
+            let replies = expectation(description: "two observers")
+            replies.expectedFulfillmentCount = 2
+            let release = DispatchSemaphore(value: 0)
+            let started = DispatchSemaphore(value: 0)
+            work.addOperation {
+                started.signal()
+                _ = release.wait(timeout: .now() + 8)
+            }
+            defer { release.signal(); owner.sync { service.stop() } }
+            XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+            work.isSuspended = true
+            owner.sync {
+                service.request(inode: item.inode, device: item.device, proof: item.proof, on: owner,
+                                deadline: .now() - .seconds(1)) { XCTAssertEqual($0, .failure(.catchingUp)) }
+                XCTAssertEqual(work.operationCount, 1)
+                for _ in 0..<2 {
+                    service.request(inode: item.inode, device: item.device, proof: item.proof, on: owner,
+                                    deadline: .now() + .seconds(32)) { result in
+                        XCTAssertEqual(try? result.get().files, 0)
+                        replies.fulfill()
+                    }
+                }
+                XCTAssertEqual(work.operationCount, 2)
+            }
+            work.isSuspended = false
+            wait(for: [replies], timeout: 4)
+        }
+    }
+}

@@ -103,6 +103,22 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
         catch let error as CocoaError where error.code == .fileNoSuchFile { }
     }
 
+    // Only the owner of this prefix may delete inactive or rotated logs.
+    package static func clearInactive(in directory: URL, prefix: String, except recorders: [DiagnosticsRecorder]) throws {
+        let files = FileManager.default
+        guard files.fileExists(atPath: directory.path) else { return }
+        let current = Set(recorders.flatMap { [$0.url.path, $0.previousURL.path] })
+        for file in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) {
+            let name = file.deletingPathExtension().lastPathComponent
+            guard file.pathExtension == "jsonl", name.hasPrefix(prefix), !current.contains(file.path) else { continue }
+            var id = name.dropFirst(prefix.count)
+            if id.hasSuffix(".previous") { id = id.dropLast(".previous".count) }
+            guard UUID(uuidString: String(id)) != nil,
+                  try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
+            try files.removeItem(at: file)
+        }
+    }
+
     public func clear() throws {
         try queue.sync {
             close()
