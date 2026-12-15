@@ -133,20 +133,14 @@ struct TrendChartSummary<Content: View>: View {
     @State private var showingDetails = false
     let detail: String?
     let help: String
-    var compactDetail: String? = nil
+    var expandedDetail: String? = nil
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: zoom.points(1)) {
-            content()
-            HStack(spacing: zoom.points(4)) {
-                ViewThatFits(in: .horizontal) {
-                    Text(detail ?? " ").fixedSize()
-                    Text(compactDetail ?? detail ?? " ").lineLimit(1)
-                }
-                .help(help)
-                .accessibilityHidden(detail == nil)
-                if compactDetail != nil {
+            HStack(spacing: zoom.points(5)) {
+                content()
+                if let expandedDetail {
                     Button {
                         showingDetails.toggle()
                     } label: {
@@ -157,10 +151,13 @@ struct TrendChartSummary<Content: View>: View {
                     .buttonStyle(.plain)
                     .padding(-zoom.points(3))
                     .accessibilityLabel(language.text("统计详情"))
-                    .help(language.text("统计详情"))
+                    .font(.system(size: zoom.points(9.5)))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                    .help(help)
                     .popover(isPresented: $showingDetails) {
                         ScrollView {
-                            Text(verbatim: help)
+                            Text(verbatim: expandedDetail)
                                 .font(zoom.callout)
                                 .foregroundStyle(.primary)
                                 .lineLimit(nil)
@@ -175,8 +172,13 @@ struct TrendChartSummary<Content: View>: View {
                     }
                 }
             }
-            .font(.system(size: zoom.points(9.5)))
-            .foregroundStyle(.secondary)
+            Text(detail ?? " ")
+                .font(.system(size: zoom.points(9.5)))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.9)
+                .help(help)
+                .accessibilityHidden(detail == nil)
         }
     }
 }

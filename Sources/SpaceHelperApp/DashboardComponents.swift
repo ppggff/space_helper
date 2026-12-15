@@ -701,29 +701,28 @@ struct ChangeView: View {
         let probed = model.activitySources[ActivitySource.allocationProbe.rawValue] ?? 0
         let restricted = model.activitySources[ActivitySource.restricted.rawValue] ?? 0
         let reconciled = model.activityCorrection - probed
-        var statuses: [(short: String, full: String)] = []
-        if model.pastCoverageIncomplete {
-            statuses.append((language.text("覆盖不完整"), language.text("区间覆盖不完整")))
-        } else if !model.uncoveredPaths.isEmpty {
-            statuses.append((language.text("含未覆盖路径"), language.text("当前目录含未覆盖路径")))
+        let sources = [
+            (language.text("对账"), reconciled),
+            (language.text("复测"), probed),
+            (language.text("受限"), restricted)
+        ].compactMap { label, bytes in
+            bytes == 0 ? nil : label + " " + language.signedBytes(bytes)
         }
-        if model.activityGap {
-            statuses.append((language.text("监控中断"), language.text("区间含监控中断")))
-        }
-        if model.activityLimited {
-            statuses.append((language.text("部分汇总"), language.text("部分明细已汇总")))
-        }
-        let warnings = statuses.map(\.short)
-        let notes = statuses.map(\.full) + [
+        let detail = sources.isEmpty ? nil : sources.joined(separator: " · ")
+        let notes = [
+            model.pastCoverageIncomplete ? language.text("区间覆盖不完整")
+                : (model.uncoveredPaths.isEmpty ? nil : language.text("当前目录含未覆盖路径")),
+            model.activityGap ? language.text("区间含监控中断") : nil,
+            model.activityLimited ? language.text("部分明细已汇总") : nil,
             reconciled == 0 ? nil : language.text("其中对账补齐 \(language.signedBytes(reconciled))"),
             probed == 0 ? nil : language.text("复测发现 \(language.signedBytes(probed))"),
             restricted == 0 ? nil : language.text("受限目录 \(language.signedBytes(restricted))")
         ].compactMap { $0 }
-        let compact = warnings.first ?? (notes.isEmpty ? nil : language.text("变化来源"))
-        let detail = warnings.isEmpty ? compact : warnings.joined(separator: " · ")
-        let help = (notes + (probed == 0 ? [] : [language.text("复测差额计入发现时刻，实际变化可能发生在两次读取之间。")])
-                    + Array(model.uncoveredPaths.prefix(20))).joined(separator: "\n")
-        return TrendChartSummary(detail: detail, help: help, compactDetail: compact) {
+        let help = notes.joined(separator: "\n")
+        let expanded = notes + (probed == 0 ? [] : [language.text("复测差额计入发现时刻，实际变化可能发生在两次读取之间。")])
+            + Array(model.uncoveredPaths.prefix(20))
+        return TrendChartSummary(detail: detail, help: help,
+                                 expandedDetail: expanded.isEmpty ? nil : expanded.joined(separator: "\n")) {
             HStack(spacing: zoom.points(5)) {
                 Text(language.text("净变化")).font(zoom.caption2).foregroundStyle(.secondary)
                 Text(model.intervalAvailable ? language.signedBytes(model.intervalChangeBytes) : "—")
