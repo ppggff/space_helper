@@ -24,8 +24,18 @@ public struct ActivityBucket: Codable, Sendable {
 
     private mutating func rebuildChildIndex() {
         childrenByParent.removeAll(keepingCapacity: true)
-        for path in paths.keys {
-            if let parent = PathRules.parentOfNormalizedPath(path) { childrenByParent[parent, default: []].append(path) }
+        for path in paths.keys { linkPath(path) }
+    }
+
+    // A single move can cancel out in every ancestor. Link the missing
+    // intermediate nodes without adding synthetic changes to saved history.
+    private mutating func linkPath(_ path: String) {
+        var child = path
+        while let parent = PathRules.parentOfNormalizedPath(child) {
+            let linked = paths[parent] != nil || childrenByParent[parent] != nil
+            childrenByParent[parent, default: []].append(child)
+            if linked { break }
+            child = parent
         }
     }
 
@@ -38,9 +48,7 @@ public struct ActivityBucket: Codable, Sendable {
     }
 
     mutating func add(_ path: String, bytes: Int64, source: ActivitySource) {
-        if paths[path] == nil, let parent = PathRules.parentOfNormalizedPath(path) {
-            childrenByParent[parent, default: []].append(path)
-        }
+        if paths[path] == nil && childrenByParent[path] == nil { linkPath(path) }
         paths[path, default: 0] += bytes
         if source != .live { sources[source.rawValue, default: [:]][path, default: 0] += bytes }
     }
@@ -243,16 +251,14 @@ package struct DirectoryActivityWindow: Sendable {
         self.net = net
         totals[directory] = net
         for bucket in buckets {
-            if Task.isCancelled { return }
-            for (path, delta) in bucket.paths where path != directory && PathRules.contains(path, under: directory) {
-                // A move within one batch can omit every zero-net ancestor.
-                var item = path
-                while totals[item] == nil, let parent = PathRules.parentOfNormalizedPath(item) {
-                    totals[item] = 0
-                    children[parent, default: []].append(item)
-                    item = parent
+            var stack = [directory]
+            while let parent = stack.popLast() {
+                if Task.isCancelled { return }
+                for child in bucket.children(of: parent) {
+                    if totals[child] == nil { children[parent, default: []].append(child) }
+                    totals[child, default: 0] += bucket.paths[child] ?? 0
+                    if !bucket.children(of: child).isEmpty { stack.append(child) }
                 }
-                totals[path, default: 0] += delta
             }
         }
     }
@@ -262,41 +268,6 @@ package struct DirectoryActivityWindow: Sendable {
         package var remainder = false
         // Only changed, currently indexed files not owned by another row.
         package var remainingTotals: DirectoryTotals? = nil
-    }
-
-    package struct Breakdown: Codable, Equatable, Sendable {
-        package let net: Int64
-        package var files: [String: Int64] = [:]
-        package var historical: Set<String> = []
-        package var unresolved: Int64 { net - files.values.reduce(0, +) }
-    }
-
-    /// Use the original partition, including rows hidden by the direction filter.
-    /// An emitted descendant owns its whole subtree together with its own listed descendants.
-    package func breakdown(at path: String, entries: [String: Entry], in store: IndexStore) -> Breakdown? {
-        guard let entry = entries[path],
-              let root = store.activityRoot(at: path) else { return nil }
-        var result = Breakdown(net: entry.delta)
-        var stack = [(path, root)]
-        while let (parent, node) = stack.popLast() {
-            if Task.isCancelled { return nil }
-            guard !store.accessDenied(at: parent) else { continue }
-            for child in children[parent] ?? [] where entries[child] == nil {
-                if store.accessDenied(at: child) { continue }
-                let change = totals[child] ?? 0
-                let next = store.activityChild(child, of: node)
-                if let next, next.kind == .directory {
-                    if path != directory { stack.append((child, next)) }
-                } else if change != 0, next?.kind == .file {
-                    result.files[child] = change
-                } else if change != 0, path != directory, next == nil, children[child] == nil {
-                    // A retained name may no longer be indexed. Don't claim it is a live file.
-                    result.files[child] = change
-                    result.historical.insert(child)
-                }
-            }
-        }
-        return result
     }
 
     /// Resolve ownership before filtering by sign. A child contributes either
@@ -380,7 +351,7 @@ package struct DirectoryActivityWindow: Sendable {
             guard let parent = PathRules.parentOfNormalizedPath(path) else { continue }
             var up = branches[parent] ?? Branch()
             // A listed directory exhausts its subtree. At the scope root,
-            // keep only direct files, as in breakdown(at:entries:in:).
+            // keep only direct files.
             if output[path] == nil && parent != directory { up.sizes = up.sizes + branch.sizes }
             up.listed += branch.listed
             up.count += branch.count

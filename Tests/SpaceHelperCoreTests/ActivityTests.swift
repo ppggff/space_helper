@@ -474,7 +474,7 @@ extension ActivityTests {
 }
 
 extension ActivityTests {
-    func testDirectoryChangesFindOffsettingBranchesAndAvoidDoubleCounting() throws {
+    func testDirectoryChangesFindOffsettingBranchesAndAvoidDoubleCounting() {
         let start = Date(timeIntervalSince1970: 360_000)
         let history = SpaceActivity(root: "/r", now: start)
         let paths = ["", "/a", "/a/mid", "/a/mid/leaf", "/a/side", "/a/offset",
@@ -504,10 +504,8 @@ extension ActivityTests {
             let rows = window.locate(in: store, minimum: 100)
             XCTAssertEqual(rows.mapValues(\.delta), expected)
             XCTAssertNil(rows["/r/file"])
-            XCTAssertEqual(window.breakdown(at: "/r", entries: rows, in: store)?.files, ["/r/file": 800])
-            let hidden = try XCTUnwrap(window.breakdown(at: "/r/protected", entries: rows, in: store))
-            XCTAssertTrue(hidden.files.isEmpty)
-            XCTAssertEqual(hidden.unresolved, 105)
+            XCTAssertEqual(rows["/r"]?.remainingTotals?.fileCount, 1)
+            XCTAssertNil(rows["/r/protected/stale"])
             XCTAssertEqual(window.net - rows.values.reduce(0) { $0 + $1.delta }, -500)
             let any = window.locate(in: store, minimum: 0)
             XCTAssertEqual(any["/r/sum/one"]?.delta, 60)
@@ -546,18 +544,28 @@ extension ActivityTests {
         XCTAssertEqual(leaves.mapValues(\.delta), ["/r/a/mid/leaf": 110, "/r/lost/sub": -125,
                                                    "/r/a/mid": 160, "/r/a": 140, "/r/lost": -105])
         XCTAssertEqual(branch.net - leaves.values.reduce(0) { $0 + $1.delta }, 35)
-        let detail = try XCTUnwrap(branch.breakdown(at: "/r/a", entries: leaves, in: store))
-        XCTAssertEqual(detail.files, ["/r/a/side/f": 95, "/r/a/offset/up/f": 95, "/r/a/direct": -50])
-        XCTAssertEqual(detail.historical, Set(detail.files.keys))
-        XCTAssertEqual(detail.net, 140)
-        XCTAssertEqual(detail.unresolved, 0)
-        let grouped = try XCTUnwrap(dispersed.breakdown(at: "/r/a",
-            entries: dispersed.locate(in: store, minimum: 100), in: store))
-        XCTAssertEqual(grouped.files.count, 3)
-        XCTAssertEqual(grouped.unresolved, 0)
+        let inner = mixed.directoryWindow(directory: "/r/a", interval: 3600, now: start + 2)
+        XCTAssertEqual(inner.locate(in: store, minimum: 100).mapValues(\.delta),
+                       ["/r/a/mid/leaf": 110, "/r/a/mid": 160])
     }
 
-    func testRapidDetailIncludesSmallFilesOfBothSignsAndKeepsUnresolvedHistorySeparate() throws {
+    func testRapidWindowIncludesImplicitBranchesExactlyOnceAfterArchiveRestore() throws {
+        var bucket = ActivityBucket()
+        bucket.add("/r/a/b/up", bytes: 120, source: .live)
+        bucket.add("/r/a/b/down", bytes: -120, source: .live)
+        for var copy in [bucket, try JSONDecoder().decode(ActivityBucket.self, from: JSONEncoder().encode(bucket))] {
+            XCTAssertEqual(copy.children(of: "/r"), ["/r/a"])
+            XCTAssertEqual(copy.children(of: "/r/a"), ["/r/a/b"])
+            XCTAssertNil(copy.paths["/r/a/b"])
+            copy.add("/r/a/b", bytes: 10, source: .live)
+            copy.add("/r/a", bytes: 10, source: .live)
+            XCTAssertEqual(copy.children(of: "/r"), ["/r/a"])
+            XCTAssertEqual(copy.children(of: "/r/a"), ["/r/a/b"])
+            XCTAssertEqual(copy.children(of: "/r/a/b").count, 2)
+        }
+    }
+
+    func testRapidScopeKeepsTheSameMinimumAndDoesNotReturnSiblingRows() {
         let start = Date(timeIntervalSince1970: 360_000)
         let history = SpaceActivity(root: "/r", now: start)
         let paths = ["/r", "/r/a", "/r/a/sub", "/r/a/sub/large", "/r/a/sub/small",
@@ -573,17 +581,13 @@ extension ActivityTests {
         let window = history.directoryWindow(directory: "/r", interval: 60, now: start + 2)
         let entries = window.locate(in: store, minimum: 100)
         XCTAssertEqual(entries.mapValues(\.delta), ["/r/a": 150, "/r/a/sub/large": -700])
-        let detail = try XCTUnwrap(window.breakdown(at: "/r/a", entries: entries, in: store))
-        XCTAssertEqual(detail.files, ["/r/a/sub/small": 15, "/r/a/first": 80, "/r/a/second": 70, "/r/a/third": -40])
-        XCTAssertTrue(detail.historical.isEmpty)
-        XCTAssertEqual(detail.unresolved, 25)
-        XCTAssertEqual(detail.net, 150)
+        let inside = history.directoryWindow(directory: "/r/a", interval: 60, now: start + 2)
+        XCTAssertEqual(inside.locate(in: store, minimum: 100).mapValues(\.delta), ["/r/a": 110, "/r/a/sub/large": -700])
+        XCTAssertEqual(inside.locate(in: store, minimum: 200).mapValues(\.delta), ["/r/a/sub/large": -700])
         XCTAssertEqual(entries["/r/a"]?.remainingTotals?.fileCount, 4)
-        XCTAssertEqual(window.breakdown(at: "/r/a/sub/large", entries: entries, in: store)?.files,
-                       ["/r/a/sub/large/item": -700])
     }
 
-    func testRapidFilesBelongToOneDirectoryAndAreVisibleInDetails() throws {
+    func testRapidFilesBelongToOneDirectoryAfterNavigation() {
         let start = Date(timeIntervalSince1970: 360_000)
         let history = SpaceActivity(root: "/r", now: start)
         let names = ["", "/v", "/v/lib", "/v/res", "/v/more", "/v/bin", "/v/lib/a",
@@ -605,12 +609,12 @@ extension ActivityTests {
         XCTAssertEqual(rows["/r/v"]?.remainingTotals?.logicalSize, 1000)
         XCTAssertEqual(rows["/r/v"]?.remainingTotals?.fileCount, 5)
         XCTAssertEqual(rows["/r"]?.remainingTotals?.fileCount, 2)
-        let detail = try XCTUnwrap(window.breakdown(at: "/r/v", entries: rows, in: store))
-        XCTAssertEqual(detail.files, ["/r/v/res/one": 70, "/r/v/more/two": 60, "/r/v/small": 5,
-                                      "/r/v/bin": 542, "/r/v/shrunk": -100])
-        XCTAssertEqual(window.breakdown(at: "/r/v/lib", entries: rows, in: store)?.files, ["/r/v/lib/a": 110])
-        XCTAssertEqual(detail.unresolved, 0)
-        XCTAssertEqual(window.breakdown(at: "/r", entries: rows, in: store)?.files, ["/r/a": 80, "/r/b": 30])
+        let nested = history.directoryWindow(directory: "/r/v", interval: 60, now: start + 2)
+        XCTAssertEqual(nested.locate(in: store, minimum: 100).mapValues(\.delta),
+                       ["/r/v": 447, "/r/v/lib": 110])
+        XCTAssertEqual(nested.net, 687)
+        XCTAssertEqual(history.directoryWindow(directory: "/r/v/lib", interval: 60, now: start + 2)
+            .locate(in: store, minimum: 100).mapValues(\.delta), ["/r/v/lib": 110])
         let all = window.locate(in: store, minimum: 0)
         XCTAssertEqual(all.mapValues(\.delta), ["/r": 110, "/r/v": 447, "/r/v/lib": 110,
                                                "/r/v/res": 70, "/r/v/more": 60])

@@ -172,9 +172,13 @@ import SpaceHelperProtocol
             let rapid = try await first.rapidPage(directory: root, interval: 60, threshold: RapidChangeThreshold(rawValue: 0)!,
                                                   direction: .growth)
             try check(rapid.rows.map(\.id) == [leaf] && (rapid.changes[leaf] ?? 0) > 0, "containing folder only")
-            let details = try await first.rapidPage(directory: root, interval: 60, threshold: RapidChangeThreshold(rawValue: 0)!,
-                                                    direction: .growth, detailPath: leaf)
-            try check(details.breakdown?.files[leaf + "/file"] == rapid.changes[leaf], "file in folder details")
+            first.select(rapid.rows[0].metadata)
+            try await wait("rapid navigation") { first.currentDirectoryPath == leaf && !first.isLoading }
+            let nested = try await first.rapidPage(directory: first.currentDirectoryPath, interval: 60,
+                                                   threshold: RapidChangeThreshold(rawValue: 0)!, direction: .growth)
+            try check(nested.rows.map(\.id) == [leaf] && nested.changes[leaf] == rapid.changes[leaf], "rapid folder scope")
+            first.goBack()
+            try await wait("rapid back") { first.currentDirectoryPath == root && !first.isLoading }
             let large = try await first.rapidPage(directory: root, interval: 60, threshold: .mb500, direction: .all)
             try check(large.rows.isEmpty, "rapid threshold")
             try FileManager.default.removeItem(atPath: branch)

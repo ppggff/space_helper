@@ -3517,10 +3517,9 @@ extension IndexViewModel {
     // page, charts and directory summaries remain single-level queries.
     func rapidPage(directory: String, interval: TimeInterval?, threshold: RapidChangeThreshold,
                    direction: RapidChangeDirection, depth: RapidDepth = .smart,
-                   detailPath: String? = nil, samples: [RestrictedRoot: TreeSize]? = nil) async throws -> RapidChangePage {
+                   samples: [RestrictedRoot: TreeSize]? = nil) async throws -> RapidChangePage {
         if let id = connectedID {
             let reply = try await DailyConnection.send(.init(op: .rapid, id: id, directory: directory, interval: interval,
-                                                             paths: detailPath.map { [$0] } ?? [],
                                                              rapidMinimumMB: threshold.rawValue, rapidDirection: direction, rapidDepth: depth))
             guard reply.root == rootPath, let page = reply.rapid else { throw ServiceFailure.busy }
             return page
@@ -3534,10 +3533,6 @@ extension IndexViewModel {
             return controller.withPresentationStore { store -> RapidChangePage in
                 let located = window.locate(in: store, minimum: threshold.bytes, smart: depth == .smart,
                                             maxDepth: depth.limit)
-                if let detailPath {
-                    let detail = window.breakdown(at: detailPath, entries: located, in: store)
-                    return RapidChangePage(rows: [], changes: [:], breakdown: detail)
-                }
                 let entries = located.filter { direction.includes($0.value.delta) }
                 let deltas = entries.mapValues(\.delta)
                 let other = Set(entries.compactMap { $0.value.remainder ? $0.key : nil })
