@@ -71,7 +71,6 @@ struct RapidChangePage: Codable, Sendable, Equatable {
     let changes: [String: Int64]
     var other: Set<String> = []
     var net: Int64 = 0
-    var summaries: Set<String>? = nil
     var breakdown: DirectoryActivityWindow.Breakdown? = nil
 
     var growth: Int64 { rows.reduce(0) { $0 + max(0, changes[$1.id] ?? 0) } }
@@ -210,17 +209,6 @@ struct RapidChangeFilters: View {
     let model: IndexViewModel
     @Binding var threshold: RapidChangeThreshold
     @Binding var direction: RapidChangeDirection
-    @Binding var depth: RapidDepth
-
-    private func depthButton(_ item: RapidDepth) -> some View {
-        Button { depth = item } label: {
-            if depth == item {
-                Label(item.label(language), systemImage: "checkmark")
-            } else {
-                Text(item.label(language))
-            }
-        }
-    }
 
     var body: some View {
         HStack(spacing: zoom.points(6)) {
@@ -228,24 +216,6 @@ struct RapidChangeFilters: View {
                 get: { threshold.rawValue },
                 set: { if let value = RapidChangeThreshold(rawValue: $0) { threshold = value } }
             ))
-            Menu {
-                ForEach([RapidDepth.smart, .deepest], id: \.self) { item in
-                    depthButton(item)
-                }
-                Menu(language.text("限制层级")) {
-                    ForEach(RapidDepth.allCases.filter { $0.limit != nil }, id: \.self) { item in
-                        depthButton(item)
-                    }
-                }
-            } label: {
-                Text(depth.label(language))
-            }
-            .controlSize(zoom.smallControl)
-            .fixedSize()
-            .accessibilityLabel(language.text("定位深度"))
-            .accessibilityValue(depth.label(language))
-            .accessibilityIdentifier("rapid-change-depth")
-            .help(language.text("智能模式合并分散的小项。最深模式保留达标的最深目录。限制层级从当前目录的下一层开始计算。"))
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: zoom.points(3)) {
                     ForEach(RapidChangeDirection.allCases, id: \.self) { choice in
@@ -308,7 +278,7 @@ struct RapidDetailView: View {
                     Label(language.text("返回"), systemImage: "chevron.left")
                 }
                 .accessibilityIdentifier("rapid-detail-back")
-                Text(language.text("剩余变化明细")).font(zoom.caption.weight(.semibold))
+                Text(language.text("目录变化明细")).font(zoom.caption.weight(.semibold))
                 Spacer(minLength: 0)
                 if model.currentDirectoryPath != path {
                     Button(language.text("进入目录")) {
@@ -326,7 +296,7 @@ struct RapidDetailView: View {
                     : ActivityBrowser.ordered(detail.files, by: sort)
                 FileListSectionHeading(title: language.text("净变化") + " " + language.signedBytes(detail.net),
                                        count: language.text("\(rows.count) 项"))
-                    .help(language.text("不限制大小和方向，已扣除单独列出的文件和子目录变化。"))
+                    .help(language.text("不限制大小和方向，已扣除单独列出的子目录变化。"))
                 if detail.unresolved != 0 {
                     Text(language.text("无法定位到文件的净额 \(language.signedBytes(detail.unresolved))"))
                         .font(zoom.formDetail).foregroundStyle(.secondary)

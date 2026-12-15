@@ -171,7 +171,10 @@ import SpaceHelperProtocol
             try await wait("deep change") { first.totals.fileCount == expected + 1 }
             let rapid = try await first.rapidPage(directory: root, interval: 60, threshold: RapidChangeThreshold(rawValue: 0)!,
                                                   direction: .growth)
-            try check(rapid.rows.map(\.id) == [leaf + "/file"] && (rapid.changes[leaf + "/file"] ?? 0) > 0, "changed file only")
+            try check(rapid.rows.map(\.id) == [leaf] && (rapid.changes[leaf] ?? 0) > 0, "containing folder only")
+            let details = try await first.rapidPage(directory: root, interval: 60, threshold: RapidChangeThreshold(rawValue: 0)!,
+                                                    direction: .growth, detailPath: leaf)
+            try check(details.breakdown?.files[leaf + "/file"] == rapid.changes[leaf], "file in folder details")
             let large = try await first.rapidPage(directory: root, interval: 60, threshold: .mb500, direction: .all)
             try check(large.rows.isEmpty, "rapid threshold")
             try FileManager.default.removeItem(atPath: branch)

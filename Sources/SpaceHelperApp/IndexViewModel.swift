@@ -3539,12 +3539,11 @@ extension IndexViewModel {
                     return RapidChangePage(rows: [], changes: [:], breakdown: detail)
                 }
                 let entries = located.filter { direction.includes($0.value.delta) }
-                let summaries = Set(entries.compactMap { $0.value.kind == .summary ? $0.key : nil })
                 let deltas = entries.mapValues(\.delta)
                 let other = Set(entries.compactMap { $0.value.remainder ? $0.key : nil })
                 var rows = deltas.keys.compactMap { path -> SearchResult? in
-                    guard let metadata = store.record(at: path) else { return nil }
-                    return SearchResult(metadata: metadata, totals: metadata.kind == .directory ? store.totals(at: path) : nil)
+                    guard let metadata = store.record(at: path), metadata.kind == .directory else { return nil }
+                    return SearchResult(metadata: metadata, totals: store.totals(at: path))
                 }
                 if let samples, !samples.isEmpty, !rows.isEmpty {
                     let overlay = Overlay(store: store, samples: samples, excluding: exclusions)
@@ -3555,8 +3554,7 @@ extension IndexViewModel {
                 for i in rows.indices where other.contains(rows[i].id) {
                     rows[i] = SearchResult(metadata: rows[i].metadata, totals: entries[rows[i].id]?.remainingTotals)
                 }
-                return RapidChangePage(rows: rows, changes: deltas, other: other, net: window.net,
-                                       summaries: summaries)
+                return RapidChangePage(rows: rows, changes: deltas, other: other, net: window.net)
             }
         }
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }

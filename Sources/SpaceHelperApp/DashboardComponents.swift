@@ -845,13 +845,11 @@ struct DirectoryTableView: View {
                             RapidChangeList(model: model, threshold: threshold, direction: direction, depth: depth,
                                             sort: rapidChangeSort, selection: $rapidDetail) { page in
                                 fileTable(page.rows, changes: page.changes, compact: compact, isSearching: false,
-                                          showsRapid: true, total: total, isPreview: false, other: page.other,
-                                          summaries: page.summaries ?? [])
+                                          showsRapid: true, total: total, isPreview: false, other: page.other)
                             }
                             .id(model.trendIdentity + [String(threshold.rawValue), direction.rawValue, String(depth.rawValue)])
                             if rapidDetail == nil {
-                                RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection,
-                                                   depth: rapidChangeDepth)
+                                RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection)
                             }
                         }
                     } else {
@@ -886,8 +884,7 @@ struct DirectoryTableView: View {
     }
 
     private func fileTable(_ results: [SearchResult], changes: [String: Int64], compact: Bool, isSearching: Bool,
-                           showsRapid: Bool, total: Int64, isPreview: Bool, other: Set<String> = [],
-                           summaries: Set<String> = []) -> some View {
+                           showsRapid: Bool, total: Int64, isPreview: Bool, other: Set<String> = []) -> some View {
         return VStack(spacing: 0) {
             HStack {
                 sortButton(.name, showsRapid: showsRapid).frame(maxWidth: .infinity, alignment: .leading)
@@ -928,8 +925,8 @@ struct DirectoryTableView: View {
                                         isSelected: model.locatedPath == result.id,
                                         searchLocation: isSearching ? model.relativePath(result.id) : nil,
                                         searchHighlight: isSearching ? model.searchHighlights[result.id] : nil,
-                                        showsRapid: showsRapid, isRemainder: remainder,
-                                        detailSelection: (remainder || summaries.contains(result.id)) ? $rapidDetail : nil
+                                        isRemainder: remainder,
+                                        detailSelection: showsRapid ? $rapidDetail : nil
                                     ).equatable()
                                 }
                             }
@@ -942,7 +939,7 @@ struct DirectoryTableView: View {
             }
             .overlay(alignment: .topLeading) {
                 if results.isEmpty && (isPreview || !isSearching || !model.isLoading) {
-                    Text(language.text(showsRapid ? "没有达到门槛的文件或目录" : isSearching ? "没有匹配的文件" : "当前目录为空"))
+                    Text(language.text(showsRapid ? "没有达到门槛的目录" : isSearching ? "没有匹配的文件" : "当前目录为空"))
                         .font(zoom.caption).foregroundStyle(.secondary).padding(.top, zoom.points(5))
                 }
             }
@@ -963,7 +960,6 @@ private struct DirectoryRowView: View, Equatable {
     let isSelected: Bool
     let searchLocation: String?
     let searchHighlight: FileSearchHighlight?
-    var showsRapid = false
     var isRemainder = false
     var detailSelection: Binding<SearchResult?>? = nil
     var isPreview = false
@@ -975,7 +971,7 @@ private struct DirectoryRowView: View, Equatable {
         lhs.result == rhs.result && lhs.model === rhs.model && lhs.compact == rhs.compact && lhs.isPreview == rhs.isPreview
             && lhs.share == rhs.share && lhs.delta == rhs.delta && lhs.isSelected == rhs.isSelected
             && lhs.searchLocation == rhs.searchLocation && lhs.searchHighlight == rhs.searchHighlight
-            && lhs.showsRapid == rhs.showsRapid && lhs.isRemainder == rhs.isRemainder
+            && lhs.isRemainder == rhs.isRemainder
             && (lhs.detailSelection != nil) == (rhs.detailSelection != nil)
     }
 
@@ -991,7 +987,7 @@ private struct DirectoryRowView: View, Equatable {
     }
 
     @ViewBuilder private var rowName: some View {
-        if showsRapid {
+        if detailSelection != nil {
             let base = model.currentDirectoryPath == "/" ? "/" : model.currentDirectoryPath + "/"
             let path = result.id.hasPrefix(base) ? String(result.id.dropFirst(base.count)) : result.id
             Text(verbatim: result.id == model.currentDirectoryPath ? language.text("当前目录") : path)
@@ -1044,9 +1040,8 @@ private struct DirectoryRowView: View, Equatable {
         let allocated = missing ? "—" : language.bytes(result.displayAllocatedSize)
         let row = VStack(spacing: zoom.points(2)) {
             HStack {
-                Image(systemName: detailSelection != nil ? "square.stack.fill" :
-                        (result.metadata.kind == .directory ? "folder.fill" : "doc"))
-                    .foregroundStyle(detailSelection == nil && result.metadata.kind == .directory ? .yellow : .secondary)
+                Image(systemName: result.metadata.kind == .directory ? "folder.fill" : "doc")
+                    .foregroundStyle(result.metadata.kind == .directory ? .yellow : .secondary)
                     .frame(width: zoom.points(14))
                 rowName.frame(maxWidth: .infinity, alignment: .leading)
                 Text(allocated).frame(width: zoom.points(72), alignment: .trailing)
@@ -1101,8 +1096,8 @@ private struct DirectoryRowView: View, Equatable {
                 .onHover { hovering = $0 }
                 .help(detailSelection == nil ? dedupTooltip(allocated: allocated) :
                     result.id + "\n" + language.text(isRemainder
-                        ? "查看剩余变化明细。大小和文件数只统计仍在索引中的剩余变化文件。"
-                        : "查看剩余变化明细"))
+                        ? "查看目录变化明细。大小和文件数只统计仍在索引中且未单列到子目录的变化文件。"
+                        : "查看目录变化明细"))
                 .onTapGesture { if startsBrowseClick() { activateRow() } }
                 .accessibilityAction { activateRow() }
                 .accessibilityAddTraits(isSelected ? .isSelected : [])

@@ -495,7 +495,7 @@ extension ActivityTests {
                        source: .live, now: start + 65)
         store.recordScanCoverage(excludedPaths: [], issues: [.init(path: "/r/protected", code: EACCES)], since: 1)
         let expected: [String: Int64] = ["/r/a/mid/leaf": 120, "/r/a/side": 100, "/r/sum": 120,
-                                         "/r/lost/sub": -200, "/r/protected": 105, "/r/file": 800,
+                                         "/r/lost/sub": -200, "/r/protected": 105, "/r": 800,
                                          "/r/a/offset/up": 991, "/r/a/offset/down": -991,
                                          "/r/b/plus": 300, "/r/b/minus": -300,
                                          "/r/small/up": 555, "/r/small/down": -456]
@@ -503,9 +503,8 @@ extension ActivityTests {
             let window = history.directoryWindow(directory: "/r", interval: interval, now: start + 70)
             let rows = window.locate(in: store, minimum: 100)
             XCTAssertEqual(rows.mapValues(\.delta), expected)
-            XCTAssertEqual(rows["/r/file"]?.kind, .file)
-            XCTAssertNil(rows["/r"])
-            XCTAssertEqual(rows["/r/protected"]?.kind, .summary)
+            XCTAssertNil(rows["/r/file"])
+            XCTAssertEqual(window.breakdown(at: "/r", entries: rows, in: store)?.files, ["/r/file": 800])
             let hidden = try XCTUnwrap(window.breakdown(at: "/r/protected", entries: rows, in: store))
             XCTAssertTrue(hidden.files.isEmpty)
             XCTAssertEqual(hidden.unresolved, 105)
@@ -573,17 +572,18 @@ extension ActivityTests {
                         "/r/a/second": 70, "/r/a/third": -40, "/r/a": 25], source: .live, now: start + 1)
         let window = history.directoryWindow(directory: "/r", interval: 60, now: start + 2)
         let entries = window.locate(in: store, minimum: 100)
-        XCTAssertEqual(entries.mapValues(\.delta), ["/r/a": 150, "/r/a/sub/large/item": -700])
+        XCTAssertEqual(entries.mapValues(\.delta), ["/r/a": 150, "/r/a/sub/large": -700])
         let detail = try XCTUnwrap(window.breakdown(at: "/r/a", entries: entries, in: store))
         XCTAssertEqual(detail.files, ["/r/a/sub/small": 15, "/r/a/first": 80, "/r/a/second": 70, "/r/a/third": -40])
         XCTAssertTrue(detail.historical.isEmpty)
         XCTAssertEqual(detail.unresolved, 25)
         XCTAssertEqual(detail.net, 150)
         XCTAssertEqual(entries["/r/a"]?.remainingTotals?.fileCount, 4)
-        XCTAssertNil(window.breakdown(at: "/r/a/sub/large", entries: entries, in: store))
+        XCTAssertEqual(window.breakdown(at: "/r/a/sub/large", entries: entries, in: store)?.files,
+                       ["/r/a/sub/large/item": -700])
     }
 
-    func testRapidFilesAreNeverFoldedBackIntoSummaries() throws {
+    func testRapidFilesBelongToOneDirectoryAndAreVisibleInDetails() throws {
         let start = Date(timeIntervalSince1970: 360_000)
         let history = SpaceActivity(root: "/r", now: start)
         let names = ["", "/v", "/v/lib", "/v/res", "/v/more", "/v/bin", "/v/lib/a",
@@ -600,19 +600,20 @@ extension ActivityTests {
                        source: .live, now: start + 1)
         let window = history.directoryWindow(directory: "/r", interval: 60, now: start + 2)
         let rows = window.locate(in: store, minimum: 100)
-        XCTAssertEqual(rows.mapValues(\.delta), ["/r/v/bin": 542, "/r/v/lib/a": 110, "/r/v/shrunk": -100,
-                                                "/r/v": 135, "/r": 110])
-        XCTAssertEqual(rows["/r/v"]?.remainingTotals?.allocatedSize, 240)
-        XCTAssertEqual(rows["/r/v"]?.remainingTotals?.logicalSize, 600)
-        XCTAssertEqual(rows["/r/v"]?.remainingTotals?.fileCount, 3)
+        XCTAssertEqual(rows.mapValues(\.delta), ["/r/v/lib": 110, "/r/v": 577, "/r": 110])
+        XCTAssertEqual(rows["/r/v"]?.remainingTotals?.allocatedSize, 400)
+        XCTAssertEqual(rows["/r/v"]?.remainingTotals?.logicalSize, 1000)
+        XCTAssertEqual(rows["/r/v"]?.remainingTotals?.fileCount, 5)
         XCTAssertEqual(rows["/r"]?.remainingTotals?.fileCount, 2)
         let detail = try XCTUnwrap(window.breakdown(at: "/r/v", entries: rows, in: store))
-        XCTAssertEqual(detail.files, ["/r/v/res/one": 70, "/r/v/more/two": 60, "/r/v/small": 5])
+        XCTAssertEqual(detail.files, ["/r/v/res/one": 70, "/r/v/more/two": 60, "/r/v/small": 5,
+                                      "/r/v/bin": 542, "/r/v/shrunk": -100])
+        XCTAssertEqual(window.breakdown(at: "/r/v/lib", entries: rows, in: store)?.files, ["/r/v/lib/a": 110])
         XCTAssertEqual(detail.unresolved, 0)
         XCTAssertEqual(window.breakdown(at: "/r", entries: rows, in: store)?.files, ["/r/a": 80, "/r/b": 30])
         let all = window.locate(in: store, minimum: 0)
-        XCTAssertEqual(all.count, 8)
-        XCTAssertTrue(all.values.allSatisfy { $0.kind == .file })
+        XCTAssertEqual(all.mapValues(\.delta), ["/r": 110, "/r/v": 447, "/r/v/lib": 110,
+                                               "/r/v/res": 70, "/r/v/more": 60])
         XCTAssertEqual(all.values.reduce(0) { $0 + $1.delta }, window.net)
         let limited = window.locate(in: store, minimum: 100, smart: false, maxDepth: 1)
         XCTAssertEqual(limited["/r/v"]?.delta, 687)
@@ -622,6 +623,8 @@ extension ActivityTests {
         spread.record(["/r/v/lib/a": 110, "/r/v/res/one": 70, "/r/v/more/two": 60],
                       source: .live, now: start + 1)
         let smart = spread.directoryWindow(directory: "/r", interval: 60, now: start + 2)
-        XCTAssertEqual(smart.locate(in: store, minimum: 100).mapValues(\.delta), ["/r/v/lib/a": 110, "/r/v": 130])
+        XCTAssertEqual(smart.locate(in: store, minimum: 100).mapValues(\.delta), ["/r/v": 240])
+        XCTAssertEqual(smart.locate(in: store, minimum: 100, smart: false).mapValues(\.delta),
+                       ["/r/v/lib": 110, "/r/v": 130])
     }
 }
