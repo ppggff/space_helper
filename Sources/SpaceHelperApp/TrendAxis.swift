@@ -9,6 +9,8 @@ struct TrendAxis: Equatable {
     let initialMB: Int
     var span: Double { upper - lower }
     static let labelWidth: CGFloat = 45
+    // Long ticks can use the card's inner padding without moving the plot.
+    static let gutterWidth: CGFloat = labelWidth - 8
     static let labelGap: CGFloat = 6
     static let verticalInset: CGFloat = 8
 

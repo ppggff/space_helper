@@ -62,7 +62,7 @@ struct TrendAxisMenu: View {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .controlSize(zoom.miniControl)
+        .controlSize(zoom.smallControl)
         .fixedSize()
         .opacity(hovering || editing || contrast == .increased ? 1 : 0.5)
         .onHover { hovering = $0 }

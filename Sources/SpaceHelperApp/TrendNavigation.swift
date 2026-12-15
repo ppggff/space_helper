@@ -107,7 +107,7 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
             HStack(spacing: 0) {
                 if let initialMB {
                     TrendAxisMenu(kind: kind, initialMB: initialMB)
-                        .frame(width: zoom.points(TrendAxis.labelWidth), alignment: .trailing)
+                        .frame(width: zoom.points(TrendAxis.gutterWidth), alignment: .trailing)
                         .frame(maxHeight: .infinity, alignment: .bottom)
                         .padding(.trailing, zoom.points(TrendAxis.labelGap))
                 }
