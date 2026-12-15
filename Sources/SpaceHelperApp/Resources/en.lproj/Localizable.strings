@@ -336,13 +336,10 @@
 "定位深度" = "Depth";
 "限制层级" = "Limit Depth";
 "当前目录" = "Current Folder";
-"本层文件" = "Direct files";
-"汇总" = "Grouped";
 "已列增长 %@ · 缩小 %@" = "Listed growth %@ · Shrinkage %@";
 "智能模式合并分散的小项。最深模式保留达标的最深目录。限制层级从当前目录的下一层开始计算。" = "Smart groups dispersed changes. Deepest finds the deepest matching folders. Depth starts at the immediate subfolders.";
 "已列净额 %@ · 未列净额 %@" = "Listed net %@ · Unlisted net %@";
 "未列净额包括未通过筛选的变化和无法单独定位的记录。" = "Includes filtered changes and changes without separate detail.";
-"该目录扣除已深入统计的子目录后的净变化，包括小项、文件和只保留汇总的变化。" = "Net change after subtracting the subfolders traced below this folder. Includes smaller items, files, and changes with only a summary.";
 "/ 进入搜索，Esc 离开。名称和目录可以用空格或 / 组合。" = "Press / to focus search or Esc to leave it. Combine name and folder terms with spaces or /.";
 "硬链接数 %u" = "Hard Links: %u";
 "%@（%d）" = "%@ (%d)";

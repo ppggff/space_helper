@@ -3543,8 +3543,7 @@ extension IndexViewModel {
                     let overlay = Overlay(store: store, samples: samples, excluding: exclusions)
                     rows = overlay.rows(rows, store: store)
                 }
-                return RapidChangePage(rows: rows, changes: deltas, other: other, net: window.net,
-                                       kinds: entries.mapValues(\.kind))
+                return RapidChangePage(rows: rows, changes: deltas, other: other, net: window.net)
             }
         }
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }

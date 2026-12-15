@@ -71,7 +71,6 @@ struct RapidChangePage: Codable, Sendable, Equatable {
     let changes: [String: Int64]
     var other: Set<String> = []
     var net: Int64 = 0
-    var kinds: [String: DirectoryChangeKind]? = nil
 
     var growth: Int64 { rows.reduce(0) { $0 + max(0, changes[$1.id] ?? 0) } }
     var shrinkage: Int64 { rows.reduce(0) { $0 + min(0, changes[$1.id] ?? 0) } }
@@ -96,7 +95,7 @@ struct RapidChangePage: Codable, Sendable, Equatable {
             }
             return lhs.id < rhs.id
         }
-        return Self(rows: sorted, changes: changes, other: other, net: net, kinds: kinds)
+        return Self(rows: sorted, changes: changes, other: other, net: net)
     }
 }
 

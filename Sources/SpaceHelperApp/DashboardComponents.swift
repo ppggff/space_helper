@@ -844,7 +844,7 @@ struct DirectoryTableView: View {
                             RapidChangeList(model: model, threshold: threshold, direction: direction, depth: depth,
                                             sort: rapidChangeSort) { page in
                                 fileTable(page.rows, changes: page.changes, compact: compact, isSearching: false,
-                                          showsRapid: true, total: total, isPreview: false, other: page.other, kinds: page.kinds ?? [:])
+                                          showsRapid: true, total: total, isPreview: false, other: page.other)
                             }
                             .id(model.trendIdentity + [String(threshold.rawValue), direction.rawValue, String(depth.rawValue)])
                             RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection,
@@ -878,8 +878,7 @@ struct DirectoryTableView: View {
     }
 
     private func fileTable(_ results: [SearchResult], changes: [String: Int64], compact: Bool, isSearching: Bool,
-                           showsRapid: Bool, total: Int64, isPreview: Bool, other: Set<String> = [],
-                           kinds: [String: DirectoryChangeKind] = [:]) -> some View {
+                           showsRapid: Bool, total: Int64, isPreview: Bool, other: Set<String> = []) -> some View {
         return VStack(spacing: 0) {
             HStack {
                 sortButton(.name, showsRapid: showsRapid).frame(maxWidth: .infinity, alignment: .leading)
@@ -913,7 +912,7 @@ struct DirectoryTableView: View {
                             LazyVStack(spacing: 0) {
                                 ForEach(results) { result in
                                     if other.contains(result.id) {
-                                        otherChangesRow(result, kind: kinds[result.id], delta: changes[result.id] ?? 0)
+                                        otherChangesRow(result, delta: changes[result.id] ?? 0)
                                     } else {
                                         DirectoryRowView(
                                             result: result, model: model, compact: compact,
@@ -922,7 +921,7 @@ struct DirectoryTableView: View {
                                             isSelected: model.locatedPath == result.id,
                                             searchLocation: isSearching ? model.relativePath(result.id) : nil,
                                             searchHighlight: isSearching ? model.searchHighlights[result.id] : nil,
-                                            rapidMode: showsRapid ? directoryMode : nil, rapidKind: kinds[result.id]
+                                            showsRapid: showsRapid
                                         ).equatable()
                                     }
                                 }
@@ -944,26 +943,28 @@ struct DirectoryTableView: View {
         }
     }
 
-    private func otherChangesRow(_ result: SearchResult, kind: DirectoryChangeKind?, delta: Int64) -> some View {
+    private func otherChangesRow(_ result: SearchResult, delta: Int64) -> some View {
         let base = model.currentDirectoryPath == "/" ? "/" : model.currentDirectoryPath + "/"
         let relative = result.id.hasPrefix(base) ? String(result.id.dropFirst(base.count)) : result.id
-        return Button {
-            model.select(result.metadata)
-            directoryMode.wrappedValue = .contents
-        } label: {
-            HStack {
-                Image(systemName: "sum").frame(width: zoom.points(14))
-                Text(language.text(kind == .files ? "本层文件" : "汇总")).fixedSize()
-                Text(verbatim: result.id == model.currentDirectoryPath ? language.text("当前目录") : relative)
-                    .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text(language.signedBytes(delta)).foregroundStyle(MetricView.changeTint(delta))
-                    .frame(width: zoom.points(68), alignment: .trailing)
-            }
-            .font(zoom.caption2).padding(.vertical, zoom.points(6)).contentShape(Rectangle())
+        let isCurrent = result.id == model.currentDirectoryPath
+        let row = HStack {
+            Image(systemName: "folder.fill").foregroundStyle(.yellow).frame(width: zoom.points(14))
+            Text(verbatim: isCurrent ? language.text("当前目录") : relative)
+                .lineLimit(1).truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(language.signedBytes(delta)).foregroundStyle(MetricView.changeTint(delta))
+                .frame(width: zoom.points(68), alignment: .trailing)
         }
-        .buttonStyle(BrowseButtonStyle(tint: .primary))
-        .help(result.id + "\n" + language.text("该目录扣除已深入统计的子目录后的净变化，包括小项、文件和只保留汇总的变化。"))
+        .font(zoom.caption2).padding(.vertical, zoom.points(6)).contentShape(Rectangle())
+        .help(result.id)
+        return Group {
+            if isCurrent {
+                row
+            } else {
+                Button { model.select(result.metadata) } label: { row }
+                    .buttonStyle(BrowseButtonStyle(tint: .primary))
+            }
+        }
     }
 }
 
@@ -978,8 +979,7 @@ private struct DirectoryRowView: View, Equatable {
     let isSelected: Bool
     let searchLocation: String?
     let searchHighlight: FileSearchHighlight?
-    var rapidMode: Binding<DirectoryTableMode>? = nil
-    var rapidKind: DirectoryChangeKind? = nil
+    var showsRapid = false
     var isPreview = false
 
     @Environment(\.colorScheme) private var colorScheme
@@ -989,12 +989,11 @@ private struct DirectoryRowView: View, Equatable {
         lhs.result == rhs.result && lhs.model === rhs.model && lhs.compact == rhs.compact && lhs.isPreview == rhs.isPreview
             && lhs.share == rhs.share && lhs.delta == rhs.delta && lhs.isSelected == rhs.isSelected
             && lhs.searchLocation == rhs.searchLocation && lhs.searchHighlight == rhs.searchHighlight
-            && lhs.rapidKind == rhs.rapidKind && (lhs.rapidMode != nil) == (rhs.rapidMode != nil)
+            && lhs.showsRapid == rhs.showsRapid
     }
 
     private func activateRow() {
         model.select(result.metadata)
-        rapidMode?.wrappedValue = .contents
     }
 
     private func dedupTooltip(allocated: String) -> String {
@@ -1004,7 +1003,7 @@ private struct DirectoryRowView: View, Equatable {
     }
 
     @ViewBuilder private var rowName: some View {
-        if rapidMode != nil {
+        if showsRapid {
             let base = model.currentDirectoryPath == "/" ? "/" : model.currentDirectoryPath + "/"
             let path = result.id.hasPrefix(base) ? String(result.id.dropFirst(base.count)) : result.id
             Text(verbatim: path).lineLimit(1).truncationMode(.middle)
@@ -1058,10 +1057,6 @@ private struct DirectoryRowView: View, Equatable {
                 Image(systemName: result.metadata.kind == .directory ? "folder.fill" : "doc")
                     .foregroundStyle(result.metadata.kind == .directory ? .yellow : .secondary)
                     .frame(width: zoom.points(14))
-                if rapidKind == .summary || rapidKind == .files {
-                    Text(language.text(rapidKind == .files ? "本层文件" : "汇总"))
-                        .font(zoom.caption2).foregroundStyle(.secondary).fixedSize()
-                }
                 rowName.frame(maxWidth: .infinity, alignment: .leading)
                 Text(allocated).frame(width: zoom.points(72), alignment: .trailing)
                 if !compact {
