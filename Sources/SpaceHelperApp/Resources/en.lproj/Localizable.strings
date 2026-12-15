@@ -117,6 +117,11 @@
 "其中对账补齐 %@" = "Includes %@ from reconciliation";
 "部分明细已汇总" = "Some details were rolled up";
 "区间含监控中断" = "Monitoring gaps in this range";
+"覆盖不完整" = "Partial coverage";
+"监控中断" = "Monitoring gaps";
+"部分汇总" = "Some totals only";
+"变化来源" = "Change sources";
+"峰值" = "Peak";
 "区间覆盖不完整" = "Incomplete coverage in this range";
 "当前目录含未覆盖路径" = "This folder contains unscanned paths";
 "查看全部变化" = "View All Changes";

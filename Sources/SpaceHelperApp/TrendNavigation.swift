@@ -98,7 +98,7 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
         }
         let axis = axisRequest?.fitting(browsing ? nil : liveAxis)
         let smaller = browsing ? nil : axis.flatMap { axisRequest?.contraction(from: $0) }
-        VStack(spacing: zoom.points(2)) {
+        VStack(spacing: zoom.points(8)) {
             HStack(alignment: .top, spacing: zoom.points(6)) {
                 summary()
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -129,17 +129,54 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
 
 struct TrendChartSummary<Content: View>: View {
     @Environment(\.interfaceScale) private var zoom
+    @Environment(\.interfaceLanguage) private var language
+    @State private var showingDetails = false
     let detail: String?
     let help: String
+    var compactDetail: String? = nil
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: zoom.points(1)) {
             content()
-            Text(detail ?? " ")
-                .font(zoom.caption2).foregroundStyle(.secondary).lineLimit(1)
+            HStack(spacing: zoom.points(4)) {
+                ViewThatFits(in: .horizontal) {
+                    Text(detail ?? " ").fixedSize()
+                    Text(compactDetail ?? detail ?? " ").lineLimit(1)
+                }
                 .help(help)
                 .accessibilityHidden(detail == nil)
+                if compactDetail != nil {
+                    Button {
+                        showingDetails.toggle()
+                    } label: {
+                        Image(systemName: "info.circle")
+                            .padding(zoom.points(3))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(-zoom.points(3))
+                    .accessibilityLabel(language.text("统计详情"))
+                    .help(language.text("统计详情"))
+                    .popover(isPresented: $showingDetails) {
+                        ScrollView {
+                            Text(verbatim: help)
+                                .font(zoom.callout)
+                                .foregroundStyle(.primary)
+                                .lineLimit(nil)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .frame(width: zoom.points(320))
+                        .frame(maxHeight: zoom.points(260))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(zoom.points(12))
+                    }
+                }
+            }
+            .font(.system(size: zoom.points(9.5)))
+            .foregroundStyle(.secondary)
         }
     }
 }

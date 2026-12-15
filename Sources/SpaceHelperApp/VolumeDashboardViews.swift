@@ -249,7 +249,8 @@ struct VolumeUsageSection: View {
         let change = report.occupiedChange.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) } ?? "—"
         let highest = peak.map { language.bytes($0.occupiedBytes) } ?? "—"
         let notes = [language.text("已用空间变化") + " " + change, language.text("峰值占用") + " " + highest]
-        return TrendChartSummary(detail: notes.joined(separator: " · "),
+        let detail = language.text("变化") + " " + change + " · " + language.text("峰值") + " " + highest
+        return TrendChartSummary(detail: detail,
                                  help: (notes + (peak.map { [sampleTime($0.date)] } ?? [])).joined(separator: " · ")) {
             HStack(spacing: zoom.points(5)) {
                 Text(language.text("已用")).font(zoom.caption2).foregroundStyle(.secondary)
