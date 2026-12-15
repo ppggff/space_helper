@@ -217,6 +217,7 @@ final class DailyHost {
                   !$0.utf8.contains(0) && PathRules.contains($0, under: location.root) }),
               request.search.utf8.count <= 16384 else { throw ServiceFailure.invalid }
         switch request.op {
+        case .directoryCount: response.directEntryCount = try await model.directEntryCount(at: path)
         case .coverage: response.issues = await model.coverageIssues()
         case .calibrate: model.calibrateFromClient(at: request.directory)
         case .clear: model.clearChangeHistory()
@@ -296,6 +297,11 @@ private final class DailyEndpoint: NSObject, NSXPCListenerDelegate, DailyAPI {
                 guard request.count <= 8 * 1024 * 1024 else { throw ServiceFailure.invalid }
                 let value = try JSONDecoder().decode(DailyRequest.self, from: request)
                 output = try await self.host.handle(value)
+                if value.op == .page, value.search.isEmpty, value.acceptsDirectoryBatchV1 == true,
+                   let rows = output.rows, rows.count >= DailyDirectoryBatch.minimumCount {
+                    output.directoryBatchV1 = DailyDirectoryBatch(rows)
+                    output.rows = nil
+                }
             } catch { output = DailyResponse(error: error.localizedDescription) }
             reply((try? JSONEncoder().encode(output)) ?? Data())
         }

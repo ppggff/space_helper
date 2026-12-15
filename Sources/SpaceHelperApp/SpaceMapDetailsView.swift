@@ -60,9 +60,9 @@ struct SpaceMapDetailsView: View {
                         HStack {
                             Spacer()
                             if selected.metadata.kind == .directory {
-                                Button(language.text("进入目录")) { close(); model.open(selected) }
+                                Button(language.text("进入目录")) { model.open(selected) }
                             } else {
-                                Button(language.text("在列表中定位")) { close(); model.locate(selected.metadata) }
+                                Button(language.text("在列表中定位")) { model.locate(selected.metadata, afterOpening: close) }
                             }
                         }
                     }

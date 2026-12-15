@@ -182,7 +182,9 @@ import SpaceHelperProtocol
             let nested = try await first.rapidPage(directory: first.currentDirectoryPath, interval: 60,
                                                    threshold: RapidChangeThreshold(rawValue: 0)!, direction: .growth)
             try check(nested.rows.map(\.id) == [leaf] && nested.changes[leaf] == rapid.changes[leaf], "rapid folder scope")
-            first.goBack()
+            try check(first.directorySwipeDestination(.back, usingHistory: true) == root &&
+                      first.directorySwipeDestination(.back) == branch, "rapid visit vs breadcrumb")
+            first.followHistory(.back)
             try await wait("rapid back") { first.currentDirectoryPath == root && !first.isLoading }
             let large = try await first.rapidPage(directory: root, interval: 60, threshold: .mb500, direction: .all)
             try check(large.rows.isEmpty, "rapid threshold")
@@ -240,6 +242,7 @@ import SpaceHelperProtocol
             try check((history?.rootSession ?? 0) > 0, "change while detached")
             try check(await first.chartHistory(now: Date()) != nil, "chart")
             try check(await first.indexedDirectoryTotals(at: root + "/folder")?.fileCount == 1, "indexed totals")
+            try await verifyLargePage(first, id: id, root: root)
             first.calibrateCurrentDirectory()
             try await wait("calibration") { first.lastCalibrationDirectoryCount > 0 }
             catalog.stopFolderMonitoring()
@@ -249,6 +252,40 @@ import SpaceHelperProtocol
         }
         for save in catalog.beginTermination() { try await save() }
         print("DAILY PASS", action)
+    }
+
+    private static func verifyLargePage(_ model: IndexViewModel, id: UUID, root: String) async throws {
+        let count = DailyDirectoryBatch.minimumCount
+        let staged = qaRoot + "/staged"
+        let target = root + "/wide"
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: staged, withIntermediateDirectories: false)
+        for i in 0..<count { try Data().write(to: URL(fileURLWithPath: staged + "/row-\(i)")) }
+        try fm.moveItem(atPath: staged, toPath: target)
+        try await wait("wide folder") { model.totals.fileCount == count + 3 }
+        let countOnly = try await DailyConnection.send(.init(op: .directoryCount, id: id, directory: target))
+        try check(countOnly.directEntryCount == count && countOnly.rows == nil && countOnly.directoryBatchV1 == nil,
+                  "count-only request returned a listing or an incorrect count")
+        let page = try await DailyConnection.send(.init(op: .page, id: id, directory: target))
+        guard let token = page.directoryToken, page.rows?.count == count else { throw DailyFailure(message: "wide snapshot") }
+        let extra = target + "/extra"
+        try Data([1]).write(to: URL(fileURLWithPath: extra))
+        try await wait("wide edit") { model.totals.fileCount == count + 4 }
+        let request = DailyRequest(op: .page, id: id, directory: target, knownRevision: page.revision,
+                                   knownSession: page.session, knownSupplements: page.supplements, directoryToken: token)
+        let delta = try await DailyConnection.send(request)
+        try check(delta.changedPaths == [extra] && delta.rows?.map(\.id) == [extra], "wide sparse edit")
+        let stale = try await DailyConnection.send(request)
+        try check(stale.changedPaths == nil && stale.rows?.count == count + 1, "expired token fallback")
+        model.openDirectory(target)
+        try await wait("wide navigation") { model.currentDirectoryPath == target && model.results.count == count + 1 }
+        try fm.removeItem(atPath: extra)
+        try await wait("wide removal") { model.results.count == count && !model.results.contains { $0.id == extra } }
+        model.goBack()
+        try await wait("wide back") { model.currentDirectoryPath == root && !model.isLoading }
+        try fm.removeItem(atPath: target)
+        try await wait("wide cleanup") { model.totals.fileCount == 3 }
+        print("DAILY PASS wide page, sparse edit, fallback and deletion")
     }
 
     private static func requireModel(_ catalog: MonitoringCatalog, _ path: String) throws -> IndexViewModel {

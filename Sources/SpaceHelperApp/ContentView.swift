@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import SwiftUI
 import SpaceHelperCore
@@ -77,6 +78,12 @@ struct ContentView: View {
         .padding([.horizontal, .bottom], zoom.points(10))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
+        .onChange(of: ObjectIdentifier(model), initial: true) {
+            model.confirmLargeDirectory = { [weak owner = catalog] path, count in
+                guard let catalog = owner else { return false }
+                return await Self.confirmOpen(path, count: count, language: catalog.interfaceLanguage)
+            }
+        }
         .onChange(of: model.query) { model.refresh() }
         .onChange(of: model.fuzzySearch) { if !model.query.isEmpty { model.refresh() } }
         .onChange(of: model.searchScope) { if !model.query.isEmpty { model.refresh() } }
@@ -95,6 +102,23 @@ struct ContentView: View {
                 AllocationProbeList(location: location, model: model, probes: catalog.allocationProbes).scaleAppSheet()
             }
         }
+    }
+
+    private static func confirmOpen(_ path: String, count: Int, language: InterfaceLanguage) async -> Bool {
+        guard var window = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" && $0.isVisible }) else {
+            return false
+        }
+        // The request may originate inside All Changes or the space map sheet.
+        if let sheet = window.attachedSheet { window = sheet }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = language.text("仍要打开这个超大目录吗？")
+        let number = count.formatted(.number.locale(language.locale))
+        alert.informativeText = language.text("索引中有 \(number) 个直属项目。加载和排序可能需要较长时间。") + "\n\n" + path
+        let cancel = alert.addButton(withTitle: language.text("取消"))
+        alert.addButton(withTitle: language.text("仍然打开"))
+        cancel.keyEquivalent = "\r"
+        return await alert.beginSheetModal(for: window) == .alertSecondButtonReturn
     }
 
     private var dashboard: some View {

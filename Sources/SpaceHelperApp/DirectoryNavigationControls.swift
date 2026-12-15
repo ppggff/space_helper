@@ -295,6 +295,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
     let title: String
     var storageScope: Binding<DashboardStorageScope>? = nil
     var allowsSwipe = true
+    var usesVisitHistory = false
     @ViewBuilder var trailing: Trailing
     @ViewBuilder var content: Content
     @ViewBuilder var preview: (DirectoryPresentation?) -> Preview
@@ -359,6 +360,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
         .onChange(of: model.query.isEmpty) { reset() }
         .onChange(of: reduceMotion) { reset() }
         .onChange(of: allowsSwipe) { reset() }
+        .onChange(of: usesVisitHistory) { reset() }
         .onDisappear(perform: reset)
     }
 
@@ -377,7 +379,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
             guard let source = gestureSource, source == model.currentDirectoryPath, !reduceMotion else { return }
             let direction = DirectorySwipeGesture.Direction(displacement: distance)
             if distance == 0 || slide?.direction != direction {
-                guard distance != 0, let destination = model.directorySwipeDestination(direction) else {
+                guard distance != 0, let destination = model.directorySwipeDestination(direction, usingHistory: usesVisitHistory) else {
                     if slide != nil {
                         slide = nil
                         translation.distance = 0
@@ -386,19 +388,19 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
                 }
                 slide = Slide(destination: destination, direction: direction,
                               incoming: preview(model.directoryPresentation(for: destination)),
-                              preparing: model.canBrowseIndex)
+                              preparing: model.canBrowseIndex && !usesVisitHistory)
             }
             let offset = min(pageTravel, max(-pageTravel, distance))
             if translation.distance != offset { translation.distance = offset }
         case let .ended(direction):
             guard let source = gestureSource, source == model.currentDirectoryPath else { return }
-            guard let direction, let destination = model.directorySwipeDestination(direction) else {
+            guard let direction, let destination = model.directorySwipeDestination(direction, usingHistory: usesVisitHistory) else {
                 settle(at: 0, pageTravel: pageTravel)
                 return
             }
             guard slide?.destination == destination, slide?.direction == direction, !reduceMotion else {
                 reset()
-                model.openDirectory(destination)
+                commit(direction, destination: destination, prepared: nil)
                 return
             }
             slide?.commitsNavigation = true
@@ -416,11 +418,18 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
         withTransaction(transaction) {
             reset()
             guard let page, page.commitsNavigation, shouldNavigate else { return }
-            if let prepared = page.prepared {
-                model.openPreparedDirectory(prepared)
-            } else {
-                model.openDirectory(page.destination)
-            }
+            commit(page.direction, destination: page.destination, prepared: page.prepared)
+        }
+    }
+
+    private func commit(_ direction: DirectorySwipeGesture.Direction, destination: String, prepared: SwipeDestination?) {
+        if usesVisitHistory {
+            guard model.directorySwipeDestination(direction, usingHistory: true) == destination else { return }
+            model.followHistory(direction)
+        } else if let prepared {
+            model.openPreparedDirectory(prepared)
+        } else {
+            model.openDirectory(destination)
         }
     }
 
@@ -480,6 +489,24 @@ extension SelfTest {
         host.layoutSubtreeIfNeeded()
         guard previews <= 1, model.currentDirectoryPath == model.rootPath else {
             throw Failure("The hosted panel did not navigate to the previous directory")
+        }
+        let rapidUpdates = PassthroughSubject<DirectorySwipeUpdate, Never>()
+        let rapid = DashboardSwipePanel(model: model, swipeUpdates: rapidUpdates.eraseToAnyPublisher(),
+                                        title: "Rapid", usesVisitHistory: true, trailing: { EmptyView() },
+                                        content: { Text("Current") }) { _ in Text("History") }
+        let rapidHost = NSHostingView(rootView: rapid.frame(width: 500, height: 300))
+        rapidHost.frame = host.frame
+        rapidHost.layoutSubtreeIfNeeded()
+        let deep = "/fixture/one/two/three"
+        model.openDirectory(deep)
+        for (direction, delta, expected) in [(DirectorySwipeGesture.Direction.back, CGFloat(80), "/fixture"),
+                                             (.forward, -80, deep)] {
+            rapidUpdates.send(.began)
+            rapidUpdates.send(.moved(delta))
+            rapidUpdates.send(.ended(direction))
+            rapidUpdates.send(.began)
+            rapidHost.layoutSubtreeIfNeeded()
+            guard model.currentDirectoryPath == expected else { throw Failure("Rapid swipe did not follow click history") }
         }
         print("SWIPE_RENDERING PASS (120 updates, \(previews) preview builds including release)")
     }

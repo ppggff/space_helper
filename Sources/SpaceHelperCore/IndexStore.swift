@@ -1591,6 +1591,20 @@ public final class IndexStore {
         return (affected, rows)
     }
 
+    /// Count indexed immediate children without allocating a listing or
+    /// decoding child names, sizes, timestamps or descendant records.
+    package func directEntryCount(at path: String) -> Int {
+        guard let parent = activityRoot(at: path) else { return 0 }
+        var child = firstChild(of: parent.id)
+        var total = 0
+        while child >= 0 {
+            let id = UInt32(child)
+            if isLive(id) { total += 1 }
+            child = nextSiblings[Int(id)]
+        }
+        return total
+    }
+
     public func directoryContents(at path: String) -> [SearchResult] {
         guard let id = id(for: path),
               value(.kinds, id, as: UInt8.self) == ItemKind.directory.rawValue else { return [] }

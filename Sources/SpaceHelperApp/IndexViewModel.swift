@@ -234,8 +234,9 @@ final class IndexViewModel {
     var canGoBack: Bool { previousDirectoryPath != nil }
     var canGoForward: Bool { nextDirectoryPath != nil }
 
-    func directorySwipeDestination(_ direction: DirectorySwipeGesture.Direction) -> String? {
+    func directorySwipeDestination(_ direction: DirectorySwipeGesture.Direction, usingHistory: Bool = false) -> String? {
         guard query.isEmpty else { return nil }
+        if usingHistory { return direction == .back ? previousDirectoryPath : nextDirectoryPath }
         // Visit history can revisit the root after a leaf. Swipes follow the displayed breadcrumb.
         let path = directoryTrail.paths(from: rootPath, through: currentDirectoryPath)
         guard let current = path.firstIndex(of: currentDirectoryPath) else { return nil }
@@ -269,6 +270,11 @@ final class IndexViewModel {
     }
 
     var tableResults: [SearchResult] { changeOrderedResults ?? results }
+    static let largeDirectoryThreshold = IndexController.maximumBrowsedDirectoryEntries
+    @ObservationIgnored var confirmLargeDirectory: ((String, Int) async -> Bool)?
+    @ObservationIgnored private var directoryCheck: Task<Void, Never>?
+    private(set) var openingDirectory: String?
+    private(set) var directoryOpenFailed = false
     private(set) var rapidFileVisit: RapidFileVisit?
     private var magnitudeAscending: Bool?
     var tableSortField: DirectorySort {
@@ -313,6 +319,12 @@ final class IndexViewModel {
     var backgroundID: UUID?
     private var connectedID: UUID? { isMonitoring ? backgroundID : nil }
     private var remoteSession: UUID?
+    @ObservationIgnored private var remoteDirectoryToken: UUID?
+    private struct TrackedDirectory {
+        let id = UUID()
+        let token: IndexStore.DirectoryPageToken
+    }
+    @ObservationIgnored private var servedDirectory: TrackedDirectory?
     private(set) var restrictedSizes: [RestrictedRoot: TreeSize] = [:]
     private(set) var restrictedCandidatesForDisplay: Set<RestrictedRoot> = []
     private(set) var restrictedFailures: [RestrictedRoot: RestrictedFailure] = [:]
@@ -902,6 +914,7 @@ final class IndexViewModel {
         guard windowVisible != visible else { return }
         windowVisible = visible
         if !visible {
+            cancelDirectoryCheck()
             displayedPage = nil
             displayedRowOrder = nil
             controller?.releaseNameSearchResources()
@@ -923,6 +936,7 @@ final class IndexViewModel {
 
     func waitForContent(allowPreview: Bool = false) async {
         if !allowPreview || !isScanningFirstIndex { await startupTask?.value }
+        await directoryCheck?.value
         await contentTask?.value
     }
 
@@ -949,7 +963,7 @@ final class IndexViewModel {
         let ascending = sortField != .change && self.ascending
         return DirectoryRowOrder(comparators: [
             field.comparator(ascending: ascending), KeyPathComparator<SearchResult>(\.metadata.path)
-        ])
+        ], allocationAscending: field == .allocated ? ascending : nil)
     }
 
     private func refreshContent(userInitiated: Bool) {
@@ -1074,8 +1088,13 @@ final class IndexViewModel {
     }
 
     func locate(_ record: FileMetadata) {
+        locate(record, afterOpening: nil)
+    }
+
+    func locate(_ record: FileMetadata, afterOpening: (() -> Void)?) {
         let parent = PathRules.parent(of: record.path) ?? rootPath
-        openDirectory(PathRules.contains(parent, under: rootPath) ? parent : rootPath, locating: record.path)
+        navigate(to: PathRules.contains(parent, under: rootPath) ? parent : rootPath,
+                 locating: record.path, prepared: nil, onArrival: afterOpening)
     }
 
     func select(_ record: FileMetadata) {
@@ -1085,15 +1104,69 @@ final class IndexViewModel {
         else { locatedPath = record.path }
     }
 
+    func directEntryCount(at path: String) async throws -> Int {
+        if let id = connectedID {
+            let reply = try await DailyConnection.send(.init(op: .directoryCount, id: id, directory: path))
+            guard reply.root == rootPath, let count = reply.directEntryCount else { throw ServiceFailure.busy }
+            return count
+        }
+        guard let controller else { throw ServiceFailure.busy }
+        return await Task.detached(priority: .userInitiated) {
+            controller.withPresentationStore { $0.directEntryCount(at: path) }
+        }.value
+    }
+
+    private func cancelDirectoryCheck() {
+        directoryCheck?.cancel()
+        directoryCheck = nil
+    }
+
+    // Only explicit window visits ask for approval. A poll, startup restore,
+    // or change to the current directory never pops up another alert.
+    func checkDirectoryOpen(_ path: String, proceed: @escaping () -> Void) {
+        cancelDirectoryCheck()
+        guard let confirmLargeDirectory else { proceed(); return }
+        if openingDirectory != nil {
+            invalidateContentRequest()
+            isLoading = false
+        }
+        let token = generation, source = currentDirectoryPath, search = query
+        directoryCheck = Task { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { directoryCheck = nil } }
+            @MainActor func stillCurrent() -> Bool {
+                !Task.isCancelled && generation == token && windowVisible &&
+                    currentDirectoryPath == source && query == search
+            }
+            do {
+                let count = try await directEntryCount(at: path)
+                guard stillCurrent() else { return }
+                if count >= Self.largeDirectoryThreshold {
+                    guard await confirmLargeDirectory(path, count), stillCurrent() else { return }
+                }
+                proceed()
+            } catch {
+                if stillCurrent() { directoryOpenFailed = true }
+            }
+        }
+    }
+
     // Prepare the destination without changing the visible directory or its live index subscription.
     func prepareSwipe(to path: String) async -> SwipeDestination? {
+        // Do not build a huge page for a gesture that might still be cancelled.
+        // A committed swipe without a preview uses the normal open check.
+        if confirmLargeDirectory != nil {
+            let source = trendIdentity
+            guard let count = try? await directEntryCount(at: path), count < Self.largeDirectoryThreshold,
+                  source == trendIdentity, !Task.isCancelled else { return nil }
+        }
         if let id = connectedID {
             let order = directoryOrder, identity = trendIdentity, interval = changeInterval
             guard windowVisible, query.isEmpty,
                   let page = try? await DailyConnection.send(.init(op: .page, id: id, directory: path, interval: interval.seconds)),
                   let rows = page.rows, let report = page.history, !Task.isCancelled,
                   identity == trendIdentity, order == directoryOrder, connectedID == id else { return nil }
-            let content = DirectoryPresentation(rows: rows.sorted(using: order.comparators), totals: page.directoryTotals,
+            let content = DirectoryPresentation(rows: order.sortedPage(rows), totals: page.directoryTotals,
                                                 uncoveredPaths: page.uncovered, changes: report.children,
                                                 interval: interval, revision: page.revision, order: order)
             return SwipeDestination(path: path, content: content, report: report, sourceIdentity: identity, order: order)
@@ -1115,7 +1188,7 @@ final class IndexViewModel {
                 return (store.directoryContents(at: path), store.totals(at: path), store.uncoveredPaths(under: path), store.revision, false)
             }
             guard let snapshot, !Task.isCancelled else { return nil }
-            let rows = snapshot.4 ? snapshot.0 : snapshot.0.sorted(using: order.comparators)
+            let rows = snapshot.4 ? snapshot.0 : order.sortedPage(snapshot.0)
             let totals = snapshot.1
             let coverage = snapshot.2
             guard !Task.isCancelled else { return nil }
@@ -1136,7 +1209,7 @@ final class IndexViewModel {
 
     func openRapidFiles(_ visit: RapidFileVisit) {
         guard query.isEmpty, visit.directory == currentDirectoryPath else { return }
-        navigate(to: visit.openedRow, locating: nil, prepared: nil) { [weak self] in
+        navigate(to: visit.openedRow, locating: nil, prepared: nil, checkCurrent: true) { [weak self] in
             guard let self else { return }
             rapidFileVisit = visit
             magnitudeAscending = false
@@ -1167,10 +1240,12 @@ final class IndexViewModel {
     }
 
     private func navigate(to path: String, locating item: String?, prepared: SwipeDestination?,
-                          interval: ChangeInterval? = nil, onArrival: (() -> Void)? = nil) {
+                          interval: ChangeInterval? = nil, checkCurrent: Bool = false, onArrival: (() -> Void)? = nil) {
         guard PathRules.contains(path, under: rootPath) else { return }
+        cancelDirectoryCheck()
         guard !query.isEmpty || currentDirectoryPath != path || item != nil else {
             if let onArrival {
+                if checkCurrent { checkDirectoryOpen(path, proceed: onArrival); return }
                 if let interval { changeInterval = interval }
                 onArrival()
             }
@@ -1185,18 +1260,25 @@ final class IndexViewModel {
         visitDirectory(path, locating: item, prepared: prepared, history: history, interval: interval, onArrival: onArrival)
     }
 
-    func goBack() {
-        var history = directoryHistory
-        guard let path = history.back.popLast() else { return }
-        history.forward.append(currentDirectoryPath)
-        visitDirectory(path, history: history)
-    }
+    func goBack() { followHistory(.back) }
+    func goForward() { followHistory(.forward) }
 
-    func goForward() {
+    // A history swipe consumes the same entry as the matching arrow. Opening
+    // the destination as a new visit instead would discard the forward stack.
+    func followHistory(_ direction: DirectorySwipeGesture.Direction) {
         var history = directoryHistory
-        guard let path = history.forward.popLast() else { return }
-        history.back.append(currentDirectoryPath)
-        visitDirectory(path, history: history)
+        let destination: String
+        switch direction {
+        case .back:
+            guard let path = history.back.popLast() else { return }
+            destination = path
+            history.forward.append(currentDirectoryPath)
+        case .forward:
+            guard let path = history.forward.popLast() else { return }
+            destination = path
+            history.back.append(currentDirectoryPath)
+        }
+        visitDirectory(destination, history: history)
     }
 
     private struct RemoteVisit {
@@ -1210,6 +1292,20 @@ final class IndexViewModel {
     private func visitDirectory(_ path: String, locating item: String? = nil, prepared: SwipeDestination? = nil,
                                 history: DirectoryNavigationHistory, interval: ChangeInterval? = nil,
                                 onArrival: (() -> Void)? = nil) {
+        directoryOpenFailed = false
+        cancelDirectoryCheck()
+        let open: () -> Void = { [weak self] in
+            self?.commitVisit(path, locating: item, prepared: prepared, history: history, interval: interval, onArrival: onArrival)
+        }
+        if prepared == nil && (path != currentDirectoryPath || !query.isEmpty) {
+            checkDirectoryOpen(path, proceed: open)
+        } else {
+            open()
+        }
+    }
+
+    private func commitVisit(_ path: String, locating item: String?, prepared: SwipeDestination?,
+                             history: DirectoryNavigationHistory, interval: ChangeInterval?, onArrival: (() -> Void)?) {
         if let id = connectedID, prepared == nil, path != currentDirectoryPath,
            windowVisible, query.isEmpty, hasDirectoryContents {
             // Keep the old breadcrumb, totals, rows and chart together until a
@@ -1281,6 +1377,10 @@ final class IndexViewModel {
     }
 
     private func invalidateContentRequest() {
+        cancelDirectoryCheck()
+        remoteDirectoryToken = nil
+        openingDirectory = nil
+        directoryOpenFailed = false
         queryGeneration &+= 1
         contentTask?.cancel()
         contentTask = nil
@@ -1977,6 +2077,52 @@ extension SearchResult {
 }
 
 fileprivate extension IndexViewModel {
+    static func verifyLargeDirectoryConfirmation() async throws {
+        let root = "/fixture", wide = root + "/wide", limit = largeDirectoryThreshold
+        func item(_ path: String, _ id: Int, _ kind: ItemKind) -> FileMetadata {
+            FileMetadata(path: path, identity: .init(deviceID: 1, fileID: UInt64(id)), physicalDeviceID: 1,
+                         kind: kind, logicalSize: 1, allocatedSize: 1, dataAllocatedSize: 1, linkCount: 1, cloneID: nil,
+                         cloneReferenceCount: 1, flags: 0, extendedFlags: 0, modificationSeconds: 1, modificationNanoseconds: 0)
+        }
+        let files = (0..<limit).map { item(wide + "/row-\($0)", $0 + 3, .file) }
+        let store = IndexStore(rootPath: root, records: [item(root, 1, .directory), item(wide, 2, .directory)] + files)
+        let model = IndexViewModel(snapshotURL: URL(fileURLWithPath: root + "/test.shidx"))
+        model.rootPath = root
+        model.controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: nil)
+        model.activity = SpaceActivity(root: root)
+        var prompts = [Int]()
+        var accept = false
+        model.confirmLargeDirectory = { path, count in
+            prompts.append(count)
+            return path == wide && accept
+        }
+        guard await model.prepareSwipe(to: wide) == nil, prompts.isEmpty else {
+            throw SelfTest.Failure("Swipe preview opened a large folder before release")
+        }
+        let visit = RapidFileVisit(directory: root, interval: .minute, threshold: .mb500, direction: .all,
+                                   depth: .smart, sort: .init(), topRow: nil, openedRow: wide)
+        model.openRapidFiles(visit)
+        await model.waitForContent()
+        guard prompts == [limit], model.currentDirectoryPath == root, model.rapidFileVisit == nil, !model.canGoBack else {
+            throw SelfTest.Failure("Cancelled large directory changed browsing state")
+        }
+        accept = true
+        model.openDirectory(wide)
+        await model.waitForContent()
+        guard model.results.count == limit, prompts == [limit, limit] else {
+            throw SelfTest.Failure("Approved large directory did not open exactly once")
+        }
+        model.goBack()
+        await model.waitForContent()
+        accept = false
+        model.goForward()
+        await model.waitForContent()
+        guard prompts == [limit, limit, limit], model.currentDirectoryPath == root, model.nextDirectoryPath == wide else {
+            throw SelfTest.Failure("Cancelled history navigation lost its target or counted descendants")
+        }
+        print("LARGE_DIRECTORY PASS (direct count, boundary, swipe, cancel, accept, forward history)")
+    }
+
     static func verifyRestrictedCounts() throws {
         let model = IndexViewModel(snapshotURL: FileManager.default.temporaryDirectory.appendingPathComponent("counts.shidx"))
         var status = MonitoringStatus()
@@ -2204,6 +2350,29 @@ enum SelfTest {
         guard reversed == reversedExpected else { throw Failure("Directory sort lost stable ties") }
     }
 
+    private static func verifyDirectoryBatch() throws {
+        let rows = [ItemKind.directory, .file, .symlink, .other].enumerated().map { index, kind in
+            let item = FileMetadata(path: "/fixture/目录-\(index)", identity: .init(deviceID: -7, fileID: .max),
+                                    physicalDeviceID: .max, kind: kind, logicalSize: 32, allocatedSize: 16,
+                                    dataAllocatedSize: 12, linkCount: .max, cloneID: index == 1 ? 0 : nil,
+                                    cloneReferenceCount: 3, flags: .max, extendedFlags: 42,
+                                    modificationSeconds: -42, modificationNanoseconds: 33)
+            return SearchResult(metadata: item, totals: index == 0 ?
+                DirectoryTotals(logicalSize: 10, allocatedSize: 20, fileCount: 3, directoryCount: 4,
+                                uniqueAllocatedSize: 5, freeableSize: 6) : nil)
+        }
+        let encoded = try JSONEncoder().encode(DailyDirectoryBatch(rows))
+        let batch = try JSONDecoder().decode(DailyDirectoryBatch.self, from: encoded)
+        guard try batch.unpack() == rows else { throw Failure("Directory batch changed metadata or totals") }
+        var damaged = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        for bytes in [batch.fields.dropLast(), batch.fields + Data([0])] {
+            damaged["fields"] = bytes.base64EncodedString()
+            let invalid = try JSONDecoder().decode(DailyDirectoryBatch.self, from: JSONSerialization.data(withJSONObject: damaged))
+            guard (try? invalid.unpack()) == nil else { throw Failure("Malformed directory batch accepted") }
+        }
+        print("DIRECTORY_BATCH PASS (metadata, totals, truncated and trailing data)")
+    }
+
     private static func verifyDirectorySwipeBoundaries() throws {
         let root = "/fixture"
         let parent = root + "/parent"
@@ -2236,6 +2405,25 @@ enum SelfTest {
         guard model.directorySwipeDestination(.forward) == nil, !model.hasDirectoryContents else {
             throw Failure("Directory swipes ignored the final level or required loaded contents")
         }
+        let jump = IndexViewModel(snapshotURL: URL(fileURLWithPath: root + "/jump.shidx"))
+        jump.rootPath = root
+        jump.openDirectory(leaf)
+        guard jump.directorySwipeDestination(.back, usingHistory: true) == root,
+              jump.directorySwipeDestination(.back) == parent else {
+            throw Failure("Rapid and breadcrumb navigation did not distinguish a deep jump")
+        }
+        jump.followHistory(.back)
+        guard jump.currentDirectoryPath == root, jump.directorySwipeDestination(.forward, usingHistory: true) == leaf,
+              jump.directorySwipeDestination(.forward) == parent else {
+            throw Failure("A rapid history swipe lost its forward destination")
+        }
+        jump.goForward()
+        jump.goBack()
+        jump.openDirectory(parent)
+        guard jump.currentDirectoryPath == parent, !jump.canGoForward else {
+            throw Failure("A new click retained the old forward branch")
+        }
+        print("RAPID_SWIPE_HISTORY PASS (deep jump, forward, branch, independent breadcrumbs)")
         print("DIRECTORY_SWIPE_BOUNDARIES PASS (root, deepest level and repeated visits)")
     }
 
@@ -2270,10 +2458,12 @@ enum SelfTest {
         try verifyDaemonRegistration()
         try await verifyMonitoringLocations()
         try verifyByteLabels()
+        try verifyDirectoryBatch()
         try verifyDirectorySwipeBoundaries()
         try VolumeHistory.verifyPersistence()
         try AllocationProbes.verifyRoundBudget()
         try SpaceMapSummary.verifyMinimumSize()
+        try await IndexViewModel.verifyLargeDirectoryConfirmation()
         try IndexViewModel.verifyRestrictedCounts()
         try RestrictedGuidance.verifyRouting()
         try verifyDetailTables()
@@ -3555,14 +3745,16 @@ extension IndexViewModel {
         output.lastLocalCalibration = lastLocalCalibrationDate
         let root = rootPath
         let exclusions = configuredExcludedPaths
-        return await Task.detached(priority: .userInitiated) { [output] in
+        let prior = servedDirectory
+        let (response, next) = await Task.detached(priority: .userInitiated) { [output] in
             var value = output
+            var next: TrackedDirectory?
             if request.op == .chart {
                 value.chart = activity.chartHistory(directory: directory)
-                return value
+                return (value, next)
             }
             value.history = activity.report(directory: directory, interval: request.interval, summaryOnly: !request.visible)
-            if request.op == .activity { return value }
+            if request.op == .activity { return (value, next) }
             value.earliest = activity.trendHistoryStart()
             value.status = controller.currentStatus()
             controller.withPresentationStore { store in
@@ -3583,10 +3775,25 @@ extension IndexViewModel {
                 value.revision = store.revision
                 guard request.visible else { return }
                 value.uncovered = store.uncoveredPaths(under: directory)
-                if request.knownRevision == store.revision && request.knownSession == value.session &&
-                    (request.knownSupplements ?? [:]) == (value.supplements ?? [:]) { return }
+                let sameSource = request.knownSession == value.session &&
+                    (request.knownSupplements ?? [:]) == (value.supplements ?? [:])
+                if request.knownRevision == store.revision && sameSource { return }
                 if request.search.isEmpty {
-                    value.rows = store.directoryContents(at: directory)
+                    // A token belongs to one exact page. The store invalidates it
+                    // on a rebase, an ancestor move or a large burst of changes.
+                    let track = request.acceptsDirectoryBatchV1 == true
+                    if track, sameSource, let prior, request.directoryToken == prior.id,
+                       let delta = store.directoryRowChanges(at: directory, since: prior.token) {
+                        guard !delta.paths.isEmpty else { return }
+                        value.changedPaths = delta.paths
+                        value.rows = delta.rows
+                    } else {
+                        value.rows = store.directoryContents(at: directory)
+                    }
+                    if track, value.changedPaths != nil || (value.rows?.count ?? 0) >= DailyDirectoryBatch.minimumCount {
+                        next = TrackedDirectory(token: store.trackDirectoryPage(at: directory))
+                        value.directoryToken = next?.id
+                    }
                 } else {
                     let query = FileSearchQuery(request.search, fuzzy: request.fuzzy)
                     value.rows = store.activeFileSearch(query, inDirectory: request.scoped ? directory : nil,
@@ -3594,8 +3801,10 @@ extension IndexViewModel {
                 }
                 if let overlay, let rows = value.rows { value.rows = overlay.rows(rows, store: store) }
             }
-            return value
+            return (value, next)
         }.value
+        if let next { servedDirectory = next }
+        return response
     }
 
     // Only the visible Rapid Changes panel asks for this result. The regular
@@ -3655,10 +3864,27 @@ extension IndexViewModel {
         }
     }
 
-    private nonisolated static func sortedPage(_ request: DailyRequest, order: DirectoryRowOrder) async throws -> DailyResponse {
+    private nonisolated static func sortedPage(_ request: DailyRequest, order: DirectoryRowOrder,
+                                               previous: [SearchResult]) async throws -> DailyResponse {
         var page = try await DailyConnection.send(request)
         try Task.checkCancellation()
-        page.rows?.sort(using: order.comparators)
+        if let paths = page.changedPaths {
+            guard request.directoryToken != nil, request.knownSession == page.session,
+                  request.search.isEmpty, let edits = page.rows, page.directoryToken != nil,
+                  edits.allSatisfy({ paths.contains($0.id) }) else { throw ServiceFailure.invalid }
+            var rows = previous.filter { !paths.contains($0.id) }
+            rows.append(contentsOf: edits)
+            page.rows = rows
+        }
+        if request.search.isEmpty {
+            if var rows = page.rows {
+                page.rows = nil
+                order.sortPage(&rows)
+                page.rows = rows
+            }
+        } else {
+            page.rows?.sort(using: order.comparators)
+        }
         return page
     }
 
@@ -3670,20 +3896,26 @@ extension IndexViewModel {
         let path = visit?.path ?? currentDirectoryPath
         let root = rootPath
         let window = windowVisible
+        let base = !requested && window && query.isEmpty && hasDirectoryContents ? remoteDirectoryToken : nil
+        let previous = base == nil ? [] : results
         let request = DailyRequest(op: .page, id: id, directory: path, search: query, fuzzy: fuzzySearch,
                                    scoped: searchScope == .directory, visible: window, interval: (visit?.interval ?? changeInterval).seconds,
                                    knownRevision: requested ? nil : lastRevision, knownSession: remoteSession,
-                                   knownSupplements: restrictedSizes)
+                                   knownSupplements: restrictedSizes, directoryToken: base)
         queryGeneration &+= 1
         let serial = queryGeneration
         contentTask?.cancel()
+        openingDirectory = visit?.path
         if requested && window { isLoading = true }
         contentTask = Task { [weak self] in
             do {
-                let page = try await Self.sortedPage(request, order: order)
+                let page = try await Self.sortedPage(request, order: order, previous: previous)
                 guard let self, !Task.isCancelled, generation == token, queryGeneration == serial else { return }
                 contentTask = nil
+                openingDirectory = nil
                 if page.warming {
+                    isLoading = false
+                    directoryOpenFailed = visit != nil
                     statusMessage = "正在初始化索引"
                     return
                 }
@@ -3692,6 +3924,7 @@ extension IndexViewModel {
                 }
                 if let visit {
                     guard page.rows != nil, page.directoryTotals != nil, page.history != nil else {
+                        directoryOpenFailed = true
                         isLoading = false
                         return
                     }
@@ -3748,6 +3981,7 @@ extension IndexViewModel {
                     isLoading = false
                     return
                 }
+                remoteDirectoryToken = page.directoryToken
                 var snapshot = ContentSnapshot(requestUptime: started, revision: revision, recordsCount: page.records,
                                                rootTotals: page.rootTotals ?? .zero, coveragePaths: page.uncovered,
                                                currentTotals: page.directoryTotals, calibrationDate: status.lastCalibrationDate,
@@ -3761,6 +3995,8 @@ extension IndexViewModel {
             } catch {
                 guard let self, !Task.isCancelled, generation == token, queryGeneration == serial else { return }
                 contentTask = nil
+                openingDirectory = nil
+                if visit != nil { directoryOpenFailed = true }
                 isStarting = false
                 isLoading = false
                 statusMessage = "正在等待监控状态"

@@ -59,6 +59,25 @@ final class SiblingLinkTests: XCTestCase {
         XCTAssertEqual((0..<links.count).map { links[$0] }, expected)
     }
 
+    func testDirectCountIgnoresDescendantsAndFollowsMoves() throws {
+        let nested = temporaryDirectory.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let file = nested.appendingPathComponent("file")
+        try Data([1]).write(to: file)
+        let root = temporaryDirectory.path
+        let store = IndexStore(rootPath: root, records: try scanner.scan(root: root).records)
+        XCTAssertEqual(store.directEntryCount(at: root), 1)
+        XCTAssertEqual(store.directEntryCount(at: nested.path), 1)
+        XCTAssertEqual(store.directEntryCount(at: file.path), 0)
+        let moved = temporaryDirectory.appendingPathComponent("moved")
+        try FileManager.default.moveItem(at: file, to: moved)
+        XCTAssertTrue(store.move(from: file.path, to: moved.path, metadata: try XCTUnwrap(scanner.metadata(at: moved.path))))
+        XCTAssertEqual(store.directEntryCount(at: root), 2)
+        XCTAssertEqual(store.directEntryCount(at: nested.path), 0)
+        XCTAssertTrue(store.remove(at: moved.path))
+        XCTAssertEqual(store.directEntryCount(at: root), 1)
+    }
+
     func testDeletingMiddleSiblingPreservesOtherChildren() throws {
         for name in ["a", "b", "c", "d"] {
             try Data(name.utf8).write(to: temporaryDirectory.appendingPathComponent("\(name).txt"))
@@ -97,6 +116,7 @@ final class SiblingLinkTests: XCTestCase {
         try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: nil), to: snapshotURL)
         let reloaded = try snapshots.store(from: snapshots.load(from: snapshotURL))
         XCTAssertEqual(reloaded.childPaths(at: temporaryDirectory.path), store.childPaths(at: temporaryDirectory.path))
+        XCTAssertEqual(reloaded.directEntryCount(at: temporaryDirectory.path), 3)
     }
 
     func testMovedFileRowCanBecomeAParentInFreshAndMappedIndexes() throws {

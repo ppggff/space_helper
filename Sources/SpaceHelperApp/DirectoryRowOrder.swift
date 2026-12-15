@@ -8,10 +8,33 @@ struct DirectoryRowOrder: Equatable {
     static let eligibleCounts = 256...IndexController.maximumBrowsedDirectoryEntries
     let comparators: [KeyPathComparator<SearchResult>]
     private let locale = Locale.current
+    var allocationAscending: Bool?
+
+    // On very large size-ordered pages, most keys (especially zero) tie.
+    // Avoid millions of localized path comparisons just to break those ties.
+    // Explicit name ordering still uses the original Finder-style comparator.
+    func sortPage(_ rows: inout [SearchResult]) {
+        guard rows.count > Self.eligibleCounts.upperBound, let ascending = allocationAscending else {
+            rows.sort(using: comparators)
+            return
+        }
+        var keys = rows.indices.map { (size: rows[$0].displayAllocatedSize, index: $0) }
+        keys.sort {
+            if $0.size != $1.size { return ascending ? $0.size < $1.size : $0.size > $1.size }
+            return rows[$0.index].id < rows[$1.index].id
+        }
+        rows = keys.map { rows[$0.index] }
+    }
+
+    func sortedPage(_ input: [SearchResult]) -> [SearchResult] {
+        var rows = input
+        sortPage(&rows)
+        return rows
+    }
 
     func sort(_ rows: inout [SearchResult], previous: [SearchResult], priorOrder: Self?) -> Self? {
         guard Self.eligibleCounts.contains(rows.count) else {
-            rows.sort(using: comparators)
+            sortPage(&rows)
             return nil
         }
         if previous.isEmpty {

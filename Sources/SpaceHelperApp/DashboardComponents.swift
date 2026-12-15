@@ -857,8 +857,13 @@ struct DirectoryTableView: View {
                                 title: isSearching ? language.text("搜索结果")
                                     : language.text(showsDisk ? "容量变化" : "当前目录与变化"),
                                 storageScope: storageScope,
-                                allowsSwipe: !showsDisk && !isSearching, trailing: {
+                                allowsSwipe: !showsDisk && !isSearching, usesVisitHistory: showsRapid, trailing: {
                 if storageScope?.wrappedValue == .directory {
+                    if model.openingDirectory != nil {
+                        ProgressView().controlSize(.small).help(language.text("正在打开目录…"))
+                    } else if model.directoryOpenFailed {
+                        Text(language.text("暂时无法打开目录")).font(zoom.caption2).foregroundStyle(.secondary)
+                    }
                     if model.rapidFileVisit != nil { returnButton }
                     DirectoryNavigationButtons(model: model)
                     Picker(language.text("目录面板模式"), selection: displayedMode) {
@@ -1192,11 +1197,6 @@ private struct DirectoryRowView: View, Equatable {
         .padding(.vertical, zoom.points(4))
         if isPreview {
             row
-        } else if showsRapid && result.id == model.currentDirectoryPath {
-            row.contentShape(Rectangle())
-                .onTapGesture { if startsBrowseClick() { activateRow() } }
-                .help(language.text("按住 ⌥ 点按可查看文件列表"))
-                .pathContextMenu(for: result.metadata, model: model, showFiles: showFiles)
         } else {
             row
                 .background(Color.accentColor.opacity(isSelected ? 0.19 : hovering ? 0.10 : 0))
@@ -1213,9 +1213,10 @@ private struct DirectoryRowView: View, Equatable {
     }
 
     private func activateRow() {
-        if let showFiles, (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.option) {
+        let option = (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.option)
+        if let showFiles, option || result.id == model.currentDirectoryPath {
             showFiles(result.id)
-        } else if !showsRapid || result.id != model.currentDirectoryPath {
+        } else {
             model.select(result.metadata)
         }
     }

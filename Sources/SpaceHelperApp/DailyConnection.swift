@@ -11,7 +11,7 @@ import SpaceHelperProtocol
 
 struct DailyRequest: Codable, Sendable {
     enum Operation: String, Codable {
-        case probe, synchronize, page, chart, activity, rapid, paths, coverage, calibrate, clear, probes, drain, capacity, clearDiagnostics
+        case probe, synchronize, page, directoryCount, chart, activity, rapid, paths, coverage, calibrate, clear, probes, drain, capacity, clearDiagnostics
     }
     var version = 1
     var op: Operation
@@ -32,6 +32,8 @@ struct DailyRequest: Codable, Sendable {
     var rapidMinimumMB: Int?
     var rapidDirection: RapidChangeDirection?
     var rapidDepth: RapidDepth?
+    var acceptsDirectoryBatchV1: Bool?
+    var directoryToken: UUID?
 }
 
 struct DailyResponse: Codable, Sendable {
@@ -47,7 +49,11 @@ struct DailyResponse: Codable, Sendable {
     var warming = false
     var rootTotals: DirectoryTotals?
     var directoryTotals: DirectoryTotals?
+    var directEntryCount: Int?
     var rows: [SearchResult]?
+    var directoryBatchV1: DailyDirectoryBatch?
+    var directoryToken: UUID?
+    var changedPaths: Set<String>?
     var rapid: RapidChangePage?
     var uncovered: [String] = []
     var history: ActivityReport?
@@ -116,7 +122,9 @@ enum DailyConnection {
 
     static func send(_ request: DailyRequest) async throws -> DailyResponse {
         guard available, !isService else { throw ServiceFailure.invalid }
-        let data = try JSONEncoder().encode(request)
+        var wire = request
+        if request.op == .page && request.search.isEmpty { wire.acceptsDirectoryBatchV1 = true }
+        let data = try JSONEncoder().encode(wire)
         let connection = NSXPCConnection(machServiceName: service)
         connection.setCodeSigningRequirement(try Peers.requirement(for: service))
         connection.remoteObjectInterface = NSXPCInterface(with: DailyAPI.self)
@@ -129,9 +137,14 @@ enum DailyConnection {
             }) as? DailyAPI else { pending.finish(.failure(ServiceFailure.disconnected)); return }
             remote.perform(data) { bytes in
                 do {
-                    let response = try JSONDecoder().decode(DailyResponse.self, from: bytes)
+                    var response = try JSONDecoder().decode(DailyResponse.self, from: bytes)
                     guard response.version == request.version else { throw ServiceFailure.incompatible }
                     if let message = response.error { throw DailyFailure(message: message) }
+                    if let batch = response.directoryBatchV1 {
+                        guard request.op == .page, request.search.isEmpty, response.rows == nil else { throw ServiceFailure.invalid }
+                        response.rows = try batch.unpack()
+                        response.directoryBatchV1 = nil
+                    }
                     pending.finish(.success(response))
                 } catch { pending.finish(.failure(error)) }
             }

@@ -161,8 +161,7 @@ struct ActivityBrowser: View {
                     ForEach(rows, id: \.key) { row in
                         ActivityPathRow(path: row.key, delta: row.value, status: statuses[row.key], model: model,
                                         openDirectory: browseDirectory, locate: { record in
-                                            dismiss()
-                                            model.locate(record)
+                                            model.locate(record, afterOpening: { dismiss() })
                                         }, usesFileList: true)
                     }
                 }
@@ -236,9 +235,12 @@ struct ActivityBrowser: View {
     }
 
     private func browseDirectory(_ path: String) {
-        remoteReport = nil
-        trail.visit(directory)
-        trail.visit(path)
-        directory = path
+        guard path != directory else { return }
+        model.checkDirectoryOpen(path) {
+            remoteReport = nil
+            trail.visit(directory)
+            trail.visit(path)
+            directory = path
+        }
     }
 }

@@ -599,3 +599,8 @@
 "查看文件列表" = "View File List";
 "返回快速变化" = "Back to Rapid Changes";
 "按住 ⌥ 点按可查看文件列表" = "Option-click to view the file list";
+"正在打开目录…" = "Opening folder…";
+"暂时无法打开目录" = "Unable to open folder";
+"仍要打开这个超大目录吗？" = "Open this very large folder?";
+"索引中有 %@ 个直属项目。加载和排序可能需要较长时间。" = "This folder has %@ directly indexed items. Loading and sorting them may take a while.";
+"仍然打开" = "Open Anyway";
