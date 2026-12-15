@@ -67,10 +67,12 @@ enum RapidChangeDirection: String, CaseIterable, Codable {
 }
 
 struct RapidChangePage: Codable, Sendable, Equatable {
-    let rows: [SearchResult]
+    var rows: [SearchResult]
     let changes: [String: Int64]
     var other: Set<String> = []
     var net: Int64 = 0
+    var summaries: Set<String>? = nil
+    var breakdown: DirectoryActivityWindow.Breakdown? = nil
 
     var growth: Int64 { rows.reduce(0) { $0 + max(0, changes[$1.id] ?? 0) } }
     var shrinkage: Int64 { rows.reduce(0) { $0 + min(0, changes[$1.id] ?? 0) } }
@@ -95,7 +97,9 @@ struct RapidChangePage: Codable, Sendable, Equatable {
             }
             return lhs.id < rhs.id
         }
-        return Self(rows: sorted, changes: changes, other: other, net: net)
+        var result = self
+        result.rows = sorted
+        return result
     }
 }
 
@@ -259,5 +263,92 @@ struct RapidChangeFilters: View {
         .foregroundStyle(.secondary)
         .lineLimit(1)
         .padding(.vertical, zoom.points(2))
+    }
+}
+
+struct RapidDetailView: View {
+    @Environment(\.interfaceScale) private var zoom
+    @Environment(\.interfaceLanguage) private var language
+    @Environment(\.dismiss) private var dismiss
+    let model: IndexViewModel
+    let directory: String
+    let path: String
+    let interval: ChangeInterval
+    let threshold: RapidChangeThreshold
+    let depth: RapidDepth
+    @State private var detail: DirectoryActivityWindow.Breakdown?
+    @State private var failed = false
+    @State private var sort = FileListSort<ActivityBrowser.Column>(field: .magnitude, ascending: false)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: zoom.points(8)) {
+            HStack {
+                Text(language.text("剩余变化明细")).font(zoom.formTitle)
+                Text(language.text(interval.label)).font(zoom.formDetail).foregroundStyle(.secondary)
+                Spacer()
+                if directory != path {
+                    Button(language.text("进入目录")) {
+                        dismiss()
+                        model.openDirectory(path)
+                    }
+                    .sheetHeaderControl(zoom)
+                }
+                Button(language.text("完成")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .sheetHeaderControl(zoom)
+            }
+            Text(verbatim: path).lineLimit(1).truncationMode(.middle).font(zoom.formDetail).help(path)
+            Text(language.text("不限制大小和方向，已扣除单独列出的子目录变化。"))
+                .font(zoom.formDetail).foregroundStyle(.secondary)
+            if let detail {
+                let rows = sort.field == .name
+                    ? detail.files.sorted { sort.namePrecedes($0.key, $1.key, tie: $0.key < $1.key) }
+                    : ActivityBrowser.ordered(detail.files, by: sort)
+                FileListSectionHeading(title: language.text("净变化") + " " + language.signedBytes(detail.net),
+                                       count: language.text("\(rows.count) 项"))
+                if detail.unresolved != 0 {
+                    Text(language.text("无法定位到文件的净额 \(language.signedBytes(detail.unresolved))"))
+                        .font(zoom.formDetail).foregroundStyle(.secondary)
+                }
+                if rows.isEmpty {
+                    Text(language.text("此时段没有可用的文件明细。")).foregroundStyle(.secondary)
+                } else {
+                    FileListTable(title: {
+                        FileListHeading(label: "名称", field: .name, sort: $sort, ascendingFirst: true,
+                                        identifier: "rapid-detail-name")
+                    }, columns: {
+                        FileListHeading(label: "净变化", field: .change, sort: $sort, width: 90,
+                                        identifier: "rapid-detail-change")
+                    }) {
+                        ForEach(rows, id: \.key) { row in
+                            let historical = detail.historical.contains(row.key)
+                            FileListRow(name: String(row.key.dropFirst(path == "/" ? 1 : path.count + 1)),
+                                        detail: historical ? language.text("当前未纳入索引") : nil,
+                                        symbol: historical ? "clock" : "doc") {
+                                FileListCell(value: language.signedBytes(row.value), width: 90,
+                                             tint: MetricView.changeTint(row.value))
+                            }
+                            .help(row.key)
+                            .pathContextMenu(row.key, canReveal: !historical)
+                        }
+                    }
+                }
+            } else if failed {
+                Text(language.text("暂时无法读取该项明细，请返回列表刷新。")).foregroundStyle(.secondary)
+            } else {
+                ProgressView()
+            }
+        }
+        .padding(zoom.points(FileListLayout.containerInset))
+        .frame(minWidth: zoom.points(520), idealWidth: zoom.points(640), minHeight: zoom.points(360),
+               idealHeight: zoom.points(480), alignment: .topLeading)
+        .background(.quaternary.opacity(0.1))
+        .task {
+            let page = try? await model.rapidPage(directory: directory, interval: interval.seconds,
+                                                  threshold: threshold, direction: .all, depth: depth, detailPath: path)
+            guard !Task.isCancelled else { return }
+            detail = page?.breakdown
+            failed = detail == nil
+        }
     }
 }

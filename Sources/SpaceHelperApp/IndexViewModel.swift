@@ -3517,9 +3517,10 @@ extension IndexViewModel {
     // page, charts and directory summaries remain single-level queries.
     func rapidPage(directory: String, interval: TimeInterval?, threshold: RapidChangeThreshold,
                    direction: RapidChangeDirection, depth: RapidDepth = .smart,
-                   samples: [RestrictedRoot: TreeSize]? = nil) async throws -> RapidChangePage {
+                   detailPath: String? = nil, samples: [RestrictedRoot: TreeSize]? = nil) async throws -> RapidChangePage {
         if let id = connectedID {
             let reply = try await DailyConnection.send(.init(op: .rapid, id: id, directory: directory, interval: interval,
+                                                             paths: detailPath.map { [$0] } ?? [],
                                                              rapidMinimumMB: threshold.rawValue, rapidDirection: direction, rapidDepth: depth))
             guard reply.root == rootPath, let page = reply.rapid else { throw ServiceFailure.busy }
             return page
@@ -3531,8 +3532,14 @@ extension IndexViewModel {
             let window = activity.directoryWindow(directory: directory, interval: interval, now: now)
             try Task.checkCancellation()
             return controller.withPresentationStore { store -> RapidChangePage in
-                let entries = window.locate(in: store, minimum: threshold.bytes, smart: depth == .smart,
-                                            maxDepth: depth.limit).filter { direction.includes($0.value.delta) }
+                let located = window.locate(in: store, minimum: threshold.bytes, smart: depth == .smart,
+                                            maxDepth: depth.limit)
+                if let detailPath {
+                    let detail = window.breakdown(at: detailPath, entries: located, in: store)
+                    return RapidChangePage(rows: [], changes: [:], breakdown: detail)
+                }
+                let entries = located.filter { direction.includes($0.value.delta) }
+                let summaries = Set(entries.compactMap { $0.value.kind == .summary ? $0.key : nil })
                 let deltas = entries.mapValues(\.delta)
                 let other = Set(entries.compactMap { $0.value.remainder ? $0.key : nil })
                 var rows = deltas.keys.compactMap { path -> SearchResult? in
@@ -3543,7 +3550,8 @@ extension IndexViewModel {
                     let overlay = Overlay(store: store, samples: samples, excluding: exclusions)
                     rows = overlay.rows(rows, store: store)
                 }
-                return RapidChangePage(rows: rows, changes: deltas, other: other, net: window.net)
+                return RapidChangePage(rows: rows, changes: deltas, other: other, net: window.net,
+                                       summaries: summaries)
             }
         }
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }

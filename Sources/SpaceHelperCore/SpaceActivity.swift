@@ -267,6 +267,41 @@ package struct DirectoryActivityWindow: Sendable {
         package var remainder = false
     }
 
+    package struct Breakdown: Codable, Equatable, Sendable {
+        package let net: Int64
+        package var files: [String: Int64] = [:]
+        package var historical: Set<String> = []
+        package var unresolved: Int64 { net - files.values.reduce(0, +) }
+    }
+
+    /// Use the original partition, including rows hidden by the direction filter.
+    /// An emitted descendant owns its whole subtree together with its own listed descendants.
+    package func breakdown(at path: String, entries: [String: Entry], in store: IndexStore) -> Breakdown? {
+        guard let entry = entries[path], entry.remainder || entry.kind == .summary,
+              let root = store.activityRoot(at: path) else { return nil }
+        var result = Breakdown(net: entry.delta)
+        var stack = [(path, root)]
+        while let (parent, node) = stack.popLast() {
+            if Task.isCancelled { return nil }
+            guard !store.accessDenied(at: parent) else { continue }
+            for child in children[parent] ?? [] where entries[child] == nil {
+                if store.accessDenied(at: child) { continue }
+                let change = totals[child] ?? 0
+                let next = store.activityChild(child, of: node)
+                if let next, next.kind == .directory {
+                    if path != directory { stack.append((child, next)) }
+                } else if change != 0, next?.kind == .file {
+                    result.files[child] = change
+                } else if change != 0, path != directory, next == nil, children[child] == nil {
+                    // A retained name may no longer be indexed. Don't claim it is a live file.
+                    result.files[child] = change
+                    result.historical.insert(child)
+                }
+            }
+        }
+        return result
+    }
+
     /// Resolve ownership before filtering by sign. A child contributes either
     /// its displayed rows or its unassigned balance, never its inclusive total twice.
     package func locate(in store: IndexStore, minimum: UInt64, smart: Bool = true,
