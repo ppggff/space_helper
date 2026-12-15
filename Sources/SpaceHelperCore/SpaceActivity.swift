@@ -10,6 +10,11 @@ public struct ActivityBucket: Codable, Sendable {
     var sources: [String: [String: Int64]] = [:]
     var limited = false
 
+    // In-memory identity only. A window keeps a reference while it can
+    // reuse this bucket, including when two sibling deltas cancel out.
+    fileprivate final class Version: Sendable {}
+    fileprivate var version = Version()
+
     private var childrenByParent: [String: [String]] = [:]
     private enum CodingKeys: CodingKey { case paths, sources, limited }
 
@@ -48,6 +53,7 @@ public struct ActivityBucket: Codable, Sendable {
     }
 
     mutating func add(_ path: String, bytes: Int64, source: ActivitySource) {
+        if !isKnownUniquelyReferenced(&version) { version = Version() }
         if paths[path] == nil && childrenByParent[path] == nil { linkPath(path) }
         paths[path, default: 0] += bytes
         if source != .live { sources[source.rawValue, default: [:]][path, default: 0] += bytes }
@@ -55,6 +61,7 @@ public struct ActivityBucket: Codable, Sendable {
 
     mutating func compact(root: String, limit: Int) {
         guard paths.count > limit * 2 else { return }
+        version = Version()
         // Rank once per entry. Sorting must not derive parents or look up
         // dictionary values on every comparison.
         let direct = Set(children(of: root))
@@ -241,16 +248,20 @@ public struct ActivityReport: Codable, Sendable {
 
 /// An inclusive history tree, assembled once outside the index read lock.
 package struct DirectoryActivityWindow: Sendable {
-    fileprivate let directory: String
-    package let net: Int64
+    fileprivate var directory: String
+    package var net: Int64 { totals[directory] ?? 0 }
+    fileprivate var pathCount: Int { totals.count }
+    fileprivate var identity = UUID()
     private var totals: [String: Int64] = [:]
     private var children: [String: [String]] = [:]
 
-    fileprivate init(directory: String, net: Int64, buckets: [ActivityBucket]) {
-        self.directory = directory
-        self.net = net
-        totals[directory] = net
+    fileprivate init(directory: String) { self.directory = directory }
+
+    fileprivate mutating func merge(_ buckets: ArraySlice<ActivityBucket>) {
+        guard !buckets.isEmpty else { return }
+        identity = UUID()
         for bucket in buckets {
+            totals[directory, default: 0] += bucket.paths[directory] ?? 0
             var stack = [directory]
             while let parent = stack.popLast() {
                 if Task.isCancelled { return }
@@ -270,6 +281,15 @@ package struct DirectoryActivityWindow: Sendable {
         package var remainingTotals: DirectoryTotals? = nil
     }
 
+    struct Query: Equatable {
+        let window: UUID
+        let directory: String
+        let minimum: UInt64
+        let smart: Bool
+        let depth: Int?
+        let revision: UInt64
+    }
+
     /// Resolve ownership before filtering by sign. A child contributes either
     /// its displayed rows or its unassigned balance, never its inclusive total twice.
     package func locate(in store: IndexStore, minimum: UInt64, smart: Bool = true,
@@ -281,13 +301,17 @@ package struct DirectoryActivityWindow: Sendable {
             guard cursor != store.rootPath, let parent = PathRules.parentOfNormalizedPath(cursor) else { break }
             cursor = parent
         }
+        let query = Query(window: identity, directory: directory, minimum: minimum,
+                          smart: smart, depth: maxDepth, revision: store.revision)
+        if let hit = store.activityResults.first(where: { $0.query == query }) { return hit.rows }
         func qualifies(_ n: Int64) -> Bool { n != 0 && n.magnitude >= minimum }
         struct Branch {
             var listed: Int64 = 0
             var count = 0
             var single: String?
             var files: Int64 = 0
-            var sizes = DirectoryTotals.zero
+            var fileStart = 0
+            var deferredStart = 0
             var childNet: Int64 = 0
             var smallPeers = 0
             var mixed = false
@@ -295,13 +319,59 @@ package struct DirectoryActivityWindow: Sendable {
         var output = [String: Entry]()
         var branches = [String: Branch]()
         guard let root = store.activityRoot(at: directory) else { return [:] }
+        // The deepest qualifying directory must qualify on its own net.
+        // Mark its ancestors even if they net to zero. Outside those chains
+        // no descendant can claim a row, so defer file reads until a visible
+        // remainder needs them. The scope root always checks its direct files.
+        var ancestors = Set<String>()
+        if minimum > 0 {
+            for (path, delta) in totals where qualifies(delta) && path != directory {
+                guard PathRules.contains(path, under: directory) else { continue }
+                var parent = PathRules.parentOfNormalizedPath(path)
+                while let key = parent, key != directory, ancestors.insert(key).inserted {
+                    parent = PathRules.parentOfNormalizedPath(key)
+                }
+            }
+        }
+        let limit = maxDepth ?? Int.max
+        // Postorder keeps each branch's unclaimed files and skipped directories
+        // contiguous. Only expand the latter if a remainder owns them.
+        var files = [IndexStore.ActivityNode]()
+        var deferred = [(String, IndexStore.ActivityNode, Int)]()
+        func remainingSizes(_ branch: Branch) -> DirectoryTotals? {
+            while deferred.count > branch.deferredStart {
+                if Task.isCancelled { return nil }
+                let (parent, current, level) = deferred.removeLast()
+                guard level < limit, !store.accessDenied(at: parent) else { continue }
+                for child in children[parent] ?? [] {
+                    let changed = (totals[child] ?? 0) != 0
+                    guard changed || children[child] != nil,
+                          let next = store.activityChild(child, of: current) else { continue }
+                    if next.kind == .directory {
+                        deferred.append((child, next, level + 1))
+                    } else if next.kind == .file, changed, !store.accessDenied(at: child) {
+                        files.append(next)
+                    }
+                }
+            }
+            guard files.count > branch.fileStart else { return nil }
+            return store.activityFileTotals(files[branch.fileStart...])
+        }
         var stack = [(directory, root, 0, false)]
         while let (path, node, depth, visited) = stack.popLast() {
             if Task.isCancelled { return [:] }
             let delta = totals[path] ?? 0
             if !visited {
+                branches[path, default: Branch()].fileStart = files.count
+                branches[path, default: Branch()].deferredStart = deferred.count
                 stack.append((path, node, depth, true))
-                guard depth < (maxDepth ?? Int.max), !store.accessDenied(at: path) else { continue }
+                guard depth < limit, !store.accessDenied(at: path) else { continue }
+                if depth > 0, minimum > 0, !ancestors.contains(path) {
+                    if depth > 1, !qualifies(delta), children[path] != nil {
+                        deferred.append((path, node, depth))
+                    }
+                    continue
+                }
                 for child in children[path] ?? [] {
                     let change = totals[child] ?? 0
                     if change == 0 && children[child] == nil { continue }
@@ -312,10 +382,8 @@ package struct DirectoryActivityWindow: Sendable {
                     } else if next.kind == .file, change != 0, !store.accessDenied(at: child) {
                         // Files of either sign belong to the containing directory.
                         // Apply the threshold only after adding their net changes.
-                        var current = branches[path] ?? Branch()
-                        current.files += change
-                        current.sizes = current.sizes + store.activityFileTotals(next, path: child)
-                        branches[path] = current
+                        branches[path, default: Branch()].files += change
+                        files.append(next)
                     }
                 }
                 continue
@@ -326,7 +394,7 @@ package struct DirectoryActivityWindow: Sendable {
             // Missing paths and unrelated small branches stay in the unlisted balance.
             if depth == 0 {
                 if qualifies(branch.files) {
-                    output[path] = Entry(delta: branch.files, remainder: true, remainingTotals: branch.sizes)
+                    output[path] = Entry(delta: branch.files, remainder: true, remainingTotals: remainingSizes(branch))
                 }
                 continue
             }
@@ -343,22 +411,28 @@ package struct DirectoryActivityWindow: Sendable {
             } else if qualifies(remaining) {
                 let remainder = branch.count > 0
                 output[path] = Entry(delta: remaining, remainder: remainder,
-                                     remainingTotals: remainder && branch.sizes.fileCount > 0 ? branch.sizes : nil)
+                                     remainingTotals: remainder ? remainingSizes(branch) : nil)
                 branch.listed = delta
                 branch.count += 1
                 branch.single = path
             }
             guard let parent = PathRules.parentOfNormalizedPath(path) else { continue }
             var up = branches[parent] ?? Branch()
-            // A listed directory exhausts its subtree. At the scope root,
-            // keep only direct files.
-            if output[path] == nil && parent != directory { up.sizes = up.sizes + branch.sizes }
+            if output[path] != nil || parent == directory {
+                files.removeSubrange(branch.fileStart...)
+                deferred.removeSubrange(branch.deferredStart...)
+            }
             up.listed += branch.listed
             up.count += branch.count
             if branch.count == 1 { up.single = branch.single }
             if branch.count == 0 && delta != 0 { up.smallPeers += 1 }
             if delta != 0 && (delta > 0) != ((totals[parent] ?? 0) > 0) { up.mixed = true }
             branches[parent] = up
+        }
+        if !Task.isCancelled, output.count <= 4096 {
+            store.activityResults.removeAll { $0.query.revision != query.revision || $0.query.window != identity }
+            if store.activityResults.count >= 8 { store.activityResults.removeFirst() }
+            store.activityResults.append((query, output))
         }
         return output
     }
@@ -717,12 +791,45 @@ public final class SpaceActivity: @unchecked Sendable {
                              points: points, gaps: chartGaps)
     }
 
+    // Keep one aggregate plus its closed prefix. Only the newest bucket
+    // normally changes. Compare the exact selected buckets so expiration,
+    // compaction, restore and out-of-order writes cannot reuse stale totals.
+    private struct WindowCache {
+        let versions: [ActivityBucket.Version]
+        let prefix: DirectoryActivityWindow
+        let full: DirectoryActivityWindow
+    }
+    private let windowLock = NSLock()
+    private var windowCache: WindowCache?
+
     package func directoryWindow(directory: String, interval: TimeInterval?, now: Date) -> DirectoryActivityWindow {
         var buckets = [ActivityBucket]()
-        let selected = readReport(directory: directory, interval: interval, summaryOnly: false, now: now) {
+        _ = readReport(directory: directory, interval: interval, summaryOnly: false, now: now) {
             buckets.append($0)
         }
-        return DirectoryActivityWindow(directory: directory, net: selected.net, buckets: buckets)
+        let versions = buckets.map(\.version)
+        let cached = windowLock.withLock { windowCache }
+        var prefix = DirectoryActivityWindow(directory: directory)
+        if let cached, PathRules.contains(directory, under: cached.full.directory),
+           cached.versions.dropLast().elementsEqual(versions.dropLast(), by: { $0 === $1 }) {
+            if cached.versions.last === versions.last {
+                var result = cached.full
+                result.directory = directory
+                return result
+            }
+            prefix = cached.prefix
+        } else {
+            prefix.merge(buckets.dropLast())
+        }
+        var full = prefix
+        full.merge(buckets.suffix(1))
+        if !Task.isCancelled {
+            windowLock.withLock {
+                windowCache = full.pathCount <= 65_536 ? WindowCache(versions: versions, prefix: prefix, full: full) : nil
+            }
+        }
+        full.directory = directory
+        return full
     }
 
     public func report(directory: String, interval: TimeInterval?, summaryOnly: Bool = false, now: Date = Date()) -> ActivityReport {

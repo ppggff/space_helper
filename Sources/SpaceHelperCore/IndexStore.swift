@@ -1118,15 +1118,102 @@ public final class IndexStore {
         return ActivityNode(id: id, kind: .directory)
     }
 
-    func activityFileTotals(_ node: ActivityNode, path: String) -> DirectoryTotals {
-        DirectoryTotals.file(metadata(node.id, path: path))
+    // Base IDs are immutable until clearLookupCaches. Overrides and appended
+    // rows always use live values. Group cold reads by compressed block.
+    private var activitySizes: [UInt32: DirectoryTotals] = [:]
+
+    func activityFileTotals(_ nodes: ArraySlice<ActivityNode>) -> DirectoryTotals {
+        var result = DirectoryTotals.zero
+        var cold = [UInt32]()
+        for node in nodes {
+            let id = node.id
+            if let override = overrides[id] {
+                result = result + .file(override)
+            } else if let cached = activitySizes[id] {
+                result = result + cached
+            } else {
+                cold.append(id)
+            }
+        }
+        for id in cold.sorted() {
+            if Task.isCancelled { return .zero }
+            let sizes = DirectoryTotals.file(kind: .file,
+                logicalSize: value(.logicalSizes, id, as: UInt64.self),
+                allocatedSize: value(.allocatedSizes, id, as: UInt64.self),
+                linkCount: value(.linkCounts, id, as: UInt32.self),
+                cloneReferenceCount: value(.cloneReferenceCounts, id, as: UInt32.self),
+                extendedFlags: value(.extendedFlags, id, as: UInt64.self))
+            if id < baseCount {
+                if activitySizes.count >= 32_768 { activitySizes.removeAll() }
+                activitySizes[id] = sizes
+            }
+            result = result + sizes
+        }
+        return result
+    }
+
+    var activityResults: [(query: DirectoryActivityWindow.Query, rows: [String: DirectoryActivityWindow.Entry])] = []
+    private var activityRows: [UInt32: SearchResult] = [:]
+
+    // Read scattered cold rows in storage order. Only cache immutable base
+    // metadata. Resolve the current path and totals before applying overlays.
+    package func activityDirectoryRows(_ paths: some Sequence<String>) -> [SearchResult] {
+        var rows = [SearchResult]()
+        var cold = [(id: UInt32, path: String)]()
+        for path in paths {
+            if Task.isCancelled { return [] }
+            guard let id = id(for: path, usingActivityEdges: true),
+                  value(.kinds, id, as: UInt8.self) == ItemKind.directory.rawValue else { continue }
+            if let row = activityRows[id], overrides[id] == nil, row.id.utf8.elementsEqual(path.utf8) {
+                rows.append(SearchResult(metadata: row.metadata, totals: totalsOverrides[id] ?? row.totals))
+            } else {
+                cold.append((id, path))
+            }
+        }
+        for (id, path) in cold.sorted(by: { $0.id < $1.id }) {
+            if Task.isCancelled { return [] }
+            // The lookup above already verified this path against the live
+            // parent chain. Reconstructing it would decode names for each
+            // ancestor, thrashing the snapshot block cache on scattered hits.
+            let row = SearchResult(metadata: metadata(id, path: path), totals: totals(of: id))
+            if id < baseCount, overrides[id] == nil {
+                if activityRows.count >= 4096 { activityRows.removeAll() }
+                activityRows[id] = row
+            }
+            rows.append(row)
+        }
+        return rows
+    }
+
+    // Retain only queried names. A day of changes can touch thousands of
+    // parents and evict every complete child listing between refreshes.
+    private var activityEdges: [UInt32: [String: UInt32]] = [:]
+    private var activityEdgeCount = 0
+
+    private func invalidateActivityEdges(_ parent: UInt32) {
+        if !activityResults.isEmpty { activityResults.removeAll() }
+        if !activityEdges.isEmpty, let old = activityEdges.removeValue(forKey: parent) {
+            activityEdgeCount -= old.count
+        }
     }
 
     func activityChild(_ path: String, of parent: ActivityNode) -> ActivityNode? {
         let bytes = path.utf8
         guard let slash = bytes.lastIndex(of: 47) else { return nil }
         let name = String(decoding: bytes[bytes.index(after: slash)...], as: UTF8.self)
-        guard let id = childID(named: name, parent: parent.id), isLive(id),
+        let id: UInt32
+        if let cached = activityEdges[parent.id]?[name] {
+            id = cached
+        } else {
+            id = childID(named: name, parent: parent.id) ?? .max
+            if activityEdgeCount >= 65_536 {
+                activityEdges.removeAll()
+                activityEdgeCount = 0
+            }
+            activityEdges[parent.id, default: [:]][name] = id
+            activityEdgeCount += 1
+        }
+        guard id != .max, isLive(id),
               let kind = ItemKind(rawValue: value(.kinds, id, as: UInt8.self)) else { return nil }
         return ActivityNode(id: id, kind: kind)
     }
@@ -2090,6 +2177,7 @@ public final class IndexStore {
             if identityID(for: identity) == current {
                 removeIdentity(identity)
             }
+            invalidateActivityEdges(current)
             discardChildLookup(current)
             markDeleted(current)
             if current != id { nextSiblings[Int(current)] = -1 }
@@ -2951,7 +3039,7 @@ public final class IndexStore {
         return components.reversed().reduce(rootPath) { PathRules.join($0, $1) }
     }
 
-    private func id(for path: String) -> UInt32? {
+    private func id(for path: String, usingActivityEdges: Bool = false) -> UInt32? {
         let normalized = PathRules.normalize(path)
         guard PathRules.contains(normalized, under: rootPath) else { return nil }
         if normalized == rootPath { return isLive(root) ? root : nil }
@@ -2959,7 +3047,9 @@ public final class IndexStore {
         var current = root
         // Slash is a byte delimiter even when the next scalar is a combining mark.
         for component in relative.utf8.split(separator: 47) {
-            guard let next = childID(named: String(decoding: component, as: UTF8.self), parent: current) else { return nil }
+            let name = String(decoding: component, as: UTF8.self)
+            let cached = usingActivityEdges ? activityEdges[current]?[name] : nil
+            guard let next = cached ?? childID(named: name, parent: current), next != .max else { return nil }
             current = next
         }
         return isLive(current) ? current : nil
@@ -3017,6 +3107,7 @@ public final class IndexStore {
     }
 
     private func removeCachedName(_ name: String, parent: Int32) {
+        if parent >= 0 { invalidateActivityEdges(UInt32(parent)) }
         guard parent >= 0, let ambiguous = childLookupCache[UInt32(parent)]?.hasDuplicateNames else { return }
         let parent = UInt32(parent)
         if ambiguous {
@@ -3030,6 +3121,11 @@ public final class IndexStore {
 
     private func clearLookupCaches() {
         deniedRows.removeAll()
+        activityEdges.removeAll()
+        activityEdgeCount = 0
+        activitySizes.removeAll()
+        activityResults.removeAll()
+        activityRows.removeAll()
         childLookupCache.removeAll()
         smallLookupUse.removeAll()
         childLookupUse.removeAll()
@@ -3073,6 +3169,7 @@ public final class IndexStore {
     }
 
     private func prependCachedChild(_ id: UInt32, parent: UInt32, name: @autoclosure () -> String) {
+        invalidateActivityEdges(parent)
         guard !childLookupCache.isEmpty, let count = childLookupCache[parent]?.rows.count else { return }
         // The new row becomes the first child, including duplicate names.
         childLookupCache[parent]?.prepend(id, named: name())

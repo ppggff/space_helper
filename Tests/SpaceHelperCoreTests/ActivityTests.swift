@@ -549,6 +549,57 @@ extension ActivityTests {
                        ["/r/a/mid/leaf": 110, "/r/a/mid": 160])
     }
 
+    func testRapidCacheTracksBucketEditsExpiryAndScope() {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        func net(_ path: String, _ second: Double) -> Int64 {
+            history.directoryWindow(directory: path, interval: 60, now: start + second).net
+        }
+        history.record(["/r/a/f": 120], source: .live, now: start + 1)
+        history.record(["/r/b/f": -80], source: .live, now: start + 2)
+        XCTAssertEqual(net("/r", 2), 40)
+        XCTAssertEqual(net("/r/a", 2), 120)
+        history.record(["/r/a/g": -40, "/r/b/g": 40], source: .live, now: start + 2)
+        XCTAssertEqual(net("/r", 2), 40)
+        XCTAssertEqual(net("/r/a", 2), 80)
+        XCTAssertEqual(net("/r/b", 2), -40)
+        history.record(["/r/a/f": 20], source: .live, now: start + 1)
+        XCTAssertEqual(net("/r", 2), 60)
+        XCTAssertEqual(net("/r", 61), -80)
+        XCTAssertEqual(net("/r", 62), 0)
+        history.clear(now: start + 63)
+        XCTAssertEqual(net("/r/a", 63), 0)
+    }
+
+    func testRapidCachedLookupsFollowMovesRecreationAndCoverage() throws {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        func item(_ path: String, _ inode: UInt64, _ bytes: UInt64 = 0) -> FileMetadata {
+            FileMetadata(path: path, name: PathRules.name(of: path), identity: FileIdentity(deviceID: 1, fileID: inode),
+                         physicalDeviceID: 1, kind: bytes == 0 ? .directory : .file, logicalSize: bytes,
+                         allocatedSize: bytes, dataAllocatedSize: bytes, linkCount: 1, cloneID: nil, cloneReferenceCount: 1,
+                         flags: 0, extendedFlags: 0, modificationSeconds: 0, modificationNanoseconds: 0)
+        }
+        let store = IndexStore(rootPath: "/r", records: [item("/r", 1), item("/r/a", 2), item("/r/a/f", 3, 50)])
+        history.record(["/r/a/f": 50, "/r/a/g": 130], source: .live, now: start + 1)
+        let window = history.directoryWindow(directory: "/r/a", interval: 60, now: start + 2)
+        func row() -> DirectoryActivityWindow.Entry? { window.locate(in: store, minimum: 0)["/r/a"] }
+        XCTAssertEqual(store.activityDirectoryRows(["/r/a"]).first?.totals?.allocatedSize, 50)
+        XCTAssertEqual(row()?.delta, 50)
+        XCTAssertEqual(row()?.remainingTotals?.allocatedSize, 50)
+        XCTAssertTrue(store.move(from: "/r/a/f", to: "/r/a/g", metadata: item("/r/a/g", 3, 50)))
+        XCTAssertEqual(row()?.delta, 130)
+        XCTAssertTrue(store.remove(at: "/r/a/g"))
+        XCTAssertNil(row())
+        XCTAssertTrue(store.apply(item("/r/a/g", 4, 70)))
+        XCTAssertEqual(row()?.remainingTotals?.allocatedSize, 70)
+        XCTAssertTrue(store.apply(item("/r/a/g", 4, 90)))
+        XCTAssertEqual(row()?.remainingTotals?.allocatedSize, 90)
+        XCTAssertEqual(store.activityDirectoryRows(["/r/a"]).first?.totals?.allocatedSize, 90)
+        store.recordScanCoverage(excludedPaths: [], issues: [.init(path: "/r/a", code: EACCES)], since: 1)
+        XCTAssertNil(row())
+    }
+
     func testRapidWindowIncludesImplicitBranchesExactlyOnceAfterArchiveRestore() throws {
         var bucket = ActivityBucket()
         bucket.add("/r/a/b/up", bytes: 120, source: .live)

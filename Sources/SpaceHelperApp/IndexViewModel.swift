@@ -3536,10 +3536,7 @@ extension IndexViewModel {
                 let entries = located.filter { direction.includes($0.value.delta) }
                 let deltas = entries.mapValues(\.delta)
                 let other = Set(entries.compactMap { $0.value.remainder ? $0.key : nil })
-                var rows = deltas.keys.compactMap { path -> SearchResult? in
-                    guard let metadata = store.record(at: path), metadata.kind == .directory else { return nil }
-                    return SearchResult(metadata: metadata, totals: store.totals(at: path))
-                }
+                var rows = store.activityDirectoryRows(deltas.keys)
                 if let samples, !samples.isEmpty, !rows.isEmpty {
                     let overlay = Overlay(store: store, samples: samples, excluding: exclusions)
                     rows = overlay.rows(rows, store: store)

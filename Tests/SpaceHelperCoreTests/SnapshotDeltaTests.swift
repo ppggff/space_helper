@@ -614,6 +614,51 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertFalse(copied(sizes))
     }
 
+    func testRapidPrunedBranchesContributeOnlyToTheirOwnRemainder() throws {
+        let names = ["up", "down", "small", "nested", "nested/deep", "denied", "offset"]
+        let dirs = names.enumerated().map { record("x/" + $1, fileID: UInt64(10 + $0), directory: true) }
+        let changes: [Int64] = [200, -200, 55, 0, 45, 10, -10]
+        let files = dirs.enumerated().map { record("x/" + names[$0.offset] + "/file", fileID: UInt64(30 + $0.offset), bytes: 7) }
+        let store = IndexStore(rootPath: root, records: [record("", directory: true), record("x", fileID: 2, directory: true)] + dirs + files)
+        store.recordScanCoverage(excludedPaths: [], issues: [.init(path: root + "/x/denied", code: EACCES)], since: 1)
+        let now = Date()
+        let history = SpaceActivity(root: root, now: now)
+        history.record(Dictionary(uniqueKeysWithValues: zip(files.map(\.path), changes)), source: .live, now: now)
+        let window = history.directoryWindow(directory: root, interval: 60, now: now)
+        let rows = window.locate(in: store, minimum: 100)
+        XCTAssertEqual(rows.mapValues(\.delta), [root + "/x/up": 200, root + "/x/down": -200, root + "/x": 100])
+        XCTAssertEqual(rows[root + "/x"]?.remainingTotals?.allocatedSize, 21)
+        XCTAssertNil(window.locate(in: store, minimum: 100, maxDepth: 2)[root + "/x"]?.remainingTotals)
+        let nested = history.directoryWindow(directory: root + "/x", interval: 60, now: now)
+        XCTAssertEqual(nested.locate(in: store, minimum: 100).mapValues(\.delta),
+                       [root + "/x/up": 200, root + "/x/down": -200])
+    }
+
+    func testRapidMappedRowsReadOverridesAndFollowRenamedAncestors() throws {
+        let parent = record("old", fileID: 2, directory: true)
+        let child = record("old/sub", fileID: 3, directory: true)
+        let file = record("old/sub/file", fileID: 4, bytes: 120)
+        let source = IndexStore(rootPath: root, records: [record("", directory: true), parent, child, file])
+        try snapshots.save(snapshots.makeSnapshot(from: source, fsEventsUUID: volume), to: url)
+        let store = try reopen()
+        let now = Date()
+        let history = SpaceActivity(root: root, now: now)
+        history.record([file.path: 120], source: .live, now: now)
+        let window = history.directoryWindow(directory: child.path, interval: 60, now: now)
+        for bytes: UInt64 in [120, 300] {
+            if bytes == 300 { XCTAssertTrue(store.apply(record("old/sub/file", fileID: 4, bytes: bytes))) }
+            XCTAssertEqual(window.locate(in: store, minimum: 0)[child.path]?.remainingTotals?.allocatedSize, Int64(bytes))
+            XCTAssertEqual(store.activityDirectoryRows([child.path]).first?.totals?.allocatedSize, Int64(bytes))
+        }
+        let renamed = record("new", fileID: 2, directory: true)
+        XCTAssertTrue(store.move(from: parent.path, to: renamed.path, metadata: renamed))
+        XCTAssertTrue(window.locate(in: store, minimum: 0).isEmpty)
+        let target = root + "/new/sub"
+        let rows = store.activityDirectoryRows([child.path, target])
+        XCTAssertEqual(rows.map(\.id), [target])
+        XCTAssertEqual(rows.first?.totals?.allocatedSize, 300)
+    }
+
     func testComparedRowsFollowAncestorMoveAndForgetReplacedBase() throws {
         let folder = record("old", fileID: 2, directory: true)
         let files = (1...2300).map { record("old/f\($0)", fileID: UInt64($0 + 10), bytes: UInt64($0)) }

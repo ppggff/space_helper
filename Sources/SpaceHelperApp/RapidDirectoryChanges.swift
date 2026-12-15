@@ -118,7 +118,14 @@ struct RapidChangeList<Content: View>: View {
     @State private var page: RapidChangePage?
     @State private var failed = false
 
-    @State private var refresh: AsyncStream<Void>.Continuation?
+    @State private var exposed = false
+
+    private func updateExposure() {
+        exposed = !NSApp.isHidden && NSApp.windows.contains {
+            $0.identifier?.rawValue == "main" && $0.isVisible && !$0.isMiniaturized &&
+                $0.occlusionState.contains(.visible)
+        }
+    }
 
     var body: some View {
         Group {
@@ -149,20 +156,23 @@ struct RapidChangeList<Content: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: sort) { _, value in page = page?.ordered(by: value) }
-        .onChange(of: model.lastReportDate) { refresh?.yield(()) }
-        .task(id: model.windowVisible) {
-            guard model.windowVisible else { return }
+        .onAppear { updateExposure() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+            if (note.object as? NSWindow)?.identifier?.rawValue == "main" { updateExposure() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in exposed = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in updateExposure() }
+        .onChange(of: model.windowVisible) { updateExposure() }
+        .task(id: model.windowVisible && exposed) {
+            guard model.windowVisible, exposed else { return }
             failed = false
-            // Keep at most one pending refresh while a slow background query completes.
-            let (updates, trigger) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            refresh = trigger
-            defer { trigger.finish() }
-            trigger.yield(())
-            for await _ in updates {
-                guard !Task.isCancelled else { return }
+            // The view identity includes path, interval and filters. Query those
+            // immediately, then allow a quiet period even after a slow read.
+            let directory = model.currentDirectoryPath
+            let interval = model.changeInterval.seconds
+            while !Task.isCancelled && model.windowVisible && exposed {
                 do {
-                    let result = try await model.rapidPage(directory: model.currentDirectoryPath,
-                                                           interval: model.changeInterval.seconds,
+                    let result = try await model.rapidPage(directory: directory, interval: interval,
                                                            threshold: threshold, direction: direction, depth: depth)
                     guard !Task.isCancelled else { return }
                     let ordered = result.ordered(by: sort)
@@ -173,6 +183,7 @@ struct RapidChangeList<Content: View>: View {
                     page = nil
                     failed = true
                 }
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
             }
         }
     }
