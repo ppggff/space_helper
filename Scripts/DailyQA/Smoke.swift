@@ -171,8 +171,13 @@ import SpaceHelperProtocol
             try await wait("deep change") { first.totals.fileCount == expected + 1 }
             let rapid = try await first.rapidPage(directory: root, interval: 60, threshold: RapidChangeThreshold(rawValue: 0)!,
                                                   direction: .growth)
-            try check(rapid.rows.map(\.id) == [leaf] && (rapid.changes[leaf] ?? 0) > 0, "containing folder only")
-            first.select(rapid.rows[0].metadata)
+            // The remote fixture also added while-closed.txt directly at the root.
+            let expectedRows: Set<String> = action == "verify" ? [root, leaf] : [leaf]
+            try check(Set(rapid.rows.map(\.id)) == expectedRows && rapid.rows.count == expectedRows.count &&
+                      (rapid.changes[leaf] ?? 0) > 0 && (action != "verify" || (rapid.changes[root] ?? 0) > 0),
+                      "containing folders only")
+            guard let leafRow = rapid.rows.first(where: { $0.id == leaf }) else { throw DailyFailure(message: "missing leaf") }
+            first.select(leafRow.metadata)
             try await wait("rapid navigation") { first.currentDirectoryPath == leaf && !first.isLoading }
             let nested = try await first.rapidPage(directory: first.currentDirectoryPath, interval: 60,
                                                    threshold: RapidChangeThreshold(rawValue: 0)!, direction: .growth)
@@ -181,6 +186,35 @@ import SpaceHelperProtocol
             try await wait("rapid back") { first.currentDirectoryPath == root && !first.isLoading }
             let large = try await first.rapidPage(directory: root, interval: 60, threshold: .mb500, direction: .all)
             try check(large.rows.isEmpty, "rapid threshold")
+            let previousOrder = first.tableSortField
+            let previousInterval = first.changeInterval
+            let detour = RapidFileVisit(directory: root, interval: previousInterval, threshold: .mb500,
+                                        direction: .growth, depth: .smart, sort: RapidChangeSort(),
+                                        topRow: leaf, openedRow: branch)
+            first.openRapidFiles(detour)
+            if DailyConnection.connected {
+                try check(first.currentDirectoryPath == root && first.rapidFileVisit == nil, "premature file list")
+            }
+            try await wait("file list") { first.currentDirectoryPath == branch && !first.isLoading }
+            try check(first.rapidFileVisit?.directory == root && first.tableSortField == .change &&
+                      !first.tableAscending && first.tableResults.first?.id == leaf, "temporary file order")
+            first.openDirectory(leaf)
+            try await wait("nested file list") { first.currentDirectoryPath == leaf && !first.isLoading }
+            try check(first.directorySwipeDestination(.back) == branch && first.previousDirectoryPath == branch,
+                      "detour changed ordinary navigation")
+            first.changeInterval = previousInterval == .hour ? .day : .hour
+            var restored: RapidFileVisit?
+            first.returnToRapidChanges { restored = $0 }
+            try await wait("return to rapid") { first.currentDirectoryPath == root && !first.isLoading }
+            try check(restored?.topRow == leaf && first.rapidFileVisit == nil && first.changeInterval == previousInterval &&
+                      first.tableSortField == previousOrder && first.previousDirectoryPath == leaf, "rapid return state")
+            let same = RapidFileVisit(directory: root, interval: previousInterval, threshold: .mb500,
+                                      direction: .all, depth: .smart, sort: RapidChangeSort(), topRow: nil, openedRow: root)
+            first.openRapidFiles(same)
+            try check(first.rapidFileVisit != nil && first.previousDirectoryPath == leaf, "current folder file list")
+            first.returnToRapidChanges { _ in }
+            try check(first.rapidFileVisit == nil && first.previousDirectoryPath == leaf, "current folder return")
+            print("DAILY PASS rapid file list and return", action)
             try FileManager.default.removeItem(atPath: branch)
             try await wait("deep cleanup") { first.totals.fileCount == expected }
             print("DAILY PASS deepest", action)

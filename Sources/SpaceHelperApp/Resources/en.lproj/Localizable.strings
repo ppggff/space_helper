@@ -596,3 +596,6 @@
 "受限目录统计已启用。补充占用不会补全文件索引，这些路径仍计入「未覆盖」。" = "Restricted Folder Statistics is on. Measured paths still count as uncovered because the file index remains incomplete.";
 "查看设置" = "View Settings";
 "前往设置" = "Go to Settings";
+"查看文件列表" = "View File List";
+"返回快速变化" = "Back to Rapid Changes";
+"按住 ⌥ 点按可查看文件列表" = "Option-click to view the file list";

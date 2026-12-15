@@ -782,6 +782,55 @@ struct DirectoryTableView: View {
     var rapidChangeDepth: Binding<RapidDepth> = .constant(.smart)
     var rapidChangeSort: Binding<RapidChangeSort> = .constant(RapidChangeSort())
 
+    @State private var rapidScroll = RapidScrollState()
+    @State private var pendingScroll: RapidFileVisit?
+
+    // Keep the global dashboard preference intact during the temporary visit.
+    private var displayedMode: Binding<DirectoryTableMode> {
+        Binding(get: { model.rapidFileVisit == nil ? directoryMode.wrappedValue : .contents },
+                set: { value in
+                    model.endRapidFileVisit()
+                    pendingScroll = nil
+                    directoryMode.wrappedValue = value
+                })
+    }
+
+    private func showFiles(_ path: String) {
+        let position = rapidScroll.position()
+        model.openRapidFiles(RapidFileVisit(directory: model.currentDirectoryPath, interval: model.changeInterval,
+                                            threshold: rapidChangeThreshold.wrappedValue,
+                                            direction: rapidChangeDirection.wrappedValue, depth: rapidChangeDepth.wrappedValue,
+                                            sort: rapidChangeSort.wrappedValue, topRow: position.row, openedRow: path,
+                                            rowFraction: position.fraction))
+    }
+
+    private var returnButton: some View {
+        let title = language.text("返回快速变化")
+        return Button {
+            model.returnToRapidChanges { visit in
+                rapidChangeThreshold.wrappedValue = visit.threshold
+                rapidChangeDirection.wrappedValue = visit.direction
+                rapidChangeDepth.wrappedValue = visit.depth
+                rapidChangeSort.wrappedValue = visit.sort
+                directoryMode.wrappedValue = .rapidChanges
+                pendingScroll = visit
+            }
+        } label: {
+            ViewThatFits(in: .horizontal) {
+                Label(title, systemImage: "arrow.uturn.backward").fixedSize()
+                Image(systemName: "arrow.uturn.backward")
+            }
+            .font(zoom.caption)
+            .padding(.horizontal, zoom.points(5))
+            .frame(minHeight: zoom.points(20))
+        }
+        .buttonStyle(BrowseButtonStyle())
+        .foregroundStyle(Color.accentColor)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("return-to-rapid-changes")
+    }
+
     private func sortButton(_ field: DirectorySort, showsRapid: Bool) -> some View {
         let active = showsRapid ? rapidChangeSort.wrappedValue.field : model.tableSortField
         let ascending = showsRapid ? rapidChangeSort.wrappedValue.ascending : model.tableAscending
@@ -802,7 +851,7 @@ struct DirectoryTableView: View {
             let compact = geometry.size.width < zoom.points(480)
             let isSearching = storageScope == nil && !model.query.isEmpty
             let showsDisk = !isSearching && storageScope?.wrappedValue != .directory
-            let showsRapid = storageScope?.wrappedValue == .directory && directoryMode.wrappedValue == .rapidChanges
+            let showsRapid = storageScope?.wrappedValue == .directory && displayedMode.wrappedValue == .rapidChanges
             let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
             DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates,
                                 title: isSearching ? language.text("搜索结果")
@@ -810,8 +859,9 @@ struct DirectoryTableView: View {
                                 storageScope: storageScope,
                                 allowsSwipe: !showsDisk && !isSearching, trailing: {
                 if storageScope?.wrappedValue == .directory {
+                    if model.rapidFileVisit != nil { returnButton }
                     DirectoryNavigationButtons(model: model)
-                    Picker(language.text("目录面板模式"), selection: directoryMode) {
+                    Picker(language.text("目录面板模式"), selection: displayedMode) {
                         Text(language.text("目录列表")).tag(DirectoryTableMode.contents)
                         Text(language.text("快速变化")).tag(DirectoryTableMode.rapidChanges)
                     }
@@ -921,13 +971,16 @@ struct DirectoryTableView: View {
                                         searchLocation: isSearching ? model.relativePath(result.id) : nil,
                                         searchHighlight: isSearching ? model.searchHighlights[result.id] : nil,
                                         isRemainder: remainder,
-                                        showsRapid: showsRapid
+                                        showsRapid: showsRapid, showFiles: showsRapid ? showFiles : nil
                                     ).equatable()
                                 }
                             }
+                            .modifier(RapidScrollTracking(enabled: showsRapid && !loadingRapid,
+                                                          state: rapidScroll, rows: results, proxy: proxy,
+                                                          directory: model.currentDirectoryPath, pending: $pendingScroll))
                         }
                         .onChange(of: model.isLoading, initial: true) { _, loading in
-                            if !loading, let path = model.locatedPath { proxy.scrollTo(path, anchor: .center) }
+                            if !loading, !showsRapid, let path = model.locatedPath { proxy.scrollTo(path, anchor: .center) }
                         }
                     }
                 }
@@ -946,6 +999,63 @@ struct DirectoryTableView: View {
 
 }
 
+// Rows are a single line plus a bar, with no inter-row spacing. Track the
+// first visible path and the fraction clipped off it. Scrolling only writes
+// to this non-observable object, without rebuilding the list.
+@MainActor private final class RapidScrollState {
+    var offset: CGFloat = 0
+    var rows: [SearchResult] = []
+
+    func position() -> (row: String?, fraction: CGFloat) {
+        guard !rows.isEmpty else { return (nil, 0) }
+        let index = min(Int(offset), rows.count - 1)
+        return (rows[index].id, offset - CGFloat(index))
+    }
+}
+
+private struct RapidScrollTracking: ViewModifier {
+    let enabled: Bool
+    let state: RapidScrollState
+    let rows: [SearchResult]
+    let proxy: ScrollViewProxy
+    let directory: String
+    @Binding var pending: RapidFileVisit?
+    private enum Target { case list }
+    private struct Metrics: Equatable {
+        let top, viewport, height: CGFloat
+    }
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            content
+                .id(Target.list)
+                .onChange(of: rows, initial: true) { _, value in state.rows = value }
+                .onDisappear { state.rows = [] }
+                .onGeometryChange(for: Metrics.self) { geometry in
+                    let visible = geometry.bounds(of: .scrollView(axis: .vertical)) ?? .zero
+                    return Metrics(top: visible.minY, viewport: visible.height, height: geometry.size.height)
+                } action: { metrics in
+                    guard metrics.height > 0, metrics.viewport > 0, !rows.isEmpty else { return }
+                    let rowHeight = metrics.height / CGFloat(rows.count)
+                    state.offset = max(0, metrics.top / rowHeight)
+                    guard let visit = pending else { return }
+                    pending = nil
+                    guard visit.directory == directory, metrics.height > metrics.viewport else { return }
+                    if let top = visit.topRow, let index = rows.firstIndex(where: { $0.id == top }) {
+                        // Align the same fractional point of the stack and viewport.
+                        let y = (CGFloat(index) + visit.rowFraction) * rowHeight
+                        let anchor = UnitPoint(x: 0, y: min(1, y / (metrics.height - metrics.viewport)))
+                        proxy.scrollTo(Target.list, anchor: anchor)
+                    } else if rows.contains(where: { $0.id == visit.openedRow }) {
+                        proxy.scrollTo(visit.openedRow, anchor: .center)
+                    }
+                }
+        } else {
+            content
+        }
+    }
+}
+
 private struct DirectoryRowView: View, Equatable {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
@@ -959,6 +1069,7 @@ private struct DirectoryRowView: View, Equatable {
     let searchHighlight: FileSearchHighlight?
     var isRemainder = false
     var showsRapid = false
+    var showFiles: ((String) -> Void)? = nil
     var isPreview = false
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1082,18 +1193,30 @@ private struct DirectoryRowView: View, Equatable {
         if isPreview {
             row
         } else if showsRapid && result.id == model.currentDirectoryPath {
-            row.pathContextMenu(for: result.metadata, model: model)
+            row.contentShape(Rectangle())
+                .onTapGesture { if startsBrowseClick() { activateRow() } }
+                .help(language.text("按住 ⌥ 点按可查看文件列表"))
+                .pathContextMenu(for: result.metadata, model: model, showFiles: showFiles)
         } else {
             row
                 .background(Color.accentColor.opacity(isSelected ? 0.19 : hovering ? 0.10 : 0))
                 .contentShape(Rectangle())
                 .onHover { hovering = $0 }
-                .help(isRemainder ? result.id + "\n" + language.text("大小和文件数仅包含未在子目录单列且仍有索引的变化文件。")
-                                  : dedupTooltip(allocated: allocated))
-                .onTapGesture { if startsBrowseClick() { model.select(result.metadata) } }
-                .accessibilityAction { model.select(result.metadata) }
+                .help((isRemainder ? result.id + "\n" + language.text("大小和文件数仅包含未在子目录单列且仍有索引的变化文件。")
+                                   : dedupTooltip(allocated: allocated))
+                      + (showsRapid ? "\n" + language.text("按住 ⌥ 点按可查看文件列表") : ""))
+                .onTapGesture { if startsBrowseClick() { activateRow() } }
+                .accessibilityAction { activateRow() }
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
-                .pathContextMenu(for: result.metadata, model: model)
+                .pathContextMenu(for: result.metadata, model: model, showFiles: showFiles)
+        }
+    }
+
+    private func activateRow() {
+        if let showFiles, (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.option) {
+            showFiles(result.id)
+        } else if !showsRapid || result.id != model.currentDirectoryPath {
+            model.select(result.metadata)
         }
     }
 }

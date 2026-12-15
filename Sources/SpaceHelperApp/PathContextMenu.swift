@@ -27,8 +27,9 @@ extension View {
         modifier(PathContextMenu(path: path, detail: detail, canReveal: canReveal))
     }
 
-    func pathContextMenu(for record: FileMetadata?, model: IndexViewModel) -> some View {
-        pathContextMenu(record?.path, detail: record.flatMap { PathSpaceDetail(record: $0, model: model) })
+    func pathContextMenu(for record: FileMetadata?, model: IndexViewModel, showFiles: ((String) -> Void)? = nil) -> some View {
+        modifier(PathContextMenu(path: record?.path, detail: record.flatMap { PathSpaceDetail(record: $0, model: model) },
+                                 canReveal: true, showFiles: showFiles))
     }
 }
 
@@ -38,6 +39,7 @@ private struct PathContextMenu: ViewModifier {
     let path: String?
     let detail: PathSpaceDetail?
     let canReveal: Bool
+    var showFiles: ((String) -> Void)? = nil
 
     private struct PresentedDetail: Identifiable {
         let path: String
@@ -49,6 +51,10 @@ private struct PathContextMenu: ViewModifier {
         if let path {
             content
                 .contextMenu {
+                    if let showFiles {
+                        Button(language.text("查看文件列表")) { showFiles(path) }
+                        Divider()
+                    }
                     Button(language.text("在 Finder 中显示")) {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                     }

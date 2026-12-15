@@ -66,6 +66,20 @@ enum RapidChangeDirection: String, CaseIterable, Codable {
     }
 }
 
+// A temporary detour belongs to one monitored location. Never persist it
+// in the dashboard defaults or add a synthetic breadcrumb for it.
+struct RapidFileVisit {
+    let directory: String
+    let interval: ChangeInterval
+    let threshold: RapidChangeThreshold
+    let direction: RapidChangeDirection
+    let depth: RapidDepth
+    let sort: RapidChangeSort
+    let topRow: String?
+    let openedRow: String
+    var rowFraction: CGFloat = 0
+}
+
 struct RapidChangePage: Codable, Sendable, Equatable {
     var rows: [SearchResult]
     let changes: [String: Int64]

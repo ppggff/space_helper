@@ -159,6 +159,7 @@ final class IndexViewModel {
         didSet {
             guard oldValue != rootPath else { return }
             directoryHistory = DirectoryNavigationHistory()
+            endRapidFileVisit()
             directoryCache.removeAll()
             currentDirectoryPath = rootPath
             presentDirectory(rootPath)
@@ -268,8 +269,16 @@ final class IndexViewModel {
     }
 
     var tableResults: [SearchResult] { changeOrderedResults ?? results }
-    var tableSortField: DirectorySort { sortField == .change && !query.isEmpty ? .allocated : sortField }
-    var tableAscending: Bool { sortField == tableSortField && ascending }
+    private(set) var rapidFileVisit: RapidFileVisit?
+    private var magnitudeAscending: Bool?
+    var tableSortField: DirectorySort {
+        if magnitudeAscending != nil && query.isEmpty { return .change }
+        return sortField == .change && !query.isEmpty ? .allocated : sortField
+    }
+    var tableAscending: Bool {
+        if let magnitudeAscending, query.isEmpty { return magnitudeAscending }
+        return sortField == tableSortField && ascending
+    }
     private(set) var recordsCount = 0 { didSet { catalogUpdates.send(()) } }
     private(set) var totals = DirectoryTotals.zero { didSet { catalogUpdates.send(()) } }
     private(set) var statusMessage: String.LocalizationValue = "未启动"
@@ -1125,22 +1134,55 @@ final class IndexViewModel {
         navigate(to: path, locating: item, prepared: nil)
     }
 
+    func openRapidFiles(_ visit: RapidFileVisit) {
+        guard query.isEmpty, visit.directory == currentDirectoryPath else { return }
+        navigate(to: visit.openedRow, locating: nil, prepared: nil) { [weak self] in
+            guard let self else { return }
+            rapidFileVisit = visit
+            magnitudeAscending = false
+            updateChangeOrder()
+        }
+    }
+
+    func endRapidFileVisit() {
+        guard rapidFileVisit != nil else { return }
+        rapidFileVisit = nil
+        magnitudeAscending = nil
+        updateChangeOrder()
+    }
+
+    func returnToRapidChanges(restore: @escaping (RapidFileVisit) -> Void) {
+        guard let visit = rapidFileVisit, query.isEmpty else { return }
+        navigate(to: visit.directory, locating: nil, prepared: nil, interval: visit.interval) { [weak self] in
+            guard let self, rapidFileVisit != nil else { return }
+            endRapidFileVisit()
+            restore(visit)
+        }
+    }
+
     func openPreparedDirectory(_ destination: SwipeDestination) {
         guard windowVisible, query.isEmpty, destination.sourceIdentity == trendIdentity,
               destination.order == directoryOrder else { return }
         navigate(to: destination.path, locating: nil, prepared: destination)
     }
 
-    private func navigate(to path: String, locating item: String?, prepared: SwipeDestination?) {
+    private func navigate(to path: String, locating item: String?, prepared: SwipeDestination?,
+                          interval: ChangeInterval? = nil, onArrival: (() -> Void)? = nil) {
         guard PathRules.contains(path, under: rootPath) else { return }
-        guard !query.isEmpty || currentDirectoryPath != path || item != nil else { return }
+        guard !query.isEmpty || currentDirectoryPath != path || item != nil else {
+            if let onArrival {
+                if let interval { changeInterval = interval }
+                onArrival()
+            }
+            return
+        }
         var history = directoryHistory
         if currentDirectoryPath != path {
             history.back.append(currentDirectoryPath)
             if history.back.count > DirectoryNavigationHistory.limit { history.back.removeFirst() }
             history.forward.removeAll()
         }
-        visitDirectory(path, locating: item, prepared: prepared, history: history)
+        visitDirectory(path, locating: item, prepared: prepared, history: history, interval: interval, onArrival: onArrival)
     }
 
     func goBack() {
@@ -1161,19 +1203,25 @@ final class IndexViewModel {
         let path: String
         let item: String?
         let history: DirectoryNavigationHistory
+        let interval: ChangeInterval?
+        let onArrival: (() -> Void)?
     }
 
     private func visitDirectory(_ path: String, locating item: String? = nil, prepared: SwipeDestination? = nil,
-                                history: DirectoryNavigationHistory) {
+                                history: DirectoryNavigationHistory, interval: ChangeInterval? = nil,
+                                onArrival: (() -> Void)? = nil) {
         if let id = connectedID, prepared == nil, path != currentDirectoryPath,
            windowVisible, query.isEmpty, hasDirectoryContents {
             // Keep the old breadcrumb, totals, rows and chart together until a
             // single reply can replace them. Superseded requests never enter history.
-            refreshRemote(id: id, requested: true, visit: RemoteVisit(path: path, item: item, history: history))
+            let visit = RemoteVisit(path: path, item: item, history: history, interval: interval, onArrival: onArrival)
+            refreshRemote(id: id, requested: true, visit: visit)
             return
         }
         directoryHistory = history
+        if let interval { viewPreferences.changeInterval = interval }
         showDirectory(path, locating: item, prepared: prepared)
+        onArrival?()
     }
 
     private func commitDirectoryPath(_ path: String) {
@@ -1253,6 +1301,14 @@ final class IndexViewModel {
         guard field != .change || query.isEmpty else { return }
         let previous = tableSortField
         let reverse = !tableAscending
+        if query.isEmpty, let temporary = magnitudeAscending {
+            if field == .change {
+                magnitudeAscending = !temporary
+                updateChangeOrder()
+                return
+            }
+            magnitudeAscending = nil
+        }
         var preferences = viewPreferences
         preferences.ascending = previous == field ? reverse : field == .name
         preferences.sortField = field
@@ -1263,12 +1319,12 @@ final class IndexViewModel {
     }
 
     private func updateChangeOrder() {
-        changeOrderedResults = sortField == .change && query.isEmpty
+        changeOrderedResults = tableSortField == .change && query.isEmpty
             ? changeOrder(of: results, changes: directoryChanges) : nil
     }
 
     func tableRows(for presentation: DirectoryPresentation) -> [SearchResult] {
-        guard sortField == .change, presentation.interval == changeInterval else { return presentation.rows }
+        guard tableSortField == .change, presentation.interval == changeInterval else { return presentation.rows }
         return changeOrder(of: presentation.rows, changes: presentation.changes) ?? presentation.rows
     }
 
@@ -1282,6 +1338,15 @@ final class IndexViewModel {
             else { changed.append((offset, delta)) }
         }
         guard !changed.isEmpty else { return nil }
+        if let magnitudeAscending {
+            changed.sort { lhs, rhs in
+                let a = lhs.delta.magnitude, b = rhs.delta.magnitude
+                if a == b { return lhs.offset < rhs.offset }
+                return magnitudeAscending ? a < b : a > b
+            }
+            let ranked = changed.map { rows[$0.offset] }
+            return magnitudeAscending ? unchanged + ranked : ranked + unchanged
+        }
         changed.sort { lhs, rhs in
             if lhs.delta == rhs.delta { return lhs.offset < rhs.offset }
             return ascending ? lhs.delta < rhs.delta : lhs.delta > rhs.delta
@@ -2074,6 +2139,26 @@ enum SelfTest {
               rapid.ordered(by: .init(field: .allocated, ascending: false)).rows == [b, a] else {
             throw Failure("Rapid change order lost magnitude, relative path or allocated size")
         }
+        let model = IndexViewModel(snapshotURL: FileManager.default.temporaryDirectory.appendingPathComponent("rapid-order.shidx"))
+        let origin = model.currentDirectoryPath
+        let original = model.viewPreferences
+        let presentation = DirectoryPresentation(rows: [b, source[0], a], totals: nil, uncoveredPaths: [],
+                                                 changes: rapid.changes, interval: model.changeInterval,
+                                                 revision: nil, order: nil)
+        model.openRapidFiles(.init(directory: origin, interval: model.changeInterval, threshold: .mb500,
+                                   direction: .all, depth: .smart, sort: .init(), topRow: nil, openedRow: origin))
+        guard model.tableRows(for: presentation) == [a, b, source[0]] else {
+            throw Failure("Temporary file list must rank large decreases before smaller increases")
+        }
+        model.sort(by: .change)
+        guard model.tableRows(for: presentation) == [source[0], b, a] else {
+            throw Failure("Temporary file list did not reverse magnitude order")
+        }
+        model.returnToRapidChanges { _ in }
+        guard model.viewPreferences == original, model.rapidFileVisit == nil else {
+            throw Failure("Temporary file list changed the saved directory preferences")
+        }
+        print("RAPID_FILE_RETURN PASS (magnitude, reverse, unchanged preferences)")
         let mapRows = SpaceMapSummary(rows: source, minimumAllocated: 0).ordered
         guard SpaceMapDetailsView.ordered(mapRows, by: .init(field: .allocated, ascending: false)) == mapRows,
               SpaceMapDetailsView.ordered(mapRows, by: .init(field: .allocated)) == source,
@@ -3586,7 +3671,7 @@ extension IndexViewModel {
         let root = rootPath
         let window = windowVisible
         let request = DailyRequest(op: .page, id: id, directory: path, search: query, fuzzy: fuzzySearch,
-                                   scoped: searchScope == .directory, visible: window, interval: changeInterval.seconds,
+                                   scoped: searchScope == .directory, visible: window, interval: (visit?.interval ?? changeInterval).seconds,
                                    knownRevision: requested ? nil : lastRevision, knownSession: remoteSession,
                                    knownSupplements: restrictedSizes)
         queryGeneration &+= 1
@@ -3612,8 +3697,10 @@ extension IndexViewModel {
                     }
                     if let outgoing = visibleDirectoryPresentation { rememberDirectory(outgoing, at: currentDirectoryPath) }
                     directoryHistory = visit.history
+                    if let interval = visit.interval { viewPreferences.changeInterval = interval }
                     commitDirectoryPath(visit.path)
                     locatedPath = visit.item
+                    visit.onArrival?()
                 }
                 if remoteSession != page.session {
                     directoryCache.removeAll()
