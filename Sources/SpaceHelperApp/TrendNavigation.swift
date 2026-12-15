@@ -104,16 +104,17 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
             }
-            plot(axis)
-                .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest))
-                .padding(.leading, zoom.points(axis?.gutter ?? 0))
-                .frame(height: height)
-                .overlay(alignment: .bottomLeading) {
-                    if let initialMB, let axis {
-                        TrendAxisMenu(kind: kind, initialMB: initialMB)
-                            .frame(width: zoom.points(axis.gutter - 3), alignment: .trailing)
-                    }
+            HStack(spacing: 0) {
+                if let initialMB {
+                    TrendAxisMenu(kind: kind, initialMB: initialMB)
+                        .frame(width: zoom.points(TrendAxis.labelWidth), alignment: .trailing)
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                        .padding(.trailing, zoom.points(TrendAxis.labelGap))
                 }
+                plot(axis)
+                    .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest))
+            }
+            .frame(height: height)
         }
         .onChange(of: browsing ? nil : axis, initial: true) { _, current in
             if !browsing { liveAxis = current }
@@ -150,18 +151,28 @@ struct TrendTimeAxis: View {
     var detail: String? = nil
 
     static let plotInset: CGFloat = 4
+    static let rowHeight: CGFloat = 16
+
+    private func labels(_ note: String?) -> some View {
+        HStack(spacing: 0) {
+            Text(start).truncationMode(.head)
+            Spacer(minLength: zoom.points(4))
+            if let note {
+                Text(note)
+                Spacer(minLength: zoom.points(4))
+            }
+            Text(end).truncationMode(.head)
+        }
+    }
 
     var body: some View {
-        HStack(spacing: zoom.points(4)) {
-            Text(start).layoutPriority(1)
-            Spacer(minLength: zoom.points(2))
-            if let detail { Text(detail).help(detail) }
-            Spacer(minLength: zoom.points(2))
-            Text(end).layoutPriority(1)
+        ViewThatFits(in: .horizontal) {
+            if let detail { labels(detail) }
+            labels(nil)
         }
-        .font(zoom.caption2.monospacedDigit())
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
+        .modifier(TrendAxisText())
+        .help([start, detail, end].compactMap { $0 }.joined(separator: " · "))
+        .frame(height: zoom.points(Self.rowHeight))
         .padding(.horizontal, zoom.points(Self.plotInset))
     }
 

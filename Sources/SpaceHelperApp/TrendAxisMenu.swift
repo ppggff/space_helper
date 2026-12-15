@@ -23,9 +23,11 @@ enum TrendAxisRange {
 struct TrendAxisMenu: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
+    @Environment(\.colorSchemeContrast) private var contrast
     let kind: TrendAxisRange
     @Binding var initialMB: Int
     @State private var editing = false
+    @State private var hovering = false
 
     private var title: String {
         language.text(kind == .folder ? "目录纵轴初始范围" : "磁盘纵轴初始跨度")
@@ -53,13 +55,17 @@ struct TrendAxisMenu: View {
             Image(systemName: "slider.horizontal.3")
                 .font(.system(size: zoom.points(10), weight: .medium))
                 .foregroundStyle(.secondary)
-                .frame(width: zoom.points(24), height: zoom.points(16))
+                .offset(x: zoom.points(1))
+                .frame(width: zoom.points(24), height: zoom.points(TrendTimeAxis.rowHeight), alignment: .trailing)
                 .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .controlSize(zoom.miniControl)
         .fixedSize()
+        .opacity(hovering || editing || contrast == .increased ? 1 : 0.5)
+        .onHover { hovering = $0 }
         .accessibilityIdentifier("trend-axis-range")
         .accessibilityLabel(title)
         .accessibilityValue(kind.label(initialMB, language: language))

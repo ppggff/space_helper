@@ -8,8 +8,13 @@ struct TrendAxis: Equatable {
     let signed: Bool
     let initialMB: Int
     var span: Double { upper - lower }
-    var gutter: CGFloat { signed ? 52 : 72 }
+    static let labelWidth: CGFloat = 45
+    static let labelGap: CGFloat = 6
     static let verticalInset: CGFloat = 8
+
+    func tick(_ index: Int, divisions: Int) -> String {
+        label(upper - Double(index) / Double(divisions) * span)
+    }
 
     struct Request {
         let values: ClosedRange<Double>
@@ -87,6 +92,19 @@ struct TrendAxis: Equatable {
     }
 }
 
+// Keep time labels, resolution and value ticks in the same typographic style.
+struct TrendAxisText: ViewModifier {
+    @Environment(\.interfaceScale) private var zoom
+
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: zoom.points(8.5), weight: .regular).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .allowsTightening(true)
+    }
+}
+
 struct TrendAxisGrid: View, Equatable {
     @Environment(\.interfaceScale) private var zoom
     let axis: TrendAxis?
@@ -99,10 +117,8 @@ struct TrendAxisGrid: View, Equatable {
                 let inset = zoom.points(TrendAxis.verticalInset)
                 let height = max(0, geometry.size.height - 2 * inset)
                 let divisions = height >= zoom.points(72) ? 4 : 2
-                let gutter = zoom.points(axis.gutter)
                 ForEach(0...divisions, id: \.self) { index in
                     let fraction = Double(index) / Double(divisions)
-                    let tick = axis.upper - fraction * axis.span
                     let y = inset + height * fraction
                     Path { path in
                         let edge = zoom.points(TrendTimeAxis.plotInset)
@@ -111,12 +127,12 @@ struct TrendAxisGrid: View, Equatable {
                     }
                     .stroke(.secondary.opacity(index * 2 == divisions ? 0.38 : 0.18),
                             style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    Text(verbatim: axis.label(tick))
-                        .font(.system(size: zoom.points(9)).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                        .frame(width: gutter - zoom.points(3), alignment: .trailing)
-                        .position(x: -gutter / 2, y: y)
+                    let label = axis.tick(index, divisions: divisions)
+                    Text(verbatim: label)
+                        .tracking(label.count >= 10 ? -zoom.points(0.65) : 0)
+                        .modifier(TrendAxisText())
+                        .frame(width: zoom.points(TrendAxis.labelWidth), alignment: .trailing)
+                        .position(x: -zoom.points(TrendAxis.labelGap + TrendAxis.labelWidth / 2), y: y)
                 }
             }
             .allowsHitTesting(false)
