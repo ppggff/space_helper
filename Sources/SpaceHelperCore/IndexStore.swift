@@ -226,11 +226,29 @@ public final class IndexStore {
         }
     }
 
+    // Resolving scattered denied paths repeatedly evicts decoded snapshot
+    // blocks. The mapped base is immutable until installStorage clears this
+    // cache. Always prefer a current override, and read appended rows live.
+    private var deniedRows: [String: (id: UInt32, totals: DirectoryTotals)] = [:]
+
+    package func deniedDirectory(at path: String) -> (identity: FileIdentity, totals: DirectoryTotals)? {
+        guard accessDenied(at: path) else { return nil }
+        if let cached = deniedRows[path], isLive(cached.id) {
+            let totals = cached.id < baseCount ? totalsOverrides[cached.id] ?? cached.totals : totals(of: cached.id)
+            return (identity(at: cached.id), totals)
+        }
+        guard let row = id(for: path), value(.kinds, row, as: UInt8.self) == ItemKind.directory.rawValue else { return nil }
+        let current = totals(of: row)
+        deniedRows[path] = (row, current)
+        return (identity(at: row), current)
+    }
+
     var coverage = SnapshotCoverage() {
         didSet {
             if oldValue != coverage {
                 revision &+= 1
                 if oldValue.retryPaths != coverage.retryPaths {
+                    deniedRows = deniedRows.filter { accessDenied(at: $0.key) }
                     if activityBatch != nil {
                         for (path, code) in oldValue.retryPaths where (code == EACCES || code == EPERM) && !accessDenied(at: path) {
                             restoredAccess.insert(path)
@@ -2095,6 +2113,10 @@ public final class IndexStore {
             noteActivity(newPath, DirectoryTotals.file(metadata).allocatedSize)
         }
         let previousParent = value(.parents, oldID, as: Int32.self)
+        if existing.kind == .directory, !deniedRows.isEmpty {
+            // Moving a directory changes the paths of live descendants too.
+            deniedRows = deniedRows.filter { !PathRules.contains($0.key, under: oldPath) }
+        }
         if previousParent != parentID {
             propagate(.zero - delta, from: oldID)
         }
@@ -2982,6 +3004,7 @@ public final class IndexStore {
     }
 
     private func clearLookupCaches() {
+        deniedRows.removeAll()
         childLookupCache.removeAll()
         smallLookupUse.removeAll()
         childLookupUse.removeAll()

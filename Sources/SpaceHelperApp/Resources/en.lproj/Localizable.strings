@@ -326,6 +326,10 @@
 "缩小" = "Shrinkage";
 "全部" = "All";
 "没有达到门槛的子目录" = "No subfolders meet the minimum change.";
+"其他变化" = "Other changes";
+"已列净额 %@ · 未列净额 %@" = "Listed net %@ · Unlisted net %@";
+"未列净额包括方向或门槛不符的变化、当前目录下的文件以及无法单独定位的记录。" = "Includes changes outside the filters, files directly in this folder, and changes without separate detail.";
+"该目录扣除已深入统计的子目录后的净变化，包括小项、文件和只保留汇总的变化。" = "Net change after subtracting the subfolders traced below this folder. Includes smaller items, files, and changes with only a summary.";
 "/ 进入搜索，Esc 离开。名称和目录可以用空格或 / 组合。" = "Press / to focus search or Esc to leave it. Combine name and folder terms with spaces or /.";
 "硬链接数 %u" = "Hard Links: %u";
 "%@（%d）" = "%@ (%d)";

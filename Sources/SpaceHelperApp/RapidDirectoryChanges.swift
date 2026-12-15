@@ -53,6 +53,10 @@ enum RapidChangeDirection: String, CaseIterable, Codable {
 struct RapidChangePage: Codable, Sendable, Equatable {
     let rows: [SearchResult]
     let changes: [String: Int64]
+    var other: Set<String> = []
+    var net: Int64 = 0
+
+    var listed: Int64 { rows.reduce(0) { $0 + (changes[$1.id] ?? 0) } }
 
     func ordered(by sort: RapidChangeSort) -> Self {
         let comparator = sort.field.comparator(ascending: sort.ascending)
@@ -64,13 +68,15 @@ struct RapidChangePage: Codable, Sendable, Equatable {
                 // The visible column is the relative path, with a common base.
                 let order = lhs.id.localizedStandardCompare(rhs.id)
                 if order != .orderedSame { return sort.ascending ? order == .orderedAscending : order == .orderedDescending }
+            } else if other.contains(lhs.id) != other.contains(rhs.id) {
+                return !other.contains(lhs.id)
             } else {
                 let order = comparator.compare(lhs, rhs)
                 if order != .orderedSame { return order == .orderedAscending }
             }
             return lhs.id < rhs.id
         }
-        return Self(rows: sorted, changes: changes)
+        return Self(rows: sorted, changes: changes, other: other, net: net)
     }
 }
 
@@ -81,7 +87,7 @@ struct RapidChangeList<Content: View>: View {
     let threshold: RapidChangeThreshold
     let direction: RapidChangeDirection
     @Binding var sort: RapidChangeSort
-    @ViewBuilder let content: ([SearchResult], [String: Int64]) -> Content
+    @ViewBuilder let content: (RapidChangePage) -> Content
 
     @State private var page: RapidChangePage?
     @State private var failed = false
@@ -91,7 +97,17 @@ struct RapidChangeList<Content: View>: View {
     var body: some View {
         Group {
             if let page {
-                content(page.rows, page.changes)
+                VStack(alignment: .leading, spacing: zoom.points(3)) {
+                    content(page)
+                    let listed = page.listed
+                    let balance = page.net - listed
+                    if balance != 0 || !page.other.isEmpty {
+                        Text(language.text("已列净额 \(listed == 0 ? language.bytes(0) : language.signedBytes(listed)) · 未列净额 \(balance == 0 ? language.bytes(0) : language.signedBytes(balance))"))
+                            .font(zoom.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                            .help(language.text("未列净额包括方向或门槛不符的变化、当前目录下的文件以及无法单独定位的记录。"))
+                    }
+                }
             } else if failed {
                 Text(language.text("暂时无法读取快速变化")).font(zoom.caption).foregroundStyle(.secondary)
             } else {

@@ -830,9 +830,9 @@ struct DirectoryTableView: View {
                             let threshold = rapidChangeThreshold.wrappedValue
                             let direction = rapidChangeDirection.wrappedValue
                             RapidChangeList(model: model, threshold: threshold, direction: direction,
-                                            sort: rapidChangeSort) { rows, changes in
-                                fileTable(rows, changes: changes, compact: compact, isSearching: false,
-                                          showsRapid: true, total: total, isPreview: false)
+                                            sort: rapidChangeSort) { page in
+                                fileTable(page.rows, changes: page.changes, compact: compact, isSearching: false,
+                                          showsRapid: true, total: total, isPreview: false, other: page.other)
                             }
                             .id(model.trendIdentity + [String(threshold.rawValue), direction.rawValue])
                             RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection)
@@ -865,7 +865,7 @@ struct DirectoryTableView: View {
     }
 
     private func fileTable(_ results: [SearchResult], changes: [String: Int64], compact: Bool, isSearching: Bool,
-                           showsRapid: Bool, total: Int64, isPreview: Bool) -> some View {
+                           showsRapid: Bool, total: Int64, isPreview: Bool, other: Set<String> = []) -> some View {
         return VStack(spacing: 0) {
             HStack {
                 sortButton(.name, showsRapid: showsRapid).frame(maxWidth: .infinity, alignment: .leading)
@@ -898,15 +898,19 @@ struct DirectoryTableView: View {
                         ScrollView {
                             LazyVStack(spacing: 0) {
                                 ForEach(results) { result in
-                                    DirectoryRowView(
-                                        result: result, model: model, compact: compact,
-                                        share: min(1, Double(result.displayAllocatedSize) / Double(total)),
-                                        delta: changes[result.id] ?? 0,
-                                        isSelected: model.locatedPath == result.id,
-                                        searchLocation: isSearching ? model.relativePath(result.id) : nil,
-                                        searchHighlight: isSearching ? model.searchHighlights[result.id] : nil,
-                                        rapidMode: showsRapid ? directoryMode : nil
-                                    ).equatable()
+                                    if other.contains(result.id) {
+                                        otherChangesRow(result, delta: changes[result.id] ?? 0)
+                                    } else {
+                                        DirectoryRowView(
+                                            result: result, model: model, compact: compact,
+                                            share: min(1, Double(result.displayAllocatedSize) / Double(total)),
+                                            delta: changes[result.id] ?? 0,
+                                            isSelected: model.locatedPath == result.id,
+                                            searchLocation: isSearching ? model.relativePath(result.id) : nil,
+                                            searchHighlight: isSearching ? model.searchHighlights[result.id] : nil,
+                                            rapidMode: showsRapid ? directoryMode : nil
+                                        ).equatable()
+                                    }
                                 }
                             }
                         }
@@ -924,6 +928,27 @@ struct DirectoryTableView: View {
             }
             .frame(minHeight: zoom.points(80), maxHeight: .infinity)
         }
+    }
+
+    private func otherChangesRow(_ result: SearchResult, delta: Int64) -> some View {
+        let base = model.currentDirectoryPath == "/" ? "/" : model.currentDirectoryPath + "/"
+        let relative = result.id.hasPrefix(base) ? String(result.id.dropFirst(base.count)) : result.id
+        return Button {
+            model.select(result.metadata)
+            directoryMode.wrappedValue = .contents
+        } label: {
+            HStack {
+                Image(systemName: "sum").frame(width: zoom.points(14))
+                Text(language.text("其他变化")).fixedSize()
+                Text(verbatim: relative).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(language.signedBytes(delta)).foregroundStyle(MetricView.changeTint(delta))
+                    .frame(width: zoom.points(68), alignment: .trailing)
+            }
+            .font(zoom.caption2).padding(.vertical, zoom.points(6)).contentShape(Rectangle())
+        }
+        .buttonStyle(BrowseButtonStyle(tint: .primary))
+        .help(result.id + "\n" + language.text("该目录扣除已深入统计的子目录后的净变化，包括小项、文件和只保留汇总的变化。"))
     }
 }
 

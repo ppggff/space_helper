@@ -87,9 +87,11 @@ struct TrendAxis: Equatable {
     }
 }
 
-struct TrendAxisGrid: View {
+struct TrendAxisGrid: View, Equatable {
     @Environment(\.interfaceScale) private var zoom
     let axis: TrendAxis?
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.axis == rhs.axis }
 
     var body: some View {
         if let axis {
@@ -110,7 +112,7 @@ struct TrendAxisGrid: View {
                     .stroke(.secondary.opacity(index * 2 == divisions ? 0.38 : 0.18),
                             style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                     Text(verbatim: axis.label(tick))
-                        .font(zoom.caption2.monospacedDigit())
+                        .font(.system(size: zoom.points(9)).monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1).minimumScaleFactor(0.75)
                         .frame(width: gutter - zoom.points(3), alignment: .trailing)

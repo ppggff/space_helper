@@ -284,7 +284,7 @@ public enum PathRules {
         return normalized.isEmpty ? "." : normalized
     }
 
-    static func parentOfNormalizedPath(_ path: String) -> String? {
+    package static func parentOfNormalizedPath(_ path: String) -> String? {
         // The caller has already normalized the path. Keep parent keys in
         // native UTF-8 so lookups do not repeatedly bridge through NSString.
         guard path != "/" else { return nil }

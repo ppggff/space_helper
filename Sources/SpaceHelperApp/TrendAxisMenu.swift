@@ -50,16 +50,15 @@ struct TrendAxisMenu: View {
                 editing = true
             }
         } label: {
-            HStack(spacing: zoom.points(2)) {
-                Text(language.text("纵轴"))
-                Image(systemName: "chevron.down").imageScale(.small)
-            }
-            .font(zoom.caption2)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: zoom.points(10), weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: zoom.points(24), height: zoom.points(16))
+                .contentShape(Rectangle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
+        .controlSize(zoom.miniControl)
         .fixedSize()
         .accessibilityIdentifier("trend-axis-range")
         .accessibilityLabel(title)

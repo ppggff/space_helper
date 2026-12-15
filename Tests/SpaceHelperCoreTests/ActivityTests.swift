@@ -409,6 +409,20 @@ final class ActivityTests: XCTestCase {
 }
 
 extension ActivityTests {
+    func testFirstGesturePreviewsExistingSamplesBeforeHistoryArrives() throws {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        history.record(["/r/a": 120], source: .live, now: start + 10)
+        history.record(["/r/b": -40], source: .live, now: start + 30)
+        let live = try XCTUnwrap(history.report(directory: "/r", interval: 60, now: start + 50).trend)
+        let zoom = live.preview(in: (start + 20)...(start + 45)).trend
+        XCTAssertEqual(zoom.points.map(\.netBytes), [-40])
+        XCTAssertEqual(zoom.resolution, 1)
+        let pan = live.preview(in: (start - 10)...(start + 40)).trend
+        XCTAssertEqual(pan.points.map(\.netBytes), [120, 80])
+        XCTAssertEqual(pan.gaps, [(start - 10)..<start])
+    }
+
     func testDynamicCoverageAndInodeChangesResetRestrictedBaseline() {
         let start = Date(timeIntervalSince1970: 360_000)
         let h = SpaceActivity(root: "/r", now: start)
@@ -501,5 +515,20 @@ extension ActivityTests {
         XCTAssertTrue(denied.deepest(in: store) { _ in true }.isEmpty)
         let later = history.directoryWindow(directory: "/r", interval: 60, now: start + 120)
         XCTAssertEqual(later.deepest(in: store) { $0 < 0 }["/r/b/minus"], -300)
+
+        // One qualifying child used to hide all of its smaller siblings.
+        let mixed = SpaceActivity(root: "/r", now: start)
+        mixed.record(["/r/a/mid/leaf/f": 110, "/r/a/mid/direct": 160, "/r/a/side/f": 95,
+                      "/r/a/offset/up/f": 95, "/r/a/direct": -50, "/r/lost/sub/f": -125,
+                      "/r/lost/direct": -105, "/r/file": 35], source: .live, now: start + 1)
+        let branch = mixed.directoryWindow(directory: "/r", interval: 3600, now: start + 2)
+        var other = [String: Int64]()
+        let leaves = branch.deepest(in: store, remainder: { other[$0] = $1 }) { $0.magnitude >= 100 }
+        XCTAssertEqual(leaves, ["/r/a/mid/leaf": 110, "/r/lost/sub": -125])
+        XCTAssertEqual(other, ["/r/a/mid": 160, "/r/a": 140, "/r/lost": -105])
+        XCTAssertEqual(branch.net - leaves.values.reduce(0, +) - other.values.reduce(0, +), 35)
+        other.removeAll()
+        _ = branch.deepest(in: store, remainder: { other[$0] = $1 }) { $0 >= 100 }
+        XCTAssertEqual(other, ["/r/a/mid": 160, "/r/a": 140])
     }
 }

@@ -1134,24 +1134,54 @@ final class IndexViewModel {
     private func navigate(to path: String, locating item: String?, prepared: SwipeDestination?) {
         guard PathRules.contains(path, under: rootPath) else { return }
         guard !query.isEmpty || currentDirectoryPath != path || item != nil else { return }
+        var history = directoryHistory
         if currentDirectoryPath != path {
-            directoryHistory.back.append(currentDirectoryPath)
-            if directoryHistory.back.count > DirectoryNavigationHistory.limit { directoryHistory.back.removeFirst() }
-            directoryHistory.forward.removeAll()
+            history.back.append(currentDirectoryPath)
+            if history.back.count > DirectoryNavigationHistory.limit { history.back.removeFirst() }
+            history.forward.removeAll()
         }
-        showDirectory(path, locating: item, prepared: prepared)
+        visitDirectory(path, locating: item, prepared: prepared, history: history)
     }
 
     func goBack() {
-        guard canGoBack, let path = directoryHistory.back.popLast() else { return }
-        directoryHistory.forward.append(currentDirectoryPath)
-        showDirectory(path)
+        var history = directoryHistory
+        guard let path = history.back.popLast() else { return }
+        history.forward.append(currentDirectoryPath)
+        visitDirectory(path, history: history)
     }
 
     func goForward() {
-        guard canGoForward, let path = directoryHistory.forward.popLast() else { return }
-        directoryHistory.back.append(currentDirectoryPath)
-        showDirectory(path)
+        var history = directoryHistory
+        guard let path = history.forward.popLast() else { return }
+        history.back.append(currentDirectoryPath)
+        visitDirectory(path, history: history)
+    }
+
+    private struct RemoteVisit {
+        let path: String
+        let item: String?
+        let history: DirectoryNavigationHistory
+    }
+
+    private func visitDirectory(_ path: String, locating item: String? = nil, prepared: SwipeDestination? = nil,
+                                history: DirectoryNavigationHistory) {
+        if let id = connectedID, prepared == nil, path != currentDirectoryPath,
+           windowVisible, query.isEmpty, hasDirectoryContents {
+            // Keep the old breadcrumb, totals, rows and chart together until a
+            // single reply can replace them. Superseded requests never enter history.
+            refreshRemote(id: id, requested: true, visit: RemoteVisit(path: path, item: item, history: history))
+            return
+        }
+        directoryHistory = history
+        showDirectory(path, locating: item, prepared: prepared)
+    }
+
+    private func commitDirectoryPath(_ path: String) {
+        currentDirectoryPath = path
+        var preferences = viewPreferences
+        preferences.directoryPath = path == rootPath ? nil : path
+        preferences.directoryHistory = directoryHistory
+        viewPreferences = preferences
     }
 
     private func showDirectory(_ path: String, locating item: String? = nil, prepared: SwipeDestination? = nil) {
@@ -1159,7 +1189,7 @@ final class IndexViewModel {
         let outgoing = source != path && query.isEmpty ? visibleDirectoryPresentation : nil
         if source != path {
             invalidateContentRequest()
-            currentDirectoryPath = path
+            commitDirectoryPath(path)
             if let prepared {
                 applyChangeMetrics(prepared.report)
                 presentDirectory(path, prepared: prepared.content)
@@ -1167,10 +1197,6 @@ final class IndexViewModel {
                 resetDirectoryChangeTracking()
                 if query.isEmpty { presentDirectory(path) }
             }
-            var preferences = viewPreferences
-            preferences.directoryPath = path == rootPath ? nil : path
-            preferences.directoryHistory = directoryHistory
-            viewPreferences = preferences
         }
         query = ""
         if let outgoing { rememberDirectory(outgoing, at: source) }
@@ -3428,7 +3454,7 @@ extension IndexViewModel {
         controller.withStore { store in
             guard Overlay.candidate(at: tree.path, in: store, excluding: configuredExcludedPaths) == tree else { return }
             activity.observeRestricted(path: tree.path, measured: sample.bytes,
-                                       indexed: store.totals(at: tree.path)?.allocatedSize ?? 0,
+                                       indexed: store.deniedDirectory(at: tree.path)?.totals.allocatedSize ?? 0,
                                        inode: tree.inode, partialGeneration: sample.partialGeneration)
         }
     }
@@ -3501,7 +3527,11 @@ extension IndexViewModel {
             let window = activity.directoryWindow(directory: directory, interval: interval, now: now)
             try Task.checkCancellation()
             return controller.withPresentationStore { store -> RapidChangePage in
-                let deltas = window.deepest(in: store) { threshold.includes($0, direction: direction) }
+                var other = [String: Int64]()
+                var deltas = window.deepest(in: store, remainder: { other[$0] = $1 }) {
+                    threshold.includes($0, direction: direction)
+                }
+                deltas.merge(other) { _, value in value }
                 var rows = deltas.keys.compactMap { path -> SearchResult? in
                     guard let metadata = store.record(at: path), let totals = store.totals(at: path) else { return nil }
                     return SearchResult(metadata: metadata, totals: totals)
@@ -3510,7 +3540,7 @@ extension IndexViewModel {
                     let overlay = Overlay(store: store, samples: samples, excluding: exclusions)
                     rows = overlay.rows(rows, store: store)
                 }
-                return RapidChangePage(rows: rows, changes: deltas)
+                return RapidChangePage(rows: rows, changes: deltas, other: Set(other.keys), net: window.net)
             }
         }
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
@@ -3534,12 +3564,19 @@ extension IndexViewModel {
         }
     }
 
-    private func refreshRemote(id: UUID, requested: Bool) {
+    private nonisolated static func sortedPage(_ request: DailyRequest, order: DirectoryRowOrder) async throws -> DailyResponse {
+        var page = try await DailyConnection.send(request)
+        try Task.checkCancellation()
+        page.rows?.sort(using: order.comparators)
+        return page
+    }
+
+    private func refreshRemote(id: UUID, requested: Bool, visit: RemoteVisit? = nil) {
         guard !isStopping else { return }
         let started = ProcessInfo.processInfo.systemUptime
         let token = generation
         let order = directoryOrder
-        let path = currentDirectoryPath
+        let path = visit?.path ?? currentDirectoryPath
         let root = rootPath
         let window = windowVisible
         let request = DailyRequest(op: .page, id: id, directory: path, search: query, fuzzy: fuzzySearch,
@@ -3552,7 +3589,7 @@ extension IndexViewModel {
         if requested && window { isLoading = true }
         contentTask = Task { [weak self] in
             do {
-                let page = try await DailyConnection.send(request)
+                let page = try await Self.sortedPage(request, order: order)
                 guard let self, !Task.isCancelled, generation == token, queryGeneration == serial else { return }
                 contentTask = nil
                 if page.warming {
@@ -3562,8 +3599,25 @@ extension IndexViewModel {
                 guard page.root == root, let status = page.status, let revision = page.revision else {
                     throw DailyFailure(message: "后台监控位置不匹配")
                 }
-                if remoteSession != page.session || restrictedSizes != (page.supplements ?? [:]) {
+                if let visit {
+                    guard page.rows != nil, page.directoryTotals != nil, page.history != nil else {
+                        isLoading = false
+                        return
+                    }
+                    if let outgoing = visibleDirectoryPresentation { rememberDirectory(outgoing, at: currentDirectoryPath) }
+                    directoryHistory = visit.history
+                    commitDirectoryPath(visit.path)
+                    locatedPath = visit.item
+                }
+                if remoteSession != page.session {
                     directoryCache.removeAll()
+                } else if restrictedSizes != (page.supplements ?? [:]) {
+                    let next = page.supplements ?? [:]
+                    let changed = Set(restrictedSizes.keys).union(next.keys).filter { self.restrictedSizes[$0] != next[$0] }
+                    directoryCache.removeAll { cached in
+                        changed.contains { PathRules.contains($0.path, under: cached.path) ||
+                            PathRules.contains(cached.path, under: $0.path) }
+                    }
                 }
                 publishIfChanged(page.supplements ?? [:], at: \.restrictedSizes)
                 publishIfChanged(page.restrictedCandidates ?? [], at: \.restrictedCandidatesForDisplay)
@@ -3595,14 +3649,12 @@ extension IndexViewModel {
                     showDirectory(root)
                     return
                 }
-                guard let rows = page.rows else {
+                guard let sorted = page.rows else {
                     publishIfChanged(page.records, at: \.recordsCount)
                     publishIfChanged(page.rootTotals ?? .zero, at: \.totals)
                     isLoading = false
                     return
                 }
-                var sorted = rows
-                sorted.sort(using: order.comparators)
                 var snapshot = ContentSnapshot(requestUptime: started, revision: revision, recordsCount: page.records,
                                                rootTotals: page.rootTotals ?? .zero, coveragePaths: page.uncovered,
                                                currentTotals: page.directoryTotals, calibrationDate: status.lastCalibrationDate,

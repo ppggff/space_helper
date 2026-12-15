@@ -362,7 +362,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
         return VStack(spacing: zoom.points(2)) {
             GeometryReader { geometry in
                 plot(range: range, segments: trend.segments, size: geometry.size, scale: scale, axis: axis)
-                    .background(TrendAxisGrid(axis: axis))
+                    .background(TrendAxisGrid(axis: axis).equatable())
             }
             TrendTimeAxis(start: time(range.lowerBound, in: range), end: time(range.upperBound, in: range), detail: detail)
         }

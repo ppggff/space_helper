@@ -111,7 +111,7 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
                 .overlay(alignment: .bottomLeading) {
                     if let initialMB, let axis {
                         TrendAxisMenu(kind: kind, initialMB: initialMB)
-                            .frame(width: zoom.points(axis.gutter))
+                            .frame(width: zoom.points(axis.gutter - 3), alignment: .trailing)
                     }
                 }
         }
@@ -184,7 +184,8 @@ struct TrendChartInteraction: ViewModifier {
     @Binding var viewport: TrendViewport
     let live: ClosedRange<Date>
     let earliest: Date
-    @GestureState private var pinch: MagnifyGesture.Value?
+    @State private var previousMagnification: CGFloat = 1
+    @State private var previousTranslation: CGFloat = 0
 
     func body(content: Content) -> some View {
         GeometryReader { geometry in
@@ -193,13 +194,21 @@ struct TrendChartInteraction: ViewModifier {
             content
                 .frame(width: geometry.size.width, height: geometry.size.height)
                 .contentShape(Rectangle())
-                .simultaneousGesture(MagnifyGesture().updating($pinch) { value, state, _ in state = value })
-                .onChange(of: pinch) { previous, current in
-                    guard let current else { return }
-                    let anchor = min(1, max(0, (current.startLocation.x - inset) / plotWidth))
-                    let factor = current.magnification / (previous?.magnification ?? 1)
-                    viewport.zoom(by: factor, anchor: anchor, live: live, earliest: earliest)
-                }
+                .simultaneousGesture(MagnifyGesture(minimumScaleDelta: 0.002)
+                    .onChanged { current in
+                        let anchor = min(1, max(0, (current.startLocation.x - inset) / plotWidth))
+                        let factor = current.magnification / previousMagnification
+                        previousMagnification = current.magnification
+                        viewport.zoom(by: factor, anchor: anchor, live: live, earliest: earliest)
+                    }
+                    .onEnded { _ in previousMagnification = 1 })
+                .simultaneousGesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .onChanged { value in
+                        let delta = value.translation.width - previousTranslation
+                        previousTranslation = value.translation.width
+                        viewport.pan(delta / plotWidth, live: live, earliest: earliest)
+                    }
+                    .onEnded { _ in previousTranslation = 0 })
                 .background(TrendChartGestureRegion { delta in
                     viewport.pan(delta / plotWidth, live: live, earliest: earliest)
                 })

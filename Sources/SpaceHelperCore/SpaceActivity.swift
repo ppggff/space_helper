@@ -136,6 +136,19 @@ public struct ActivityTrend: Codable, Equatable, Sendable {
     public let resolution: Int
     public let points: [ActivityTrendPoint]
     public let gaps: [Range<Date>]
+
+    // Use the displayed buckets immediately while the full history is in flight.
+    // Only mark the portion outside this buffer as missing.
+    package func preview(in range: ClosedRange<Date>) -> (trend: ActivityTrend, scale: ClosedRange<Double>) {
+        var missing = gaps
+        if range.lowerBound < from { missing.append(range.lowerBound..<min(range.upperBound, from)) }
+        if range.upperBound > through { missing.append(max(range.lowerBound, through)..<range.upperBound) }
+        let buffer = ActivityTrendHistory(earliest: from, through: through,
+            secondsFrom: resolution == 1 ? .distantPast : .distantFuture,
+            minutesFrom: resolution <= 60 ? .distantPast : .distantFuture,
+            points: points, gaps: missing)
+        return buffer.window(range)
+    }
 }
 
 /// Immutable, single-directory data for one trip through the history chart.
@@ -222,6 +235,7 @@ public struct ActivityReport: Codable, Sendable {
 /// after the whole interval has been summed for the current level.
 package struct DirectoryActivityWindow: Sendable {
     fileprivate let directory: String
+    package let net: Int64
     fileprivate let children: [String: Int64]
     fileprivate let buckets: [ActivityBucket]
 
@@ -235,7 +249,8 @@ package struct DirectoryActivityWindow: Sendable {
         return values
     }
 
-    package func deepest(in store: IndexStore, matching: (Int64) -> Bool) -> [String: Int64] {
+    package func deepest(in store: IndexStore, remainder: (String, Int64) -> Void = { _, _ in },
+                         matching: (Int64) -> Bool) -> [String: Int64] {
         guard PathRules.contains(directory, under: store.rootPath) else { return [:] }
         // Old rows retained under an unreadable directory are not live detail.
         var cursor = directory
@@ -249,15 +264,25 @@ package struct DirectoryActivityWindow: Sendable {
         while let (parent, net) = stack.popLast() {
             if Task.isCancelled { return [:] }
             var found = false
+            var remaining = net
             if !store.accessDenied(at: parent) {
                 let level = parent == directory ? children : changes(under: parent)
                 for (path, delta) in level where delta != 0 && matching(delta) {
                     guard store.kind(at: path) == .directory else { continue }
                     stack.append((path, delta))
+                    remaining -= delta
                     found = true
                 }
             }
-            if !found && parent != directory { output[parent] = net }
+            guard parent != directory else { continue }
+            if !found {
+                output[parent] = net
+            } else if remaining != 0 && matching(remaining) {
+                // Subtract the full delta of each traversed child exactly once.
+                // A parent's small siblings, files and compacted detail can
+                // collectively exceed the minimum even when none does alone.
+                remainder(parent, remaining)
+            }
         }
         return output
     }
@@ -621,7 +646,7 @@ public final class SpaceActivity: @unchecked Sendable {
         let selected = readReport(directory: directory, interval: interval, summaryOnly: false, now: now) {
             buckets.append($0)
         }
-        return DirectoryActivityWindow(directory: directory, children: selected.children, buckets: buckets)
+        return DirectoryActivityWindow(directory: directory, net: selected.net, children: selected.children, buckets: buckets)
     }
 
     public func report(directory: String, interval: TimeInterval?, summaryOnly: Bool = false, now: Date = Date()) -> ActivityReport {

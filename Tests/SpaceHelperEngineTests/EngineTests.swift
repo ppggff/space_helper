@@ -43,6 +43,15 @@ final class EngineTests: XCTestCase {
             }
             XCTAssertTrue(Overlay(store: store, samples: [tree: TreeSize(bytes: -1, files: 4)]).values.isEmpty)
         }
+        store.recordScanCoverage(excludedPaths: [], issues: [.init(path: tree.path, code: EPERM)], since: 2)
+        XCTAssertEqual(Overlay(store: store, samples: sample).values, sample)
+        XCTAssertTrue(store.move(from: tree.path, to: root + "/renamed", metadata: item(root + "/renamed", 2)))
+        XCTAssertTrue(Overlay(store: store, samples: sample).values.isEmpty)
+        XCTAssertTrue(store.insert(item(tree.path, 5)))
+        XCTAssertTrue(Overlay(store: store, samples: sample).values.isEmpty)
+        XCTAssertEqual(Overlay.candidate(at: tree.path, in: store, excluding: [])?.inode, 5)
+        XCTAssertTrue(store.remove(at: tree.path))
+        XCTAssertNil(Overlay.candidate(at: tree.path, in: store, excluding: []))
     }
 
     @MainActor

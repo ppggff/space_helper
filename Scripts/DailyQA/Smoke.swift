@@ -137,8 +137,22 @@ import SpaceHelperProtocol
             try check(report.status?.mappedByteCount ?? 0 > 0, "daily checkpoint not reused")
             print("DAILY SESSION", report.process, report.session!.uuidString)
         }
+        let initialRows = first.results
         first.openDirectory(root + "/folder")
+        if DailyConnection.connected {
+            try check(first.currentDirectoryPath == root && first.results == initialRows && first.hasDirectoryContents,
+                      "blank or mislabeled page before remote navigation completed")
+        }
         try await wait("browse") { !first.isLoading && first.results.count == 1 }
+        try check(first.currentDirectoryPath == root + "/folder", "wrong path after navigation")
+        if DailyConnection.connected {
+            first.goBack()
+            try check(first.results.count == 1 && first.currentDirectoryPath == root + "/folder", "back flashed blank")
+            try await wait("back from remote page") { !first.isLoading && first.currentDirectoryPath == root }
+            first.goForward()
+            try await wait("forward to remote page") { !first.isLoading && first.currentDirectoryPath == root + "/folder" }
+            print("DAILY PASS atomic remote navigation")
+        }
         first.query = "needle"
         first.searchScope = .directory
         first.refresh()

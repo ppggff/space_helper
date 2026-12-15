@@ -21,7 +21,7 @@ struct TrendView<Summary: View>: View {
         let start = current?.from ?? max(earliest, end - (model.changeInterval.seconds ?? 3600))
         let live = min(start, end - 1)...end
         let window = viewport.window(live: live, earliest: earliest)
-        let visible = window.flatMap { snapshot?.window($0) }
+        let visible = window.flatMap { snapshot?.window($0) ?? current?.preview(in: $0) }
         let trend = visible?.trend ?? current
         let range = visible?.scale ?? trend?.points.reduce(0.0...0.0) { range, point in
             let value = Double(point.netBytes)
@@ -47,7 +47,7 @@ struct TrendView<Summary: View>: View {
             VStack(spacing: zoom.points(2)) {
                 GeometryReader { geometry in
                     plot(trend, scale: scale, axis: axis, size: geometry.size)
-                        .background(TrendAxisGrid(axis: axis))
+                        .background(TrendAxisGrid(axis: axis).equatable())
                 }
                 TrendTimeAxis(start: time(trend.from, in: trend), end: time(trend.through, in: trend),
                               detail: trend.resolution > 1 ? language.text(trend.resolution == 60 ? "按分钟" : "按小时") : nil)
