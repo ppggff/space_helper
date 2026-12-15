@@ -228,7 +228,7 @@ final class DailyHost {
                   ChangeInterval.allCases.contains(where: { $0.seconds == request.interval })
             else { throw ServiceFailure.invalid }
             response.rapid = try await model.rapidPage(directory: path, interval: request.interval,
-                                                       threshold: minimum, direction: direction,
+                                                       threshold: minimum, direction: direction, depth: request.rapidDepth ?? .smart,
                                                        samples: restrictedEnabled ? restricted.samples : nil)
         case .page, .chart, .activity:
             return try await model.readForClient(request, directory: path, response: response,

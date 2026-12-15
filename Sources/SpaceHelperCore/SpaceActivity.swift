@@ -231,58 +231,127 @@ public struct ActivityReport: Codable, Sendable {
     public var incompleteCoverage = false
 }
 
-/// One retained time window. Descend through the history's parent index only
-/// after the whole interval has been summed for the current level.
+package enum DirectoryChangeKind: String, Codable, Sendable {
+    case directory, files, summary
+}
+
+/// An inclusive history tree, assembled once outside the index read lock.
 package struct DirectoryActivityWindow: Sendable {
     fileprivate let directory: String
     package let net: Int64
-    fileprivate let children: [String: Int64]
-    fileprivate let buckets: [ActivityBucket]
+    private var totals: [String: Int64] = [:]
+    private var children: [String: [String]] = [:]
 
-    private func changes(under parent: String) -> [String: Int64] {
-        var values = [String: Int64]()
+    fileprivate init(directory: String, net: Int64, buckets: [ActivityBucket]) {
+        self.directory = directory
+        self.net = net
+        totals[directory] = net
         for bucket in buckets {
-            for child in bucket.children(of: parent) {
-                values[child, default: 0] += bucket.paths[child] ?? 0
+            if Task.isCancelled { return }
+            for (path, delta) in bucket.paths where path != directory && PathRules.contains(path, under: directory) {
+                // A move within one batch can omit every zero-net ancestor.
+                var item = path
+                while totals[item] == nil, let parent = PathRules.parentOfNormalizedPath(item) {
+                    totals[item] = 0
+                    children[parent, default: []].append(item)
+                    item = parent
+                }
+                totals[path, default: 0] += delta
             }
         }
-        return values
     }
 
-    package func deepest(in store: IndexStore, remainder: (String, Int64) -> Void = { _, _ in },
-                         matching: (Int64) -> Bool) -> [String: Int64] {
+    package struct Entry: Equatable, Sendable {
+        package let delta: Int64
+        package let kind: DirectoryChangeKind
+        package var remainder = false
+    }
+
+    /// Resolve ownership before filtering by sign. A child contributes either
+    /// its displayed rows or its unassigned balance, never its inclusive total twice.
+    package func locate(in store: IndexStore, minimum: UInt64, smart: Bool = true,
+                        maxDepth: Int? = nil) -> [String: Entry] {
         guard PathRules.contains(directory, under: store.rootPath) else { return [:] }
-        // Old rows retained under an unreadable directory are not live detail.
         var cursor = directory
         while true {
             if store.accessDenied(at: cursor) { return [:] }
             guard cursor != store.rootPath, let parent = PathRules.parentOfNormalizedPath(cursor) else { break }
             cursor = parent
         }
-        var output = [String: Int64]()
-        var stack = [(directory, Int64(0))]
-        while let (parent, net) = stack.popLast() {
+        func qualifies(_ n: Int64) -> Bool { n != 0 && n.magnitude >= minimum }
+        struct Branch {
+            var listed: Int64 = 0
+            var count = 0
+            var single: String?
+            var files: Int64 = 0
+            var childNet: Int64 = 0
+            var smallPeers = 0
+            var mixed = false
+        }
+        var output = [String: Entry]()
+        var branches = [String: Branch]()
+        guard let root = store.activityRoot(at: directory) else { return [:] }
+        var stack = [(directory, root, 0, false)]
+        while let (path, node, depth, visited) = stack.popLast() {
             if Task.isCancelled { return [:] }
-            var found = false
-            var remaining = net
-            if !store.accessDenied(at: parent) {
-                let level = parent == directory ? children : changes(under: parent)
-                for (path, delta) in level where delta != 0 && matching(delta) {
-                    guard store.kind(at: path) == .directory else { continue }
-                    stack.append((path, delta))
-                    remaining -= delta
-                    found = true
+            let delta = totals[path] ?? 0
+            if !visited {
+                stack.append((path, node, depth, true))
+                guard depth < (maxDepth ?? Int.max), !store.accessDenied(at: path) else { continue }
+                for child in children[path] ?? [] {
+                    let change = totals[child] ?? 0
+                    if change == 0 && children[child] == nil { continue }
+                    guard let next = store.activityChild(child, of: node) else { continue }
+                    if next.kind == .directory {
+                        branches[path, default: Branch()].childNet += change
+                        stack.append((child, next, depth + 1, false))
+                    } else if next.kind == .file {
+                        branches[path, default: Branch()].files += change
+                    }
                 }
+                continue
             }
-            guard parent != directory else { continue }
-            if !found {
-                output[parent] = net
-            } else if remaining != 0 && matching(remaining) {
-                // Subtract the full delta of each traversed child exactly once.
-                // A parent's small siblings, files and compacted detail can
-                // collectively exceed the minimum even when none does alone.
-                remainder(parent, remaining)
+            var branch = branches.removeValue(forKey: path) ?? Branch()
+            let remaining = delta - branch.listed
+            // At the scope root only attribute identifiable direct files.
+            // Missing paths and unrelated small branches stay in the unlisted balance.
+            if depth == 0 {
+                if qualifies(branch.files) { output[path] = Entry(delta: branch.files, kind: .files, remainder: true) }
+                continue
             }
+            // Keep separate qualifying branches and opposite signs. Group a
+            // dispersed set of small siblings when no one branch dominates.
+            if smart, branch.count == 1, let single = branch.single, let row = output[single],
+               branch.smallPeers >= 2, !branch.mixed, branch.files == 0, branch.childNet == delta,
+               qualifies(delta), (row.delta > 0) == (delta > 0),
+               Double(row.delta.magnitude) < 0.7 * Double(delta.magnitude) {
+                output.removeValue(forKey: single)
+                output[path] = Entry(delta: delta, kind: .summary)
+                branch.listed = delta
+                branch.single = path
+            } else if qualifies(remaining) {
+                let kind: DirectoryChangeKind
+                if branch.files == remaining {
+                    kind = .files
+                } else if branch.count > 0 || store.accessDenied(at: path) || children[path] == nil
+                            || depth == maxDepth || branch.smallPeers == 0 {
+                    kind = .summary
+                } else {
+                    kind = .directory
+                }
+                output[path] = Entry(delta: remaining, kind: kind, remainder: branch.count > 0)
+                branch.listed = delta
+                branch.count += 1
+                branch.single = path
+            }
+            guard let parent = PathRules.parentOfNormalizedPath(path) else { continue }
+            var up = branches[parent] ?? Branch()
+            up.listed += branch.listed
+            up.count += branch.count
+            if branch.count == 1 { up.single = branch.single }
+            if branch.count == 0 && delta != 0 { up.smallPeers += 1 }
+            if delta != 0 && (delta > 0) != ((totals[parent] ?? 0) > 0) { up.mixed = true }
+            branches[parent] = up
         }
         return output
     }
@@ -646,7 +715,7 @@ public final class SpaceActivity: @unchecked Sendable {
         let selected = readReport(directory: directory, interval: interval, summaryOnly: false, now: now) {
             buckets.append($0)
         }
-        return DirectoryActivityWindow(directory: directory, net: selected.net, children: selected.children, buckets: buckets)
+        return DirectoryActivityWindow(directory: directory, net: selected.net, buckets: buckets)
     }
 
     public func report(directory: String, interval: TimeInterval?, summaryOnly: Bool = false, now: Date = Date()) -> ActivityReport {

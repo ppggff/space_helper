@@ -474,7 +474,7 @@ extension ActivityTests {
 }
 
 extension ActivityTests {
-    func testDeepestDirectoryChangesPruneBeforeDescending() {
+    func testDirectoryChangesFindOffsettingBranchesAndAvoidDoubleCounting() {
         let start = Date(timeIntervalSince1970: 360_000)
         let history = SpaceActivity(root: "/r", now: start)
         let paths = ["", "/a", "/a/mid", "/a/mid/leaf", "/a/side", "/a/offset",
@@ -495,26 +495,43 @@ extension ActivityTests {
                        source: .live, now: start + 65)
         store.recordScanCoverage(excludedPaths: [], issues: [.init(path: "/r/protected", code: EACCES)], since: 1)
         let expected: [String: Int64] = ["/r/a/mid/leaf": 120, "/r/a/side": 100, "/r/sum": 120,
-                                         "/r/lost/sub": -200, "/r/protected": 105]
+                                         "/r/lost/sub": -200, "/r/protected": 105, "/r": 800,
+                                         "/r/a/offset/up": 991, "/r/a/offset/down": -991,
+                                         "/r/b/plus": 300, "/r/b/minus": -300,
+                                         "/r/small/up": 555, "/r/small/down": -456]
         for interval: TimeInterval? in [60, 3600, 43200, nil] {
             let window = history.directoryWindow(directory: "/r", interval: interval, now: start + 70)
-            var checked = Set<Int64>()
-            XCTAssertEqual(window.deepest(in: store) { checked.insert($0); return $0.magnitude >= 100 }, expected)
-            XCTAssertTrue(checked.isDisjoint(with: [991, -991, 300, -300, 555, -456]))
-            XCTAssertEqual(window.deepest(in: store) { $0 >= 100 }, expected.filter { $0.value > 0 })
-            XCTAssertEqual(window.deepest(in: store) { $0 <= -100 }, ["/r/lost/sub": -200])
-            let any = window.deepest(in: store) { _ in true }
-            XCTAssertNil(any["/r/b/plus"])
-            XCTAssertNil(any["/r/a/offset/up"])
-            XCTAssertEqual(any["/r/small/up"], 555)
-            XCTAssertEqual(any["/r/sum/one"], 60)
+            let rows = window.locate(in: store, minimum: 100)
+            XCTAssertEqual(rows.mapValues(\.delta), expected)
+            XCTAssertEqual(rows["/r"]?.kind, .files)
+            XCTAssertEqual(rows["/r/protected"]?.kind, .summary)
+            XCTAssertEqual(window.net - rows.values.reduce(0) { $0 + $1.delta }, -500)
+            let any = window.locate(in: store, minimum: 0)
+            XCTAssertEqual(any["/r/sum/one"]?.delta, 60)
+            XCTAssertNil(any["/r/b"])
+            let limited = window.locate(in: store, minimum: 100, smart: false, maxDepth: 2)
+            XCTAssertEqual(limited["/r/a/mid"]?.delta, 120)
+            XCTAssertNil(limited["/r/a/mid/leaf"])
+            XCTAssertNil(limited["/r/a/offset"])
         }
         let inside = history.directoryWindow(directory: "/r/b", interval: 60, now: start + 70)
-        XCTAssertEqual(inside.deepest(in: store) { _ in true }, ["/r/b/plus": 300, "/r/b/minus": -300])
+        XCTAssertEqual(inside.locate(in: store, minimum: 0).mapValues(\.delta), ["/r/b/plus": 300, "/r/b/minus": -300])
         let denied = history.directoryWindow(directory: "/r/protected", interval: nil, now: start + 70)
-        XCTAssertTrue(denied.deepest(in: store) { _ in true }.isEmpty)
+        XCTAssertTrue(denied.locate(in: store, minimum: 0).isEmpty)
         let later = history.directoryWindow(directory: "/r", interval: 60, now: start + 120)
-        XCTAssertEqual(later.deepest(in: store) { $0 < 0 }["/r/b/minus"], -300)
+        XCTAssertEqual(later.locate(in: store, minimum: 100)["/r/b/minus"]?.delta, -300)
+
+        let move = SpaceActivity(root: "/r", now: start)
+        move.record(["/r/a/offset/up/f": 200, "/r/a/offset/down/f": -200], source: .live, now: start + 1)
+        let sameBatch = move.directoryWindow(directory: "/r", interval: 60, now: start + 2)
+        XCTAssertEqual(sameBatch.locate(in: store, minimum: 100).mapValues(\.delta),
+                       ["/r/a/offset/up": 200, "/r/a/offset/down": -200])
+        let spread = SpaceActivity(root: "/r", now: start)
+        spread.record(["/r/a/mid/leaf/f": 120, "/r/a/side/f": 80, "/r/a/offset/up/f": 70], source: .live, now: start + 1)
+        let dispersed = spread.directoryWindow(directory: "/r", interval: 60, now: start + 2)
+        XCTAssertEqual(dispersed.locate(in: store, minimum: 100).mapValues(\.delta), ["/r/a": 270])
+        XCTAssertEqual(dispersed.locate(in: store, minimum: 100, smart: false).mapValues(\.delta),
+                       ["/r/a/mid/leaf": 120, "/r/a": 150])
 
         // One qualifying child used to hide all of its smaller siblings.
         let mixed = SpaceActivity(root: "/r", now: start)
@@ -522,13 +539,9 @@ extension ActivityTests {
                       "/r/a/offset/up/f": 95, "/r/a/direct": -50, "/r/lost/sub/f": -125,
                       "/r/lost/direct": -105, "/r/file": 35], source: .live, now: start + 1)
         let branch = mixed.directoryWindow(directory: "/r", interval: 3600, now: start + 2)
-        var other = [String: Int64]()
-        let leaves = branch.deepest(in: store, remainder: { other[$0] = $1 }) { $0.magnitude >= 100 }
-        XCTAssertEqual(leaves, ["/r/a/mid/leaf": 110, "/r/lost/sub": -125])
-        XCTAssertEqual(other, ["/r/a/mid": 160, "/r/a": 140, "/r/lost": -105])
-        XCTAssertEqual(branch.net - leaves.values.reduce(0, +) - other.values.reduce(0, +), 35)
-        other.removeAll()
-        _ = branch.deepest(in: store, remainder: { other[$0] = $1 }) { $0 >= 100 }
-        XCTAssertEqual(other, ["/r/a/mid": 160, "/r/a": 140])
+        let leaves = branch.locate(in: store, minimum: 100)
+        XCTAssertEqual(leaves.mapValues(\.delta), ["/r/a/mid/leaf": 110, "/r/lost/sub": -125,
+                                                   "/r/a/mid": 160, "/r/a": 140, "/r/lost": -105])
+        XCTAssertEqual(branch.net - leaves.values.reduce(0) { $0 + $1.delta }, 35)
     }
 }

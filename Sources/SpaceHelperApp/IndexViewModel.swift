@@ -2068,7 +2068,8 @@ enum SelfTest {
         let a = SearchResult(metadata: directory.replacing(path: "/a/z", name: "z"), totals: source[1].totals)
         let b = SearchResult(metadata: directory.replacing(path: "/b/a", name: "a"), totals: source[2].totals)
         let rapid = RapidChangePage(rows: [b, a], changes: [a.id: -200, b.id: 100])
-        guard rapid.ordered(by: .init()).rows == [a, b],
+        guard rapid.growth == 100, rapid.shrinkage == -200, rapid.listed == -100,
+              rapid.ordered(by: .init()).rows == [a, b],
               rapid.ordered(by: .init(field: .name, ascending: true)).rows == [a, b],
               rapid.ordered(by: .init(field: .allocated, ascending: false)).rows == [b, a] else {
             throw Failure("Rapid change order lost magnitude, relative path or allocated size")
@@ -3107,7 +3108,8 @@ enum SelfTest {
         guard catalog.searchHistory == expectedSearchHistory else {
             throw Failure("Recent searches did not trim, deduplicate or respect the history limit")
         }
-        guard catalog.dashboardView.stableTrendAxis,
+        guard catalog.dashboardView.rapidChangeDepth == .smart, catalog.dashboardView.rapidChangeDirection == .all,
+              catalog.dashboardView.stableTrendAxis,
               catalog.dashboardView.folderRangeMB == 100, catalog.dashboardView.diskRangeMB == 1_000,
               catalog.dashboardView[.map] == .directory, catalog.dashboardView[.directory] == .directory,
               catalog.dashboardView[.changes] == .disk else {
@@ -3120,6 +3122,7 @@ enum SelfTest {
         catalog.dashboardView[.changes] = .directory
         catalog.dashboardView.directoryMode = .rapidChanges
         catalog.dashboardView.rapidChangeDirection = .shrinkage
+        catalog.dashboardView.rapidChangeDepth = .three
         catalog.dashboardView.rapidChangeSort.select(.name)
         guard let customThreshold = RapidChangeThreshold(rawValue: 137) else {
             throw Failure("A custom rapid change threshold was rejected")
@@ -3513,10 +3516,11 @@ extension IndexViewModel {
     // Only the visible Rapid Changes panel asks for this result. The regular
     // page, charts and directory summaries remain single-level queries.
     func rapidPage(directory: String, interval: TimeInterval?, threshold: RapidChangeThreshold,
-                   direction: RapidChangeDirection, samples: [RestrictedRoot: TreeSize]? = nil) async throws -> RapidChangePage {
+                   direction: RapidChangeDirection, depth: RapidDepth = .smart,
+                   samples: [RestrictedRoot: TreeSize]? = nil) async throws -> RapidChangePage {
         if let id = connectedID {
             let reply = try await DailyConnection.send(.init(op: .rapid, id: id, directory: directory, interval: interval,
-                                                             rapidMinimumMB: threshold.rawValue, rapidDirection: direction))
+                                                             rapidMinimumMB: threshold.rawValue, rapidDirection: direction, rapidDepth: depth))
             guard reply.root == rootPath, let page = reply.rapid else { throw ServiceFailure.busy }
             return page
         }
@@ -3527,11 +3531,10 @@ extension IndexViewModel {
             let window = activity.directoryWindow(directory: directory, interval: interval, now: now)
             try Task.checkCancellation()
             return controller.withPresentationStore { store -> RapidChangePage in
-                var other = [String: Int64]()
-                var deltas = window.deepest(in: store, remainder: { other[$0] = $1 }) {
-                    threshold.includes($0, direction: direction)
-                }
-                deltas.merge(other) { _, value in value }
+                let entries = window.locate(in: store, minimum: threshold.bytes, smart: depth == .smart,
+                                            maxDepth: depth.limit).filter { direction.includes($0.value.delta) }
+                let deltas = entries.mapValues(\.delta)
+                let other = Set(entries.compactMap { $0.value.remainder ? $0.key : nil })
                 var rows = deltas.keys.compactMap { path -> SearchResult? in
                     guard let metadata = store.record(at: path), let totals = store.totals(at: path) else { return nil }
                     return SearchResult(metadata: metadata, totals: totals)
@@ -3540,7 +3543,8 @@ extension IndexViewModel {
                     let overlay = Overlay(store: store, samples: samples, excluding: exclusions)
                     rows = overlay.rows(rows, store: store)
                 }
-                return RapidChangePage(rows: rows, changes: deltas, other: Set(other.keys), net: window.net)
+                return RapidChangePage(rows: rows, changes: deltas, other: other, net: window.net,
+                                       kinds: entries.mapValues(\.kind))
             }
         }
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }

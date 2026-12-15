@@ -25,8 +25,24 @@ struct RapidChangeThreshold: RawRepresentable, Equatable {
         self.rawValue = rawValue
     }
 
+    var bytes: UInt64 { UInt64(rawValue) * 1_000_000 }
+
     func includes(_ delta: Int64, direction: RapidChangeDirection) -> Bool {
-        direction.includes(delta) && delta.magnitude >= UInt64(rawValue) * 1_000_000
+        direction.includes(delta) && delta.magnitude >= bytes
+    }
+}
+
+enum RapidDepth: Int, Codable, CaseIterable, Sendable {
+    case deepest = -1, smart = 0, one, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve
+
+    var limit: Int? { rawValue > 0 ? rawValue : nil }
+
+    func label(_ language: InterfaceLanguage) -> String {
+        switch self {
+        case .smart: language.text("智能")
+        case .deepest: language.text("最深")
+        default: language.text("\(rawValue) 层")
+        }
     }
 }
 
@@ -55,6 +71,10 @@ struct RapidChangePage: Codable, Sendable, Equatable {
     let changes: [String: Int64]
     var other: Set<String> = []
     var net: Int64 = 0
+    var kinds: [String: DirectoryChangeKind]? = nil
+
+    var growth: Int64 { rows.reduce(0) { $0 + max(0, changes[$1.id] ?? 0) } }
+    var shrinkage: Int64 { rows.reduce(0) { $0 + min(0, changes[$1.id] ?? 0) } }
 
     var listed: Int64 { rows.reduce(0) { $0 + (changes[$1.id] ?? 0) } }
 
@@ -76,7 +96,7 @@ struct RapidChangePage: Codable, Sendable, Equatable {
             }
             return lhs.id < rhs.id
         }
-        return Self(rows: sorted, changes: changes, other: other, net: net)
+        return Self(rows: sorted, changes: changes, other: other, net: net, kinds: kinds)
     }
 }
 
@@ -86,8 +106,13 @@ struct RapidChangeList<Content: View>: View {
     let model: IndexViewModel
     let threshold: RapidChangeThreshold
     let direction: RapidChangeDirection
+    let depth: RapidDepth
     @Binding var sort: RapidChangeSort
     @ViewBuilder let content: (RapidChangePage) -> Content
+
+    private func amount(_ value: Int64) -> String {
+        value == 0 ? language.bytes(0) : language.signedBytes(value)
+    }
 
     @State private var page: RapidChangePage?
     @State private var failed = false
@@ -99,14 +124,21 @@ struct RapidChangeList<Content: View>: View {
             if let page {
                 VStack(alignment: .leading, spacing: zoom.points(3)) {
                     content(page)
-                    let listed = page.listed
-                    let balance = page.net - listed
-                    if balance != 0 || !page.other.isEmpty {
-                        Text(language.text("已列净额 \(listed == 0 ? language.bytes(0) : language.signedBytes(listed)) · 未列净额 \(balance == 0 ? language.bytes(0) : language.signedBytes(balance))"))
-                            .font(zoom.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                            .lineLimit(1).minimumScaleFactor(0.8)
-                            .help(language.text("未列净额包括方向或门槛不符的变化、当前目录下的文件以及无法单独定位的记录。"))
+                    let up = page.growth
+                    let down = page.shrinkage
+                    let listed = up + down
+                    let totals = language.text("已列增长 \(amount(up)) · 缩小 \(amount(down))")
+                    let balance = language.text("已列净额 \(amount(listed)) · 未列净额 \(amount(page.net - listed))")
+                    ViewThatFits(in: .horizontal) {
+                        Text(totals + " · " + balance).fixedSize()
+                        VStack(alignment: .leading, spacing: zoom.points(1)) {
+                            Text(totals)
+                            Text(balance)
+                        }
+                        .lineLimit(1).minimumScaleFactor(0.8)
                     }
+                    .font(zoom.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    .help(language.text("未列净额包括未通过筛选的变化和无法单独定位的记录。"))
                 }
             } else if failed {
                 Text(language.text("暂时无法读取快速变化")).font(zoom.caption).foregroundStyle(.secondary)
@@ -129,7 +161,7 @@ struct RapidChangeList<Content: View>: View {
                 do {
                     let result = try await model.rapidPage(directory: model.currentDirectoryPath,
                                                            interval: model.changeInterval.seconds,
-                                                           threshold: threshold, direction: direction)
+                                                           threshold: threshold, direction: direction, depth: depth)
                     guard !Task.isCancelled else { return }
                     let ordered = result.ordered(by: sort)
                     if page != ordered { page = ordered }
@@ -150,6 +182,17 @@ struct RapidChangeFilters: View {
     let model: IndexViewModel
     @Binding var threshold: RapidChangeThreshold
     @Binding var direction: RapidChangeDirection
+    @Binding var depth: RapidDepth
+
+    private func depthButton(_ item: RapidDepth) -> some View {
+        Button { depth = item } label: {
+            if depth == item {
+                Label(item.label(language), systemImage: "checkmark")
+            } else {
+                Text(item.label(language))
+            }
+        }
+    }
 
     var body: some View {
         HStack(spacing: zoom.points(6)) {
@@ -157,26 +200,60 @@ struct RapidChangeFilters: View {
                 get: { threshold.rawValue },
                 set: { if let value = RapidChangeThreshold(rawValue: $0) { threshold = value } }
             ))
-            HStack(spacing: zoom.points(3)) {
-                ForEach(RapidChangeDirection.allCases, id: \.self) { choice in
-                    let selected = direction == choice
-                    Button {
-                        direction = choice
-                    } label: {
-                        Text(language.text(choice.label))
-                            .foregroundStyle(selected ? Color.primary : Color.secondary)
-                            .padding(.horizontal, zoom.points(6))
-                            .frame(minHeight: zoom.points(20))
-                            .background(Color.primary.opacity(selected ? 0.08 : 0),
-                                        in: RoundedRectangle(cornerRadius: 5))
-                    }
-                    .buttonStyle(BrowseButtonStyle(tint: .primary))
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+            Menu {
+                ForEach([RapidDepth.smart, .deepest], id: \.self) { item in
+                    depthButton(item)
                 }
+                Menu(language.text("限制层级")) {
+                    ForEach(RapidDepth.allCases.filter { $0.limit != nil }, id: \.self) { item in
+                        depthButton(item)
+                    }
+                }
+            } label: {
+                Text(depth.label(language))
             }
+            .controlSize(zoom.smallControl)
+            .fixedSize()
+            .accessibilityLabel(language.text("定位深度"))
+            .accessibilityValue(depth.label(language))
+            .accessibilityIdentifier("rapid-change-depth")
+            .help(language.text("智能模式合并分散的小项。最深模式保留达标的最深目录。限制层级从当前目录的下一层开始计算。"))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: zoom.points(3)) {
+                    ForEach(RapidChangeDirection.allCases, id: \.self) { choice in
+                        let selected = direction == choice
+                        Button {
+                            direction = choice
+                        } label: {
+                            Text(language.text(choice.label))
+                                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                                .padding(.horizontal, zoom.points(6))
+                                .frame(minHeight: zoom.points(20))
+                                .background(Color.primary.opacity(selected ? 0.08 : 0),
+                                            in: RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(BrowseButtonStyle(tint: .primary))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                .fixedSize()
+                Menu {
+                    ForEach(RapidChangeDirection.allCases, id: \.self) { choice in
+                        Button(language.text(choice.label)) { direction = choice }
+                    }
+                } label: {
+                    Text(language.text(direction.label))
+                }
+                .controlSize(zoom.smallControl)
+                .fixedSize()
+            }
+            .layoutPriority(1)
             Spacer(minLength: 0)
             if model.pastCoverageIncomplete || !model.uncoveredPaths.isEmpty || model.activityGap || model.activityLimited {
-                Text(language.text("部分记录"))
+                ViewThatFits(in: .horizontal) {
+                    Text(language.text("部分记录")).fixedSize()
+                    Image(systemName: "info.circle").help(language.text("部分记录"))
+                }
             }
         }
         .font(zoom.caption2)

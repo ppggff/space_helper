@@ -1106,6 +1106,27 @@ public final class IndexStore {
         id(for: path).map { identity(at: $0) }
     }
 
+    // Valid only for the duration of a single presentation-store read.
+    // Walk retained activity edges without resolving every path from the root.
+    struct ActivityNode {
+        fileprivate let id: UInt32
+        let kind: ItemKind
+    }
+
+    func activityRoot(at path: String) -> ActivityNode? {
+        guard let id = id(for: path), value(.kinds, id, as: UInt8.self) == ItemKind.directory.rawValue else { return nil }
+        return ActivityNode(id: id, kind: .directory)
+    }
+
+    func activityChild(_ path: String, of parent: ActivityNode) -> ActivityNode? {
+        let bytes = path.utf8
+        guard let slash = bytes.lastIndex(of: 47) else { return nil }
+        let name = String(decoding: bytes[bytes.index(after: slash)...], as: UTF8.self)
+        guard let id = childID(named: name, parent: parent.id), isLive(id),
+              let kind = ItemKind(rawValue: value(.kinds, id, as: UInt8.self)) else { return nil }
+        return ActivityNode(id: id, kind: kind)
+    }
+
     func kind(at path: String) -> ItemKind? {
         id(for: path).flatMap { ItemKind(rawValue: value(.kinds, $0, as: UInt8.self)) }
     }

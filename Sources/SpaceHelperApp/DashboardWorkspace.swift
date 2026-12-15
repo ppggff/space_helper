@@ -68,7 +68,12 @@ enum DashboardSide: String, Codable, CaseIterable, Identifiable {
 
 struct DashboardViewPreferences: Codable, Equatable {
     var directoryMode = DirectoryTableMode.contents
-    var rapidChangeDirection = RapidChangeDirection.growth
+    var rapidChangeDirection = RapidChangeDirection.all
+    private var rapidDepth: RapidDepth?
+    var rapidChangeDepth: RapidDepth {
+        get { rapidDepth ?? .smart }
+        set { rapidDepth = newValue == .smart ? nil : newValue }
+    }
     var rapidChangeSort = RapidChangeSort()
     private var stableAxis: Bool?
     var stableTrendAxis: Bool {

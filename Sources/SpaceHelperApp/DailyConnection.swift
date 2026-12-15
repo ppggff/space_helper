@@ -31,6 +31,7 @@ struct DailyRequest: Codable, Sendable {
     var through: Date?
     var rapidMinimumMB: Int?
     var rapidDirection: RapidChangeDirection?
+    var rapidDepth: RapidDepth?
 }
 
 struct DailyResponse: Codable, Sendable {

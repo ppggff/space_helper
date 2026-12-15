@@ -110,6 +110,7 @@ struct ContentView: View {
                                    storageScope: scope, directoryMode: $catalog.dashboardView.directoryMode,
                                    rapidChangeThreshold: $catalog.rapidChangeThreshold,
                                    rapidChangeDirection: $catalog.dashboardView.rapidChangeDirection,
+                                   rapidChangeDepth: $catalog.dashboardView.rapidChangeDepth,
                                    rapidChangeSort: $catalog.dashboardView.rapidChangeSort)
             case .map: SpaceMapView(model: model, volumeHistory: catalog.selectedVolumeHistory,
                                     style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
