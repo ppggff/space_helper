@@ -89,8 +89,8 @@ struct RapidChangePage: Codable, Sendable, Equatable {
                 // The visible column is the relative path, with a common base.
                 let order = lhs.id.localizedStandardCompare(rhs.id)
                 if order != .orderedSame { return sort.ascending ? order == .orderedAscending : order == .orderedDescending }
-            } else if other.contains(lhs.id) != other.contains(rhs.id) {
-                return !other.contains(lhs.id)
+            } else if (other.contains(lhs.id) && lhs.totals == nil) != (other.contains(rhs.id) && rhs.totals == nil) {
+                return !(other.contains(lhs.id) && lhs.totals == nil)
             } else {
                 let order = comparator.compare(lhs, rhs)
                 if order != .orderedSame { return order == .orderedAscending }
@@ -111,6 +111,12 @@ struct RapidChangeList<Content: View>: View {
     let direction: RapidChangeDirection
     let depth: RapidDepth
     @Binding var sort: RapidChangeSort
+    @Binding var selection: SearchResult?
+    @State private var breakdown: DirectoryActivityWindow.Breakdown?
+    private struct Query: Equatable {
+        let visible: Bool
+        let path: String?
+    }
     @ViewBuilder let content: (RapidChangePage) -> Content
 
     private func amount(_ value: Int64) -> String {
@@ -150,10 +156,23 @@ struct RapidChangeList<Content: View>: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .opacity(selection == nil ? 1 : 0)
+        .allowsHitTesting(selection == nil)
+        .accessibilityHidden(selection != nil)
+        .overlay(alignment: .topLeading) {
+            if let selection {
+                RapidDetailView(model: model, path: selection.id, detail: breakdown, failed: failed) {
+                    self.selection = nil
+                    breakdown = nil
+                }
+            }
+        }
         .onChange(of: sort) { _, value in page = page?.ordered(by: value) }
         .onChange(of: model.lastReportDate) { refresh?.yield(()) }
-        .task(id: model.windowVisible) {
+        .task(id: Query(visible: model.windowVisible, path: selection?.id)) {
             guard model.windowVisible else { return }
+            let detailPath = selection?.id
+            failed = false
             // Keep at most one pending refresh while a slow background query completes.
             let (updates, trigger) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
             refresh = trigger
@@ -164,14 +183,20 @@ struct RapidChangeList<Content: View>: View {
                 do {
                     let result = try await model.rapidPage(directory: model.currentDirectoryPath,
                                                            interval: model.changeInterval.seconds,
-                                                           threshold: threshold, direction: direction, depth: depth)
+                                                           threshold: threshold, direction: direction, depth: depth,
+                                                           detailPath: detailPath)
                     guard !Task.isCancelled else { return }
-                    let ordered = result.ordered(by: sort)
-                    if page != ordered { page = ordered }
-                    failed = false
+                    if detailPath != nil {
+                        if breakdown != result.breakdown { breakdown = result.breakdown }
+                        failed = result.breakdown == nil
+                    } else {
+                        let ordered = result.ordered(by: sort)
+                        if page != ordered { page = ordered }
+                        failed = false
+                    }
                 } catch {
                     guard !Task.isCancelled else { return }
-                    page = nil
+                    if detailPath == nil { page = nil } else { breakdown = nil }
                     failed = true
                 }
             }
@@ -269,43 +294,39 @@ struct RapidChangeFilters: View {
 struct RapidDetailView: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    @Environment(\.dismiss) private var dismiss
     let model: IndexViewModel
-    let directory: String
     let path: String
-    let interval: ChangeInterval
-    let threshold: RapidChangeThreshold
-    let depth: RapidDepth
-    @State private var detail: DirectoryActivityWindow.Breakdown?
-    @State private var failed = false
+    let detail: DirectoryActivityWindow.Breakdown?
+    let failed: Bool
+    let close: () -> Void
     @State private var sort = FileListSort<ActivityBrowser.Column>(field: .magnitude, ascending: false)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: zoom.points(8)) {
-            HStack {
-                Text(language.text("剩余变化明细")).font(zoom.formTitle)
-                Text(language.text(interval.label)).font(zoom.formDetail).foregroundStyle(.secondary)
-                Spacer()
-                if directory != path {
+        VStack(alignment: .leading, spacing: zoom.points(5)) {
+            HStack(spacing: zoom.points(6)) {
+                Button(action: close) {
+                    Label(language.text("返回"), systemImage: "chevron.left")
+                }
+                .accessibilityIdentifier("rapid-detail-back")
+                Text(language.text("剩余变化明细")).font(zoom.caption.weight(.semibold))
+                Spacer(minLength: 0)
+                if model.currentDirectoryPath != path {
                     Button(language.text("进入目录")) {
-                        dismiss()
+                        close()
                         model.openDirectory(path)
                     }
-                    .sheetHeaderControl(zoom)
                 }
-                Button(language.text("完成")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .sheetHeaderControl(zoom)
             }
-            Text(verbatim: path).lineLimit(1).truncationMode(.middle).font(zoom.formDetail).help(path)
-            Text(language.text("不限制大小和方向，已扣除单独列出的子目录变化。"))
-                .font(zoom.formDetail).foregroundStyle(.secondary)
+            .controlSize(zoom.smallControl)
+            Text(verbatim: path).lineLimit(1).truncationMode(.middle).font(zoom.caption2)
+                .foregroundStyle(.secondary).help(path)
             if let detail {
                 let rows = sort.field == .name
                     ? detail.files.sorted { sort.namePrecedes($0.key, $1.key, tie: $0.key < $1.key) }
                     : ActivityBrowser.ordered(detail.files, by: sort)
                 FileListSectionHeading(title: language.text("净变化") + " " + language.signedBytes(detail.net),
                                        count: language.text("\(rows.count) 项"))
+                    .help(language.text("不限制大小和方向，已扣除单独列出的文件和子目录变化。"))
                 if detail.unresolved != 0 {
                     Text(language.text("无法定位到文件的净额 \(language.signedBytes(detail.unresolved))"))
                         .font(zoom.formDetail).foregroundStyle(.secondary)
@@ -339,16 +360,6 @@ struct RapidDetailView: View {
                 ProgressView()
             }
         }
-        .padding(zoom.points(FileListLayout.containerInset))
-        .frame(minWidth: zoom.points(520), idealWidth: zoom.points(640), minHeight: zoom.points(360),
-               idealHeight: zoom.points(480), alignment: .topLeading)
-        .background(.quaternary.opacity(0.1))
-        .task {
-            let page = try? await model.rapidPage(directory: directory, interval: interval.seconds,
-                                                  threshold: threshold, direction: .all, depth: depth, detailPath: path)
-            guard !Task.isCancelled else { return }
-            detail = page?.breakdown
-            failed = detail == nil
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }

@@ -232,7 +232,7 @@ public struct ActivityReport: Codable, Sendable {
 }
 
 package enum DirectoryChangeKind: String, Codable, Sendable {
-    case directory, files, summary
+    case directory, file, files, summary
 }
 
 /// An inclusive history tree, assembled once outside the index read lock.
@@ -265,6 +265,8 @@ package struct DirectoryActivityWindow: Sendable {
         package let delta: Int64
         package let kind: DirectoryChangeKind
         package var remainder = false
+        // Only changed, currently indexed files not owned by another row.
+        package var remainingTotals: DirectoryTotals? = nil
     }
 
     package struct Breakdown: Codable, Equatable, Sendable {
@@ -319,6 +321,7 @@ package struct DirectoryActivityWindow: Sendable {
             var count = 0
             var single: String?
             var files: Int64 = 0
+            var sizes = DirectoryTotals.zero
             var childNet: Int64 = 0
             var smallPeers = 0
             var mixed = false
@@ -340,8 +343,19 @@ package struct DirectoryActivityWindow: Sendable {
                     if next.kind == .directory {
                         branches[path, default: Branch()].childNet += change
                         stack.append((child, next, depth + 1, false))
-                    } else if next.kind == .file {
-                        branches[path, default: Branch()].files += change
+                    } else if next.kind == .file, change != 0, !store.accessDenied(at: child) {
+                        if qualifies(change) {
+                            output[child] = Entry(delta: change, kind: .file)
+                            branches[path, default: Branch()].listed += change
+                            branches[path, default: Branch()].count += 1
+                            branches[path, default: Branch()].single = child
+                        } else {
+                            branches[path, default: Branch()].files += change
+                            let sizes = store.activityFileTotals(next, path: child)
+                            var current = branches[path] ?? Branch()
+                            current.sizes = current.sizes + sizes
+                            branches[path] = current
+                        }
                     }
                 }
                 continue
@@ -351,12 +365,14 @@ package struct DirectoryActivityWindow: Sendable {
             // At the scope root only attribute identifiable direct files.
             // Missing paths and unrelated small branches stay in the unlisted balance.
             if depth == 0 {
-                if qualifies(branch.files) { output[path] = Entry(delta: branch.files, kind: .files, remainder: true) }
+                if qualifies(branch.files) {
+                    output[path] = Entry(delta: branch.files, kind: .files, remainder: true, remainingTotals: branch.sizes)
+                }
                 continue
             }
             // Keep separate qualifying branches and opposite signs. Group a
             // dispersed set of small siblings when no one branch dominates.
-            if smart, branch.count == 1, let single = branch.single, let row = output[single],
+            if smart, branch.count == 1, let single = branch.single, let row = output[single], row.kind != .file,
                branch.smallPeers >= 2, !branch.mixed, branch.files == 0, branch.childNet == delta,
                qualifies(delta), (row.delta > 0) == (delta > 0),
                Double(row.delta.magnitude) < 0.7 * Double(delta.magnitude) {
@@ -374,13 +390,18 @@ package struct DirectoryActivityWindow: Sendable {
                 } else {
                     kind = .directory
                 }
-                output[path] = Entry(delta: remaining, kind: kind, remainder: branch.count > 0)
+                let remainder = branch.count > 0
+                output[path] = Entry(delta: remaining, kind: kind, remainder: remainder,
+                                     remainingTotals: remainder && branch.sizes.fileCount > 0 ? branch.sizes : nil)
                 branch.listed = delta
                 branch.count += 1
                 branch.single = path
             }
             guard let parent = PathRules.parentOfNormalizedPath(path) else { continue }
             var up = branches[parent] ?? Branch()
+            // A listed directory exhausts its subtree. At the scope root,
+            // keep only direct files, as in breakdown(at:entries:in:).
+            if output[path] == nil && parent != directory { up.sizes = up.sizes + branch.sizes }
             up.listed += branch.listed
             up.count += branch.count
             if branch.count == 1 { up.single = branch.single }

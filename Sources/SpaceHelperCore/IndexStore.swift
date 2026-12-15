@@ -1118,6 +1118,10 @@ public final class IndexStore {
         return ActivityNode(id: id, kind: .directory)
     }
 
+    func activityFileTotals(_ node: ActivityNode, path: String) -> DirectoryTotals {
+        DirectoryTotals.file(metadata(node.id, path: path))
+    }
+
     func activityChild(_ path: String, of parent: ActivityNode) -> ActivityNode? {
         let bytes = path.utf8
         guard let slash = bytes.lastIndex(of: 47) else { return nil }

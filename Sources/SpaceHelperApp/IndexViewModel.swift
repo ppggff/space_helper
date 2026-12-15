@@ -3543,12 +3543,17 @@ extension IndexViewModel {
                 let deltas = entries.mapValues(\.delta)
                 let other = Set(entries.compactMap { $0.value.remainder ? $0.key : nil })
                 var rows = deltas.keys.compactMap { path -> SearchResult? in
-                    guard let metadata = store.record(at: path), let totals = store.totals(at: path) else { return nil }
-                    return SearchResult(metadata: metadata, totals: totals)
+                    guard let metadata = store.record(at: path) else { return nil }
+                    return SearchResult(metadata: metadata, totals: metadata.kind == .directory ? store.totals(at: path) : nil)
                 }
                 if let samples, !samples.isEmpty, !rows.isEmpty {
                     let overlay = Overlay(store: store, samples: samples, excluding: exclusions)
                     rows = overlay.rows(rows, store: store)
+                }
+                // Apply restricted overlays only to whole directories. A remainder
+                // must not inherit the parent's complete sizes and file count.
+                for i in rows.indices where other.contains(rows[i].id) {
+                    rows[i] = SearchResult(metadata: rows[i].metadata, totals: entries[rows[i].id]?.remainingTotals)
                 }
                 return RapidChangePage(rows: rows, changes: deltas, other: other, net: window.net,
                                        summaries: summaries)
