@@ -32,6 +32,7 @@ struct DailyRequest: Codable, Sendable {
     var rapidMinimumMB: Int?
     var rapidDirection: RapidChangeDirection?
     var rapidDepth: RapidDepth?
+    var analysisOptions: AnalysisOptions?
     var acceptsDirectoryBatchV1: Bool?
     var directoryToken: UUID?
 }
@@ -56,6 +57,7 @@ struct DailyResponse: Codable, Sendable {
     var directoryToken: UUID?
     var changedPaths: Set<String>?
     var rapid: RapidChangePage?
+    var analysis: DirectoryAnalysis?
     var uncovered: [String] = []
     var history: ActivityReport?
     var earliest: Date?

@@ -965,7 +965,7 @@ public final class SpaceActivity: @unchecked Sendable {
         return (selected, true)
     }
 
-    private func readReport(directory: String, interval: TimeInterval?, summaryOnly: Bool, now: Date, includeTrend: Bool,
+    func readReport(directory: String, interval: TimeInterval?, summaryOnly: Bool, now: Date, includeTrend: Bool,
                             includeBucket: (ActivityBucket) -> Void) -> ActivityReport {
         let (seconds, minutes, (hours, aligned), session, gaps, unavailable, currentIssues,
              started, began, retentionDays, revision, cached) =

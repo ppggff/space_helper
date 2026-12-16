@@ -5,7 +5,7 @@
 ## 受控测试
 
 ```sh
-swift test -c release --filter 'DirectoryAccuracyTests|AttributionTests|LedgerTests'
+swift test -c release --filter 'DirectoryAccuracyTests|DirectoryAnalysisTests|AttributionTests|LedgerTests'
 ```
 
 DirectoryAccuracyTests 记录两端文件清单，直接按路径汇总已分配字节。普通目录行应等于该目录两端占用之差。快速变化中的完整行遵循相同规则。剩余行扣除单列的子树，每个文件只扣一次。查询根目录的直属文件行只计仍可定位的文件，删除项另看目录净额。临时文件测试还将索引占用与 lstat 返回的分配块数乘以 512 比较。
@@ -33,3 +33,9 @@ DIRECTORY_AUDIT_COPIES="/path/to/copies" swift test -c release --filter SavedDir
 - 核对日志身份、监控范围、时间顺序和中断记录。索引额外排除自身保存文件，因此分别核对两端的索引排除项和历史范围。排除两端已知访问失败的相关路径及有受限补充的目录。全局覆盖警告表示无法证明文件系统完整性。即使两份索引与账本相符，也可能共同漏掉文件。
 - 快速变化另取第二份历史的 1、3、6、12、24 小时窗口，以 500 MB 门槛检查完整行和普通目录的净额。overCandidates 为增长超过原始索引占用的候选，可能受保存时差、受限补充、监控中断或旧历史影响。partialOver 和 missingSizes 分别统计剩余行增长超过可见大小和大小缺失。不同窗口可能包含相同目录，不能直接相加。
 - 若没有可比变化，测试会失败。只读核对在独立进程解码索引和历史，内存随目录数与历史规模增长，适合按需运行。
+
+## 变化分析的额外检查
+
+混合增减样例覆盖净额为零的祖先、同一文件先增后减、直属文件、正负小项分组和受限记录。对每个展开的父项检查直接子项之和。在方向筛选中检查可见顶层合计等于所选方向，同时整段净额保持不变。对比同一份历史的普通目录、快速变化、树形分析结果。
+
+离线输出中 Analysis audit 的 milliseconds 是从保留记录生成分析树和首批行的时间。warmMs 是在同一棵树上更换门槛和方向的时间。两者均不含界面绘制、跨进程传输或当前目录占用读取。truncated 为 true 时只校验整体汇总和行标识，不对尚未返回的行做可见合计断言。

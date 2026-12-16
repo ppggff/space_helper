@@ -851,13 +851,14 @@ struct DirectoryTableView: View {
             let compact = geometry.size.width < zoom.points(480)
             let isSearching = storageScope == nil && !model.query.isEmpty
             let showsDisk = !isSearching && storageScope?.wrappedValue != .directory
+            let showsAnalysis = storageScope?.wrappedValue == .directory && displayedMode.wrappedValue == .analysis
             let showsRapid = storageScope?.wrappedValue == .directory && displayedMode.wrappedValue == .rapidChanges
             let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
             DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates,
                                 title: isSearching ? language.text("搜索结果")
                                     : language.text(showsDisk ? "容量变化" : "当前目录与变化"),
                                 storageScope: storageScope,
-                                allowsSwipe: !showsDisk && !isSearching, usesVisitHistory: showsRapid, trailing: {
+                                allowsSwipe: !showsDisk && !isSearching, usesVisitHistory: showsRapid || showsAnalysis, trailing: {
                 if storageScope?.wrappedValue == .directory {
                     if model.openingDirectory != nil {
                         ProgressView().controlSize(.small).help(language.text("正在打开目录…"))
@@ -869,6 +870,7 @@ struct DirectoryTableView: View {
                     Picker(language.text("目录面板模式"), selection: displayedMode) {
                         Text(language.text("目录列表")).tag(DirectoryTableMode.contents)
                         Text(language.text("快速变化")).tag(DirectoryTableMode.rapidChanges)
+                        Text(language.text("变化分析")).tag(DirectoryTableMode.analysis)
                     }
                     .pickerStyle(.menu)
                     .labelsHidden()
@@ -891,7 +893,15 @@ struct DirectoryTableView: View {
                         }
                     }
                 } else if isSearching || model.hasDirectoryContents && model.currentDirectoryTotals != nil {
-                    if showsRapid {
+                    if showsAnalysis {
+                        VStack(spacing: zoom.points(4)) {
+                            DirectoryAnalysisView(model: model, threshold: rapidChangeThreshold.wrappedValue,
+                                                  direction: rapidChangeDirection.wrappedValue)
+                                .id(model.trendIdentity + [String(rapidChangeThreshold.wrappedValue.rawValue),
+                                                           rapidChangeDirection.wrappedValue.rawValue])
+                            RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection)
+                        }
+                    } else if showsRapid {
                         VStack(spacing: zoom.points(4)) {
                             let threshold = rapidChangeThreshold.wrappedValue
                             let direction = rapidChangeDirection.wrappedValue

@@ -2,7 +2,7 @@ import SwiftUI
 import SpaceHelperCore
 
 enum DirectoryTableMode: String, Codable {
-    case contents, rapidChanges
+    case contents, rapidChanges, analysis
 }
 
 struct RapidChangeSort: Codable, Equatable {

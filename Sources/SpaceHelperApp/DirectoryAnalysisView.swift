@@ -1,0 +1,201 @@
+import SwiftUI
+import SpaceHelperCore
+
+struct DirectoryAnalysisView: View {
+    let model: IndexViewModel
+    let threshold: RapidChangeThreshold
+    let direction: RapidChangeDirection
+    @State private var settings = AnalysisOptions()
+    @State private var page: DirectoryAnalysis?
+    @State private var failed = false
+    @State private var exposed = false
+    @Environment(\.interfaceLanguage) private var language
+    @Environment(\.interfaceScale) private var zoom
+
+    private func updateExposure() {
+        exposed = !NSApp.isHidden && NSApp.windows.contains {
+            $0.identifier?.rawValue == "main" && $0.isVisible && !$0.isMiniaturized &&
+                $0.occlusionState.contains(.visible)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if let page {
+                AnalysisTable(page: page, direction: direction, toggle: { id in
+                    if !settings.toggled.insert(id).inserted { settings.toggled.remove(id) }
+                }, open: { model.openDirectory($0) }, more: {
+                    settings.limit = min(50_000, settings.limit + 600)
+                }, atLimit: settings.limit >= 50_000)
+            } else if failed {
+                Text(language.text("暂时无法读取变化分析")).font(zoom.caption).foregroundStyle(.secondary)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { updateExposure() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+            if (note.object as? NSWindow)?.identifier?.rawValue == "main" { updateExposure() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in exposed = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in updateExposure() }
+        .onChange(of: model.windowVisible) { updateExposure() }
+        .task(id: model.windowVisible && exposed ? settings : nil) {
+            guard model.windowVisible, exposed else { return }
+            var query = settings
+            query.reuse = true
+            switch direction {
+            case .all: query.direction = .all
+            case .growth: query.direction = .growth
+            case .shrinkage: query.direction = .shrinkage
+            }
+            let path = model.currentDirectoryPath
+            let interval = model.changeInterval.seconds
+            while !Task.isCancelled {
+                do {
+                    let value = try await model.analysisPage(directory: path, interval: interval,
+                                                             threshold: threshold, options: query)
+                    guard !Task.isCancelled else { return }
+                    if page != value { page = value }
+                    failed = false
+                    query.reuse = false
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    failed = true
+                    page = nil
+                }
+                // A day of directory history may contain hundreds of thousands
+                // of postings. Do not rebuild it on the rapid list's cadence.
+                let delay = interval.map { $0 <= 60 ? 4 : ($0 <= 3600 ? 12 : 30) } ?? 20
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            }
+        }
+    }
+}
+
+struct AnalysisTable: View {
+    let page: DirectoryAnalysis
+    let direction: RapidChangeDirection
+    let toggle: (String) -> Void
+    let open: (String) -> Void
+    let more: () -> Void
+    let atLimit: Bool
+    @Environment(\.interfaceLanguage) private var language
+    @Environment(\.interfaceScale) private var zoom
+
+    private func amount(_ bytes: Int64) -> String {
+        bytes == 0 ? language.bytes(0) : language.signedBytes(bytes)
+    }
+
+    private func metric(_ name: String.LocalizationValue, _ value: Int64) -> some View {
+        VStack(alignment: .leading, spacing: zoom.points(2)) {
+            Text(language.text(name)).font(zoom.caption2).foregroundStyle(.secondary)
+            Text(amount(value)).font(zoom.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(MetricView.changeTint(value))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func name(_ row: DirectoryAnalysis.Row) -> String {
+        switch row.kind {
+        case .folder: PathRules.name(of: row.path)
+        case .files: language.text(row.delta > 0 ? "直属文件增长" : "直属文件缩小")
+        case .otherGrowth: language.text("其他增长")
+        case .otherShrinkage: language.text("其他缩小")
+        case .unknown: language.text("无法定位")
+        }
+    }
+
+    private func symbol(_ row: DirectoryAnalysis.Row) -> String {
+        switch row.kind {
+        case .folder: "folder.fill"
+        case .files: "doc.on.doc"
+        case .unknown: "questionmark.circle"
+        default: "ellipsis.circle"
+        }
+    }
+
+    private func line(_ row: DirectoryAnalysis.Row) -> some View {
+        let folder = row.kind == .folder
+        let review = direction == .all && row.allocated.map { row.delta > $0 } == true
+        let canOpen = folder && row.allocated != nil
+        return HStack(spacing: zoom.points(4)) {
+            Button {
+                if row.expanded != nil { toggle(row.id) }
+                else if canOpen { open(row.path) }
+            } label: {
+                HStack(spacing: zoom.points(4)) {
+                    Image(systemName: row.expanded == true ? "chevron.down" : "chevron.right")
+                        .font(zoom.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                        .frame(width: zoom.points(11)).opacity(row.expanded == nil ? 0 : 1)
+                    Image(systemName: symbol(row)).frame(width: zoom.points(14))
+                        .foregroundStyle(folder ? Color.yellow : Color.secondary)
+                    Text(verbatim: name(row)).truncationMode(.middle)
+                        .foregroundStyle(folder ? Color.primary : Color.secondary)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(row.expanded == nil && !canOpen)
+            .accessibilityValue(row.expanded.map { language.text($0 ? "已展开" : "已折叠") } ?? "")
+            .padding(.leading, zoom.points(CGFloat(min(row.level, 8)) * 11))
+            if review {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .accessibilityLabel(language.text("待核对"))
+                    .help(language.text("增长超过当前占用。请核对所选时段的记录是否完整，或等待索引更新。"))
+            }
+            Text(row.allocated.map { language.bytes($0) } ?? (folder ? "—" : ""))
+                .foregroundStyle(.secondary).frame(width: zoom.points(72), alignment: .trailing)
+            Text(amount(row.delta)).foregroundStyle(MetricView.changeTint(row.delta))
+                .frame(width: zoom.points(78), alignment: .trailing)
+            Button { open(row.path) } label: {
+                Image(systemName: "arrow.right.circle").frame(width: zoom.points(16))
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary).opacity(canOpen ? 1 : 0)
+            .disabled(!canOpen).accessibilityHidden(!canOpen)
+            .help(language.text("进入目录"))
+        }
+        .frame(minHeight: zoom.points(25))
+        .background(row.level == 0 ? Color.primary.opacity(0.035) : .clear)
+        .help(row.path + (row.kind == .unknown ? "\n" + language.text("历史明细不足，仅能确定这部分净变化。") : ""))
+    }
+
+    var body: some View {
+        VStack(spacing: zoom.points(4)) {
+            HStack(spacing: zoom.points(8)) {
+                metric("增长", page.growth)
+                metric("缩小", page.shrinkage)
+                if page.unknown != 0 { metric("无法定位", page.unknown) }
+                metric("净变化", page.net)
+            }
+            .padding(.horizontal, zoom.points(6))
+            .padding(.vertical, zoom.points(3))
+            .help(language.text("汇总始终包含全部方向。每条路径只按时段净额计一次，无法定位的差额单独计入净变化。"))
+            HStack(spacing: zoom.points(4)) {
+                Text(language.text("目录")).frame(maxWidth: .infinity, alignment: .leading)
+                Text(language.text("当前占用")).frame(width: zoom.points(72), alignment: .trailing)
+                Text(language.text(direction == .all ? "净变化" : direction.label))
+                    .frame(width: zoom.points(78), alignment: .trailing)
+                Color.clear.frame(width: zoom.points(16), height: 1)
+            }
+            .foregroundStyle(.secondary)
+            Divider()
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(page.rows) { row in line(row) }
+                    if page.truncated {
+                        if atLimit { Text(language.text("请进入子目录继续查看")).foregroundStyle(.secondary) }
+                        else { Button(language.text("显示更多"), action: more).buttonStyle(.borderless) }
+                    }
+                }
+            }
+            .overlay {
+                if page.rows.isEmpty { Text(language.text("此筛选下暂无变化")).foregroundStyle(.secondary) }
+            }
+        }
+        .font(zoom.caption2.monospacedDigit())
+        .lineLimit(1).minimumScaleFactor(0.8)
+    }
+}

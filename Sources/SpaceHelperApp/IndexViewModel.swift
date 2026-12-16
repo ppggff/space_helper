@@ -370,6 +370,7 @@ final class IndexViewModel {
     private var calibrationJournal = CalibrationJournal()
     private var lastAutomaticLocalCalibration = Date.distantPast
     private var activity: SpaceActivity?
+    private var analysisCache = AnalysisCache()
     private var changeMetricsTask: Task<Void, Never>?
     private(set) var lastReportDate: Date?
     private(set) var activitySources: [String: Int64] = [:]
@@ -1869,6 +1870,7 @@ final class IndexViewModel {
         historyGeneration &+= 1
         let current = historyURL ?? snapshotURLOverride.map(ChangeHistoryStore.activityURL(for:))
         let legacy = legacyHistoryURL ?? snapshotURLOverride.map(ChangeHistoryStore.legacyURL(for:))
+        analysisCache = AnalysisCache()
         activity?.clear()
         historyWriter = ChangeHistoryStore.Writer()
         observedHistoryRevision = activity?.persistenceRevision ?? 0
@@ -3879,6 +3881,40 @@ extension IndexViewModel {
         try Task.checkCancellation()
         if let next { servedDirectory = next }
         return response
+    }
+
+    func analysisPage(directory: String, interval: TimeInterval?, threshold: RapidChangeThreshold,
+                      options: AnalysisOptions, samples: [RestrictedRoot: TreeSize]? = nil) async throws -> DirectoryAnalysis {
+        if let id = connectedID {
+            let reply = try await DailyConnection.send(.init(op: .rapid, id: id, directory: directory, interval: interval,
+                rapidMinimumMB: threshold.rawValue, rapidDirection: .all, analysisOptions: options))
+            guard reply.root == rootPath, let page = reply.analysis else { throw ServiceFailure.busy }
+            return page
+        }
+        guard let controller, let activity else { throw ServiceFailure.busy }
+        let now = stoppedAt ?? Date()
+        let exclusions = configuredExcludedPaths
+        let cache = analysisCache
+        let work = Task.detached(priority: .userInitiated) {
+            let blocked = controller.withPresentationStore { $0.analysisBlockedPaths() }
+            var result = try activity.analysis(directory: directory, interval: interval, now: now,
+                minimum: threshold.bytes, options: options, blocked: blocked, cache: cache, reuse: options.reuse)
+            try Task.checkCancellation()
+            let paths = Set(result.rows.compactMap { $0.kind == .folder ? $0.path : nil })
+            let sizes = controller.withPresentationStore { store -> [String: Int64] in
+                guard blocked == store.analysisBlockedPaths() else { return [:] }
+                var rows = store.activityDirectoryRows(paths)
+                if let samples, !samples.isEmpty, !rows.isEmpty {
+                    rows = Overlay(store: store, samples: samples, excluding: exclusions).rows(rows, store: store)
+                }
+                return Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.displayAllocatedSize) })
+            }
+            for i in result.rows.indices where result.rows[i].kind == .folder {
+                result.rows[i].allocated = sizes[result.rows[i].path]
+            }
+            return result
+        }
+        return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }
 
     // Only the visible Rapid Changes panel asks for this result. The regular

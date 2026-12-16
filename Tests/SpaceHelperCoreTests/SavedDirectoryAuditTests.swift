@@ -123,6 +123,27 @@ final class SavedDirectoryAuditTests: XCTestCase {
         for hours in [1, 3, 6, 12, 24] {
             let span = Double(hours * 3600)
             let window = engine.directoryWindow(directory: history.root, interval: span, now: history.saved)
+            let cache = AnalysisCache()
+            let started = ProcessInfo.processInfo.systemUptime
+            let analysis = try engine.analysis(directory: history.root, interval: span, now: history.saved,
+                                               minimum: 500_000_000, options: .init(), blocked: b.store.analysisBlockedPaths(), cache: cache)
+            let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+            XCTAssertEqual(analysis.net, window.net)
+            XCTAssertEqual(analysis.growth + analysis.shrinkage + analysis.unknown, window.net)
+            XCTAssertEqual(Set(analysis.rows.map(\.id)).count, analysis.rows.count)
+            if !analysis.truncated {
+                XCTAssertEqual(analysis.rows.filter { $0.level == 0 }.map(\.delta).reduce(0, +), window.net)
+            }
+            let warmStart = ProcessInfo.processInfo.systemUptime
+            let regrouped = try engine.analysis(directory: history.root, interval: span, now: history.saved,
+                minimum: 100_000_000, options: .init(direction: .growth), blocked: b.store.analysisBlockedPaths(),
+                cache: cache, reuse: true)
+            let warm = Int((ProcessInfo.processInfo.systemUptime - warmStart) * 1000)
+            XCTAssertEqual(regrouped.net, analysis.net)
+            if !regrouped.truncated {
+                XCTAssertEqual(regrouped.rows.filter { $0.level == 0 }.map(\.delta).reduce(0, +), analysis.growth)
+            }
+            print("Analysis audit warmMs=\(warm) hours=\(hours) rows=\(analysis.rows.count) truncated=\(analysis.truncated) milliseconds=\(elapsed)")
             let rows = window.locate(in: b.store, minimum: 500_000_000)
             var whole = 0, over = 0, disagreement = 0, partialOver = 0, missing = 0
             for (key, row) in rows {
