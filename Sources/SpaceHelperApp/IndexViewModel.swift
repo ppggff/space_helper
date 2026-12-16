@@ -635,11 +635,11 @@ final class IndexViewModel {
                     controller.withStore { store in
                         activity.restore(archive, scope: scope.journal, fileSystemVolumeUUID: scope.fileSystemVolumeUUID,
                                          eventID: store.lastEventID, records: store.recordCount,
-                                         allocated: store.totals(at: normalized)?.allocatedSize ?? 0)
+                                         allocated: store.totals(at: normalized)?.allocatedSize ?? 0, indexSavedAt: saved?.savedAt)
                     }
                 } else { ChangeHistoryStore.migrate(old, into: activity, root: normalized) }
             }
-            controller.observeActivity(activity)
+            controller.observeActivity(activity, indexSavedAt: saved?.savedAt)
             return (controller, CalibrationStore.load(from: journal, expectedVolumeUUID: eventLogUUID), scope, recorder)
         }
         startupTask = Task {
@@ -878,7 +878,7 @@ final class IndexViewModel {
                     activity.restore(archive, scope: [saved.fsEventsUUID ?? "unknown"] + scopeExclusions.sorted(),
                                      fileSystemVolumeUUID: fileSystemVolume, eventID: store.lastEventID,
                                      records: store.recordCount, allocated: store.totals(at: root)?.allocatedSize ?? 0,
-                                     stopped: true)
+                                     stopped: true, indexSavedAt: saved.savedAt)
                 } else {
                     ChangeHistoryStore.migrate(history, into: activity, root: root)
                 }

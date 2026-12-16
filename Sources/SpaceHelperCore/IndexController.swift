@@ -352,8 +352,17 @@ public final class IndexController: @unchecked Sendable {
         makeWatcher = watcherFactory
     }
 
-    public func observeActivity(_ activity: SpaceActivity) {
-        queue.sync { store.activity = activity; activity.setIssues(Set(store.coverage.retryPaths.keys)) }
+    public func observeActivity(_ activity: SpaceActivity, indexSavedAt: Date? = nil) {
+        queue.sync {
+            store.activity = activity
+            markActivityFreeze(indexSavedAt)
+            activity.setIssues(Set(store.coverage.retryPaths.keys))
+        }
+    }
+
+    private func markActivityFreeze(_ date: Date?, fallbackDate: Date? = nil) {
+        store.activity?.markIndexFreeze(savedAt: date, fallbackDate: fallbackDate, eventID: store.lastEventID, records: store.recordCount,
+                                        allocated: store.totals(at: store.rootPath)?.allocatedSize ?? 0)
     }
 
     public func start(onSnapshotRescan: (@Sendable () -> Void)? = nil) throws {
@@ -669,8 +678,8 @@ public final class IndexController: @unchecked Sendable {
         }
     }
 
-    // Run the full comparison on the scan worker. Partial scans may still
-    // restore unreadable subtrees during installation, so compare them there.
+    // Run the full comparison on the scan worker. Installation checks both
+    // revisions again after preserving any unreadable subtrees.
     private func compareReplacement(
         _ replacement: IndexStore, cancellation: ScanCancellation
     ) -> IndexStore.ReplacementComparison? {
@@ -705,7 +714,7 @@ public final class IndexController: @unchecked Sendable {
                 root: targetPath, directoryDelay: directoryDelay
             )
             let issues = progress.issues
-            let comparison = targetPath == store.rootPath && issues.isEmpty
+            let comparison = targetPath == store.rootPath
                 ? compareReplacement(replacement, cancellation: cancellation) : nil
             let installStarted = Date()
             return try queue.sync {
@@ -1184,10 +1193,12 @@ public final class IndexController: @unchecked Sendable {
             delta = allowDelta ? deltaForSave(volumeUUID: uuid) : nil
         }
         if let delta, try delta.write(beside: snapshotURL) {
+            markActivityFreeze(delta.savedAt)
             completeDeltaSave(revision: store.revision, eventID: delta.eventID, started: started)
             return
         }
         let result = try snapshotStore.write(snapshotStore.makeSnapshot(from: store, fsEventsUUID: uuid), to: snapshotURL)
+        markActivityFreeze(result.base.savedAt)
         let publishStarted = Date()
         var installReason: String?
         let installed = installBase && store.installSavedBase(IndexStore(mappedBase: result.base)) {
@@ -1289,6 +1300,10 @@ public final class IndexController: @unchecked Sendable {
         let uuid = FSEventsWatcher.volumeUUID(for: store.rootPath)
         let delta = deltaForSave(volumeUUID: uuid)
         let snapshot = snapshotStore.makeFrozenSnapshot(from: store, fsEventsUUID: uuid)
+        // Full snapshot headers store whole Unix seconds; delta timestamps
+        // retain fractional precision. Oversized deltas fall back to full.
+        let fullDate = Date(timeIntervalSince1970: snapshot.savedAt.timeIntervalSince1970.rounded(.down))
+        markActivityFreeze(delta?.savedAt ?? fullDate, fallbackDate: delta == nil ? nil : fullDate)
         let savedEventID = snapshot.lastEventID
         let changes = store.beginSaveChanges(coalesceUpdates: true)
         saveGeneration &+= 1
@@ -1654,7 +1669,7 @@ public final class IndexController: @unchecked Sendable {
                 } else {
                     (replacement, progress) = try recoveryScanner.buildReplacementIndex(root: rootPath)
                 }
-                let comparison = preview == nil && progress.issues.isEmpty
+                let comparison = preview == nil
                     ? controller.compareReplacement(replacement, cancellation: cancellation) : nil
                 let replacementTransfer = UncheckedTransfer(replacement)
                 controller.queue.async {

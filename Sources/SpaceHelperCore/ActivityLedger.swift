@@ -46,3 +46,49 @@ struct ActivityPosting {
         }
     }
 }
+
+/// The index and activity sidecar are written on different schedules. Keep
+/// only direct directory deltas since the index freeze, never file names.
+/// The previous anchor is retained during the next asynchronous write.
+struct ActivityAnchor: Codable, Sendable {
+    var savedAt: Date?
+    var fallbackDate: Date?
+    var eventID: UInt64
+    var records: Int
+    var allocated: Int64
+    var direct: [String: Int64] = [:]
+
+    mutating func add(_ changes: [String: Int64], owners: Set<String>, root: String) {
+        for (path, bytes) in changes where bytes != 0 {
+            let owner = path == root || owners.contains(path) ? path : PathRules.parentOfNormalizedPath(path) ?? root
+            direct[owner, default: 0] += bytes
+            if direct[owner] == 0 { direct.removeValue(forKey: owner) }
+        }
+    }
+
+    func matches(savedAt: Date?, eventID: UInt64, records: Int, allocated: Int64, archive: ActivityArchive) -> Bool {
+        // A rejected delta reopens the validated base and sets only its
+        // resume cursor to zero. Match that base by its own timestamp and
+        // totals, without ever treating zero as a usable stream cursor.
+        guard self.savedAt == savedAt || (savedAt != nil && fallbackDate == savedAt),
+              self.eventID == eventID || (eventID == 0 && savedAt != nil),
+              self.records == records, self.allocated == allocated else { return false }
+        var total = allocated
+        for (path, delta) in direct {
+            guard PathRules.contains(path, under: archive.root), delta != Int64.min else { return false }
+            let sum = total.addingReportingOverflow(delta)
+            guard !sum.overflow else { return false }
+            total = sum.partialValue
+        }
+        // A second interruption during replay can leave credit pending
+        // against the current index as well as against an older freeze.
+        if let pending = archive.pendingOverlap {
+            for delta in pending.values {
+                let difference = total.subtractingReportingOverflow(delta)
+                guard !difference.overflow else { return false }
+                total = difference.partialValue
+            }
+        }
+        return total == archive.allocated
+    }
+}

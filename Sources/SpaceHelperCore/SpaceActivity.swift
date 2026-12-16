@@ -182,6 +182,8 @@ public struct ActivityArchive: Codable, Sendable {
     var records: Int
     var allocated: Int64
     var boundaries: ActivityBoundaries?
+    var anchors: [ActivityAnchor]?
+    var pendingOverlap: [String: Int64]?
     fileprivate var stopped: StoppedActivity?
 
     public var hour: Int { Int(saved.timeIntervalSince1970) / 3600 }
@@ -525,6 +527,18 @@ public final class SpaceActivity: @unchecked Sendable {
     private var began: Date
     private var retentionDays = 7
     private var skipStartupCorrections = false
+    private var anchors: [ActivityAnchor] = []
+    private var startupOverlap: [String: Int64] = [:]
+
+    func markIndexFreeze(savedAt: Date? = nil, fallbackDate: Date? = nil, eventID: UInt64, records: Int, allocated: Int64) {
+        lock.withLock {
+            guard records > 0 else { return }
+            let anchor = ActivityAnchor(savedAt: savedAt, fallbackDate: fallbackDate, eventID: eventID, records: records, allocated: allocated,
+                                        direct: startupOverlap)
+            anchors = Array(anchors.suffix(1)) + [anchor]
+        }
+    }
+
     private var hasShortHistory = true
     private var revision: UInt64 = 0
     // Session-only baselines. Never infer a delta across a restart or opt-out.
@@ -596,13 +610,15 @@ public final class SpaceActivity: @unchecked Sendable {
             return ActivityArchive(root: root, scope: scope, fileSystemVolumeUUID: fileSystemVolumeUUID, began: began, saved: now,
                                    hours: hours, minutes: minutes, gaps: gaps, unavailable: unavailable,
                                    eventID: eventID, records: records, allocated: allocated,
-                                   boundaries: boundaries, stopped: stopped ? StoppedActivity(started: started, seconds: seconds,
+                                   boundaries: boundaries, anchors: anchors.isEmpty ? nil : anchors,
+                                   pendingOverlap: startupOverlap.isEmpty ? nil : startupOverlap,
+                                   stopped: stopped ? StoppedActivity(started: started, seconds: seconds,
                                                                       session: session, startMinute: archivedStartMinute) : nil)
         }
     }
 
     public func restore(_ archive: ActivityArchive, scope: [String], fileSystemVolumeUUID: String? = nil,
-                        eventID: UInt64, records: Int, allocated: Int64, stopped: Bool = false) {
+                        eventID: UInt64, records: Int, allocated: Int64, stopped: Bool = false, indexSavedAt: Date? = nil) {
         lock.withLock {
             hasShortHistory = !stopped
             guard archive.root == root, archive.began <= archive.saved else { return }
@@ -631,12 +647,29 @@ public final class SpaceActivity: @unchecked Sendable {
                     gaps.replaceSubrange(0..<2, with: [combined])
                 }
             }
-            skipStartupCorrections = !sameJournalScope || archive.eventID != eventID
-                || archive.records != records || archive.allocated != allocated
+            let exact = sameJournalScope && archive.eventID == eventID
+                && archive.records == records && archive.allocated == allocated
+            anchors.removeAll()
+            startupOverlap.removeAll()
+            let anchor = sameJournalScope && records > 0 ? archive.anchors?.last {
+                $0.matches(savedAt: indexSavedAt, eventID: eventID, records: records, allocated: allocated, archive: archive)
+            } : nil
+            // A different journal cannot share a cursor. When the history is
+            // ahead, subtract only changes proven to be in both histories.
+            // With a newer index, replay starts after the archived cursor.
+            skipStartupCorrections = !sameJournalScope || (!exact && anchor == nil && eventID <= archive.eventID)
+            // Identical counts, cursor and net bytes can still conceal a
+            // balanced move. A time-matched freeze distinguishes that case.
+            if let anchor, !exact || indexSavedAt != nil {
+                startupOverlap = anchor.direct
+            } else if exact, let pending = archive.pendingOverlap,
+                      pending.allSatisfy({ PathRules.contains($0.key, under: root) && $0.value != Int64.min }) {
+                startupOverlap = pending
+            }
             prune(at: Int(started.timeIntervalSince1970))
             // A normal launch starts a new live session. Only a matching, frozen
             // index may rehydrate the previous session and its second buckets.
-            if stopped, !skipStartupCorrections, let frozen = archive.stopped,
+            if stopped, exact, startupOverlap.isEmpty, let frozen = archive.stopped,
                archive.saved == started, frozen.started <= archive.saved {
                 started = frozen.started
                 seconds = frozen.seconds
@@ -665,11 +698,24 @@ public final class SpaceActivity: @unchecked Sendable {
         }
     }
 
-    func caughtUp() { lock.withLock { skipStartupCorrections = false } }
+    func caughtUp() {
+        lock.withLock {
+            skipStartupCorrections = false
+            // A path can return to its checkpoint size while offline. In that
+            // case replay produces no mutation for it; settle its prior delta.
+            guard !startupOverlap.isEmpty else { return }
+            let remaining = startupOverlap.mapValues { -$0 }
+            startupOverlap.removeAll()
+            commitLocked(remaining, source: .recovery, limited: true, now: Date(), owners: Set(remaining.keys))
+        }
+    }
 
     public func clear(now: Date = Date()) {
         lock.withLock {
             restrictedBaselines.removeAll()
+            startupOverlap.removeAll()
+            anchors.removeAll()
+            skipStartupCorrections = false
             revision &+= 1
             began = now
             started = now
@@ -751,14 +797,37 @@ public final class SpaceActivity: @unchecked Sendable {
     func record(_ changes: [String: Int64], source: ActivitySource, limited: Bool = false,
                 now: Date = Date(), owners: Set<String> = []) {
         guard !changes.isEmpty else { return }
+        lock.withLock {
+            if skipStartupCorrections && (source == .replay || source == .recovery) { return }
+            guard !startupOverlap.isEmpty, source != .restricted else {
+                commitLocked(changes, source: source, limited: limited, now: now, owners: owners)
+                return
+            }
+            var adjusted = changes
+            var folded = owners
+            for (path, bytes) in changes where bytes != 0 {
+                let owner = path == root || owners.contains(path) ? path : PathRules.parentOfNormalizedPath(path) ?? root
+                if let overlap = startupOverlap.removeValue(forKey: owner) {
+                    adjusted[owner, default: 0] -= overlap
+                    folded.insert(owner)
+                }
+            }
+            commitLocked(adjusted, source: source, limited: limited || !folded.isEmpty, now: now, owners: folded)
+        }
+    }
+
+    private func commitLocked(_ changes: [String: Int64], source: ActivitySource, limited: Bool,
+                              now: Date, owners: Set<String>) {
         let posting = ActivityPosting(changes, root: root, owners: owners)
         guard posting.totals.values.contains(where: { $0 != 0 }) else { return }
-        lock.withLock { recordLocked(posting, source: source, limited: limited, now: now) }
+        if source != .restricted {
+            for i in anchors.indices { anchors[i].add(changes, owners: owners, root: root) }
+        }
+        recordLocked(posting, source: source, limited: limited, now: now)
     }
 
     private func recordLocked(_ posting: ActivityPosting, source: ActivitySource, limited: Bool, now: Date) {
         let second = Int(now.timeIntervalSince1970)
-        if skipStartupCorrections && (source == .replay || source == .recovery) { return }
         revision &+= 1
         if lastSecond / 60 != second / 60, let previous = minutes[lastSecond / 60] {
             boundaries.finishMinute(lastSecond / 60, bucket: previous, root: root)

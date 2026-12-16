@@ -178,3 +178,136 @@ extension AttributionTests {
         XCTAssertEqual(history.report(directory: "/Users/example", interval: nil).net, 8452 * 4096)
     }
 }
+
+extension AttributionTests {
+    func testFullReplacementBalancesDeepSiblingsAndRechecksStaleComparison() throws {
+        let root = "/r"
+        let folders = [item(root, 1), item("/r/u", 2), item("/r/u/a", 3), item("/r/u/b", 4)]
+        for source in [ActivitySource.recovery, .calibration] {
+            let old = IndexStore(rootPath: root, records: folders + [item("/r/u/a/f", 5, bytes: 794742784)])
+            let new = IndexStore(rootPath: root, records: folders + [
+                item("/r/u/a/f", 5, bytes: 784658432), item("/r/u/b/file", 6, bytes: 10084352)
+            ])
+            let h = SpaceActivity(root: root)
+            old.activity = h
+            let prepared = try XCTUnwrap(old.prepareComparison(with: new, cancellation: ScanCancellation()))()
+            if source == .calibration {
+                XCTAssertTrue(new.apply(item("/r/u/b/file", 6, bytes: 10084353)))
+            }
+            let owner = old.beginActivityBatch(source: source)
+            old.takeContents(from: new, discardingSource: true, comparison: prepared)
+            old.finishActivityBatch(owner)
+            let report = h.report(directory: "/r/u", interval: nil)
+            let extra: Int64 = source == .calibration ? 1 : 0
+            XCTAssertEqual(report.net, extra)
+            XCTAssertEqual(report.children, ["/r/u/a": -10084352, "/r/u/b": 10084352 + extra])
+            XCTAssertEqual(h.report(directory: "/r/u/a", interval: nil).sources[source.rawValue], -10084352)
+        }
+    }
+
+    func testFullReplacementPreservesDeepRemovalAndFirstScanIsBaseline() {
+        let root = "/r", path = "/r/a/sub"
+        let store = IndexStore(rootPath: root)
+        let h = SpaceActivity(root: root)
+        store.activity = h
+        let old = [item(root, 1), item("/r/a", 2), item(path, 3)] +
+            (0..<7082).map { item(path + "/f\($0)", UInt64($0 + 10), bytes: $0 == 0 ? 1126817792 : 4096) }
+        store.takeContents(from: IndexStore(rootPath: root, records: old))
+        XCTAssertEqual(h.report(directory: root, interval: nil).net, 0)
+        let before = store.totals(at: path)!.allocatedSize
+        let new = [item(root, 1), item("/r/a", 8000), item(path, 8001)] +
+            (0..<4).map { item(path + "/f\($0)", UInt64($0 + 9000), bytes: 4096) }
+        store.takeContents(from: IndexStore(rootPath: root, records: new))
+        XCTAssertEqual(h.report(directory: path, interval: nil).net, 16384 - before)
+        store.takeContents(from: IndexStore(rootPath: root, records: [item(root, 1)]))
+        XCTAssertEqual(h.report(directory: path, interval: nil).net, -before)
+    }
+
+    func testRestartDiscountsOnlyAlreadyRecordedOwnerChanges() throws {
+        let h = SpaceActivity(root: "/")
+        h.markIndexFreeze(eventID: 10, records: 4, allocated: 200)
+        h.record(["/u/a/f": 80, "/u/b/f": -10], source: .live)
+        h.markIndexFreeze(eventID: 11, records: 4, allocated: 270)
+        h.record(["/u/a/f": 30], source: .live)
+        let archive = h.archive(scope: ["disk"], eventID: 12, records: 4, allocated: 300)
+        let copy = try JSONDecoder().decode(ActivityArchive.self, from: JSONEncoder().encode(archive.recentOnly()))
+        for (id, size, delta) in [(10, 200, 120), (11, 270, 40)] {
+            let resumed = SpaceActivity(root: "/")
+            resumed.restore(copy, scope: ["disk"], eventID: UInt64(id), records: 4, allocated: Int64(size))
+            resumed.record(["/u/a/f": Int64(delta), "/u/c/new": 15], source: .replay)
+            resumed.caughtUp()
+            resumed.caughtUp()
+            let r = resumed.report(directory: "/u", interval: nil)
+            XCTAssertEqual(r.children["/u/a"], 10)
+            XCTAssertEqual(r.children["/u/c"], 15)
+            XCTAssertEqual(r.net, id == 10 ? 35 : 25)
+            XCTAssertEqual(resumed.report(directory: "/u/a", interval: 3600).net, 120)
+        }
+    }
+}
+
+extension AttributionTests {
+    func testBalancedMoveAndSecondInterruptionShareOnlyMatchedCheckpoint() throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let first = SpaceActivity(root: "/")
+        first.markIndexFreeze(savedAt: date, eventID: 7, records: 5, allocated: 100)
+        first.record(["/u/a/f": -100, "/u/b/f": 100], source: .live)
+        let saved = first.archive(scope: ["volume"], eventID: 7, records: 5, allocated: 100)
+        let next = SpaceActivity(root: "/")
+        next.restore(saved, scope: ["volume"], eventID: 7, records: 5, allocated: 100, indexSavedAt: date)
+        next.markIndexFreeze(savedAt: date, eventID: 7, records: 5, allocated: 100)
+        next.record(["/u/b/f": 100], source: .replay)
+        XCTAssertEqual(next.report(directory: "/u/b", interval: nil).net, 0)
+        let interrupted = next.archive(scope: ["volume"], eventID: 9, records: 6, allocated: 200)
+        let copy = try JSONDecoder().decode(ActivityArchive.self, from: JSONEncoder().encode(interrupted))
+        for (cursor, records, allocated) in [(7,5,100),(9,6,200)] {
+            let again = SpaceActivity(root: "/")
+            again.restore(copy, scope: ["volume"], eventID: UInt64(cursor), records: records,
+                          allocated: Int64(allocated), indexSavedAt: date)
+            if cursor == 7 { again.record(["/u/b/f": 100], source: .replay) }
+            again.record(["/u/a/f": -100], source: .replay)
+            again.caughtUp()
+            XCTAssertEqual(again.report(directory: "/u", interval: nil).children, [:])
+            XCTAssertEqual(again.report(directory: "/u", interval: 3600).children, ["/u/a": -100, "/u/b": 100])
+        }
+    }
+
+    func testReplayFromNewerIndexAndAllocationProbeDoNotDuplicate() {
+        let original = SpaceActivity(root: "/")
+        let saved = original.archive(scope: ["volume"], eventID: 10, records: 2, allocated: 100)
+        let live = SpaceActivity(root: "/")
+        live.restore(saved, scope: ["volume"], eventID: 15, records: 2, allocated: 100)
+        live.record(["/app/chrome": -10], source: .replay)
+        live.caughtUp()
+        live.record(["/app/chrome": -20], source: .allocationProbe)
+        let report = live.report(directory: "/app", interval: nil)
+        XCTAssertEqual(report.net, -30)
+        XCTAssertEqual(report.sources, ["replay": -10, "allocationProbe": -20])
+        XCTAssertEqual(report.directoryRate, 0)
+    }
+}
+
+
+extension AttributionTests {
+    func testRejectedDeltaUsesMatchingBaseWithoutDoublePosting() throws {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        let first = SpaceActivity(root: "/")
+        first.markIndexFreeze(savedAt: base, eventID: 50, records: 316, allocated: 794742784)
+        first.record(["/u/other/file": 4096], source: .live)
+        let saved = first.archive(scope: ["disk"], eventID: 52, records: 317, allocated: 794746880)
+        let live = SpaceActivity(root: "/")
+        live.restore(saved, scope: ["disk"], eventID: 0, records: 316, allocated: 794742784,
+                     indexSavedAt: base)
+        live.record(["/u/other": 4096, "/app/versions/159": -10084352], source: .recovery,
+                    owners: ["/u/other", "/app/versions/159"])
+        live.caughtUp()
+        XCTAssertEqual(live.report(directory: "/app/versions/159", interval: nil).net, -10084352)
+        XCTAssertEqual(live.report(directory: "/u/other", interval: nil).net, 0)
+        XCTAssertEqual(live.report(directory: "/", interval: nil).net, -10084352)
+        let wrong = SpaceActivity(root: "/")
+        wrong.restore(saved, scope: ["disk"], eventID: 0, records: 316, allocated: 794742784,
+                      indexSavedAt: base - 1)
+        wrong.record(["/u/other/file": 4096], source: .recovery)
+        XCTAssertEqual(wrong.report(directory: "/", interval: nil).net, 0)
+    }
+}

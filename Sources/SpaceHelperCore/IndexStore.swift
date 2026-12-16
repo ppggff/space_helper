@@ -141,7 +141,6 @@ public final class IndexStore {
     private var activitySource = ActivitySource.live
     private var activityLimitedBatch = false
     private var restoredAccess = Set<String>()
-    private var groupedReplacement = false
 
     func beginActivityBatch(source: ActivitySource) -> Bool {
         guard activity != nil, activityBatch == nil else { return false }
@@ -156,7 +155,7 @@ public final class IndexStore {
         activityBatch = nil
         var changes = batch.changes
         var owners = batch.owners
-        defer { restoredAccess.removeAll(); groupedReplacement = false }
+        defer { restoredAccess.removeAll() }
         guard let activity else { return }
         for path in restoredAccess where !accessDenied(at: path) {
             guard let item = record(at: path), item.kind == .directory,
@@ -166,14 +165,11 @@ public final class IndexStore {
             // A supplement never attributed bytes to individual children.
             // Collapse newly discovered rows so the chart cannot show phantom
             // child growth balanced by an artificial negative parent entry.
-            var key = path
-            if groupedReplacement {
-                while let parent = PathRules.parentOfNormalizedPath(key), parent != rootPath { key = parent }
-            } else {
-                for child in changes.keys where child != path && PathRules.contains(child, under: path) {
-                    let delta = changes.removeValue(forKey: child) ?? 0
-                    changes[key, default: 0] += delta
-                }
+            let key = path
+            for child in changes.keys where child != path && PathRules.contains(child, under: path) {
+                let delta = changes.removeValue(forKey: child) ?? 0
+                changes[key, default: 0] += delta
+                owners.remove(child)
             }
             owners.insert(key)
             changes[key, default: 0] -= adjustment
@@ -818,24 +814,102 @@ public final class IndexStore {
         return true
     }
 
+    // Tree order is unrelated to compressed block order. Decode the two
+    // directory columns once in rank order instead of thrashing the shared
+    // file-name and allocation caches when walking two large mapped trees.
+    private struct MappedDirectories {
+        var names: [String]
+        var sizes: [Int64]
+    }
+
+    private func mappedDirectories(_ cancellation: ScanCancellation?) -> MappedDirectories? {
+        guard let base, base.directoryCount > 4096 else { return nil }
+        var names = [String](repeating: "", count: base.directoryCount)
+        var sizes = [Int64](repeating: 0, count: base.directoryCount)
+        let read = snapshotColumnValues(.allocatedTotals, as: Int64.self)
+        var cancelled = false
+        base.directoryRanks.forEachDirectoryReversed { row, rank in
+            if rank.isMultiple(of: 1024), cancellation?.isCancelled == true { cancelled = true }
+            let id = UInt32(row)
+            guard !cancelled, isLive(id) else { return }
+            names[rank] = name(of: id)
+            sizes[rank] = read(id)
+        }
+        return MappedDirectories(names: names, sizes: sizes)
+    }
+
+    // Each direct allocation contributes exactly once. Walk directory pairs
+    // even when their inclusive totals match (a move may cancel at the root).
+    // Only directory names are decoded, never individual file metadata.
+    func directoryCorrections(to other: IndexStore, cancellation: ScanCancellation? = nil) -> [String: Int64]? {
+        typealias Pair = (old: UInt32?, new: UInt32?)
+        var pending: [(String, Pair)] = [(rootPath, (recordCount > 0 ? root : nil,
+                                                      other.recordCount > 0 ? other.root : nil))]
+        var result: [String: Int64] = [:]
+        let before = mappedDirectories(cancellation)
+        let after = other.mappedDirectories(cancellation)
+        while let (path, pair) = pending.popLast() {
+            if cancellation?.isCancelled == true { return nil }
+            // Do not carry a very wide sibling table into every small branch.
+            var children: [String: Pair] = [:]
+            var delta: Int64 = 0
+            func collect(_ index: IndexStore, _ id: UInt32?, old: Bool) {
+                guard let id else { return }
+                let columns = old ? before : after
+                let slot = index.firstChildSlot(of: id)
+                var direct = slot.flatMap { slot in
+                    id < index.baseCount ? columns?.sizes[slot] : nil
+                } ?? index.value(.allocatedTotals, id, as: Int64.self)
+                var next = index.firstChild(of: id)
+                while next >= 0 {
+                    let child = UInt32(next)
+                    next = index.nextSiblings[Int(child)]
+                    guard let rank = index.firstChildSlot(of: child) else { continue }
+                    let name: String
+                    if let columns, child < index.baseCount {
+                        name = columns.names[rank]
+                        direct -= columns.sizes[rank]
+                    } else {
+                        name = index.name(of: child)
+                        direct -= index.value(.allocatedTotals, child, as: Int64.self)
+                    }
+                    if old { children[name] = (child, nil) }
+                    else { children[name, default: (nil, nil)].new = child }
+                }
+                delta += old ? -direct : direct
+            }
+            collect(self, pair.old, old: true)
+            collect(other, pair.new, old: false)
+            if delta != 0 { result[path] = delta }
+            for (name, child) in children {
+                pending.append((PathRules.join(path, name), child))
+            }
+        }
+        return result
+    }
+
     struct ReplacementComparison: Sendable {
         fileprivate let original: ObjectIdentifier
         fileprivate let revision: UInt64
         fileprivate let replacement: ObjectIdentifier
         fileprivate let replacementRevision: UInt64
         fileprivate let changed: Bool
+        fileprivate let corrections: [String: Int64]?
     }
 
     // Freeze under the index queue. The scanner owns the replacement until
     // this comparison completes. Neither lookup cache is shared with readers.
     func prepareComparison(with other: IndexStore, cancellation: ScanCancellation) -> (() -> ReplacementComparison)? {
-        guard recordCount > 0, recordCount == other.recordCount else { return nil }
+        guard recordCount > 0, activity != nil || recordCount == other.recordCount else { return nil }
+        let tracking = activity != nil
         let original = ObjectIdentifier(self)
         let frozen = copyForSnapshot()
         return {
-            ReplacementComparison(original: original, revision: frozen.revision,
+            let changed = !frozen.hasSameContent(as: other, cancellation: cancellation)
+            let corrections = tracking && changed ? frozen.directoryCorrections(to: other, cancellation: cancellation) : nil
+            return ReplacementComparison(original: original, revision: frozen.revision,
                                   replacement: ObjectIdentifier(other), replacementRevision: other.revision,
-                                  changed: !frozen.hasSameContent(as: other, cancellation: cancellation))
+                                  changed: changed, corrections: corrections)
         }
     }
 
@@ -845,28 +919,18 @@ public final class IndexStore {
         activeSearch = nil
         saveChanges?.valid = false
         comparisonChanges?.valid = false
-        if let activity, recordCount > 0 {
-            var corrections: [String: Int64] = [:]
-            for row in directoryContents(at: rootPath) {
-                corrections[row.metadata.path, default: 0] -= row.totals?.allocatedSize ?? DirectoryTotals.file(row.metadata).allocatedSize
-            }
-            for row in other.directoryContents(at: rootPath) {
-                corrections[row.metadata.path, default: 0] += row.totals?.allocatedSize ?? DirectoryTotals.file(row.metadata).allocatedSize
-            }
-            if activityBatch != nil {
-                groupedReplacement = true
-                activityLimitedBatch = true
-                for (path, delta) in corrections { activityBatch!.add(path, bytes: delta, directory: true) }
-            } else {
-                activity.record(corrections, source: .recovery, limited: true, owners: Set(corrections.keys))
-            }
+        let valid = comparison.flatMap { result in
+            result.original == ObjectIdentifier(self) && result.revision == revision &&
+                result.replacement == ObjectIdentifier(other) && result.replacementRevision == other.revision ? result : nil
         }
-        let contentChanged: Bool
-        if let comparison, comparison.original == ObjectIdentifier(self), comparison.revision == revision,
-           comparison.replacement == ObjectIdentifier(other), comparison.replacementRevision == other.revision {
-            contentChanged = comparison.changed
-        } else {
-            contentChanged = !hasSameContent(as: other)
+        let contentChanged = valid?.changed ?? !hasSameContent(as: other)
+        if contentChanged, activity != nil, recordCount > 0 {
+            // A concurrent edit or preservation of an unreadable subtree
+            // invalidates the worker result. Recompute from the final pair.
+            let corrections = valid?.corrections ?? directoryCorrections(to: other)!
+            let owner = beginActivityBatch(source: .recovery)
+            for (path, bytes) in corrections { noteActivity(path, bytes, subtree: true) }
+            finishActivityBatch(owner)
         }
         installStorage(from: other)
         lastCalibrationDate = other.lastCalibrationDate
