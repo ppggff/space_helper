@@ -35,6 +35,10 @@ class ReconciliationTests(unittest.TestCase):
                        minutes={str(REFERENCE_DATE//60 + key): bucket for key in (0, 1, 2, 4)})
         self.assertEqual(activity_minutes(history), {REFERENCE_DATE//60+1: (17, True, False)})
 
+        bucket.clear()
+        bucket.update(segment='a'*64, rootDelta=-17, limited=False)
+        self.assertEqual(activity_minutes(history), {REFERENCE_DATE//60+1: (-17, False, False)})
+
         def row(t):
             stamp = dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat()
             details = {'capacityBytes': 500, 'availableBytes': 500-t, 'usedBytes /System/Volumes/Data': 2*t}

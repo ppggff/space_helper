@@ -28,6 +28,12 @@ struct SpaceHelperCommand {
             try watch(arguments)
         case "benchmark":
             try benchmark(arguments)
+        case "export-history":
+            guard arguments.count == 3 else {
+                throw CommandError.invalidArguments("export-history requires an input manifest and a new output file")
+            }
+            try ChangeHistoryStore.exportJSON(from: URL(fileURLWithPath: arguments[1]),
+                                              to: URL(fileURLWithPath: arguments[2]))
         case "live-diagnostics":
             try LiveDiagnostics.runCommand(Array(arguments.dropFirst()))
         case "help", "--help", "-h":
@@ -351,6 +357,7 @@ struct SpaceHelperCommand {
           space-helper watch ROOT [--snapshot SNAPSHOT] [--duration SECONDS] [--fsevents-latency-ms MS]
                                  [--history-poll-max-seconds SECONDS] [--diagnostics LOG.jsonl] [--exclude PATH ...]
           space-helper benchmark ROOT [--runs N] [--exclude PATH ...]
+          space-helper export-history <history.activity.json> <new-output.json>
           space-helper live-diagnostics status | recording on | recording off
         """)
     }

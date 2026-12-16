@@ -4,7 +4,18 @@ import Foundation
 /// minute summaries for that edge and use full hour buckets everywhere else.
 struct ActivityBoundaries: Codable, Sendable {
     private(set) var closed: [Int: [Int: ActivityBucket]] = [:]
-    private var cache: [Int: (minute: Int, bucket: ActivityBucket)] = [:]
+    private final class SplitCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entry: (minute: Int, bucket: ActivityBucket)?
+        func get(_ minute: Int) -> ActivityBucket? {
+            lock.withLock { entry?.minute == minute ? entry?.bucket : nil }
+        }
+        func set(_ minute: Int, _ bucket: ActivityBucket) {
+            guard bucket.paths.count <= 65_536 else { return }
+            lock.withLock { entry = (minute, bucket) }
+        }
+    }
+    private var cache = SplitCache()
     private var pending: [Int: ActivityBucket] = [:]
     private var firstCompleteHour = Int.min
     private enum CodingKeys: CodingKey { case closed }
@@ -14,7 +25,7 @@ struct ActivityBoundaries: Codable, Sendable {
         // particular, equal net totals cannot prove that a prior tail is whole.
         firstCompleteHour = hour
         pending.removeAll()
-        cache.removeAll()
+        cache = SplitCache()
     }
 
     mutating func finishMinute(_ key: Int, bucket: ActivityBucket, root: String) {
@@ -24,18 +35,23 @@ struct ActivityBoundaries: Codable, Sendable {
     }
 
     mutating func seal(before hour: Int, minutes: [Int: ActivityBucket], hours: [Int: ActivityBucket], root: String) {
+        for key in closed.keys {
+            for minute in closed[key]!.keys where closed[key]![minute]!.cold == nil {
+                closed[key]![minute]?.adoptSegment()
+            }
+        }
         let oldest = hour - 24
         if closed.keys.contains(where: { $0 < oldest }) {
             closed = closed.filter { $0.key >= oldest }
-            cache = cache.filter { $0.key >= oldest }
+            cache = SplitCache()
         }
         // Normally only the last active minute remains. Also handle a
         // checkpoint restored after sleep without a live rollover.
         for key in Set(minutes.keys.map { $0 / 60 }) where key < hour && key >= max(oldest, firstCompleteHour) && closed[key] == nil {
             guard let whole = hours[key] else { continue }
             let slices = minutes.filter { $0.key / 60 == key }
-            let net = slices.values.reduce(Int64(0)) { $0 + ($1.paths[root] ?? 0) }
-            guard net == whole.paths[root, default: 0] else { continue }
+            let net = slices.values.reduce(Int64(0)) { $0 + ($1.amount(root) ?? 0) }
+            guard net == (whole.amount(root) ?? 0) else { continue }
             for (minute, bucket) in slices where pending[minute] == nil {
                 finishMinute(minute, bucket: bucket, root: root)
             }
@@ -45,14 +61,13 @@ struct ActivityBoundaries: Codable, Sendable {
     }
 
     mutating func invalidate(hour: Int) {
-        closed[hour] = nil
-        cache[hour] = nil
+        if closed.removeValue(forKey: hour) != nil { cache = SplitCache() }
     }
 
-    mutating func suffix(from minute: Int, whole: ActivityBucket) -> ActivityBucket? {
+    func suffix(from minute: Int, whole: ActivityBucket) -> ActivityBucket? {
         let hour = minute / 60
         guard let slices = closed[hour] else { return nil }
-        if let hit = cache[hour], hit.minute == minute { return hit.bucket }
+        if let hit = cache.get(minute) { return hit }
         var result = ActivityBucket()
         for (key, slice) in slices where key >= minute {
             result.merge(slice)
@@ -63,7 +78,7 @@ struct ActivityBoundaries: Codable, Sendable {
             var detail = HourDetail()
             detail.precision = original.precision
             for (path, series) in original.paths {
-                guard let total = whole.paths[path], series.last?.level == total,
+                guard let total = whole.amount(path), series.last?.level == total,
                       let included = result.paths[path] else { continue }
                 let prefix = total - included
                 let suffix = series.drop { $0.offset < minute % 60 * 60 }
@@ -73,7 +88,8 @@ struct ActivityBoundaries: Codable, Sendable {
             }
             result.detail = detail
         }
-        cache[hour] = (minute, result)
+        // Cache just the most recent split, never 24 expanded hours.
+        cache.set(minute, result)
         return result
     }
 }

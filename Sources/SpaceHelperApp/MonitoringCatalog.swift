@@ -903,6 +903,7 @@ final class MonitoringCatalog: ObservableObject {
                         // Only remove named index files, never a directory or a monitored path.
                         if unlink(file.path) != 0, errno != ENOENT { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                     }
+                    ChangeHistoryStore.delete(at: history)
                 }.value
                 pendingRemovalIDs.remove(id)
                 saveSettings()

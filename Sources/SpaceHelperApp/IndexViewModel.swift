@@ -536,7 +536,7 @@ final class IndexViewModel {
         let retention = historyRetentionInterval
         let recorder = diagnosticRecorder
         let diagnosticDirectory = recorder?.url.deletingLastPathComponent()
-        var exclusions = configuredExcludedPaths.union([snapshotURL, SnapshotStore.deltaURL(for: snapshotURL), history, ChangeHistoryStore.recentURL(for: history), legacyHistory, journal].map(\.path))
+        var exclusions = configuredExcludedPaths.union([snapshotURL, SnapshotStore.deltaURL(for: snapshotURL), history, ChangeHistoryStore.recentURL(for: history), ChangeHistoryStore.segmentURL(for: history), legacyHistory, journal].map(\.path))
         if let diagnosticDirectory, PathRules.contains(diagnosticDirectory.path, under: normalized),
            !configuredExcludedPaths.contains(where: { PathRules.contains(diagnosticDirectory.path, under: $0) }) {
             if diagnosticDirectory.path == normalized {

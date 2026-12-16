@@ -23,8 +23,8 @@ def activity_minutes(archive):
             continue
         # Absent buckets may represent a restart or a quiet minute.
         # Count only positive evidence of collection on the legacy host.
-        paths = bucket['paths']
-        result[key] = (paths.get('/', 0), bucket['limited'],
+        total = bucket['rootDelta'] if 'segment' in bucket else bucket['paths'].get('/', 0)
+        result[key] = (total, bucket['limited'],
                        bool(archive.get('unavailable', {}).get(str(key // 60))))
     return result
 
