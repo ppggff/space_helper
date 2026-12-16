@@ -1,4 +1,5 @@
 import Foundation
+import SpaceHelperCore
 
 struct DailyCapacity: Codable, Sendable {
     var reports: [ChangeInterval: VolumeCapacityReport]
@@ -14,6 +15,7 @@ final class DailyVolumes {
         var latest: DailyCapacity?
     }
 
+    var onMinute: (@MainActor (CapacityMinute) -> DiagnosticsEvent?)?
     private let base: URL
     private var sources: [UUID: Source] = [:]
     private let startup = MountedDisk.startup.location.id
@@ -50,7 +52,9 @@ final class DailyVolumes {
                                             historyDirectory: base.appendingPathComponent(folder),
                                             mountPath: disk.path, volumeUUID: disk.volumeUUID)
             sources[key] = Source(disk: disk, sampler: sampler)
-            sampler.start(retentionDays: days, diagnosticsEnabled: primary && enabled) { [weak self, weak sampler] reports, start, _ in
+            sampler.start(retentionDays: days, diagnosticsEnabled: primary && enabled, onMinute: { [weak self] minute in
+                self?.onMinute?(minute)
+            }) { [weak self, weak sampler] reports, start, _ in
                 Task { @MainActor in
                     guard let self, let sampler, self.sources[key]?.sampler === sampler else { return }
                     self.sources[key]?.latest = DailyCapacity(reports: reports, earliest: start)

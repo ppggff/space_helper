@@ -16,8 +16,14 @@ public struct ActivityBucket: Codable, Sendable {
     fileprivate var version = Version()
 
     private var childrenByParent: [String: [String]] = [:]
+    // Every directory balance survives file pruning. Once file detail is
+    // incomplete, later writes cannot silently recreate just one side.
+    private(set) var owners: Set<String> = []
+    private(set) var folded: Set<String> = []
+    private var compactAfter = 0
+    private var compactLimit = 0
     var detail: HourDetail?
-    private enum CodingKeys: CodingKey { case paths, sources, limited, detail }
+    private enum CodingKeys: CodingKey { case paths, sources, limited, detail, owners, folded }
 
     init() {}
     public init(from decoder: Decoder) throws {
@@ -26,7 +32,19 @@ public struct ActivityBucket: Codable, Sendable {
         sources = try data.decode([String: [String: Int64]].self, forKey: .sources)
         limited = try data.decode(Bool.self, forKey: .limited)
         detail = try data.decodeIfPresent(HourDetail.self, forKey: .detail)
+        owners = try data.decodeIfPresent(Set<String>.self, forKey: .owners) ?? Set(paths.keys)
+        folded = try data.decodeIfPresent(Set<String>.self, forKey: .folded) ?? []
         rebuildChildIndex()
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var data = encoder.container(keyedBy: CodingKeys.self)
+        try data.encode(paths, forKey: .paths)
+        try data.encode(sources, forKey: .sources)
+        try data.encode(limited, forKey: .limited)
+        try data.encodeIfPresent(detail, forKey: .detail)
+        try data.encode(owners, forKey: .owners)
+        if !folded.isEmpty { try data.encode(folded, forKey: .folded) }
     }
 
     private mutating func rebuildChildIndex() {
@@ -72,23 +90,49 @@ public struct ActivityBucket: Codable, Sendable {
         if source != .live { sources[source.rawValue, default: [:]][path, default: 0] += bytes }
     }
 
+    mutating func post(_ posting: ActivityPosting, source: ActivitySource, limited: Bool, offset: Int? = nil) {
+        if !posting.folded.isEmpty { folded.formUnion(posting.folded) }
+        self.limited = self.limited || limited
+        for (path, delta) in posting.totals where delta != 0 {
+            let directory = posting.directories.contains(path)
+            if directory { owners.insert(path) }
+            else if !folded.isEmpty, let parent = PathRules.parentOfNormalizedPath(path), folded.contains(parent) { continue }
+            add(path, bytes: delta, source: source, chartOffset: directory ? offset : nil)
+        }
+    }
+
+    mutating func merge(_ slice: ActivityBucket) {
+        owners.formUnion(slice.owners)
+        folded.formUnion(slice.folded)
+        for (path, bytes) in slice.paths { add(path, bytes: bytes, source: .live) }
+        for (source, deltas) in slice.sources {
+            for (path, bytes) in deltas { sources[source, default: [:]][path, default: 0] += bytes }
+        }
+        limited = limited || slice.limited
+    }
+
     mutating func compact(root: String, limit: Int) {
-        guard paths.count > limit * 2 else { return }
+        guard paths.count > limit * 2, compactLimit != limit || paths.count > compactAfter else { return }
+        compactLimit = limit
         version = Version()
         // Rank once per entry. Sorting must not derive parents or look up
         // dictionary values on every comparison.
         let direct = Set(children(of: root))
         var ranked = paths.map { path, bytes in
-            (path: path, top: path == root || direct.contains(path), magnitude: bytes.magnitude)
+            // A wide root must not crowd a large nested branch out of the
+            // history. Rank changes at the smallest preset ahead of tiny peers.
+            (path: path, top: path == root || direct.contains(path) || bytes.magnitude >= 100_000_000,
+             magnitude: bytes.magnitude)
         }
         ranked.sort {
             if $0.top != $1.top { return $0.top }
             return $0.magnitude == $1.magnitude ? $0.path < $1.path : $0.magnitude > $1.magnitude
         }
-        var kept: Set<String> = [root]
+        var kept = owners
+        kept.insert(root)
         var parents: [String] = []
         for entry in ranked {
-            if kept.count == limit { break }
+            if kept.count >= limit { break }
             parents.removeAll(keepingCapacity: true)
             var item = entry.path
             while !kept.contains(item) {
@@ -98,6 +142,13 @@ public struct ActivityBucket: Codable, Sendable {
             }
             if kept.count + parents.count <= limit { kept.formUnion(parents) }
         }
+        var discarded = false
+        for path in paths.keys where !kept.contains(path) {
+            discarded = true
+            if let parent = PathRules.parentOfNormalizedPath(path) { folded.insert(parent) }
+        }
+        compactAfter = kept.count + limit
+        guard discarded else { return }
         paths = paths.filter { kept.contains($0.key) }
         sources = sources.mapValues { values in values.filter { kept.contains($0.key) } }
         rebuildChildIndex()
@@ -130,6 +181,7 @@ public struct ActivityArchive: Codable, Sendable {
     var eventID: UInt64
     var records: Int
     var allocated: Int64
+    var boundaries: ActivityBoundaries?
     fileprivate var stopped: StoppedActivity?
 
     public var hour: Int { Int(saved.timeIntervalSince1970) / 3600 }
@@ -139,6 +191,7 @@ public struct ActivityArchive: Codable, Sendable {
     // change, clear, import or new session invalidates this optimization.
     public func recentOnly() -> Self {
         var recent = self
+        recent.boundaries = nil
         recent.hours = hours.filter { $0.key >= hour }
         return recent
     }
@@ -147,6 +200,7 @@ public struct ActivityArchive: Codable, Sendable {
         guard base.root == root, base.scope == scope, base.fileSystemVolumeUUID == fileSystemVolumeUUID,
               base.began == began, base.saved <= saved, base.hour == hour else { return nil }
         var merged = self
+        merged.boundaries = base.boundaries
         for (key, value) in base.hours where key < hour { merged.hours[key] = value }
         return merged
     }
@@ -188,12 +242,12 @@ public struct ActivityTrendHistory: Codable, Sendable {
     let points: [ActivityTrendPoint]
     let gaps: [Range<Date>]
 
-    private func firstPoint(after date: Date) -> Int {
+    private func insertionIndex(_ date: Date, afterEqual: Bool) -> Int {
         var low = 0
         var high = points.count
         while low < high {
             let middle = (low + high) / 2
-            if points[middle].date <= date { low = middle + 1 }
+            if points[middle].date < date || (afterEqual && points[middle].date == date) { low = middle + 1 }
             else { high = middle }
         }
         return low
@@ -202,8 +256,8 @@ public struct ActivityTrendHistory: Codable, Sendable {
     public func window(_ range: ClosedRange<Date>) -> (trend: ActivityTrend, scale: ClosedRange<Double>) {
         let start = range.lowerBound
         let end = range.upperBound
-        let first = start <= earliest ? 0 : firstPoint(after: start)
-        let last = firstPoint(after: end)
+        let first = insertionIndex(start, afterEqual: false)
+        let last = insertionIndex(end, afterEqual: true)
         let baseline = first == 0 ? 0 : points[first - 1].netBytes
         let visible = points[first..<last].map {
             ActivityTrendPoint(date: $0.date, deltaBytes: $0.deltaBytes, netBytes: $0.netBytes - baseline)
@@ -267,6 +321,7 @@ package struct DirectoryActivityWindow: Sendable {
     fileprivate var identity = UUID()
     private var totals: [String: Int64] = [:]
     private var children: [String: [String]] = [:]
+    private var folded = Set<String>()
 
     fileprivate init(directory: String) { self.directory = directory }
 
@@ -274,6 +329,7 @@ package struct DirectoryActivityWindow: Sendable {
         guard !buckets.isEmpty else { return }
         identity = UUID()
         for bucket in buckets {
+            folded.formUnion(bucket.folded)
             totals[directory, default: 0] += bucket.paths[directory] ?? 0
             var stack = [directory]
             while let parent = stack.popLast() {
@@ -406,7 +462,7 @@ package struct DirectoryActivityWindow: Sendable {
             // At the scope root only attribute identifiable direct files.
             // Missing paths and unrelated small branches stay in the unlisted balance.
             if depth == 0 {
-                if qualifies(branch.files) {
+                if !folded.contains(path), qualifies(branch.files) {
                     output[path] = Entry(delta: branch.files, remainder: true, remainingTotals: remainingSizes(branch))
                 }
                 continue
@@ -458,6 +514,7 @@ public final class SpaceActivity: @unchecked Sendable {
     private var session = ActivityBucket()
     private var seconds: [Int: ActivityBucket] = [:]
     private var minutes: [Int: ActivityBucket] = [:]
+    private var boundaries = ActivityBoundaries()
     private var archivedStartMinute: ActivityBucket?
     private var lastSecond = Int.min
     private var hours: [Int: ActivityBucket] = [:]
@@ -494,6 +551,7 @@ public final class SpaceActivity: @unchecked Sendable {
     }
 
     private func prune(at second: Int) {
+        boundaries.seal(before: second / 3600, minutes: minutes, hours: hours, root: root)
         let cutoff = second / 3600 - retentionDays * 24
         hours = hours.filter { $0.key >= cutoff }
         for hour in hours.keys where hours[hour]?.detail != nil {
@@ -538,7 +596,7 @@ public final class SpaceActivity: @unchecked Sendable {
             return ActivityArchive(root: root, scope: scope, fileSystemVolumeUUID: fileSystemVolumeUUID, began: began, saved: now,
                                    hours: hours, minutes: minutes, gaps: gaps, unavailable: unavailable,
                                    eventID: eventID, records: records, allocated: allocated,
-                                   stopped: stopped ? StoppedActivity(started: started, seconds: seconds,
+                                   boundaries: boundaries, stopped: stopped ? StoppedActivity(started: started, seconds: seconds,
                                                                       session: session, startMinute: archivedStartMinute) : nil)
         }
     }
@@ -559,6 +617,8 @@ public final class SpaceActivity: @unchecked Sendable {
             liveCache = nil
             lastSecond = Int.min
             began = archive.began
+            boundaries = archive.boundaries ?? ActivityBoundaries()
+            boundaries.resume(at: archive.hour)
             hours = archive.hours
             minutes = archive.minutes
             archivedStartMinute = minutes[Int(started.timeIntervalSince1970) / 60]
@@ -587,6 +647,24 @@ public final class SpaceActivity: @unchecked Sendable {
         }
     }
 
+    // No path data leaves the activity lock. An empty, observed minute is
+    // distinct from the first partial minute of a restarted monitor.
+    package func rootMinute(_ key: Int) -> ActivityReport? {
+        lock.withLock {
+            let start = Date(timeIntervalSince1970: Double(key * 60))
+            guard root == "/", start >= started, start >= began, key >= lastSecond / 60 - 60,
+                  !gaps.contains(where: { $0.end > start && $0.start < start + 60 }) else { return nil }
+            var result = ActivityReport()
+            result.incompleteCoverage = !currentIssues.isEmpty
+            if let bucket = minutes[key] {
+                result.net = bucket.paths[root] ?? 0
+                result.limited = bucket.limited
+                result.sources = bucket.sources.mapValues { $0[root] ?? 0 }
+            }
+            return result
+        }
+    }
+
     func caughtUp() { lock.withLock { skipStartupCorrections = false } }
 
     public func clear(now: Date = Date()) {
@@ -597,6 +675,7 @@ public final class SpaceActivity: @unchecked Sendable {
             started = now
             session = ActivityBucket()
             archivedStartMinute = nil
+            boundaries = ActivityBoundaries()
             minutes = [:]; seconds = [:]; hours = [:]; gaps = []; unavailable = [:]
             issuesSince = Int(now.timeIntervalSince1970) / 3600
         }
@@ -611,6 +690,7 @@ public final class SpaceActivity: @unchecked Sendable {
             let hour = Int(date.timeIntervalSince1970) / 3600
             revision &+= 1
             began = min(began, date)
+            boundaries.invalidate(hour: hour)
             hours[hour, default: ActivityBucket()].add(path, bytes: delta, source: .live)
             hours[hour]?.compact(root: root, limit: 1024)
             hours[hour]?.limited = true
@@ -662,39 +742,31 @@ public final class SpaceActivity: @unchecked Sendable {
                   now >= previous.date, now.timeIntervalSince(previous.date) <= 60 else { return }
             let (delta, overflow) = bytes.subtractingReportingOverflow(previous.bytes)
             guard !overflow, delta != 0 else { return }
-            var totals = [String: Int64]()
-            var item = path
-            while true {
-                totals[item] = delta
-                guard item != root, let parent = PathRules.parentOfNormalizedPath(item) else { break }
-                item = parent
-            }
-            recordLocked(totals, source: .restricted, limited: false, now: now)
+            let posting = ActivityPosting([path: delta], root: root, owners: [path])
+            recordLocked(posting, source: .restricted, limited: false, now: now)
         }
     }
 
-    /// Called once per committed batch. A move's two sides share one observation time.
-    func record(_ changes: [String: Int64], source: ActivitySource, limited: Bool = false, now: Date = Date()) {
+    /// One observation time and one set of inclusive amounts for every view.
+    func record(_ changes: [String: Int64], source: ActivitySource, limited: Bool = false,
+                now: Date = Date(), owners: Set<String> = []) {
         guard !changes.isEmpty else { return }
-        var totals: [String: Int64] = [:]
-        for (path, bytes) in changes where bytes != 0 && PathRules.contains(path, under: root) {
-            var current = path
-            while true {
-                totals[current, default: 0] += bytes
-                guard current != root, let parent = PathRules.parentOfNormalizedPath(current) else { break }
-                current = parent
-            }
-        }
-        // No changed bytes, including an unchanged full calibration, means no observation.
-        guard totals.values.contains(where: { $0 != 0 }) else { return }
-        lock.withLock { recordLocked(totals, source: source, limited: limited, now: now, leaves: changes) }
+        let posting = ActivityPosting(changes, root: root, owners: owners)
+        guard posting.totals.values.contains(where: { $0 != 0 }) else { return }
+        lock.withLock { recordLocked(posting, source: source, limited: limited, now: now) }
     }
 
-    private func recordLocked(_ totals: [String: Int64], source: ActivitySource, limited: Bool, now: Date, leaves: [String: Int64] = [:]) {
+    private func recordLocked(_ posting: ActivityPosting, source: ActivitySource, limited: Bool, now: Date) {
         let second = Int(now.timeIntervalSince1970)
         if skipStartupCorrections && (source == .replay || source == .recovery) { return }
         revision &+= 1
-        if lastSecond / 3600 != second / 3600 { prune(at: second) }
+        if lastSecond / 60 != second / 60, let previous = minutes[lastSecond / 60] {
+            boundaries.finishMinute(lastSecond / 60, bucket: previous, root: root)
+        }
+        if lastSecond / 3600 != second / 3600 {
+            boundaries.invalidate(hour: second / 3600)
+            prune(at: second)
+        }
         if lastSecond != second {
             // Evict only newly expired keys on the common forward path.
             // Restore, clock jumps and out-of-order batches need the full filter.
@@ -708,21 +780,10 @@ public final class SpaceActivity: @unchecked Sendable {
             lastSecond = second
         }
         let hour = second / 3600
-        // Coalesce both sides of a move before updating the rolling windows.
-        for (path, bytes) in totals {
-            guard bytes != 0 else { continue }
-            let offset = path == root || leaves[path] == nil ? second % 3600 : nil
-            hours[hour, default: ActivityBucket()].add(path, bytes: bytes, source: source, chartOffset: offset)
-            session.add(path, bytes: bytes, source: source)
-            seconds[second, default: ActivityBucket()].add(path, bytes: bytes, source: source)
-            minutes[second / 60, default: ActivityBucket()].add(path, bytes: bytes, source: source)
-        }
-        if limited {
-            hours[second / 3600]?.limited = true
-            minutes[second / 60]?.limited = true
-            seconds[second]?.limited = true
-            session.limited = true
-        }
+        hours[hour, default: ActivityBucket()].post(posting, source: source, limited: limited, offset: second % 3600)
+        session.post(posting, source: source, limited: limited)
+        seconds[second, default: ActivityBucket()].post(posting, source: source, limited: limited)
+        minutes[second / 60, default: ActivityBucket()].post(posting, source: source, limited: limited)
         hours[second / 3600]?.compact(root: root, limit: 1024)
         minutes[second / 60]?.compact(root: root, limit: 1024)
         seconds[second]?.compact(root: root, limit: 1024)
@@ -740,16 +801,17 @@ public final class SpaceActivity: @unchecked Sendable {
 
     public func chartHistory(directory: String, now: Date = Date()) -> ActivityTrendHistory {
         let second = Int(now.timeIntervalSince1970)
-        let (hours, minutes, seconds, gaps, earliest, started) = lock.withLock {
-            (self.hours, self.minutes, self.seconds, self.gaps, trendHistoryStart(atHour: second / 3600), self.started)
+        let (hours, minutes, seconds, gaps, earliest, started, closed) = lock.withLock {
+            (self.hours, self.minutes, self.seconds, self.gaps, trendHistoryStart(atHour: second / 3600), self.started, boundaries.closed)
         }
         return Self.timeline(directory, hours: hours, minutes: minutes, seconds: seconds, gaps: gaps,
-                             earliest: earliest, started: started, now: now)
+                             earliest: earliest, started: started, now: now, closed: closed)
     }
 
     private static func timeline(_ directory: String, hours: [Int: ActivityBucket], minutes: [Int: ActivityBucket],
                                  seconds: [Int: ActivityBucket], gaps: [MonitoringGap],
-                                 earliest: Date, started: Date, now: Date) -> ActivityTrendHistory {
+                                 earliest: Date, started: Date, now: Date,
+                                 closed: [Int: [Int: ActivityBucket]] = [:]) -> ActivityTrendHistory {
         let second = Int(now.timeIntervalSince1970)
         let lower = Int(earliest.timeIntervalSince1970)
         let secondStart = max(second - 59, Int(started.timeIntervalSince1970))
@@ -769,6 +831,27 @@ public final class SpaceActivity: @unchecked Sendable {
         for hour in keys {
             let base = hour * 3600
             guard let bucket = hours[hour], let total = bucket.paths[directory] else { continue }
+            // Downsampling can remove the last point before a rolling
+            // boundary. Restore only missing minute-end levels, keeping
+            // the original extrema and their timestamps.
+            if let slices = closed[hour], bucket.owners.contains(directory) {
+                let samples = bucket.detail?.paths[directory] ?? []
+                var index = 0
+                var previous: Int64 = 0, expected: Int64 = 0
+                for offset in 0..<60 {
+                    let end = (offset + 1) * 60
+                    while index < samples.count && samples[index].offset < end {
+                        let sample = samples[index]
+                        append(base + sample.offset, sample.level - previous)
+                        previous = sample.level
+                        index += 1
+                    }
+                    expected += slices[hour * 60 + offset]?.paths[directory] ?? 0
+                    append(base + end - 1, expected - previous)
+                    previous = expected
+                }
+                continue
+            }
             if let samples = bucket.detail?.paths[directory], samples.last?.level == total {
                 var previous: Int64 = 0
                 for sample in samples {
@@ -858,10 +941,24 @@ public final class SpaceActivity: @unchecked Sendable {
         readReport(directory: directory, interval: interval, summaryOnly: summaryOnly, now: now, includeTrend: includeTrend) { _ in }
     }
 
+    // Called under the activity lock. Do not change the retained buckets:
+    // different readers can request different intervals at the same time.
+    private func reportHours(interval: TimeInterval?, now: Date) -> ([Int: ActivityBucket], Bool) {
+        guard let span = interval, span > 3600, span <= 86400 else { return (hours, false) }
+        let minute = (Int(now.timeIntervalSince1970) - Int(span)) / 60
+        guard minute % 60 != 0, let whole = hours[minute / 60] else { return (hours, true) }
+        guard let edge = boundaries.suffix(from: minute, whole: whole) else { return (hours, false) }
+        var selected = hours
+        selected[minute / 60] = edge
+        return (selected, true)
+    }
+
     private func readReport(directory: String, interval: TimeInterval?, summaryOnly: Bool, now: Date, includeTrend: Bool,
                             includeBucket: (ActivityBucket) -> Void) -> ActivityReport {
-        let (seconds, minutes, hours, session, gaps, unavailable, currentIssues, started, began, retentionDays, revision, cached) =
-            lock.withLock { (self.seconds, self.minutes, self.hours, self.session, self.gaps, self.unavailable,
+        let (seconds, minutes, (hours, aligned), session, gaps, unavailable, currentIssues,
+             started, began, retentionDays, revision, cached) =
+            lock.withLock { (self.seconds, self.minutes, self.reportHours(interval: summaryOnly ? nil : interval, now: now),
+                             self.session, self.gaps, self.unavailable,
                              self.currentIssues, self.started, self.began, self.retentionDays, self.revision, self.liveCache) }
         var result = ActivityReport()
         let second = Int(now.timeIntervalSince1970)
@@ -876,13 +973,19 @@ public final class SpaceActivity: @unchecked Sendable {
         result.rootSession = session.paths[root] ?? 0
         if summaryOnly { return result }
         result.complete = interval.map { now.timeIntervalSince(started) >= $0 } ?? true
+        var foldedHere = false
+        var knownDirectories = Set<String>()
         func include(_ bucket: ActivityBucket) {
+            foldedHere = foldedHere || bucket.folded.contains(directory)
             includeBucket(bucket)
             result.net += bucket.paths[directory] ?? 0
             result.correction += bucket.correction(directory)
             for (source, paths) in bucket.sources { result.sources[source, default: 0] += paths[directory] ?? 0 }
             result.limited = result.limited || bucket.limited
             for path in bucket.children(of: directory) {
+                if bucket.owners.contains(path) || !bucket.children(of: path).isEmpty {
+                    knownDirectories.insert(path)
+                }
                 result.children[path, default: 0] += bucket.paths[path] ?? 0
             }
         }
@@ -917,12 +1020,20 @@ public final class SpaceActivity: @unchecked Sendable {
             }
         default:
             result.resolution = 3600
-            result.from = Date(timeIntervalSince1970: Double(firstHour * 3600))
+            let start = aligned ? cutoff / 60 * 60 : firstHour * 3600
+            result.from = Date(timeIntervalSince1970: Double(start))
             result.complete = Int(began.timeIntervalSince1970) <= cutoff && (interval ?? 0) <= Double(retentionDays * 86400)
+            if !aligned && (interval ?? .infinity) <= 86400 { result.limited = true }
             for key in hours.keys.sorted() where key >= firstHour && key <= hour {
                 let bucket = hours[key]!
                 include(bucket)
             }
+        }
+        // A file name can be present on only one side of a compacted
+        // move or deletion. Keep the owner balance and intact subdirectories.
+        if foldedHere {
+            result.children = result.children.filter { knownDirectories.contains($0.key) }
+            result.limited = true
         }
         result.from = max(result.from, interval == nil ? started : began)
         if includeTrend {

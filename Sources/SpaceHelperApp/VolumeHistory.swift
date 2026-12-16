@@ -406,7 +406,11 @@ final class VolumeHistory {
         let lastVisible = minuteKey(latest.date)
         let history = minuteKeys.compactMap { firstVisible <= $0 && $0 <= lastVisible ? minutes[$0] : nil }
         return Dictionary(uniqueKeysWithValues: ChangeInterval.allCases.map { interval in
-            let from = interval.seconds.map { latest.date.addingTimeInterval(-$0) } ?? sessionStart
+            let from = interval.seconds.map { span -> Date in
+                let cutoff = latest.date.addingTimeInterval(-span)
+                guard span >= 3600, span <= 86400 else { return cutoff }
+                return Date(timeIntervalSince1970: Double(minuteKey(cutoff) * 60))
+            } ?? sessionStart
             let report = report(from: from, latest: latest, history: history,
                                 sessionBaseline: interval == .session ? firstSessionSample : nil)
             return (interval, report)
@@ -636,6 +640,13 @@ extension VolumeHistory {
         guard raw.segments.first?.count == 7, raw == dense.reports(at: sample(60, available: 960, used: 1000))[.minute].map({
             VolumeCapacityTrend(range: start...(start + 60), segments: $0.segments, complete: $0.complete)
         }) else { throw SelfTest.Failure("Recent disk observations were lost before drawing") }
+        let offset = sample(86_437, available: 800, used: 1_100)
+        let aligned = dense.reports(at: offset)
+        for interval in [ChangeInterval.hour, .threeHours, .sixHours, .twelveHours, .day] {
+            guard let span = interval.seconds, aligned[interval]?.from == start + (86_400 - span) else {
+                throw SelfTest.Failure("Disk and directory baselines use different minutes")
+            }
+        }
         print("VOLUME_HISTORY PASS (used-space direction, diagnostic import, restart, capacity changes, extrema, time ranges, gaps, buffered panning and disk scale)")
     }
 }

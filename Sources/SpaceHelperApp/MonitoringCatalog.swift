@@ -550,7 +550,10 @@ final class MonitoringCatalog: ObservableObject {
         if DailyConnection.connected {
             retryRemoteSampling()
         } else {
-            volumeDiagnostics.start(retentionDays: historyRetentionDays, diagnosticsEnabled: diagnosticsEnabled) { [weak self] reports, historyStart, jump in
+            volumeDiagnostics.start(retentionDays: historyRetentionDays, diagnosticsEnabled: diagnosticsEnabled,
+                                    onMinute: { [weak self] minute in
+                self?.models.values.first { $0.rootPath == "/" && $0.isMonitoring }?.reconcileCapacity(minute)
+            }) { [weak self] reports, historyStart, jump in
                 Task { @MainActor in
                     guard let self, !self.isTerminating else { return }
                     self.volumeHistory.update(reports, historyStart: historyStart)

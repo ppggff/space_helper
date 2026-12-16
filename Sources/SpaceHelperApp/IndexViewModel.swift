@@ -2517,6 +2517,7 @@ enum SelfTest {
         try verifyDirectoryBatch()
         try verifyDirectorySwipeBoundaries()
         try VolumeHistory.verifyPersistence()
+        try CapacityReconciliation.verify()
         try AllocationProbes.verifyRoundBudget()
         try SpaceMapSummary.verifyMinimumSize()
         try await IndexViewModel.verifyLargeDirectoryConfirmation()
@@ -3758,6 +3759,16 @@ extension IndexViewModel {
 
     func calibrateFromClient(at path: String?) {
         if let path { calibrate(scope: .directory(path)) } else { calibrate() }
+    }
+
+    func reconcileCapacity(_ minute: CapacityMinute) -> DiagnosticsEvent? {
+        guard rootPath == "/", isMonitoring, !isStopping, diagnostics != nil, let activity else { return nil }
+        let ready = cachedMonitoringStatus.flatMap { sample -> Bool? in
+            guard ProcessInfo.processInfo.systemUptime - sample.sampledUptime < 10 else { return nil }
+            let status = sample.status
+            return !isStarting && !status.isRebuilding && !status.isWaitingForStartupHistory && status.eventQueueCaughtUp
+        }
+        return minute.event(activity: activity, caughtUp: ready)
     }
 
     func restrictedCandidates() -> Set<RestrictedRoot> {

@@ -137,7 +137,7 @@ public final class IndexStore {
     private var allocationProbeRows: Set<UInt32> = []
     private var allocationProbeBaseCursor = 0
     var activity: SpaceActivity?
-    private var activityBatch: [String: Int64]?
+    private var activityBatch: ActivityBatch?
     private var activitySource = ActivitySource.live
     private var activityLimitedBatch = false
     private var restoredAccess = Set<String>()
@@ -145,15 +145,17 @@ public final class IndexStore {
 
     func beginActivityBatch(source: ActivitySource) -> Bool {
         guard activity != nil, activityBatch == nil else { return false }
-        activityBatch = [:]
+        activityBatch = ActivityBatch()
         activitySource = source
         activityLimitedBatch = false
         return true
     }
 
     func finishActivityBatch(_ owner: Bool) {
-        guard owner, var changes = activityBatch else { return }
+        guard owner, let batch = activityBatch else { return }
         activityBatch = nil
+        var changes = batch.changes
+        var owners = batch.owners
         defer { restoredAccess.removeAll(); groupedReplacement = false }
         guard let activity else { return }
         for path in restoredAccess where !accessDenied(at: path) {
@@ -173,30 +175,23 @@ public final class IndexStore {
                     changes[key, default: 0] += delta
                 }
             }
+            owners.insert(key)
             changes[key, default: 0] -= adjustment
         }
-        activity.record(changes, source: activitySource, limited: activityLimitedBatch)
+        activity.record(changes, source: activitySource, limited: activityLimitedBatch || !owners.isEmpty, owners: owners)
     }
 
-    private func noteActivity(_ path: String, _ bytes: Int64) {
+    private func noteActivity(_ path: String, _ bytes: Int64, subtree: Bool = false) {
         guard bytes != 0, let activity else { return }
         guard activityBatch != nil else {
-            activity.record([path: bytes], source: .live)
+            activity.record([path: bytes], source: .live, limited: subtree, owners: subtree ? [path] : [])
             return
         }
-        var key = path
-        if activityBatch!.count >= 8192, activityBatch![key] == nil {
-            activityLimitedBatch = true
-            let offset = rootPath == "/" ? 1 : rootPath.count + 1
-            if let part = path.dropFirst(offset).split(separator: "/", maxSplits: 1).first {
-                key = PathRules.join(rootPath, String(part))
-            }
-            if activityBatch!.count >= 8448 && activityBatch![key] == nil { key = rootPath }
-        }
-        activityBatch![key, default: 0] += bytes
+        activityBatch!.add(path, bytes: bytes, directory: subtree)
     }
+
     /// Preserve small branches down to the files, including paths that no longer exist.
-    /// A large directory rename stays bounded and reports the total at the moved branch.
+    /// For a large rename retain direct directory balances instead of file names.
     private func noteBranch(_ id: UInt32, at path: String, bytes: Int64, movedTo: String? = nil) {
         guard activity != nil, bytes != 0 else { return }
         let owner = beginActivityBatch(source: .live)
@@ -214,9 +209,24 @@ public final class IndexStore {
             cursor += 1
         }
         if queue.count > 256 {
+            // Walk directories, not full file paths. Charge the exclusive
+            // amount at each owner so a later removal cancels nested growth.
             activityLimitedBatch = true
-            noteActivity(path, -bytes)
-            if let movedTo { noteActivity(movedTo, bytes) }
+            var stack: [(UInt32, String)] = [(id, "")]
+            while let (node, suffix) = stack.popLast() {
+                var direct = totals(of: node).allocatedSize
+                var child = firstChild(of: node)
+                while child >= 0 {
+                    let row = UInt32(child)
+                    if value(.kinds, row, as: UInt8.self) == ItemKind.directory.rawValue {
+                        direct -= totals(of: row).allocatedSize
+                        stack.append((row, suffix + "/" + name(of: row)))
+                    }
+                    child = nextSiblings[Int(row)]
+                }
+                noteActivity(path + suffix, -direct, subtree: true)
+                if let movedTo { noteActivity(movedTo + suffix, direct, subtree: true) }
+            }
         } else {
             for (node, suffix) in queue where value(.kinds, node, as: UInt8.self) == ItemKind.file.rawValue {
                 let size = Int64(clamping: value(.allocatedSizes, node, as: UInt64.self))
@@ -846,9 +856,9 @@ public final class IndexStore {
             if activityBatch != nil {
                 groupedReplacement = true
                 activityLimitedBatch = true
-                for (path, delta) in corrections { activityBatch![path, default: 0] += delta }
+                for (path, delta) in corrections { activityBatch!.add(path, bytes: delta, directory: true) }
             } else {
-                activity.record(corrections, source: .recovery, limited: true)
+                activity.record(corrections, source: .recovery, limited: true, owners: Set(corrections.keys))
             }
         }
         let contentChanged: Bool

@@ -49,6 +49,9 @@ final class DailyHost {
         self.settingsURL = settingsURL
         volumes = DailyVolumes(base: settingsURL.deletingLastPathComponent())
         self.probe = probe
+        volumes.onMinute = { [weak self] minute in
+            self?.entries.values.first { $0.root == "/" }?.model.reconcileCapacity(minute)
+        }
         restricted.onSample = { [weak self] tree, sample in
             guard let self, self.restrictedEnabled else { return }
             for entry in self.entries.values { entry.model.observeRestricted(tree, sample: sample) }
