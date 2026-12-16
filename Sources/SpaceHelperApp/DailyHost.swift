@@ -189,6 +189,7 @@ final class DailyHost {
         }
         var response = DailyResponse()
         response.granted = access
+        if request.op == .probe { response.supportsDirectoryQueries = true }
         if request.op == .probe || request.op == .synchronize { return response }
         guard access else { throw DailyFailure(message: "后台进程的磁盘访问验证失败，请在设置中重新验证。") }
         if request.op == .probes {
@@ -291,12 +292,17 @@ private final class DailyEndpoint: NSObject, NSXPCListenerDelegate, DailyAPI {
     }
 
     func perform(_ request: Data, reply: @escaping (Data) -> Void) {
-        Task.detached {
+        guard request.count <= 8 * 1024 * 1024,
+              let value = try? JSONDecoder().decode(DailyRequest.self, from: request) else {
+            reply((try? JSONEncoder().encode(DailyResponse(error: ServiceFailure.invalid.localizedDescription))) ?? Data())
+            return
+        }
+        let work = Task.detached {
             var output: DailyResponse
             do {
-                guard request.count <= 8 * 1024 * 1024 else { throw ServiceFailure.invalid }
-                let value = try JSONDecoder().decode(DailyRequest.self, from: request)
+                try Task.checkCancellation()
                 output = try await self.host.handle(value)
+                try Task.checkCancellation()
                 if value.op == .page, value.search.isEmpty, value.acceptsDirectoryBatchV1 == true,
                    let rows = output.rows, rows.count >= DailyDirectoryBatch.minimumCount {
                     output.directoryBatchV1 = DailyDirectoryBatch(rows)
@@ -304,6 +310,11 @@ private final class DailyEndpoint: NSObject, NSXPCListenerDelegate, DailyAPI {
                 }
             } catch { output = DailyResponse(error: error.localizedDescription) }
             reply((try? JSONEncoder().encode(output)) ?? Data())
+        }
+        // The client uses one connection per request. Disconnecting a read
+        // cancels its detached work, including a queued index traversal.
+        if value.op == .page || value.op == .rapid {
+            NSXPCConnection.current()?.invalidationHandler = { work.cancel() }
         }
     }
 }

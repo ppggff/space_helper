@@ -255,6 +255,17 @@ import SpaceHelperProtocol
     }
 
     private static func verifyLargePage(_ model: IndexViewModel, id: UUID, root: String) async throws {
+        let cancelled = Task {
+            try await DailyConnection.send(.init(op: .page, id: id, directory: root + "/cancel-test"))
+        }
+        try await wait("started read") { FileManager.default.fileExists(atPath: qaRoot + "/reading") }
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            throw DailyFailure(message: "cancelled read unexpectedly returned")
+        } catch is CancellationError {}
+        try await wait("cancelled service read") { FileManager.default.fileExists(atPath: qaRoot + "/cancelled") }
+        print("DAILY PASS cancelled XPC read")
         let count = DailyDirectoryBatch.minimumCount
         let staged = qaRoot + "/staged"
         let target = root + "/wide"
@@ -285,6 +296,11 @@ import SpaceHelperProtocol
         try await wait("wide back") { model.currentDirectoryPath == root && !model.isLoading }
         try fm.removeItem(atPath: target)
         try await wait("wide cleanup") { model.totals.fileCount == 3 }
+        model.confirmLargeDirectory = { _, _ in false }
+        defer { model.confirmLargeDirectory = nil }
+        model.goForward()
+        await model.waitForContent()
+        try check(model.currentDirectoryPath == root && !model.canGoForward, "deleted history blocked forward")
         print("DAILY PASS wide page, sparse edit, fallback and deletion")
     }
 

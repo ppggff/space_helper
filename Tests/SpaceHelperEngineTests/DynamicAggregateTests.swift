@@ -289,8 +289,43 @@ extension DynamicAggregateTests {
                 XCTAssertEqual(reader.incrementalRefreshes, 0)
                 var reading = SHFileReading()
                 for path in ["../old/target", "/old/target", "sub/../target", "sub//target", "sub/./target"] {
-                    XCTAssertNotEqual(SHReadMeasuredFile(root.path, root.inode, path, &reading), 0)
+                    XCTAssertNotEqual(SHReadMeasuredFile(root.path, root.inode, path, nil, 0, &reading), 0)
                 }
+            }
+        }
+    }
+
+    func testReplacedAncestorWithSameLeafParentForcesFullMeasurement() throws {
+        try fixture { base, reader in
+            let fm = FileManager.default
+            let input = base.appendingPathComponent("input")
+            let ancestor = input.appendingPathComponent("a")
+            let moved = base.appendingPathComponent("moved")
+            let parent = ancestor.appendingPathComponent("b")
+            let file = parent.appendingPathComponent("file")
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            try Data(count: 4096).write(to: file)
+            try Data(count: 8192).write(to: ancestor.appendingPathComponent("old"))
+            let root = try key(input)
+            let owner = DispatchQueue(label: "test.ancestor")
+            try owner.sync {
+                reader.start(on: owner)
+                defer { reader.stop() }
+                XCTAssertEqual(try read(reader, root).files, 2)
+                let originalParent = try key(parent).inode
+                let originalFile = try key(file).inode
+                try fm.moveItem(at: ancestor, to: moved)
+                try fm.createDirectory(at: ancestor, withIntermediateDirectories: false)
+                try fm.moveItem(at: moved.appendingPathComponent("b"), to: parent)
+                try Data(count: 32768).write(to: file)
+                try Data(count: 65536).write(to: ancestor.appendingPathComponent("new"))
+                XCTAssertEqual(try key(parent).inode, originalParent)
+                XCTAssertEqual(try key(file).inode, originalFile)
+                // Only the leaf event has arrived.
+                reader.invalidate([fileEvent(file.path)])
+                checkFullWalk(try read(reader, root), root)
+                XCTAssertEqual(reader.fullMeasurements, 2)
+                XCTAssertEqual(reader.incrementalRefreshes, 0)
             }
         }
     }

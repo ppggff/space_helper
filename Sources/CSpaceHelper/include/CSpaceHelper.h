@@ -136,7 +136,8 @@ typedef struct {
     int64_t bytes;
 } SHFileReading;
 // An absent leaf has inode zero. Missing parents and ambiguous objects are errors.
-int SHReadMeasuredFile(const char *root, uint64_t inode, const char *relative, SHFileReading *reading);
+int SHReadMeasuredFile(const char *root, uint64_t inode, const char *relative,
+                       const uint64_t *ancestors, size_t count, SHFileReading *reading);
 int SHRegisterTrustedTree(const char *path, uint32_t owner, unsigned ownedComponents);
 void SHRequireTrustedDirectories(int32_t device);
 int SHCheckTrustedRoot(const char *path);

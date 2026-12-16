@@ -61,6 +61,23 @@ def prepare(temp):
             throw ServiceFailure.invalid
         }
         let latency = options?.fileEventLatencyMS''')
+    # Simulate a V1 agent that understands probe/drain but not the new queries.
+    replace(app / "DailyHost.swift", "response.supportsDirectoryQueries = true",
+            """let marker = qaRoot + "/legacy-probe"
+            if FileManager.default.fileExists(atPath: marker) {
+                try FileManager.default.removeItem(atPath: marker)
+                try String(getpid()).write(toFile: qaRoot + "/legacy-pid", atomically: true, encoding: .utf8)
+            } else { response.supportsDirectoryQueries = true }""")
+    replace(app / "DailyHost.swift", "output = try await self.host.handle(value)",
+            """if value.op == .page, value.directory == qaRoot + "/first/cancel-test" {
+                    FileManager.default.createFile(atPath: qaRoot + "/reading", contents: nil)
+                    do { try await Task.sleep(for: .seconds(8)) }
+                    catch {
+                        FileManager.default.createFile(atPath: qaRoot + "/cancelled", contents: nil)
+                        throw error
+                    }
+                }
+                output = try await self.host.handle(value)""")
     return name
 
 
@@ -101,7 +118,11 @@ def run(temp, name):
         values = json.loads(settings.read_bytes())
         values["diagnosticsEnabled"] = True
         settings.write_text(json.dumps(values))
+        (fixture / "legacy-probe").touch()
         initial = call("attach")
+        if not initial or initial[0].split()[2] == (fixture / "legacy-pid").read_text():
+            raise RuntimeError("Incompatible agent was not replaced")
+        print("DAILY PASS legacy agent handoff", flush=True)
         (fixture / "first/while-closed.txt").write_bytes(b"q" * 32768)
         time.sleep(12)
         current = call("verify")

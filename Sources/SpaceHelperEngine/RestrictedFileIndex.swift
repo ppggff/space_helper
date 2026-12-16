@@ -103,19 +103,21 @@ final class RestrictedFileIndex {
         for relative in files {
             var reading = SHFileReading()
             guard clock_gettime_nsec_np(CLOCK_MONOTONIC) < deadline,
-                  !relative.utf8.contains(0),
-                  SHReadMeasuredFile(root.path, root.inode, relative, &reading) == 0 else { return nil }
+                  !relative.utf8.contains(0) else { return nil }
             // A directory might have been moved or replaced before its own
             // event arrives. Match the entire indexed chain before applying.
             let components = relative.split(separator: "/")
             guard let leaf = components.last else { return nil }
+            var ancestors = [UInt64]()
             var parent = root.inode
             for part in components.dropLast() {
                 let name = part.withCString { Key(parent, $0) }
                 guard let child = directories[name] else { return nil }
+                ancestors.append(child)
                 parent = child
             }
-            guard parent == reading.parent else { return nil }
+            guard SHReadMeasuredFile(root.path, root.inode, relative, ancestors, ancestors.count, &reading) == 0,
+                  parent == reading.parent else { return nil }
             let key = leaf.withCString { Key(parent, $0) }
             guard directories[key] == nil else { return nil }
             let old = entries[key]

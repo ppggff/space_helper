@@ -14,8 +14,24 @@ struct TrendAxis: Equatable {
     static let labelGap: CGFloat = 6
     static let verticalInset: CGFloat = 8
 
-    func tick(_ index: Int, divisions: Int) -> String {
-        label(upper - Double(index) / Double(divisions) * span)
+    static let fontSize: CGFloat = 8.5
+
+    // Use one precision for all ticks. Never round two neighboring ticks
+    // to the same value just to fit a narrow, custom disk range.
+    func tickLabels(divisions: Int, zoom: InterfaceScale) -> [String] {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: zoom.points(Self.fontSize), weight: .regular)
+        var best = [String]()
+        for digits in (0...5).reversed() {
+            let labels = (0...divisions).map {
+                label(upper - Double($0) / Double(divisions) * span, digits: digits)
+            }
+            guard best.isEmpty || Set(labels).count == labels.count else { break }
+            best = labels
+            if labels.allSatisfy({ ($0 as NSString).size(withAttributes: [.font: font]).width <= zoom.points(Self.labelWidth) }) {
+                break
+            }
+        }
+        return best
     }
 
     struct Request {
@@ -79,7 +95,7 @@ struct TrendAxis: Equatable {
         }
     }
 
-    func label(_ value: Double) -> String {
+    func label(_ value: Double, digits: Int = 5) -> String {
         guard value != 0 else { return "0" }
         let units = ["B", "kB", "MB", "GB", "TB", "PB", "EB"]
         var index = 0
@@ -89,7 +105,7 @@ struct TrendAxis: Equatable {
             index += 1
             divisor *= 1000
         }
-        let number = (abs(value) / divisor).formatted(.number.grouping(.never).precision(.fractionLength(0...5)))
+        let number = (abs(value) / divisor).formatted(.number.grouping(.never).precision(.fractionLength(0...digits)))
         return (value < 0 ? "−" : signed ? "+" : "") + number + " " + units[index]
     }
 }
@@ -100,7 +116,7 @@ struct TrendAxisText: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .font(.system(size: zoom.points(8.5), weight: .regular).monospacedDigit())
+            .font(.system(size: zoom.points(TrendAxis.fontSize), weight: .regular).monospacedDigit())
             .foregroundStyle(.secondary)
             .lineLimit(1)
             .allowsTightening(true)
@@ -119,6 +135,7 @@ struct TrendAxisGrid: View, Equatable {
                 let inset = zoom.points(TrendAxis.verticalInset)
                 let height = max(0, geometry.size.height - 2 * inset)
                 let divisions = height >= zoom.points(72) ? 4 : 2
+                let labels = axis.tickLabels(divisions: divisions, zoom: zoom)
                 ForEach(0...divisions, id: \.self) { index in
                     let fraction = Double(index) / Double(divisions)
                     let y = inset + height * fraction
@@ -129,10 +146,11 @@ struct TrendAxisGrid: View, Equatable {
                     }
                     .stroke(.secondary.opacity(index * 2 == divisions ? 0.38 : 0.18),
                             style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    let label = axis.tick(index, divisions: divisions)
+                    let label = labels[index]
                     Text(verbatim: label)
                         .tracking(label.count >= 10 ? -zoom.points(0.65) : 0)
                         .modifier(TrendAxisText())
+                        .minimumScaleFactor(0.55)
                         .frame(width: zoom.points(TrendAxis.labelWidth), alignment: .trailing)
                         .position(x: -zoom.points(TrendAxis.labelGap + TrendAxis.labelWidth / 2), y: y)
                 }
@@ -188,6 +206,18 @@ extension TrendAxis {
               narrow.contraction(from: wider.preferred) == narrow.preferred,
               TrendAxisRange.folder.validated(-1) == 100, TrendAxisRange.disk.validated(Int.max) == 1_000
         else { throw SelfTest.Failure("Manual axis range clipped, drifted or failed to recover") }
+        for zoom in InterfaceScale.allCases {
+            for divisions in [2, 4] {
+                for mb in [1, 137, 500, 1000] {
+                    let customDisk = Request(values: 475.01e9...475.01e9, signed: false, initialMB: mb).preferred
+                    let labels = customDisk.tickLabels(divisions: divisions, zoom: zoom)
+                    guard Set(labels).count == divisions + 1,
+                          mb != 137 || labels.allSatisfy({ $0.count <= 9 }) else {
+                        throw SelfTest.Failure("Custom axis tick precision does not fit or obscures adjacent ticks")
+                    }
+                }
+            }
+        }
         print("TREND_AXIS PASS (zero, round ticks, expansion, contraction, disk labels, custom bounds and automatic reset)")
     }
 }

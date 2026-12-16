@@ -892,7 +892,8 @@ int SHMeasureTotals(const char *path, uint64_t inode, SHPartialTotals *totals) {
 
 // A file event is a hint, never a pathname to open directly. Pin each directory
 // relative to the previously verified descriptor. Never open the leaf itself.
-int SHReadMeasuredFile(const char *root, uint64_t inode, const char *relative, SHFileReading *reading) {
+int SHReadMeasuredFile(const char *root, uint64_t inode, const char *relative,
+                       const uint64_t *ancestors, size_t count, SHFileReading *reading) {
     char components[PATH_MAX];
     if (!relative || !*relative || *relative == '/' ||
         strlcpy(components, relative, sizeof(components)) >= sizeof(components)) return EINVAL;
@@ -910,6 +911,10 @@ int SHReadMeasuredFile(const char *root, uint64_t inode, const char *relative, S
         }
         char *name = strsep(&tail, "/");
         if (!*name || !strcmp(name, ".") || !strcmp(name, "..")) { result = EINVAL; break; }
+        if ((!tail && depth != count) || (tail && (!ancestors || depth >= count))) {
+            result = ESTALE;
+            break;
+        }
         if (fstatat(fd, name, &entry, AT_SYMLINK_NOFOLLOW)) {
             result = errno;
             if (!tail && result == ENOENT) {
@@ -925,6 +930,7 @@ int SHReadMeasuredFile(const char *root, uint64_t inode, const char *relative, S
             *reading = (SHFileReading){.parent = inode, .inode = entry.st_ino, .bytes = entry.st_blocks * 512};
             break;
         }
+        if (entry.st_ino != ancestors[depth]) { result = ESTALE; break; }
         if (depth >= 80 || !S_ISDIR(entry.st_mode) || (entry.st_flags & SF_DATALESS)) {
             result = EINVAL;
             break;

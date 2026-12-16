@@ -936,7 +936,7 @@ final class IndexViewModel {
 
     func waitForContent(allowPreview: Bool = false) async {
         if !allowPreview || !isScanningFirstIndex { await startupTask?.value }
-        await directoryCheck?.value
+        while let check = directoryCheck { await check.value }
         await contentTask?.value
     }
 
@@ -1024,7 +1024,8 @@ final class IndexViewModel {
                         results = delta.rows
                         changes = delta.paths
                     } else if sampleDirectory {
-                        results = store.directoryContents(at: directory)
+                        guard let rows = store.directoryContents(at: directory, isCancelled: { Task.isCancelled }) else { return nil }
+                        results = rows
                     }
                     if !window, let recorder {
                         var event = DiagnosticsEvent(category: "background_summary")
@@ -1123,7 +1124,8 @@ final class IndexViewModel {
 
     // Only explicit window visits ask for approval. A poll, startup restore,
     // or change to the current directory never pops up another alert.
-    func checkDirectoryOpen(_ path: String, proceed: @escaping () -> Void) {
+    func checkDirectoryOpen(_ path: String, historyDirection: DirectorySwipeGesture.Direction? = nil,
+                            proceed: @escaping () -> Void) {
         cancelDirectoryCheck()
         guard let confirmLargeDirectory else { proceed(); return }
         if openingDirectory != nil {
@@ -1141,6 +1143,24 @@ final class IndexViewModel {
             do {
                 let count = try await directEntryCount(at: path)
                 guard stillCurrent() else { return }
+                // A zero count can also mean an empty folder or incomplete coverage.
+                // Only discard a visit on confirmed absence or replacement by a file.
+                if count == 0, let historyDirection {
+                    let status = await activityPaths([path], includeHistory: false)[path]
+                    guard stillCurrent() else { return }
+                    switch status {
+                    case .missing: break
+                    case .indexed(let record) where record.kind != .directory: break
+                    case .indexed: proceed(); return
+                    case .unindexed, nil: directoryOpenFailed = true; return
+                    }
+                    var history = directoryHistory
+                    history.retain(history.paths.subtracting([path]), current: source)
+                    directoryHistory = history
+                    viewPreferences.directoryHistory = history
+                    followHistory(historyDirection)
+                    return
+                }
                 if count >= Self.largeDirectoryThreshold {
                     guard await confirmLargeDirectory(path, count), stillCurrent() else { return }
                 }
@@ -1185,7 +1205,8 @@ final class IndexViewModel {
                 if let cached, cached.revision == store.revision, cached.order == order {
                     return (cached.rows, cached.totals, cached.uncoveredPaths, store.revision, true)
                 }
-                return (store.directoryContents(at: path), store.totals(at: path), store.uncoveredPaths(under: path), store.revision, false)
+                guard let rows = store.directoryContents(at: path, isCancelled: { Task.isCancelled }) else { return nil }
+                return (rows, store.totals(at: path), store.uncoveredPaths(under: path), store.revision, false)
             }
             guard let snapshot, !Task.isCancelled else { return nil }
             let rows = snapshot.4 ? snapshot.0 : order.sortedPage(snapshot.0)
@@ -1278,7 +1299,7 @@ final class IndexViewModel {
             destination = path
             history.back.append(currentDirectoryPath)
         }
-        visitDirectory(destination, history: history)
+        visitDirectory(destination, history: history, historyDirection: direction)
     }
 
     private struct RemoteVisit {
@@ -1290,7 +1311,8 @@ final class IndexViewModel {
     }
 
     private func visitDirectory(_ path: String, locating item: String? = nil, prepared: SwipeDestination? = nil,
-                                history: DirectoryNavigationHistory, interval: ChangeInterval? = nil,
+                                history: DirectoryNavigationHistory, historyDirection: DirectorySwipeGesture.Direction? = nil,
+                                interval: ChangeInterval? = nil,
                                 onArrival: (() -> Void)? = nil) {
         directoryOpenFailed = false
         cancelDirectoryCheck()
@@ -1298,7 +1320,7 @@ final class IndexViewModel {
             self?.commitVisit(path, locating: item, prepared: prepared, history: history, interval: interval, onArrival: onArrival)
         }
         if prepared == nil && (path != currentDirectoryPath || !query.isEmpty) {
-            checkDirectoryOpen(path, proceed: open)
+            checkDirectoryOpen(path, historyDirection: historyDirection, proceed: open)
         } else {
             open()
         }
@@ -2086,6 +2108,14 @@ fileprivate extension IndexViewModel {
         }
         let files = (0..<limit).map { item(wide + "/row-\($0)", $0 + 3, .file) }
         let store = IndexStore(rootPath: root, records: [item(root, 1, .directory), item(wide, 2, .directory)] + files)
+        var checked = 0
+        let partial = store.directoryContents(at: wide, isCancelled: {
+            checked += 1
+            return checked >= 3
+        })
+        guard partial == nil, checked == 3 else {
+            throw SelfTest.Failure("Cancelled directory enumeration returned a partial listing")
+        }
         let model = IndexViewModel(snapshotURL: URL(fileURLWithPath: root + "/test.shidx"))
         model.rootPath = root
         model.controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: nil)
@@ -2120,6 +2150,30 @@ fileprivate extension IndexViewModel {
         guard prompts == [limit, limit, limit], model.currentDirectoryPath == root, model.nextDirectoryPath == wide else {
             throw SelfTest.Failure("Cancelled history navigation lost its target or counted descendants")
         }
+        let missing = root + "/deleted"
+        model.directoryHistory.forward.append(missing)
+        model.goForward()
+        await model.waitForContent()
+        guard prompts.count == 4, model.currentDirectoryPath == root, model.nextDirectoryPath == wide else {
+            throw SelfTest.Failure("Skipping a deleted folder bypassed or consumed the next confirmation")
+        }
+        accept = true
+        model.goForward()
+        await model.waitForContent()
+        model.directoryHistory.back.append(contentsOf: [missing, wide + "/row-0"])
+        model.goBack()
+        await model.waitForContent()
+        guard model.currentDirectoryPath == root, model.nextDirectoryPath == wide, !model.canGoBack else {
+            throw SelfTest.Failure("Back did not skip missing and replaced folders")
+        }
+        model.directoryHistory.back.append(missing)
+        model.goBack()
+        await model.waitForContent()
+        guard !model.canGoBack, model.nextDirectoryPath == wide,
+              model.viewPreferences.directoryHistory == model.directoryHistory else {
+            throw SelfTest.Failure("Exhausted history retained a deleted destination")
+        }
+        print("HISTORY_SKIP PASS (missing, replaced, exhausted, cancel and forward)")
         print("LARGE_DIRECTORY PASS (direct count, boundary, swipe, cancel, accept, forward history)")
     }
 
@@ -3746,7 +3800,7 @@ extension IndexViewModel {
         let root = rootPath
         let exclusions = configuredExcludedPaths
         let prior = servedDirectory
-        let (response, next) = await Task.detached(priority: .userInitiated) { [output] in
+        let work = Task.detached(priority: .userInitiated) { [output] in
             var value = output
             var next: TrackedDirectory?
             if request.op == .chart {
@@ -3758,6 +3812,7 @@ extension IndexViewModel {
             value.earliest = activity.trendHistoryStart()
             value.status = controller.currentStatus()
             controller.withPresentationStore { store in
+                guard !Task.isCancelled else { return }
                 let candidates = samples == nil ? [] : Overlay.candidates(in: store, excluding: exclusions)
                 let overlay = samples.map { Overlay(store: store, samples: $0, candidates: candidates) }
                 if let overlay {
@@ -3788,7 +3843,8 @@ extension IndexViewModel {
                         value.changedPaths = delta.paths
                         value.rows = delta.rows
                     } else {
-                        value.rows = store.directoryContents(at: directory)
+                        guard let rows = store.directoryContents(at: directory, isCancelled: { Task.isCancelled }) else { return }
+                        value.rows = rows
                     }
                     if track, value.changedPaths != nil || (value.rows?.count ?? 0) >= DailyDirectoryBatch.minimumCount {
                         next = TrackedDirectory(token: store.trackDirectoryPage(at: directory))
@@ -3797,12 +3853,14 @@ extension IndexViewModel {
                 } else {
                     let query = FileSearchQuery(request.search, fuzzy: request.fuzzy)
                     value.rows = store.activeFileSearch(query, inDirectory: request.scoped ? directory : nil,
-                                                        isCancelled: { false })?.results ?? []
+                                                        isCancelled: { Task.isCancelled })?.results ?? []
                 }
                 if let overlay, let rows = value.rows { value.rows = overlay.rows(rows, store: store) }
             }
             return (value, next)
-        }.value
+        }
+        let (response, next) = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        try Task.checkCancellation()
         if let next { servedDirectory = next }
         return response
     }

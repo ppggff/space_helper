@@ -1606,6 +1606,12 @@ public final class IndexStore {
     }
 
     public func directoryContents(at path: String) -> [SearchResult] {
+        directoryContents(at: path, isCancelled: { false }) ?? []
+    }
+
+    // Never let a partial listing become a tracked page.
+    package func directoryContents(at path: String, isCancelled: () -> Bool) -> [SearchResult]? {
+        guard !isCancelled() else { return nil }
         guard let id = id(for: path),
               value(.kinds, id, as: UInt8.self) == ItemKind.directory.rawValue else { return [] }
         let parentPath = self.path(of: id)
@@ -1613,6 +1619,7 @@ public final class IndexStore {
         let children = childIDs(of: id)
         results.reserveCapacity(children.count)
         for child in children where isLive(child) {
+            if results.count.isMultiple(of: 256), isCancelled() { return nil }
             let childPath = PathRules.join(parentPath, name(of: child))
             let record = metadata(child, path: childPath)
             results.append(SearchResult(metadata: record, totals: record.kind == .directory ? totals(of: child) : nil))

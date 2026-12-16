@@ -41,6 +41,7 @@ struct DailyResponse: Codable, Sendable {
     var process = getpid()
     var error: String?
     var granted = false
+    var supportsDirectoryQueries: Bool?
     var session: UUID?
     var root: String?
     var revision: UInt64?
@@ -120,6 +121,23 @@ enum DailyConnection {
     @MainActor static var launchNote: String?
     @MainActor static var pid: Int32?
 
+    // Each query owns a single XPC connection. Publish it only after resume,
+    // including the race where the caller cancelled before setup completed.
+    private final class QueryCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var call: Pending<DailyResponse>?
+
+        func track(_ pending: Pending<DailyResponse>) {
+            lock.withLock { call = pending }
+            if Task.isCancelled { cancel() }
+        }
+
+        func cancel() {
+            let pending = lock.withLock { call }
+            pending?.finish(.failure(CancellationError()))
+        }
+    }
+
     static func send(_ request: DailyRequest) async throws -> DailyResponse {
         guard available, !isService else { throw ServiceFailure.invalid }
         var wire = request
@@ -129,25 +147,31 @@ enum DailyConnection {
         connection.setCodeSigningRequirement(try Peers.requirement(for: service))
         connection.remoteObjectInterface = NSXPCInterface(with: DailyAPI.self)
         let timeout: Double = [.synchronize, .drain].contains(request.op) ? 180 : (request.op == .probe ? 8 : 45)
-        return try await withCheckedThrowingContinuation { continuation in
-            let pending = Pending<DailyResponse>(connection, timeout: timeout) { continuation.resume(with: $0) }
-            connection.resume()
-            guard let remote = connection.remoteObjectProxyWithErrorHandler({ _ in
-                pending.finish(.failure(ServiceFailure.disconnected))
-            }) as? DailyAPI else { pending.finish(.failure(ServiceFailure.disconnected)); return }
-            remote.perform(data) { bytes in
-                do {
-                    var response = try JSONDecoder().decode(DailyResponse.self, from: bytes)
-                    guard response.version == request.version else { throw ServiceFailure.incompatible }
-                    if let message = response.error { throw DailyFailure(message: message) }
-                    if let batch = response.directoryBatchV1 {
-                        guard request.op == .page, request.search.isEmpty, response.rows == nil else { throw ServiceFailure.invalid }
-                        response.rows = try batch.unpack()
-                        response.directoryBatchV1 = nil
-                    }
-                    pending.finish(.success(response))
-                } catch { pending.finish(.failure(error)) }
+        let cancellation = request.op == .page || request.op == .rapid ? QueryCancellation() : nil
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let pending = Pending<DailyResponse>(connection, timeout: timeout) { continuation.resume(with: $0) }
+                connection.resume()
+                guard let remote = connection.remoteObjectProxyWithErrorHandler({ _ in
+                    pending.finish(.failure(ServiceFailure.disconnected))
+                }) as? DailyAPI else { pending.finish(.failure(ServiceFailure.disconnected)); return }
+                remote.perform(data) { bytes in
+                    do {
+                        var response = try JSONDecoder().decode(DailyResponse.self, from: bytes)
+                        guard response.version == request.version else { throw ServiceFailure.incompatible }
+                        if let message = response.error { throw DailyFailure(message: message) }
+                        if let batch = response.directoryBatchV1 {
+                            guard request.op == .page, request.search.isEmpty, response.rows == nil else { throw ServiceFailure.invalid }
+                            response.rows = try batch.unpack()
+                            response.directoryBatchV1 = nil
+                        }
+                        pending.finish(.success(response))
+                    } catch { pending.finish(.failure(error)) }
+                }
+                cancellation?.track(pending)
             }
+        } onCancel: {
+            cancellation?.cancel()
         }
     }
 
@@ -218,7 +242,18 @@ enum DailyConnection {
                 launchNote = "请先在「系统设置 → 通用 → 登录项与扩展」中允许「Space Helper」，再从菜单栏退出并重新打开应用。"
                 return
             }
-            let result = try await probeWithRetry()
+            var result = try await probeWithRetry()
+            // Old V1 agents understand probe and drain, but cannot decode
+            // directoryCount or rapid. Never attach the new UI to one.
+            if result.granted, result.supportsDirectoryQueries != true {
+                guard job.status == .enabled else { throw ServiceFailure.disconnected }
+                try await stopAgent(directory: AppEntry.settingsURL.deletingLastPathComponent())
+                guard job.status == .notRegistered || job.status == .notFound else { throw ServiceFailure.incompatible }
+                try job.register()
+                guard job.status == .enabled else { throw ServiceFailure.disconnected }
+                result = try await probeWithRetry()
+                guard result.supportsDirectoryQueries == true else { throw ServiceFailure.incompatible }
+            }
             guard result.granted else {
                 launchNote = "后台进程未通过磁盘访问检查，已保留原监控方式。"
                 try await job.unregister()
