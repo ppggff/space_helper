@@ -182,12 +182,12 @@ struct StatusItemGraphic: Equatable {
             NSColor.black.set()
             switch icon {
             case .tiles:
-                for rect in [NSRect(x: 0, y: 10, width: 9, height: 9),
-                             NSRect(x: 0, y: 3, width: 9, height: 5.5),
-                             NSRect(x: 10.5, y: 3, width: 5.5, height: 9)] {
+                for rect in [NSRect(x: 1, y: 10, width: 8, height: 8),
+                             NSRect(x: 1, y: 4, width: 8, height: 4.5),
+                             NSRect(x: 10.5, y: 4, width: 4.5, height: 8)] {
                     NSBezierPath(roundedRect: rect, xRadius: 1.5, yRadius: 1.5).fill()
                 }
-                NSBezierPath(ovalIn: NSRect(x: 10.5, y: 13.5, width: 5.5, height: 5.5)).fill()
+                NSBezierPath(ovalIn: NSRect(x: 10.5, y: 13.5, width: 4.5, height: 4.5)).fill()
             case .compact:
                 for rect in [NSRect(x: 0, y: 4, width: 9, height: 14),
                              NSRect(x: 10.5, y: 12, width: 5.5, height: 6),
@@ -335,12 +335,14 @@ extension StatusItemGraphic {
               layout.size.width - layout.textStart < Layout.width("100%", font: layout.font) else {
             throw SelfTest.Failure("Single-line usage should fit 100% without reserving an extra full digit")
         }
-        preferences.selectedIcon = .treemap
         preferences.second = .locationRate
-        for display in [StatusItemPreferences.Display.oneLine, .twoLines] {
-            preferences.display = display
-            let graphic = Self(preferences: preferences, readings: sample)
-            for scale in [1, 2] { try graphic.checkVerticalAlignment(scale: scale) }
+        for icon in [StatusItemPreferences.Icon.treemap, .tiles] {
+            preferences.selectedIcon = icon
+            for display in [StatusItemPreferences.Display.oneLine, .twoLines] {
+                preferences.display = display
+                let graphic = Self(preferences: preferences, readings: sample)
+                for scale in [1, 2] { try graphic.checkVerticalAlignment(scale: scale) }
+            }
         }
         print("STATUS_ITEM_LAYOUT PASS (native font, compact 100%, right-aligned pairs, shared baselines, 1x/2x centering, click routing, legacy settings)")
     }
