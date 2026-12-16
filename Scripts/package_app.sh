@@ -56,7 +56,7 @@ xcrun strip -S "$CONTENTS/MacOS/space-helper-app"
 cp "$INFO_PLIST" "$CONTENTS/Info.plist"
 cp Resources/fzf-LICENSE.txt "$CONTENTS/Resources/fzf-LICENSE.txt"
 cp Resources/Sparkle-LICENSE.txt "$CONTENTS/Resources/Sparkle-LICENSE.txt"
-cp Resources/SpaceTreemap.icns "$CONTENTS/Resources/SpaceTreemap.icns"
+cp Sources/SpaceHelperApp/Resources/SpaceEmber.icns "$CONTENTS/Resources/SpaceEmber.icns"
 cp -R .build/release/SpaceHelper_SpaceHelperApp.bundle "$CONTENTS/Resources/"
 ditto "$SPARKLE_FRAMEWORK" "$CONTENTS/Frameworks/Sparkle.framework"
 if [ -n "${SPACE_HELPER_VERSION:-}" ]; then

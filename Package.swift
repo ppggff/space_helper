@@ -46,7 +46,7 @@ let package = Package(
             dependencies: [.target(name: "SpaceHelperCore"), .target(name: "SpaceHelperProtocol"), .target(name: "SpaceHelperEngine")]
                 + (indexerOnly ? [] : [.product(name: "Sparkle", package: "Sparkle")]),
             path: "Sources/SpaceHelperApp",
-            exclude: indexerOnly ? ["SpaceHelperApp.swift", "AppUpdates.swift", "MainWindowView.swift", "MonitoringTitleBar.swift", "SettingsView.swift"] : [],
+            exclude: indexerOnly ? ["SpaceHelperApp.swift", "AboutView.swift", "AppUpdates.swift", "MainWindowView.swift", "MonitoringTitleBar.swift", "SettingsView.swift"] : [],
             resources: [.process("Resources")],
             swiftSettings: [.swiftLanguageMode(.v5)] + (indexerOnly ? [.define("SPACE_HELPER_INDEXER")] : [])
         ),

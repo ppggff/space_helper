@@ -102,6 +102,7 @@ struct StoredMonitoringSettings: Codable {
     var spaceMapStyle: String?
     var dashboardArrangement: DashboardArrangement?
     var appearance: String?
+    var appIcon: String?
     var interfaceLanguage: String?
     var fileEventLatencyMS: Int?
     var diagnosticsEnabled: Bool?
@@ -192,6 +193,9 @@ final class MonitoringCatalog: ObservableObject {
     }
     @Published var dashboardView = DashboardViewPreferences() {
         didSet { if oldValue != dashboardView { saveSettings() } }
+    }
+    @Published var appIcon: AppIcon = .ember {
+        didSet { if oldValue != appIcon { saveSettings() } }
     }
     @Published var appearance: AppAppearance = .system {
         didSet { if oldValue != appearance { saveSettings() } }
@@ -498,6 +502,7 @@ final class MonitoringCatalog: ObservableObject {
             dashboardArrangement = stored.dashboardArrangement ?? DashboardArrangement()
             dashboardView = stored.dashboardView ?? DashboardViewPreferences()
             locationViews = stored.locationViews ?? [:]
+            appIcon = stored.appIcon.flatMap(AppIcon.init(rawValue:)) ?? .ember
             appearance = stored.appearance.flatMap(AppAppearance.init(rawValue:)) ?? .system
             interfaceScale = stored.interfaceScale ?? .actual
             statusItemPreferences = stored.statusItem ?? StatusItemPreferences()
@@ -1143,6 +1148,7 @@ final class MonitoringCatalog: ObservableObject {
             spaceMapStyle: spaceMapStyle.rawValue,
             dashboardArrangement: dashboardArrangement,
             appearance: appearance == .system ? nil : appearance.rawValue,
+            appIcon: appIcon == .ember ? nil : appIcon.rawValue,
             interfaceLanguage: interfaceLanguage.rawValue,
             fileEventLatencyMS: fileEventLatency.rawValue,
             diagnosticsEnabled: diagnosticsEnabled,

@@ -18,7 +18,7 @@ trap 'rm -rf "$stage"' EXIT
 bundle="$stage/Space Helper Monitor Pilot.app"
 contents="$bundle/Contents"
 mkdir -p "$contents"/{MacOS,Resources,Library/{LaunchAgents,LaunchDaemons,Helpers}}
-cp Resources/SpaceTreemap.icns "$contents/Resources/"
+cp Sources/SpaceHelperApp/Resources/SpaceEmber.icns "$contents/Resources/"
 cp Resources/SpaceHelperApp-Info.plist "$contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "$base" "$contents/Info.plist"
 plutil -replace CFBundleExecutable -string space-helper-pilot "$contents/Info.plist"

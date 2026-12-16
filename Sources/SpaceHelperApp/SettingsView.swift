@@ -575,6 +575,37 @@ struct SettingsView: View {
             settingRow("外观") {
                 Self.appearancePicker(language, selection: $catalog.appearance)
             }
+            HStack(spacing: zoom.points(8)) {
+                VStack(alignment: .leading, spacing: zoom.points(3)) {
+                    Text(language.text("应用图标"))
+                    Text(language.text(catalog.appIcon.title)).foregroundStyle(.secondary)
+                }
+                .fixedSize()
+                Spacer(minLength: 0)
+                HStack(spacing: zoom.points(6)) {
+                    ForEach(AppIcon.allCases, id: \.self) { icon in
+                        let selected = catalog.appIcon == icon
+                        Button { catalog.appIcon = icon } label: {
+                            Image(nsImage: icon.image ?? NSApp.applicationIconImage)
+                                .resizable().scaledToFit()
+                                .frame(maxWidth: zoom.points(48))
+                                .padding(2)
+                                .overlay {
+                                    if selected {
+                                        RoundedRectangle(cornerRadius: zoom.points(11))
+                                            .strokeBorder(Color.accentColor, lineWidth: 2)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(language.text(icon.title))
+                        .accessibilityLabel(language.text(icon.title))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityIdentifier("app-icon-" + icon.rawValue)
+                    }
+                }
+            }
             settingRow("界面缩放") {
                 Picker(language.text("界面缩放"), selection: $catalog.interfaceScale) {
                     ForEach(InterfaceScale.allCases, id: \.self) { scale in Text(scale.label).tag(scale) }
@@ -817,6 +848,9 @@ struct SettingsView: View {
     }
 
     static func checkLayout() throws {
+        for icon in AppIcon.allCases {
+            guard icon.image?.isValid == true else { throw SelfTest.Failure("Missing app icon: \(icon)") }
+        }
         for language in InterfaceLanguage.allCases {
             let languageWidth = pickerWidth(languagePicker(language, selection: .constant(language)), language: language)
             let appearanceWidth = pickerWidth(appearancePicker(language, selection: .constant(.system)), language: language)

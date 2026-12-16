@@ -2,10 +2,11 @@ import AppKit
 
 struct StatusItemPreferences: Codable, Equatable {
     enum Icon: String, Codable, CaseIterable {
-        case treemap, compact, disk, ring, hidden
+        case tiles, treemap, compact, disk, ring, hidden
 
         var title: String.LocalizationValue {
             switch self {
+            case .tiles: "方块与圆点"
             case .treemap: "空间分布"
             case .compact: "精简分区"
             case .disk: "磁盘"
@@ -87,10 +88,16 @@ struct StatusItemPreferences: Codable, Equatable {
     // Keep the original icon and display fields readable by older builds.
     private var icon: Icon = .treemap
     private var iconStyle: Icon?
+    // A separate optional flag keeps both legacy enum fields decodable on rollback.
+    private var tiles: Bool? = true
     var selectedIcon: Icon {
-        get { iconStyle ?? icon }
+        get { tiles == true ? .tiles : (iconStyle ?? icon) }
         set {
+            tiles = newValue == .tiles ? true : nil
             switch newValue {
+            case .tiles:
+                icon = .treemap
+                iconStyle = nil
             case .treemap, .disk:
                 icon = newValue
                 iconStyle = nil

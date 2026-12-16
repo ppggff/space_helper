@@ -504,6 +504,13 @@
 "已停止 · %@" = "Stopped · %@";
 "监控文件夹 · 去重估算" = "Monitored folder · Deduplicated estimate";
 "停止时的读数" = "Reading at stop time";
+"应用图标" = "App Icon";
+"赤陶日光" = "Terracotta Sun";
+"石墨黑" = "Graphite";
+"雾银白" = "Frost Silver";
+"极夜蓝" = "Polar Night";
+"经典" = "Classic";
+"方块与圆点" = "Tiles and Dot";
 "精简分区" = "Compact Treemap";
 "动态容量环" = "Disk Usage Ring";
 "无图标" = "No Icon";
@@ -604,3 +611,9 @@
 "仍要打开这个超大目录吗？" = "Open this very large folder?";
 "索引中有 %@ 个直属项目。加载和排序可能需要较长时间。" = "This folder has %@ directly indexed items. Loading and sorting them may take a while.";
 "仍然打开" = "Open Anyway";
+
+"关于 Space Helper" = "About Space Helper";
+"版本 %@（构建 %@）" = "Version %@ (Build %@)";
+"实时监控磁盘用量，快速定位空间变化。\n查看每个文件夹增加或减少了多少空间。" = "Monitor disk usage in real time and quickly see which folders grew or shrank and by how much.";
+"版本记录" = "Release Notes";
+"反馈问题" = "Report an Issue";

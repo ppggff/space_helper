@@ -3286,7 +3286,7 @@ enum SelfTest {
         let disabledID = try catalog.addLocation(path: disabledRoot.path)
         catalog.setLocationEnabled(false, id: disabledID)
         let one = 1, many = 2
-        guard catalog.interfaceLanguage == .simplifiedChinese, catalog.appearance == .system,
+        guard catalog.interfaceLanguage == .simplifiedChinese, catalog.appearance == .system, catalog.appIcon == .ember,
               InterfaceLanguage.english.text("\(one) 项") == "1 item",
               InterfaceLanguage.english.text("\(many) 项") == "2 items",
               InterfaceLanguage.simplifiedChinese.text("\(one) 项") == "1 项" else {
@@ -3414,6 +3414,7 @@ enum SelfTest {
         let selectedModel = catalog.selectedModel
         catalog.interfaceLanguage = .english
         catalog.appearance = .dark
+        catalog.appIcon = .signal
         guard catalog.selectedModel === selectedModel, selectedModel.isMonitoring else {
             throw Failure("Changing language or appearance restarted monitoring")
         }
@@ -3535,7 +3536,7 @@ enum SelfTest {
         )
         defer { restored.prepareForTermination() }
         guard restored.locations.count == 3, restored.fullDiskAccessAcknowledged,
-              restored.interfaceLanguage == .english, restored.appearance == .dark,
+              restored.interfaceLanguage == .english, restored.appearance == .dark, restored.appIcon == .signal,
               restored.diagnosticsEnabled,
               restored.searchHistory == expectedSearchHistory,
               restored.selectedID == firstID, restored.dashboardView == expectedDashboardView,

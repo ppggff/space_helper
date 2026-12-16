@@ -6,11 +6,16 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let updates = AppUpdates()
     private var statusItemController: StatusItemController?
+    private var iconSubscription: AnyCancellable?
     private var appearanceSubscription: AnyCancellable?
+    private var aboutPanel: NSPanel?
     private var terminationPanel: NSPanel?
     private var pendingTerminationWork: [@Sendable () async throws -> Void] = []
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        iconSubscription = AppEntry.catalog.$appIcon.removeDuplicates().sink { icon in
+            NSApp.applicationIconImage = icon.image
+        }
         appearanceSubscription = AppEntry.catalog.$appearance.removeDuplicates().sink { appearance in
             NSApp.appearance = appearance.nativeAppearance
         }
@@ -26,6 +31,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.windows.first(where: { $0.identifier?.rawValue == "main" })?.close()
             }
         }
+    }
+
+    func showAbout() {
+        if aboutPanel == nil {
+            let panel = NSPanel(contentRect: .zero, styleMask: [.titled, .closable, .fullSizeContentView],
+                                backing: .buffered, defer: false)
+            panel.title = "Space Helper"
+            panel.titleVisibility = .hidden
+            panel.titlebarAppearsTransparent = true
+            panel.isMovableByWindowBackground = true
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            let content = NSHostingController(rootView: AboutView(catalog: AppEntry.catalog))
+            panel.contentViewController = content
+            panel.setContentSize(content.view.fittingSize)
+            panel.center()
+            aboutPanel = panel
+        }
+        aboutPanel?.makeKeyAndOrderFront(nil)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -156,7 +180,9 @@ struct SpaceHelperApp: App {
         .windowResizability(.contentMinSize)
         .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .commands {
-            CommandGroup(after: .appInfo) {
+            CommandGroup(replacing: .appInfo) {
+                Button(catalog.interfaceLanguage.text("关于 Space Helper"), action: appDelegate.showAbout)
+
                 if appDelegate.updates.isConfigured {
                     CheckForUpdatesCommand(updates: appDelegate.updates, language: catalog.interfaceLanguage)
                 }

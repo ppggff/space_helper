@@ -65,7 +65,7 @@ struct StatusItemGraphic: Equatable {
 
     init(preferences: StatusItemPreferences, readings: StatusItemReadings) {
         metrics = preferences.metrics
-        icon = preferences.selectedIcon == .hidden && metrics.isEmpty ? .treemap : preferences.selectedIcon
+        icon = preferences.selectedIcon == .hidden && metrics.isEmpty ? .tiles : preferences.selectedIcon
         usage = icon == .ring ? readings.usage : nil
         values = metrics.map(readings.reading)
     }
@@ -156,7 +156,7 @@ struct StatusItemGraphic: Equatable {
         let width: CGFloat = switch icon {
         case .hidden: 0
         case .ring: Self.ringDiameter
-        case .compact: 16
+        case .tiles, .compact: 16
         case .treemap, .disk: 18
         }
         return Layout(iconWidth: width, metrics: metrics)
@@ -181,6 +181,13 @@ struct StatusItemGraphic: Equatable {
         let image = NSImage(size: layout.size, flipped: false) { _ in
             NSColor.black.set()
             switch icon {
+            case .tiles:
+                for rect in [NSRect(x: 0, y: 10, width: 9, height: 9),
+                             NSRect(x: 0, y: 3, width: 9, height: 5.5),
+                             NSRect(x: 10.5, y: 3, width: 5.5, height: 9)] {
+                    NSBezierPath(roundedRect: rect, xRadius: 1.5, yRadius: 1.5).fill()
+                }
+                NSBezierPath(ovalIn: NSRect(x: 10.5, y: 13.5, width: 5.5, height: 5.5)).fill()
             case .compact:
                 for rect in [NSRect(x: 0, y: 4, width: 9, height: 14),
                              NSRect(x: 10.5, y: 12, width: 5.5, height: 6),
@@ -251,6 +258,9 @@ extension StatusItemGraphic {
               StatusItemController.requestsMenu(.leftMouseUp, modifiers: .control) else {
             throw SelfTest.Failure("Unexpected menu bar click action")
         }
+        guard StatusItemPreferences().selectedIcon == .tiles else {
+            throw SelfTest.Failure("Unexpected default menu bar icon")
+        }
         let legacy = Data(#"{"first":"diskUsage","icon":"disk","display":1,"second":"locationRate"}"#.utf8)
         var preferences = try JSONDecoder().decode(StatusItemPreferences.self, from: legacy)
         guard preferences.isVisible, preferences.selectedIcon == .disk, preferences.metrics == [.diskUsage] else {
@@ -281,6 +291,10 @@ extension StatusItemGraphic {
         }
         for icon in StatusItemPreferences.Icon.allCases {
             preferences.selectedIcon = icon
+            let saved = try JSONEncoder().encode(preferences)
+            guard try JSONDecoder().decode(StatusItemPreferences.self, from: saved).selectedIcon == icon else {
+                throw SelfTest.Failure("Menu bar icon did not persist: \(icon)")
+            }
             for display in StatusItemPreferences.Display.allCases where display != .iconOnly || icon != .hidden {
                 preferences.display = display
                 for metric in Metric.allCases {
