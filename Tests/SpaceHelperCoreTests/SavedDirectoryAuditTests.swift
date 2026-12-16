@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import SpaceHelperCore
 
-/// Opt-in offline audit. Only read disposable copies. Never log personal paths.
+/// Opt-in offline audit. Only read disposable copies. Anonymous by default.
 final class SavedDirectoryAuditTests: XCTestCase {
     private func snapshot(_ url: URL) throws -> (IndexSnapshot, [String: Int64]) {
         let snapshot = try SnapshotStore().load(from: url)
@@ -31,6 +31,16 @@ final class SavedDirectoryAuditTests: XCTestCase {
     func testCopiedCheckpoints() throws {
         guard let path = ProcessInfo.processInfo.environment["DIRECTORY_AUDIT_COPIES"] else {
             throw XCTSkip("Set DIRECTORY_AUDIT_COPIES to a private directory containing checkpoint copies")
+        }
+        let env = ProcessInfo.processInfo.environment
+        let ledgerSince = try env["DIRECTORY_AUDIT_LEDGER_SINCE"].map {
+            try XCTUnwrap(ISO8601DateFormatter().date(from: $0), "Use an ISO 8601 date with a time zone")
+        }
+        var identifiers = [String: Int]()
+        func label(_ key: String) -> String {
+            if env["DIRECTORY_AUDIT_SHOW_PATHS"] == "1" { return key.debugDescription }
+            if identifiers[key] == nil { identifiers[key] = identifiers.count + 1 }
+            return "#\(identifiers[key]!)"
         }
         let folder = URL(fileURLWithPath: path)
         let first = folder.appendingPathComponent("a.shidx")
@@ -109,7 +119,7 @@ final class SavedDirectoryAuditTests: XCTestCase {
                         let sources = bucket.sources.keys.filter { bucket.sources[$0]?[key] != nil }.sorted()
                         return "\(minute - start):\(value) \(sources)"
                     }
-                    print("Mismatch before=\(before[key] ?? 0) after=\(current) recorded=\(net) minutes=\(detail)")
+                    print("Mismatch id=\(label(key)) before=\(before[key] ?? 0) after=\(current) recorded=\(net) minutes=\(detail)")
                 }
                 maxError = max(maxError, abs(actual - net))
             }
@@ -120,6 +130,8 @@ final class SavedDirectoryAuditTests: XCTestCase {
                        records: history.records, allocated: history.allocated)
         // A different checkpoint time or a restricted overlay can change the
         // displayed size. Flag candidates, never assert that these are errors.
+        var candidates = Set<String>(), unresolved = Set<String>()
+        print("History lagSeconds=\(Int(history.saved.timeIntervalSince(b.savedAt))) ledgerSince=\(ledgerSince?.description ?? "unspecified")")
         for hours in [1, 3, 6, 12, 24] {
             let span = Double(hours * 3600)
             let window = engine.directoryWindow(directory: history.root, interval: span, now: history.saved)
@@ -146,27 +158,59 @@ final class SavedDirectoryAuditTests: XCTestCase {
             print("Analysis audit warmMs=\(warm) hours=\(hours) rows=\(analysis.rows.count) truncated=\(analysis.truncated) milliseconds=\(elapsed)")
             let rows = window.locate(in: b.store, minimum: 500_000_000)
             var whole = 0, over = 0, disagreement = 0, partialOver = 0, missing = 0
-            for (key, row) in rows {
+            var selected = [ActivityBucket]()
+            let range = engine.readReport(directory: history.root, interval: span, summaryOnly: false,
+                                          now: history.saved, includeTrend: false) { selected.append($0) }
+            let fromHour = Int(range.from.timeIntervalSince1970) / 3600
+            var issues = Set(b.store.coverage.retryPaths.keys)
+            for (hour, paths) in history.unavailable where (fromHour...history.hour).contains(hour) {
+                issues.formUnion(paths.subtracting([history.root]))
+            }
+            var reasons = [DirectoryAuditEvidence.Reason: Int]()
+            for key in rows.keys.sorted() {
+                guard let row = rows[key] else { continue }
+                let bytes: Int64
                 if row.remainder {
-                    if let bytes = row.remainingTotals?.allocatedSize {
-                        if row.delta > bytes { partialOver += 1 }
-                    } else { missing += 1 }
+                    guard let size = row.remainingTotals?.allocatedSize else { missing += 1; continue }
+                    bytes = size
                 } else {
                     whole += 1
                     let normal = engine.report(directory: key, interval: span, now: history.saved, includeTrend: false)
                     if row.delta != normal.net { disagreement += 1 }
-                    if let bytes = after[key], row.delta > bytes {
-                        over += 1
-                        let later = history.minutes.filter { $0.key > end }.values.reduce(Int64(0)) {
-                            $0 + ($1.paths[key] ?? 0)
-                        }
-                        print("Whole candidate h=\(hours) delta=\(row.delta) indexed=\(bytes) restrictedOrUnavailable=\(uncertain(key)) gap=\(normal.gap) laterMinutes=\(later)")
-                    }
+                    guard let size = after[key] else { missing += 1; continue }
+                    bytes = size
                 }
+                guard row.delta > bytes else { continue }
+                if row.remainder { partialOver += 1 } else { over += 1 }
+                candidates.insert(key)
+                // The scope root only lists surviving changed direct files.
+                // Its inclusive history cannot be used to explain that subset.
+                if key == history.root && row.remainder {
+                    unresolved.insert(key)
+                    reasons[.unresolved, default: 0] += 1
+                    print("Candidate h=\(hours) id=\(label(key)) kind=direct reason=unresolved delta=\(row.delta) indexed=\(bytes)")
+                    continue
+                }
+                let scope = DirectoryAuditEvidence.Scope(key, listed: row.remainder ? Set(rows.keys) : [])
+                let finding = DirectoryAuditEvidence(scope: scope, delta: row.delta, indexed: bytes,
+                    checkpoint: b.savedAt, from: range.from, history: history,
+                    selected: selected, unavailable: issues, ledgerSince: ledgerSince)
+                reasons[finding.reason, default: 0] += 1
+                if finding.reason == .unresolved { unresolved.insert(key) }
+                let kind = row.remainder ? "remainder" : "whole"
+                print("Candidate h=\(hours) id=\(label(key)) kind=\(kind) reason=\(finding.reason.rawValue) " +
+                      "delta=\(row.delta) indexed=\(bytes) excess=\(finding.excess) restrictedBytes=\(finding.restricted) " +
+                      "coverage=\(finding.affectedByCoverage) sameMinute=\(finding.boundary) laterMinutes=\(finding.later) " +
+                      "gap=\(finding.crossesGap) beforeGap=\(finding.beforeGap.map(String.init) ?? "NA") " +
+                      "beforeLedger=\(finding.beforeLedger.map(String.init) ?? "NA")")
             }
+            let counts = DirectoryAuditEvidence.Reason.allCases.map { "\($0.rawValue)=\(reasons[$0, default: 0])" }
+            print("Candidate evidence h=\(hours) " + counts.joined(separator: " "))
+            XCTAssertEqual(reasons.values.reduce(0, +), over + partialOver)
             print("Rapid audit hours=\(hours) whole=\(whole) disagreement=\(disagreement) overCandidates=\(over) remainders=\(rows.count - whole) partialOver=\(partialOver) missingSizes=\(missing)")
             XCTAssertEqual(disagreement, 0)
         }
+        print("Across windows distinctCandidatePaths=\(candidates.count) unresolvedInAnyWindow=\(unresolved.count)")
         XCTAssertGreaterThan(compared, 0, "No comparable changes")
         XCTAssertEqual(mismatches, 0)
         XCTAssertEqual(impossible, 0)
