@@ -57,6 +57,7 @@ final class DiagnosticsTests: XCTestCase {
         let events = try text.split(separator: "\n").map {
             try decoder.decode(DiagnosticsEvent.self, from: Data($0.utf8))
         }
+        XCTAssertEqual(events.first { $0.category == "start" }?.details["initialScanReason"], "emptyIndex")
         let shallow = try XCTUnwrap(events.last { $0.category == "shallow_reconcile" })
         XCTAssertEqual(shallow.records, 1)
         for key in ["readMilliseconds", "diffMilliseconds"] {

@@ -857,9 +857,11 @@ final class IndexViewModel {
         let activityURL = ChangeHistoryStore.activityURL(for: snapshotURL)
         let oldHistoryURL = ChangeHistoryStore.legacyURL(for: snapshotURL)
         isLoading = true
+        let recorder = diagnostics
         let read = Task.detached(priority: .userInitiated) {
             let snapshots = SnapshotStore()
-            guard let saved = try? snapshots.load(from: snapshotURL, expectedRoot: root), !Task.isCancelled else {
+            guard let saved = try? snapshots.load(from: snapshotURL, expectedRoot: root, diagnostics: recorder),
+                  !Task.isCancelled else {
                 return nil as (IndexController, SpaceActivity, Date?, String, DirectoryNavigationHistory)?
             }
             let store = snapshots.store(from: saved)

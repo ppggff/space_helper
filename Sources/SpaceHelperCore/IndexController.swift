@@ -371,18 +371,23 @@ public final class IndexController: @unchecked Sendable {
                 store.remove(at: excludedPath)
             }
             let currentUUID = FSEventsWatcher.volumeUUID(for: store.rootPath)
-            let needsInitialScan = store.recordCount == 0 || store.lastEventID == 0
-                || currentUUID == nil || savedFSEventsUUID != currentUUID
+            let scanReason: String?
+            if store.recordCount == 0 { scanReason = "emptyIndex" }
+            else if store.lastEventID == 0 { scanReason = "zeroCursor" }
+            else if currentUUID == nil { scanReason = "journalUnavailable" }
+            else if savedFSEventsUUID != currentUUID { scanReason = "journalChanged" }
+            else { scanReason = nil }
             var event = DiagnosticsEvent(category: "start")
             event.records = store.recordCount
             event.eventID = store.lastEventID
             event.allocatedBytes = store.totals(at: store.rootPath)?.allocatedSize
             if let diagnostics {
-                event.details = ["initialScan": String(needsInitialScan), "fseventsLatencyMS": String(latency * 1_000),
+                event.details = ["initialScan": String(scanReason != nil), "fseventsLatencyMS": String(latency * 1_000),
                                  "uptime": String(ProcessInfo.processInfo.systemUptime)]
+                event.details["initialScanReason"] = scanReason
                 diagnostics.record(event)
             }
-            if needsInitialScan {
+            if scanReason != nil {
                 try beginRecoveryLocked(reason: "initial")
                 recoveryCountBeforeStart = status.recoveryCount
                 hasPreviousIndex = store.recordCount > 0

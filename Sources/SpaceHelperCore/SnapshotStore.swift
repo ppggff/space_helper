@@ -90,25 +90,48 @@ public struct SnapshotStore {
 
     public func load(from url: URL, expectedRoot: String? = nil, diagnostics: DiagnosticsRecorder? = nil) throws -> IndexSnapshot {
         let started = ProcessInfo.processInfo.systemUptime
-        let base = try MappedBinaryBase(url: url)
-        diagnostics?.recordStage("snapshot_validate_map", since: started)
-        if let expectedRoot {
-            let expected = PathRules.normalize(expectedRoot)
-            guard base.rootPath == expected else {
-                throw SnapshotError.invalidRoot(expected: expected, actual: base.rootPath)
+        let base: MappedBinaryBase
+        do {
+            base = try MappedBinaryBase(url: url)
+            diagnostics?.recordStage("snapshot_validate_map", since: started)
+            if let expectedRoot {
+                let expected = PathRules.normalize(expectedRoot)
+                guard base.rootPath == expected else {
+                    throw SnapshotError.invalidRoot(expected: expected, actual: base.rootPath)
+                }
             }
+        } catch {
+            if let diagnostics, (error as? POSIXError)?.code != .ENOENT {
+                diagnostics.record(Self.restoreFailure(error, stage: "base"))
+            }
+            throw error
         }
         let deriveStarted = ProcessInfo.processInfo.systemUptime
         let store = IndexStore(mappedBase: base)
         diagnostics?.recordStage("snapshot_derived_indexes", since: deriveStarted)
         let deltaStarted = ProcessInfo.processInfo.systemUptime
         defer { diagnostics?.recordStage("snapshot_delta_restore", since: deltaStarted) }
+        var checkpoint: SnapshotDelta?
         do {
-            if let delta = try SnapshotDelta.read(beside: url), delta.baseHeader == base.header {
-                guard store.restore(delta) else { throw BinaryFormatError.invalid("Delta replay failed") }
+            checkpoint = try SnapshotDelta.read(beside: url)
+            if let delta = checkpoint, delta.baseHeader == base.header {
+                try store.restore(delta)
                 return IndexSnapshot(store: store, savedAt: delta.savedAt, fsEventsUUID: base.fsEventsUUID)
             }
         } catch {
+            if let diagnostics {
+                var event = Self.restoreFailure(error, stage: "delta")
+                event.eventID = base.lastEventID
+                event.records = base.recordCount
+                event.details["fallback"] = "baseAndRescan"
+                if let checkpoint {
+                    event.details["deltaEventID"] = String(checkpoint.eventID)
+                    event.details["mutationCount"] = String(checkpoint.mutations.count)
+                    event.details["expectedRecords"] = String(checkpoint.recordCount)
+                    event.details["replayedRecords"] = String(store.recordCount)
+                }
+                diagnostics.record(event)
+            }
             // Replay may have applied a prefix. Reopen the validated base in
             // memory and force reconciliation before trusting any new cursor.
             let previous = IndexStore(mappedBase: base)
@@ -116,6 +139,34 @@ public struct SnapshotStore {
             return IndexSnapshot(store: previous, savedAt: base.savedAt, fsEventsUUID: base.fsEventsUUID)
         }
         return IndexSnapshot(store: store, savedAt: base.savedAt, fsEventsUUID: base.fsEventsUUID)
+    }
+
+    // Keep paths, file names and decoder payloads out of diagnostics.
+    private static func restoreFailure(_ error: Error, stage: String) -> DiagnosticsEvent {
+        var event = DiagnosticsEvent(category: "snapshot_restore_failed")
+        event.details["stage"] = stage
+        let reason: String
+        switch error {
+        case SnapshotDelta.Failure.mutation(let index, let operation):
+            reason = "mutationFailed"
+            event.details["mutationIndex"] = String(index)
+            event.details["operation"] = operation
+        case SnapshotDelta.Failure.invalidEnvelope: reason = "invalidEnvelope"
+        case SnapshotDelta.Failure.checksumMismatch: reason = "checksumMismatch"
+        case SnapshotDelta.Failure.invalidCoverage: reason = "invalidCoverage"
+        case SnapshotDelta.Failure.mutationLimit: reason = "mutationLimit"
+        case SnapshotDelta.Failure.recordCountMismatch: reason = "recordCountMismatch"
+        case SnapshotError.invalidRoot: reason = "rootMismatch"
+        case SnapshotError.unsupportedVersion: reason = "unsupportedVersion"
+        case is BinaryFormatError: reason = "invalidFormat"
+        case is DecodingError: reason = "decodeFailed"
+        case let failure as POSIXError:
+            reason = "ioError"
+            event.details["errno"] = String(failure.code.rawValue)
+        default: reason = "readFailed"
+        }
+        event.details["reason"] = reason
+        return event
     }
 
     public func store(from snapshot: IndexSnapshot) -> IndexStore {

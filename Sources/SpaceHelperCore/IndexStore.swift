@@ -658,7 +658,7 @@ public final class IndexStore {
         var count: Int { prefix.count }
 
         mutating func run() {
-            succeeded = destination.replay(prefix.dropFirst(start))
+            succeeded = destination.replayFailure(prefix.dropFirst(start)) == nil
         }
     }
 
@@ -698,7 +698,7 @@ public final class IndexStore {
         if let changes {
             let skip = replayed?.count ?? 0
             guard skip <= changes.count else { return fail(.replayMismatch) }
-            guard prepared.replay(changes.mutations.dropFirst(skip)) else { return fail(.tailReplayFailed) }
+            guard prepared.replayFailure(changes.mutations.dropFirst(skip)) == nil else { return fail(.tailReplayFailed) }
         }
         guard liveCount == prepared.liveCount else { return fail(.recordCountMismatch) }
         if allocationProbeBaseCursor == baseCount {
@@ -718,24 +718,26 @@ public final class IndexStore {
         return true
     }
 
-    private func replay<Batch: Collection>(_ mutations: Batch) -> Bool where Batch.Element == SaveChanges.Mutation {
+    private func replayFailure<Batch: Collection>(_ mutations: Batch) -> SnapshotDelta.Failure?
+        where Batch.Element == SaveChanges.Mutation {
         let previous = prepareUpdates(mutations) { mutation in
             if case .update(let record) = mutation { return record }
             return nil
         }
-        for mutation in mutations {
-            let applied: Bool
+        for (index, mutation) in mutations.enumerated() {
             switch mutation {
-            case .insert(let record): applied = insert(record)
+            case .insert(let record):
+                guard insert(record) else { return .mutation(index, "insert") }
             case .update(let record):
-                guard let id = id(for: record.path) else { return false }
-                applied = apply(record, at: id, previous: previous)
-            case .remove(let path): applied = remove(at: path)
-            case .move(let path, let record): applied = move(from: path, to: record.path, metadata: record)
+                guard let id = id(for: record.path) else { return .mutation(index, "updateMissing") }
+                guard apply(record, at: id, previous: previous) else { return .mutation(index, "update") }
+            case .remove(let path):
+                guard remove(at: path) else { return .mutation(index, "remove") }
+            case .move(let path, let record):
+                guard move(from: path, to: record.path, metadata: record) else { return .mutation(index, "move") }
             }
-            if !applied { return false }
         }
-        return true
+        return nil
     }
 
     func checkpointDelta(volumeUUID: String?) -> SnapshotDelta? {
@@ -754,13 +756,15 @@ public final class IndexStore {
                              calibrationDate: lastCalibrationDate, savedAt: Date(), coverage: coverage, recordCount: liveCount)
     }
 
-    func restore(_ delta: SnapshotDelta) -> Bool {
-        guard delta.coverage.retryPaths.keys.allSatisfy({ $0.hasPrefix("/") && PathRules.contains($0, under: rootPath) }),
-              delta.mutations.count <= 16_384, replay(delta.mutations), liveCount == delta.recordCount else { return false }
+    func restore(_ delta: SnapshotDelta) throws {
+        guard delta.coverage.retryPaths.keys.allSatisfy({ $0.hasPrefix("/") && PathRules.contains($0, under: rootPath) })
+        else { throw SnapshotDelta.Failure.invalidCoverage }
+        guard delta.mutations.count <= 16_384 else { throw SnapshotDelta.Failure.mutationLimit }
+        if let failure = replayFailure(delta.mutations) { throw failure }
+        guard liveCount == delta.recordCount else { throw SnapshotDelta.Failure.recordCountMismatch }
         coverage = delta.coverage
         lastEventID = delta.eventID
         lastCalibrationDate = delta.calibrationDate
-        return true
     }
 
     func requireRecoveryAfterInvalidDelta() {
@@ -3009,8 +3013,8 @@ public final class IndexStore {
     private func metadata(_ id: UInt32, path: String? = nil) -> FileMetadata {
         if let override = overrides[id] {
             // An override can predate a move of its ancestor.
-            if let path, path != override.path { return override.replacing(path: path) }
-            return override
+            let livePath = path ?? self.path(of: id, leafName: override.name)
+            return livePath.utf8.elementsEqual(override.path.utf8) ? override : override.replacing(path: livePath)
         }
         // A page read often follows reconciliation. These immutable row IDs
         // remain valid until installStorage clears the listing caches.

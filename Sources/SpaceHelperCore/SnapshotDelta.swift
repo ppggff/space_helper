@@ -4,6 +4,11 @@ import Foundation
 
 /// A bounded cumulative checkpoint relative to one immutable .shidx file.
 struct SnapshotDelta: Codable {
+    enum Failure: Error {
+        case invalidEnvelope, checksumMismatch, invalidCoverage, mutationLimit, recordCountMismatch
+        case mutation(Int, String)
+    }
+
     let baseHeader: Data
     let mutations: [IndexStore.SaveChanges.Mutation]
     let eventID: UInt64
@@ -28,10 +33,10 @@ struct SnapshotDelta: Codable {
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               info.st_size >= magic.count + 32, info.st_size <= maximumBytes,
               let bytes = try file.read(upToCount: Int(info.st_size)), bytes.count == info.st_size,
-              bytes.starts(with: magic) else { throw BinaryFormatError.invalid("Invalid delta checkpoint") }
+              bytes.starts(with: magic) else { throw Failure.invalidEnvelope }
         let payload = bytes.dropFirst(magic.count + 32)
         guard SHA256.hash(data: payload).elementsEqual(bytes.dropFirst(magic.count).prefix(32)) else {
-            throw BinaryFormatError.invalid("Delta checksum does not match")
+            throw Failure.checksumMismatch
         }
         return try JSONDecoder().decode(Self.self, from: payload)
     }

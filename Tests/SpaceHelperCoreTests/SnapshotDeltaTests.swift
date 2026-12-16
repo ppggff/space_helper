@@ -445,6 +445,100 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertEqual(try reopen().records, thirdStore.records)
     }
 
+    func testMovedAncestorDeletesUpdatedChildrenAtLivePathsAfterNameReuse() throws {
+        let initial = try makeBase()
+        XCTAssertTrue(initial.insert(record("before", fileID: 2, directory: true)))
+        XCTAssertTrue(initial.insert(record("before/sub", fileID: 3, directory: true)))
+        for i in 1...3 {
+            XCTAssertTrue(initial.insert(record("before/sub/child-\(i)", fileID: UInt64(3 + i))))
+        }
+        try snapshots.save(snapshots.makeSnapshot(from: initial, fsEventsUUID: volume), to: url)
+        let store = try reopen()
+        let writer = controller(store)
+        for i in 1...3 {
+            XCTAssertTrue(store.apply(record("before/sub/child-\(i)", fileID: UInt64(3 + i), bytes: 42)))
+        }
+        XCTAssertTrue(store.apply(record("after", fileID: 2, directory: true)))
+        XCTAssertEqual(store.record(at: root + "/after/sub/child-1")?.path, root + "/after/sub/child-1")
+        XCTAssertTrue(store.remove(at: root + "/after/sub/child-1"))
+        XCTAssertTrue(store.insert(record("before", fileID: 7, directory: true)))
+        XCTAssertTrue(store.insert(record("before/sub", fileID: 8, directory: true)))
+        let replacement = record("before/sub/child-2", fileID: 9, bytes: 93)
+        XCTAssertTrue(store.insert(replacement))
+        let movedAgain = record("after/sub/renamed", fileID: 6, bytes: 42)
+        XCTAssertTrue(store.apply(movedAgain))
+        store.removeBatch([root + "/after/sub/child-2"] + (1...7).map { root + "/absent-\($0)" })
+        store.setLastEventID(123)
+        try writer.stopForTermination()
+        let delta = try XCTUnwrap(SnapshotDelta.read(beside: url))
+        let removed = delta.mutations.compactMap { mutation -> String? in
+            if case let .remove(path) = mutation { return path }
+            return nil
+        }
+        XCTAssertEqual(removed, [root + "/after/sub/child-1", root + "/after/sub/child-2"])
+        let restored = try reopen()
+        XCTAssertEqual(restored.lastEventID, 123)
+        XCTAssertEqual(restored.record(at: replacement.path), replacement)
+        XCTAssertNil(restored.record(at: root + "/after/sub/child-2"))
+        XCTAssertEqual(restored.record(at: movedAgain.path), movedAgain)
+        XCTAssertNil(restored.record(at: root + "/after/sub/child-3"))
+        XCTAssertTrue(restored.records == store.records)
+        XCTAssertEqual(restored.totals, store.totals)
+    }
+
+    func testSnapshotRecoveryDiagnosticsExplainFallbackWithoutPaths() throws {
+        let base = try makeBase()
+        let recorder = try DiagnosticsRecorder(url: directory.appendingPathComponent("recovery.jsonl"))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        func failures() throws -> [DiagnosticsEvent] {
+            recorder.flush()
+            let text = try String(contentsOf: recorder.url, encoding: .utf8)
+            XCTAssertFalse(text.contains("private-name"))
+            XCTAssertFalse(text.contains(directory.lastPathComponent))
+            return try text.split(separator: "\n").map {
+                try decoder.decode(DiagnosticsEvent.self, from: Data($0.utf8))
+            }.filter { $0.category == "snapshot_restore_failed" }
+        }
+        func load() throws -> IndexSnapshot {
+            try snapshots.load(from: url, expectedRoot: root, diagnostics: recorder)
+        }
+        XCTAssertEqual(try load().lastEventID, 45)
+        XCTAssertTrue(try failures().isEmpty)
+        let header = try MappedBinaryBase(url: url).header
+        func write(_ ops: [IndexStore.SaveChanges.Mutation]) throws {
+            let checkpoint = SnapshotDelta(baseHeader: header, mutations: ops, eventID: 99, calibrationDate: nil,
+                                           savedAt: Date(), coverage: base.coverage, recordCount: base.recordCount)
+            XCTAssertTrue(try checkpoint.write(beside: url))
+        }
+        try write([.remove(root + "/file-1"), .remove(root + "/private-name")])
+        let fallback = try load()
+        XCTAssertEqual(fallback.lastEventID, 0)
+        XCTAssertNotNil(fallback.store.record(at: root + "/file-1"))
+        let failed = try XCTUnwrap(failures().last)
+        XCTAssertEqual(failed.eventID, 45)
+        XCTAssertEqual(failed.details["deltaEventID"], "99")
+        XCTAssertEqual(failed.details["stage"], "delta")
+        XCTAssertEqual(failed.details["fallback"], "baseAndRescan")
+        XCTAssertEqual(failed.details["reason"], "mutationFailed")
+        XCTAssertEqual(failed.details["mutationIndex"], "1")
+        XCTAssertEqual(failed.details["operation"], "remove")
+        try write([.remove(root + "/file-1")])
+        XCTAssertEqual(try load().lastEventID, 0)
+        var bytes = try Data(contentsOf: sidecar)
+        bytes[40] ^= 1
+        try bytes.write(to: sidecar)
+        XCTAssertEqual(try load().lastEventID, 0)
+        try bytes.prefix(12).write(to: sidecar)
+        XCTAssertEqual(try load().lastEventID, 0)
+        try Data("private-name".utf8).write(to: url, options: .atomic)
+        XCTAssertThrowsError(try load())
+        let events = try failures()
+        XCTAssertEqual(events.last?.details["stage"], "base")
+        XCTAssertEqual(events.compactMap { $0.details["reason"] },
+                       ["mutationFailed", "recordCountMismatch", "checksumMismatch", "invalidEnvelope", "invalidFormat"])
+    }
+
     func testInterruptedCorruptAndStaleDelta() throws {
         let store = try makeBase()
         let c = controller(store)
