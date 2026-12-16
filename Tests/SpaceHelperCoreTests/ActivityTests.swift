@@ -126,12 +126,13 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(resumed.trendHistoryStart(now: now), start)
         let old = resumed.historicalTrend(directory: "/r/project", in: start...(hour + 3600), now: now)
         XCTAssertEqual(old.resolution, 3600)
-        XCTAssertEqual(old.points, [ActivityTrendPoint(date: start, deltaBytes: 4096, netBytes: 4096)])
+        XCTAssertEqual(old.points, [ActivityTrendPoint(date: start + 5, deltaBytes: 4096, netBytes: 4096)])
         XCTAssertEqual(old.gaps, [(start + 30)..<(hour + 3600)])
 
         let minute = resumed.historicalTrend(directory: "/r/project", in: resumedAt...(resumedAt + 59), now: now)
         XCTAssertEqual(minute.resolution, 60)
-        XCTAssertEqual(minute.points, [ActivityTrendPoint(date: resumedAt, deltaBytes: 512, netBytes: 512)])
+        XCTAssertEqual(minute.points.map(\.date), [resumedAt + 18, resumedAt + 27])
+        XCTAssertEqual(minute.points.map(\.netBytes), [1024, 512])
         let seconds = resumed.historicalTrend(directory: "/r/project", in: (resumedAt + 120)...(resumedAt + 150), now: now)
         XCTAssertEqual(seconds.resolution, 1)
         XCTAssertEqual(seconds.points, [ActivityTrendPoint(date: resumedAt + 132, deltaBytes: 256, netBytes: 256)])
@@ -170,7 +171,7 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(chart.resolution, 60)
         XCTAssertEqual(chart.points.map(\.netBytes), [512])
         let week = try XCTUnwrap(resumed.report(directory: "/r", interval: 7 * 86400, now: start + 90).trend)
-        XCTAssertEqual(week.points.map(\.netBytes), [4608])
+        XCTAssertEqual(week.points.map(\.netBytes), [4096, 4608])
         XCTAssertEqual(week.gaps, [(start + 8)..<(start + 15)])
     }
 
@@ -681,5 +682,61 @@ extension ActivityTests {
         XCTAssertEqual(smart.locate(in: store, minimum: 100).mapValues(\.delta), ["/r/v": 240])
         XCTAssertEqual(smart.locate(in: store, minimum: 100, smart: false).mapValues(\.delta),
                        ["/r/v/lib": 110, "/r/v": 130])
+    }
+}
+
+extension ActivityTests {
+    func testTransientPeakSurvivesArchiveAndFullSession() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let activity = SpaceActivity(root: "/r", now: start)
+        let end = start + 7 * 86400
+        for (offset, delta) in [(600, 20), (900, 10), (1200, -30), (8000, 5)] {
+            activity.record(["/r/d/f": Int64(delta)], source: .live, now: start + Double(offset))
+        }
+        let snapshot = activity.archive(scope: [], eventID: 1, records: 1, allocated: 5, now: end, stopped: true)
+        let restored = SpaceActivity(root: "/r", now: end)
+        restored.restore(try JSONDecoder().decode(ActivityArchive.self, from: JSONEncoder().encode(snapshot)),
+                         scope: [], eventID: 1, records: 1, allocated: 5, stopped: true)
+        let session = try XCTUnwrap(restored.report(directory: "/r/d", interval: nil, now: end).trend)
+        XCTAssertEqual(session.from, start)
+        XCTAssertEqual(session.points.map(\.netBytes), [20, 30, 0, 5])
+        XCTAssertEqual(session.points, restored.chartHistory(directory: "/r/d", now: end).window(start...end).trend.points)
+        XCTAssertEqual(session.points, restored.report(directory: "/r/d", interval: 604800, now: end).trend?.points)
+        XCTAssertNil(restored.report(directory: "/r/d", interval: 604800, now: end, includeTrend: false).trend)
+    }
+
+    func testDenseDetailPreservesExtremaAndInvalidatesLiveCache() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let activity = SpaceActivity(root: "/r", now: start)
+        for i in 1...3500 {
+            let delta: Int64 = i == 1700 ? 10000 : i == 1701 ? -10000 : i.isMultiple(of: 2) ? 1 : -1
+            activity.record(["/r/a/b/c/file": delta], source: .live, now: start + Double(i))
+        }
+        let now = start + 3510
+        let report = activity.report(directory: "/r/a", interval: 3600, now: now)
+        let chart = try XCTUnwrap(report.trend)
+        let narrow = chart.sampled(width: 220)
+        XCTAssertLessThan(narrow.points.count, chart.points.count)
+        XCTAssertEqual(narrow.points.map(\.netBytes).max(), 9999)
+        XCTAssertEqual(narrow.points.last?.netBytes, report.net)
+        XCTAssertEqual(narrow.points.reduce(0) { $0 + $1.deltaBytes }, report.net)
+        activity.record(["/r/a/f": 50], source: .live, now: now)
+        XCTAssertEqual(activity.report(directory: "/r/a", interval: 3600, now: now).trend?.points.last?.netBytes, 50)
+        XCTAssertEqual(activity.report(directory: "/r/a", interval: 60, now: now).net, 50)
+    }
+
+    func testLegacyHourDoesNotLeakIntoRollingMinuteTotals() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let activity = SpaceActivity(root: "/r", now: start)
+        activity.record(["/r/f": 200], source: .live, now: start + 10)
+        activity.record(["/r/f": 30], source: .live, now: start + 2400)
+        let end = start + 5400
+        var old = activity.archive(scope: [], eventID: 1, records: 1, allocated: 230, now: end)
+        for hour in old.hours.keys { old.hours[hour]?.detail = nil }
+        let restored = SpaceActivity(root: "/r", now: end)
+        restored.restore(old, scope: [], eventID: 1, records: 1, allocated: 230)
+        let report = restored.report(directory: "/r", interval: 3600, now: end)
+        XCTAssertEqual(report.net, 30)
+        XCTAssertEqual(report.trend?.points.map(\.netBytes), [30])
     }
 }

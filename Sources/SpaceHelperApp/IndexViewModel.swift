@@ -1779,7 +1779,7 @@ final class IndexViewModel {
                 if Task.isCancelled { return [:] }
                 var information = stat()
                 let missing = lstat(path, &information) != 0 && (errno == ENOENT || errno == ENOTDIR)
-                let hasChildren = includeHistory && activity?.report(directory: path, interval: interval).children.isEmpty == false
+                let hasChildren = includeHistory && activity?.report(directory: path, interval: interval, includeTrend: false).children.isEmpty == false
                 statuses[path] = missing ? .missing(hasChildren: hasChildren) : .unindexed(hasChildren: hasChildren)
             }
             return statuses

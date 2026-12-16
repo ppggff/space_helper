@@ -46,11 +46,11 @@ struct TrendView<Summary: View>: View {
         if let trend, let scale {
             VStack(spacing: zoom.points(2)) {
                 GeometryReader { geometry in
-                    plot(trend, scale: scale, axis: axis, size: geometry.size)
+                    plot(trend.sampled(width: geometry.size.width), scale: scale, axis: axis, size: geometry.size)
                         .background(TrendAxisGrid(axis: axis).equatable())
                 }
                 TrendTimeAxis(start: time(trend.from, in: trend), end: time(trend.through, in: trend),
-                              detail: trend.resolution > 1 ? language.text(trend.resolution == 60 ? "按分钟" : "按小时") : nil)
+                              detail: nil)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(trend.points.last.map {

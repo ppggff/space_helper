@@ -1,3 +1,4 @@
+import SpaceHelperCore
 import SwiftUI
 
 struct DiskAvailabilityMetric: View {
@@ -362,7 +363,13 @@ private struct VolumeUsagePlot<Summary: View>: View {
             : trend.complete ? nil : language.text("部分区间无样本")
         return VStack(spacing: zoom.points(2)) {
             GeometryReader { geometry in
-                plot(range: range, segments: trend.segments, size: geometry.size, scale: scale, axis: axis)
+                let step = TrendSampling.interval(span: range.upperBound.timeIntervalSince(range.lowerBound),
+                                                  width: geometry.size.width)
+                let segments = trend.segments.map { segment in
+                    TrendSampling.reduce(segment, seconds: step,
+                                         time: { Int($0.date.timeIntervalSince1970) }, value: { $0.occupiedBytes })
+                }
+                plot(range: range, segments: segments, size: geometry.size, scale: scale, axis: axis)
                     .background(TrendAxisGrid(axis: axis).equatable())
             }
             TrendTimeAxis(start: time(range.lowerBound, in: range), end: time(range.upperBound, in: range), detail: detail)

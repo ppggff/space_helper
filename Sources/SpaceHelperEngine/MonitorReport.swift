@@ -150,7 +150,7 @@ extension MonitoringEngine {
         }
         guard result else { throw ServiceFailure.invalid }
         let now = Date()
-        let changes = activity.report(directory: root, interval: 3600, now: now)
+        let changes = activity.report(directory: root, interval: 3600, now: now, includeTrend: false)
         let recent = activity.report(directory: root, interval: 60, now: now)
         report.bytesPerSecond = recent.rootRate
         report.historyGap = changes.gap

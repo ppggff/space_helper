@@ -240,6 +240,9 @@ final class VolumeHistory {
         sortedKeys = keys
         return keys
     }
+    // Only the most recent hour needs individual observations. The persisted
+    // minute summaries and the sampler's wake-up schedule stay unchanged.
+    private var recent: [Int: [VolumeChartPoint]] = [:]
     private var pending: Set<Int> = []
     private var lastPruneDay: Int?
     private var firstSessionSample: VolumeCapacitySample?
@@ -278,6 +281,10 @@ final class VolumeHistory {
         if lastPruneDay != dayKey(sample.date) { prune(at: sample.date) }
         if firstSessionSample == nil { firstSessionSample = sample }
         let key = minuteKey(sample.date)
+        if recent[key] == nil { recent = recent.filter { $0.key >= key - 62 } }
+        if let point = VolumeCapacityPoint(sample).chartPoint(fallbackCapacity: latestCapacity?.bytes) {
+            recent[key, default: []].append(point)
+        }
         merge(VolumeMinute(sample))
         pending.insert(key)
         flush(through: key - 1)
@@ -452,7 +459,9 @@ final class VolumeHistory {
     private func chartTrend(in window: ClosedRange<Date>, context: ClosedRange<Date>,
                             history: some Collection<VolumeMinute>) -> VolumeCapacityTrend {
         // Keep extrema when reducing long ranges for the chart.
-        let stride = max(1, history.count / 180)
+        let span = window.upperBound.timeIntervalSince(window.lowerBound)
+        let stride = max(1, TrendSampling.interval(span: span, width: 1440) / 60)
+        var group: Int?
         var segments: [[VolumeChartPoint]] = []
         var segment: [VolumeChartPoint] = []
         var bin: [VolumeChartPoint] = []
@@ -468,17 +477,31 @@ final class VolumeHistory {
         }
         var points: [VolumeChartPoint] = []
         points.reserveCapacity(4)
-        for (index, minute) in history.enumerated() {
-            minute.points(in: context, fallbackCapacity: latestCapacity?.bytes, into: &points)
+        for minute in history {
+            let key = minuteKey(minute.first.date)
+            if group != key / stride {
+                collect()
+                group = key / stride
+            }
+            let raw = stride == 1 ? recent[key] : nil
+            if let raw, raw.first?.date == minute.first.date, raw.last?.date == minute.last.date {
+                points = raw.filter { context.contains($0.date) }
+            } else {
+                minute.points(in: context, fallbackCapacity: latestCapacity?.bytes, into: &points)
+            }
             guard let first = points.first, let last = points.last else { continue }
             if let previous, first.date.timeIntervalSince(previous) > VolumeCapacityTrend.maximumSampleGap {
                 collect()
                 if !segment.isEmpty { segments.append(segment) }
                 segment = []
             }
-            bin.append(contentsOf: points)
+            if raw != nil {
+                collect()
+                for point in points where segment.last != point { segment.append(point) }
+            } else {
+                bin.append(contentsOf: points)
+            }
             previous = last.date
-            if (index + 1).isMultiple(of: stride) { collect() }
         }
         collect()
         if !segment.isEmpty { segments.append(segment) }
@@ -605,6 +628,14 @@ extension VolumeHistory {
               advanced?.occupiedChange == 100, advanced?.availableChange == -100 else {
             throw SelfTest.Failure("Disk report missed a new minute or its exact baseline")
         }
+        let dense = VolumeHistory(directory: fixture.appendingPathComponent("dense"), retentionDays: 7, now: start)
+        for offset in stride(from: 0, through: 60, by: 10) {
+            dense.record(sample(Double(offset), available: Int64(900 + offset), used: 1000))
+        }
+        let raw = dense.trend(in: start...(start + 60))
+        guard raw.segments.first?.count == 7, raw == dense.reports(at: sample(60, available: 960, used: 1000))[.minute].map({
+            VolumeCapacityTrend(range: start...(start + 60), segments: $0.segments, complete: $0.complete)
+        }) else { throw SelfTest.Failure("Recent disk observations were lost before drawing") }
         print("VOLUME_HISTORY PASS (used-space direction, diagnostic import, restart, capacity changes, extrema, time ranges, gaps, buffered panning and disk scale)")
     }
 }
