@@ -322,7 +322,12 @@
 "⌘F 或 / 展开搜索，Esc 收起。名称和目录可以用空格或 / 组合。" = "Press ⌘F or / to open search and Esc to close it. Use spaces or / to combine names and folders.";
 "目录面板模式" = "Folder Panel Mode";
 "快速变化" = "Rapid Changes";
-"大小和文件数仅包含未在子目录单列且仍有索引的变化文件。" = "Sizes and counts include only indexed changed files outside separately listed subfolders.";
+"当前目录 · 直属变化文件" = "Current folder · Changed files here";
+"剩余部分" = "Remainder";
+"待核对" = "Check growth";
+"增长超过当前占用。请核对所选时段的记录是否完整，或等待索引更新。" = "Growth exceeds current usage. Check for gaps in the selected period or wait for the index to update.";
+"仅统计当前目录中仍有索引的直属变化文件。" = "Only changed files still indexed directly in this folder are included.";
+"剩余部分已扣除单列的子目录，包括被方向筛选隐藏的子目录。大小和文件数包含其余未变化的文件。" = "Excludes separately listed subfolders, even those hidden by the direction filter. Size and file count include unchanged files in the remaining scope.";
 "暂时无法读取快速变化" = "Rapid changes are temporarily unavailable.";
 "门槛" = "Minimum";
 "净变化门槛" = "Minimum Net Change";

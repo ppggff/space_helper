@@ -721,8 +721,11 @@ final class SnapshotDeltaTests: XCTestCase {
         let window = history.directoryWindow(directory: root, interval: 60, now: now)
         let rows = window.locate(in: store, minimum: 100)
         XCTAssertEqual(rows.mapValues(\.delta), [root + "/x/up": 200, root + "/x/down": -200, root + "/x": 100])
-        XCTAssertEqual(rows[root + "/x"]?.remainingTotals?.allocatedSize, 21)
-        XCTAssertNil(window.locate(in: store, minimum: 100, maxDepth: 2)[root + "/x"]?.remainingTotals)
+        // The stored parent includes all five unlisted files, including the
+        // indexed contribution of the denied branch. No denied child is read.
+        XCTAssertEqual(rows[root + "/x"]?.remainingTotals?.allocatedSize, 35)
+        XCTAssertEqual(window.locate(in: store, minimum: 100, maxDepth: 2)[root + "/x"]?.remainingTotals,
+                       rows[root + "/x"]?.remainingTotals)
         let nested = history.directoryWindow(directory: root + "/x", interval: 60, now: now)
         XCTAssertEqual(nested.locate(in: store, minimum: 100).mapValues(\.delta),
                        [root + "/x/up": 200, root + "/x/down": -200])

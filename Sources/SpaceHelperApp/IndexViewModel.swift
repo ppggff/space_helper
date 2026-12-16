@@ -2335,6 +2335,9 @@ enum SelfTest {
         let a = SearchResult(metadata: directory.replacing(path: "/a/z", name: "z"), totals: source[1].totals)
         let b = SearchResult(metadata: directory.replacing(path: "/b/a", name: "a"), totals: source[2].totals)
         let rapid = RapidChangePage(rows: [b, a], changes: [a.id: -200, b.id: 100])
+        guard b.rapidGrowthNeedsReview(3), !b.rapidGrowthNeedsReview(2),
+              !a.rapidGrowthNeedsReview(-200), !SearchResult(metadata: a.metadata, totals: nil).rapidGrowthNeedsReview(1)
+        else { throw Failure("Rapid growth review must require a known size below a positive change") }
         guard rapid.growth == 100, rapid.shrinkage == -200, rapid.listed == -100,
               rapid.ordered(by: .init()).rows == [a, b],
               rapid.ordered(by: .init(field: .name, ascending: true)).rows == [a, b],
@@ -3896,21 +3899,15 @@ extension IndexViewModel {
             let window = activity.directoryWindow(directory: directory, interval: interval, now: now)
             try Task.checkCancellation()
             return controller.withPresentationStore { store -> RapidChangePage in
-                let located = window.locate(in: store, minimum: threshold.bytes, smart: depth == .smart,
-                                            maxDepth: depth.limit)
-                let entries = located.filter { direction.includes($0.value.delta) }
+                let resolved = window.resolvedRows(in: store, minimum: threshold.bytes, smart: depth == .smart,
+                                                   maxDepth: depth.limit) { rows in
+                    guard let samples, !samples.isEmpty, !rows.isEmpty else { return rows }
+                    return Overlay(store: store, samples: samples, excluding: exclusions).rows(rows, store: store)
+                }
+                let entries = resolved.entries.filter { direction.includes($0.value.delta) }
                 let deltas = entries.mapValues(\.delta)
                 let other = Set(entries.compactMap { $0.value.remainder ? $0.key : nil })
-                var rows = store.activityDirectoryRows(deltas.keys)
-                if let samples, !samples.isEmpty, !rows.isEmpty {
-                    let overlay = Overlay(store: store, samples: samples, excluding: exclusions)
-                    rows = overlay.rows(rows, store: store)
-                }
-                // Apply restricted overlays only to whole directories. A remainder
-                // must not inherit the parent's complete sizes and file count.
-                for i in rows.indices where other.contains(rows[i].id) {
-                    rows[i] = SearchResult(metadata: rows[i].metadata, totals: entries[rows[i].id]?.remainingTotals)
-                }
+                let rows = resolved.rows.filter { entries[$0.id] != nil }
                 return RapidChangePage(rows: rows, changes: deltas, other: other, net: window.net)
             }
         }

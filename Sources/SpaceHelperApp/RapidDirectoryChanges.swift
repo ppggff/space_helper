@@ -80,6 +80,13 @@ struct RapidFileVisit {
     var rowFraction: CGFloat = 0
 }
 
+extension SearchResult {
+    func rapidGrowthNeedsReview(_ delta: Int64) -> Bool {
+        guard delta > 0, let totals else { return false }
+        return delta > totals.allocatedSize
+    }
+}
+
 struct RapidChangePage: Codable, Sendable, Equatable {
     var rows: [SearchResult]
     let changes: [String: Int64]

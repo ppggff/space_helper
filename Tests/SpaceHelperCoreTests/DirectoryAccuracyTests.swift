@@ -25,7 +25,42 @@ private struct Endpoint {
 }
 
 extension DirectoryAccuracyTests {
-    func testSmartModeWithFoldedDetailReproducesEightGBBesideFourGB() throws {
+    func testNestedRowsSubtractOnceBeforeDirectionFilteringAndRefreshOverlays() throws {
+        let store = IndexStore(rootPath: "/r", records: [
+            item("/r", 1), item("/r/a", 2), item("/r/a/b", 3), item("/r/a/b/c", 4),
+            item("/r/a/unchanged", 5, 300), item("/r/a/b/f", 6, 500)
+        ])
+        let history = SpaceActivity(root: "/r")
+        store.activity = history
+        XCTAssertTrue(store.apply(item("/r/a/add", 7, 100)))
+        XCTAssertTrue(store.apply(item("/r/a/b/f", 6, 100)))
+        XCTAssertTrue(store.apply(item("/r/a/b/c/f", 8, 200)))
+        let window = history.directoryWindow(directory: "/r", interval: nil, now: Date())
+        let incomplete = window.resolvedRows(in: store, minimum: 50) { rows in
+            rows.filter { $0.id != "/r/a/b" }
+        }
+        XCTAssertNil(incomplete.rows.first { $0.id == "/r/a" }?.totals)
+        for extra in [Int64(0), 60, 0] {
+            let resolved = window.resolvedRows(in: store, minimum: 50) { rows in
+                rows.map { row in
+                    var totals = row.totals!
+                    if row.id != "/r/a/b/c" { totals.allocatedSize += extra }
+                    return SearchResult(metadata: row.metadata, totals: totals)
+                }
+            }
+            let entries = resolved.entries
+            XCTAssertEqual(entries.mapValues(\.delta), ["/r/a": 100, "/r/a/b": -400, "/r/a/b/c": 200])
+            let growing = resolved.rows.filter { entries[$0.id]!.delta > 0 }
+            XCTAssertEqual(growing.count, 2)
+            let rest = try XCTUnwrap(growing.first { $0.id == "/r/a" }?.totals)
+            XCTAssertEqual(rest.allocatedSize, 400)
+            XCTAssertEqual(rest.fileCount, 2)
+            XCTAssertEqual(rest.directoryCount, 1) // The remaining folder itself.
+            XCTAssertEqual(entries["/r/a/b"]?.remainingTotals?.allocatedSize, 100 + extra)
+        }
+    }
+
+    func testSmartModeWithFoldedDetailKeepsEightGBInScope() throws {
         let store = IndexStore(rootPath: "/r", records: [
             item("/r", 1), item("/r/a", 2), item("/r/a/big", 3), item("/r/noise", 4)
         ])
@@ -47,12 +82,10 @@ extension DirectoryAccuracyTests {
         XCTAssertEqual(store.totals(at: "/r/a")?.allocatedSize, 14 * gb)
         XCTAssertEqual(rows["/r/a/big"]?.delta, 6 * gb)
         XCTAssertEqual(row.delta, 8 * gb)
-        // Only the earlier file has a retained path. This documents the
-        // discrepancy until the rapid view can signal incomplete sizes.
-        XCTAssertEqual(row.remainingTotals?.allocatedSize, 4 * gb)
+        XCTAssertEqual(row.remainingTotals?.allocatedSize, 8 * gb)
     }
 
-    func testDepthLimitReproducesEightGBBesideFourGB() throws {
+    func testDepthLimitKeepsEightGBInScope() throws {
         let store = IndexStore(rootPath: "/r", records: [
             item("/r", 1), item("/r/a", 2), item("/r/a/big", 3),
             item("/r/a/x", 4), item("/r/a/y", 5)
@@ -74,9 +107,7 @@ extension DirectoryAccuracyTests {
         XCTAssertEqual(store.totals(at: "/r/a")?.allocatedSize, 14 * gb)
         let full = window.locate(in: store, minimum: threshold)
         XCTAssertEqual(full["/r/a"]?.remainingTotals?.allocatedSize, 8 * gb)
-        // Characterization of the current presentation discrepancy. Replace
-        // with a same-scope assertion when remainder sizes are corrected.
-        XCTAssertEqual(row.remainingTotals?.allocatedSize, 4 * gb)
+        XCTAssertEqual(row.remainingTotals?.allocatedSize, 8 * gb)
     }
 
     func testDiskAllocationAndReplayAcrossHourBoundary() throws {
@@ -168,6 +199,7 @@ final class DirectoryAccuracyTests: XCTestCase {
                     XCTAssertEqual(row.delta, current - previous, key)
                     XCTAssertLessThanOrEqual(row.delta, current, key)
                     XCTAssertEqual(row.remainder, !excluded.isEmpty, key)
+                    if row.remainder { XCTAssertEqual(row.remainingTotals?.allocatedSize, current, key) }
                 }
             }
         }

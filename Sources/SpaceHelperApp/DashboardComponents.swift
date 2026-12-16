@@ -1098,7 +1098,7 @@ private struct DirectoryRowView: View, Equatable {
         if showsRapid {
             let base = model.currentDirectoryPath == "/" ? "/" : model.currentDirectoryPath + "/"
             let path = result.id.hasPrefix(base) ? String(result.id.dropFirst(base.count)) : result.id
-            Text(verbatim: result.id == model.currentDirectoryPath ? language.text("当前目录") : path)
+            Text(verbatim: result.id == model.currentDirectoryPath ? language.text("当前目录 · 直属变化文件") : path)
                 .lineLimit(1).truncationMode(.middle)
         } else if searchLocation == nil {
             Text(result.metadata.name).lineLimit(1).truncationMode(.middle)
@@ -1143,8 +1143,25 @@ private struct DirectoryRowView: View, Equatable {
         return Text(value)
     }
 
+    private func rowHelp(allocated: String, needsReview: Bool) -> String {
+        var lines = [isRemainder ? result.id : dedupTooltip(allocated: allocated)]
+        if needsReview {
+            lines.append(language.text("增长超过当前占用。请核对所选时段的记录是否完整，或等待索引更新。"))
+        }
+        if isRemainder {
+            if result.id == model.currentDirectoryPath {
+                lines.append(language.text("仅统计当前目录中仍有索引的直属变化文件。"))
+            } else {
+                lines.append(language.text("剩余部分已扣除单列的子目录，包括被方向筛选隐藏的子目录。大小和文件数包含其余未变化的文件。"))
+            }
+        }
+        if showsRapid { lines.append(language.text("按住 ⌥ 点按可查看文件列表")) }
+        return lines.joined(separator: "\n")
+    }
+
     var body: some View {
         let missing = isRemainder && result.totals == nil
+        let needsReview = showsRapid && result.rapidGrowthNeedsReview(delta)
         let allocated = missing ? "—" : language.bytes(result.displayAllocatedSize)
         let row = VStack(spacing: zoom.points(2)) {
             HStack {
@@ -1152,6 +1169,13 @@ private struct DirectoryRowView: View, Equatable {
                     .foregroundStyle(result.metadata.kind == .directory ? .yellow : .secondary)
                     .frame(width: zoom.points(14))
                 rowName.frame(maxWidth: .infinity, alignment: .leading)
+                if isRemainder && result.id != model.currentDirectoryPath {
+                    Text(language.text("剩余部分")).foregroundStyle(.secondary).fixedSize()
+                }
+                if needsReview {
+                    Label(language.text("待核对"), systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange).fixedSize()
+                }
                 Text(allocated).frame(width: zoom.points(72), alignment: .trailing)
                 if !compact {
                     Text(missing ? "—" : UIFormat.percent(share)).frame(width: zoom.points(46), alignment: .trailing)
@@ -1184,7 +1208,7 @@ private struct DirectoryRowView: View, Equatable {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(.blue.opacity(0.65))
                         .frame(width: geometry.size.width * share)
-                    if delta != 0 && !missing {
+                    if delta != 0 && !missing && !needsReview {
                         RoundedRectangle(cornerRadius: 2)
                             .fill(delta > 0 ? .orange : .green)
                             .frame(width: geometry.size.width * min(0.2, abs(Double(delta)) / Double(max(1, result.displayAllocatedSize))))
@@ -1202,9 +1226,7 @@ private struct DirectoryRowView: View, Equatable {
                 .background(Color.accentColor.opacity(isSelected ? 0.19 : hovering ? 0.10 : 0))
                 .contentShape(Rectangle())
                 .onHover { hovering = $0 }
-                .help((isRemainder ? result.id + "\n" + language.text("大小和文件数仅包含未在子目录单列且仍有索引的变化文件。")
-                                   : dedupTooltip(allocated: allocated))
-                      + (showsRapid ? "\n" + language.text("按住 ⌥ 点按可查看文件列表") : ""))
+                .help(rowHelp(allocated: allocated, needsReview: needsReview))
                 .onTapGesture { if startsBrowseClick() { activateRow() } }
                 .accessibilityAction { activateRow() }
                 .accessibilityAddTraits(isSelected ? .isSelected : [])

@@ -346,7 +346,7 @@ package struct DirectoryActivityWindow: Sendable {
     package struct Entry: Equatable, Sendable {
         package let delta: Int64
         package var remainder = false
-        // Only changed, currently indexed files not owned by another row.
+        // Scope root: surviving direct changes. Else: current totals outside listed subtrees.
         package var remainingTotals: DirectoryTotals? = nil
     }
 
@@ -363,6 +363,56 @@ package struct DirectoryActivityWindow: Sendable {
     /// its displayed rows or its unassigned balance, never its inclusive total twice.
     package func locate(in store: IndexStore, minimum: UInt64, smart: Bool = true,
                         maxDepth: Int? = nil) -> [String: Entry] {
+        resolvedRows(in: store, minimum: minimum, smart: smart, maxDepth: maxDepth).entries
+    }
+
+    /// Resolve inclusive sizes after restricted measurements and before sign
+    /// filtering. A listed subtree belongs only to its nearest listed parent.
+    package func resolvedRows(in store: IndexStore, minimum: UInt64, smart: Bool = true,
+                              maxDepth: Int? = nil, adjust: ([SearchResult]) -> [SearchResult] = { $0 })
+        -> (entries: [String: Entry], rows: [SearchResult]) {
+        var entries = locatePaths(in: store, minimum: minimum, smart: smart, maxDepth: maxDepth)
+        guard !entries.isEmpty else { return ([:], []) }
+        var rows = adjust(store.activityDirectoryRows(entries.keys))
+        let parents = Set(entries.compactMap { $0.value.remainder && $0.key != directory ? $0.key : nil })
+        var excluded = [String: DirectoryTotals]()
+        var missing = Set<String>()
+        if !parents.isEmpty {
+            let inclusive = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+            for key in entries.keys where key != directory {
+                if Task.isCancelled { return ([:], []) }
+                var cursor = PathRules.parentOfNormalizedPath(key)
+                while let path = cursor, path != directory {
+                    if parents.contains(path) {
+                        if let size = inclusive[key]?.totals {
+                            excluded[path, default: .zero] = excluded[path, default: .zero] + size
+                        } else {
+                            missing.insert(path)
+                        }
+                        break
+                    }
+                    cursor = PathRules.parentOfNormalizedPath(path)
+                }
+            }
+        }
+        for i in rows.indices {
+            let row = rows[i]
+            guard var entry = entries[row.id], entry.remainder else { continue }
+            if row.id != directory, let whole = row.totals, let children = excluded[row.id],
+               !missing.contains(row.id) {
+                let rest = whole - children
+                if rest.allocatedSize >= 0, rest.logicalSize >= 0, rest.fileCount >= 0 {
+                    entry.remainingTotals = rest
+                }
+            }
+            entries[row.id] = entry
+            rows[i] = SearchResult(metadata: row.metadata, totals: entry.remainingTotals)
+        }
+        return (entries, rows)
+    }
+
+    private func locatePaths(in store: IndexStore, minimum: UInt64, smart: Bool,
+                             maxDepth: Int?) -> [String: Entry] {
         guard PathRules.contains(directory, under: store.rootPath) else { return [:] }
         var cursor = directory
         while true {
@@ -379,8 +429,6 @@ package struct DirectoryActivityWindow: Sendable {
             var count = 0
             var single: String?
             var files: Int64 = 0
-            var fileStart = 0
-            var deferredStart = 0
             var childNet: Int64 = 0
             var smallPeers = 0
             var mixed = false
@@ -390,8 +438,7 @@ package struct DirectoryActivityWindow: Sendable {
         guard let root = store.activityRoot(at: directory) else { return [:] }
         // The deepest qualifying directory must qualify on its own net.
         // Mark its ancestors even if they net to zero. Outside those chains
-        // no descendant can claim a row, so defer file reads until a visible
-        // remainder needs them. The scope root always checks its direct files.
+        // no descendant can claim a row. Only the scope root needs file sizes.
         var ancestors = Set<String>()
         if minimum > 0 {
             for (path, delta) in totals where qualifies(delta) && path != directory {
@@ -403,44 +450,15 @@ package struct DirectoryActivityWindow: Sendable {
             }
         }
         let limit = maxDepth ?? Int.max
-        // Postorder keeps each branch's unclaimed files and skipped directories
-        // contiguous. Only expand the latter if a remainder owns them.
-        var files = [IndexStore.ActivityNode]()
-        var deferred = [(String, IndexStore.ActivityNode, Int)]()
-        func remainingSizes(_ branch: Branch) -> DirectoryTotals? {
-            while deferred.count > branch.deferredStart {
-                if Task.isCancelled { return nil }
-                let (parent, current, level) = deferred.removeLast()
-                guard level < limit, !store.accessDenied(at: parent) else { continue }
-                for child in children[parent] ?? [] {
-                    let changed = (totals[child] ?? 0) != 0
-                    guard changed || children[child] != nil,
-                          let next = store.activityChild(child, of: current) else { continue }
-                    if next.kind == .directory {
-                        deferred.append((child, next, level + 1))
-                    } else if next.kind == .file, changed, !store.accessDenied(at: child) {
-                        files.append(next)
-                    }
-                }
-            }
-            guard files.count > branch.fileStart else { return nil }
-            return store.activityFileTotals(files[branch.fileStart...])
-        }
+        var directFiles = [IndexStore.ActivityNode]()
         var stack = [(directory, root, 0, false)]
         while let (path, node, depth, visited) = stack.popLast() {
             if Task.isCancelled { return [:] }
             let delta = totals[path] ?? 0
             if !visited {
-                branches[path, default: Branch()].fileStart = files.count
-                branches[path, default: Branch()].deferredStart = deferred.count
                 stack.append((path, node, depth, true))
                 guard depth < limit, !store.accessDenied(at: path) else { continue }
-                if depth > 0, minimum > 0, !ancestors.contains(path) {
-                    if depth > 1, !qualifies(delta), children[path] != nil {
-                        deferred.append((path, node, depth))
-                    }
-                    continue
-                }
+                if depth > 0, minimum > 0, !ancestors.contains(path) { continue }
                 for child in children[path] ?? [] {
                     let change = totals[child] ?? 0
                     if change == 0 && children[child] == nil { continue }
@@ -452,7 +470,7 @@ package struct DirectoryActivityWindow: Sendable {
                         // Files of either sign belong to the containing directory.
                         // Apply the threshold only after adding their net changes.
                         branches[path, default: Branch()].files += change
-                        files.append(next)
+                        if depth == 0 { directFiles.append(next) }
                     }
                 }
                 continue
@@ -463,7 +481,7 @@ package struct DirectoryActivityWindow: Sendable {
             // Missing paths and unrelated small branches stay in the unlisted balance.
             if depth == 0 {
                 if !folded.contains(path), qualifies(branch.files) {
-                    output[path] = Entry(delta: branch.files, remainder: true, remainingTotals: remainingSizes(branch))
+                    output[path] = Entry(delta: branch.files, remainder: true, remainingTotals: store.activityFileTotals(directFiles[...]))
                 }
                 continue
             }
@@ -478,19 +496,13 @@ package struct DirectoryActivityWindow: Sendable {
                 branch.listed = delta
                 branch.single = path
             } else if qualifies(remaining) {
-                let remainder = branch.count > 0
-                output[path] = Entry(delta: remaining, remainder: remainder,
-                                     remainingTotals: remainder ? remainingSizes(branch) : nil)
+                output[path] = Entry(delta: remaining, remainder: branch.count > 0)
                 branch.listed = delta
                 branch.count += 1
                 branch.single = path
             }
             guard let parent = PathRules.parentOfNormalizedPath(path) else { continue }
             var up = branches[parent] ?? Branch()
-            if output[path] != nil || parent == directory {
-                files.removeSubrange(branch.fileStart...)
-                deferred.removeSubrange(branch.deferredStart...)
-            }
             up.listed += branch.listed
             up.count += branch.count
             if branch.count == 1 { up.single = branch.single }
