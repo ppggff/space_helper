@@ -152,14 +152,27 @@ struct StatusItemGraphic: Equatable {
         }
     }
 
+    private static let iconWidth: CGFloat = 16
+
     var layout: Layout {
-        let width: CGFloat = switch icon {
-        case .hidden: 0
-        case .ring: Self.ringDiameter
-        case .tiles, .compact: 16
-        case .treemap, .disk: 18
+        Layout(iconWidth: icon == .hidden ? 0 : Self.iconWidth, metrics: metrics)
+    }
+
+    // Only the outside corner follows the larger radius of the Dock artwork.
+    private static func drawTile(_ rect: NSRect, topLeft: CGFloat = 1, bottomLeft: CGFloat = 1,
+                                 bottomRight: CGFloat = 1) {
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: rect.minX + topLeft, y: rect.maxY))
+        func corner(_ x: CGFloat, _ y: CGFloat, radius: CGFloat, start: CGFloat) {
+            path.appendArc(withCenter: NSPoint(x: x, y: y), radius: radius,
+                           startAngle: start, endAngle: start - 90, clockwise: true)
         }
-        return Layout(iconWidth: width, metrics: metrics)
+        corner(rect.maxX - 1, rect.maxY - 1, radius: 1, start: 90)
+        corner(rect.maxX - bottomRight, rect.minY + bottomRight, radius: bottomRight, start: 0)
+        corner(rect.minX + bottomLeft, rect.minY + bottomLeft, radius: bottomLeft, start: -90)
+        corner(rect.minX + topLeft, rect.maxY - topLeft, radius: topLeft, start: -180)
+        path.close()
+        path.fill()
     }
 
     @MainActor static func buttonWidth(for image: NSImage) -> CGFloat {
@@ -182,20 +195,18 @@ struct StatusItemGraphic: Equatable {
             NSColor.black.set()
             switch icon {
             case .tiles:
-                for rect in [NSRect(x: 1, y: 10, width: 8, height: 8),
-                             NSRect(x: 1, y: 4, width: 8, height: 4.5),
-                             NSRect(x: 10.5, y: 4, width: 4.5, height: 8)] {
-                    NSBezierPath(roundedRect: rect, xRadius: 1.5, yRadius: 1.5).fill()
-                }
+                Self.drawTile(NSRect(x: 1, y: 10, width: 8, height: 8), topLeft: 3)
+                Self.drawTile(NSRect(x: 1, y: 4, width: 8, height: 4.5), bottomLeft: 3)
+                Self.drawTile(NSRect(x: 10.5, y: 4, width: 4.5, height: 8), bottomRight: 3)
                 NSBezierPath(ovalIn: NSRect(x: 10.5, y: 13.5, width: 4.5, height: 4.5)).fill()
             case .compact:
-                for rect in [NSRect(x: 0, y: 4, width: 9, height: 14),
-                             NSRect(x: 10.5, y: 12, width: 5.5, height: 6),
-                             NSRect(x: 10.5, y: 4, width: 5.5, height: 6.5)] {
+                for rect in [NSRect(x: 0.5, y: 4.5, width: 8.5, height: 13),
+                             NSRect(x: 10.5, y: 12, width: 5, height: 5.5),
+                             NSRect(x: 10.5, y: 4.5, width: 5, height: 6)] {
                     NSBezierPath(roundedRect: rect, xRadius: 1.25, yRadius: 1.25).fill()
                 }
             case .ring:
-                let center = NSPoint(x: Self.ringDiameter / 2, y: layout.size.height / 2)
+                let center = NSPoint(x: Self.iconWidth / 2, y: layout.size.height / 2)
                 let stroke: CGFloat = 2
                 let radius = (Self.ringDiameter - stroke) / 2
                 let ring = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
@@ -219,10 +230,11 @@ struct StatusItemGraphic: Equatable {
                 }
             case .treemap, .disk:
                 if let source {
-                    // An even height keeps the PDF's top and bottom edges
-                    // on the pixel grid at both 1x and 2x.
-                    let height = icon == .treemap ? 16 : min(17, 18 * source.size.height / max(1, source.size.width))
-                    source.draw(in: NSRect(x: 0, y: (layout.size.height - height) / 2, width: 18, height: height))
+                    // Center the artwork including the PDF and symbol's transparent margins.
+                    let width: CGFloat = icon == .treemap ? 18 : 19
+                    let height = icon == .treemap ? 16 : min(18, width * source.size.height / max(1, source.size.width))
+                    source.draw(in: NSRect(x: (Self.iconWidth - width) / 2, y: (layout.size.height - height) / 2,
+                                           width: width, height: height))
                 }
             case .hidden: break
             }
@@ -303,7 +315,8 @@ extension StatusItemGraphic {
                     let graphic = Self(preferences: preferences, readings: sample)
                     let layout = graphic.layout
                     let offline = Self(preferences: preferences, readings: empty).layout
-                    guard layout.size.width > 0, layout.size == offline.size,
+                    let expectedStart: CGFloat = icon == .hidden ? 0 : (display == .iconOnly ? 16 : 18)
+                    guard layout.textStart == expectedStart, layout.size.width > 0, layout.size == offline.size,
                           graphic.image().size == layout.size,
                           display != .oneLine || layout.font.pointSize == NSFont.menuBarFont(ofSize: 0).pointSize else {
                         throw SelfTest.Failure("Menu bar size changed for \(icon), \(display), \(metric)")
@@ -336,7 +349,7 @@ extension StatusItemGraphic {
             throw SelfTest.Failure("Single-line usage should fit 100% without reserving an extra full digit")
         }
         preferences.second = .locationRate
-        for icon in [StatusItemPreferences.Icon.treemap, .tiles] {
+        for icon in StatusItemPreferences.Icon.allCases where icon != .hidden {
             preferences.selectedIcon = icon
             for display in [StatusItemPreferences.Display.oneLine, .twoLines] {
                 preferences.display = display
