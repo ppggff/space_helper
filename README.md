@@ -2,7 +2,9 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Space Helper shows how much space your Mac is using and which folders have grown or shrunk. View startup disk usage immediately, or index selected folders to search by name and path, explore a treemap, and follow changes as they happen. Space Helper leaves the files it monitors untouched.
+Space Helper **monitors disk usage in real time** on your Mac and helps you **quickly pinpoint which folders grew or shrank and by how much**.
+
+When free space suddenly drops, check **Live Changes** to see when it happened. Select a time range, then open **Rapid Changes** to find the folders behind the change, even when growth in one subfolder offsets shrinkage in another. Space Helper never modifies the files it monitors.
 
 [What’s new in 0.3.0](docs/releases/0.3.0.md) · [Install](#install) · [First steps](#first-steps) · [Background monitoring](#background-monitoring) · [Updates](#updates-and-removal)
 
