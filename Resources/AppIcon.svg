@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <filter id="shadow" x="-100%" y="-100%" width="300%" height="300%" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="15"/>
+      <feOffset result="offset" dy="15"/>
+      <feFlood flood-color="#30181b" flood-opacity="0.22"/>
+      <feComposite in2="offset" operator="in"/>
+      <feMerge>
+        <feMergeNode/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff6ef" stop-opacity=".38"/>
+      <stop offset=".43" stop-color="#ffedde" stop-opacity=".13"/>
+      <stop offset="1" stop-color="#2b1413" stop-opacity=".14"/>
+    </linearGradient>
+    <linearGradient id="background" x1=".15" y1="0" x2=".75" y2="1">
+      <stop offset="0" stop-color="#e07651"/>
+      <stop offset="1" stop-color="#b33825"/>
+    </linearGradient>
+  </defs>
+  <g filter="url(#shadow)">
+    <path fill="url(#background)" stroke="url(#rim)" stroke-width="5"
+          d="M512 100H585C704 100 768 100 821 130C853 148 876 171 894 203C924 256 924 320 924 439V585
+             C924 704 924 768 894 821C876 853 853 876 821 894C768 924 704 924 585 924H439
+             C320 924 256 924 203 894C171 876 148 853 130 821C100 768 100 704 100 585V439
+             C100 320 100 256 130 203C148 171 171 148 203 130C256 100 320 100 439 100Z"/>
+  </g>
+  <g id="mark" transform="translate(512 512) scale(0.9) translate(-512 -512)">
+    <path id="upper" fill="#fff1cf" d="M351 222H531q42 0 42 42V529q0 42 -42 42H264q-42 0 -42 -42V351q0 -129 129 -129Z"/>
+    <circle id="dot" fill="#ffdb80" cx="706" cy="319" r="97"/>
+    <path id="lower" fill="#ffb281" d="M264 609H531q42 0 42 42V760q0 42 -42 42H345q-123 0 -123 -123V651q0 -42 42 -42Z"/>
+    <path id="right" fill="#792b24" d="M651 464H760q42 0 42 42V676q0 126 -126 126H651q-42 0 -42 -42V506q0 -42 42 -42Z"/>
+  </g>
+</svg>

@@ -27,6 +27,20 @@ swift test --sanitize=address
 swift build -c release
 ```
 
+## 应用图标
+
+四款 Dock 图标共用 [AppIcon.svg](../Resources/AppIcon.svg)。母版可直接打开，默认显示赤陶日光。底板、圆角、方块、圆点和缩放只在母版里编辑。石墨黑、雾银白和极夜蓝的配色在 [generate_app_icons.py](../Scripts/generate_app_icons.py) 的 `PALETTES` 中维护。经典图标和菜单栏模板独立保留。
+
+常规打包直接使用仓库里的 ICNS。修改图标时，在 macOS 上安装 librsvg（`brew install librsvg`），从仓库根目录运行：
+
+```sh
+python3 Scripts/test_app_icons.py
+python3 Scripts/generate_app_icons.py
+python3 Scripts/generate_app_icons.py --check
+```
+
+几何测试仅需 Python 标准库。生成器将母版直接渲染为 16、32、128、256、512 pt 的 1× 和 2× 资源，再用系统 `iconutil` 打包。提交时一并包含更新的源文件和 `Sources/SpaceHelperApp/Resources/Space*.icns`。单独运行 `--check` 只在临时目录重建并逐字节比对，渲染器或系统版本变化也可能影响结果。当前资源使用 librsvg 2.63.0 生成。
+
 ## CLI
 
 以下命令均使用 `.build/release/space-helper`；Debug 可用 `.build/debug/space-helper`。
