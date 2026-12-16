@@ -25,6 +25,8 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
     public let url: URL
     public var previousURL: URL { url.deletingPathExtension().appendingPathExtension("previous.jsonl") }
     private let limitBytes: UInt64?
+    private let minimumHistory: TimeInterval
+    private var nextRotation: Date?
     private var enabled: Bool
     private var handle: FileHandle?
     private var writeOffset: UInt64 = 0
@@ -35,6 +37,7 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
     public init(url: URL) throws {
         self.url = url
         limitBytes = nil
+        minimumHistory = 0
         enabled = true
         encoder.dateEncodingStrategy = .iso8601
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -43,7 +46,8 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
     }
 
     /// Opens the file on the writer queue only when the first event is recorded.
-    public init(rotatingAt url: URL, limitBytes: UInt64, enabled: Bool) {
+    public init(rotatingAt url: URL, limitBytes: UInt64, enabled: Bool, minimumHistory: TimeInterval = 0) {
+        self.minimumHistory = minimumHistory
         self.url = url
         self.limitBytes = limitBytes
         self.enabled = enabled
@@ -70,10 +74,11 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
             var data = try encoder.encode(event)
             data.append(0x0a)
             if handle == nil { try openForAppend() }
-            if let limitBytes, writeOffset > 0, writeOffset + UInt64(data.count) > limitBytes {
+            if let limitBytes, writeOffset > 0, writeOffset + UInt64(data.count) > limitBytes, canRotate() {
                 close()
                 try removeIfPresent(previousURL)
                 try FileManager.default.moveItem(at: url, to: previousURL)
+                nextRotation = nil
                 try openForAppend()
             }
             try handle?.write(contentsOf: data)
@@ -81,6 +86,23 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
         } catch {
             close()
         }
+    }
+
+    // The previous file is the only one discarded by a rotation. Use its
+    // last write time so a restart cannot shorten the requested history.
+    private func canRotate() -> Bool {
+        guard minimumHistory > 0 else { return true }
+        if nextRotation == nil {
+            do {
+                let last = try previousURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                nextRotation = (last ?? Date()).addingTimeInterval(minimumHistory)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                return true
+            } catch {
+                nextRotation = Date().addingTimeInterval(minimumHistory)
+            }
+        }
+        return Date() >= (nextRotation ?? .distantFuture)
     }
 
     private func openForAppend() throws {
@@ -122,6 +144,7 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
     public func clear() throws {
         try queue.sync {
             close()
+            nextRotation = nil
             try removeIfPresent(url)
             try removeIfPresent(previousURL)
         }

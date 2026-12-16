@@ -1643,3 +1643,96 @@ final class RecoveryTransactionTests: XCTestCase {
         controller.stop()
     }
 }
+
+extension RecoveryTransactionTests {
+    func testMinuteWorkFollowsReplacementAndIgnoresNewSiblings() {
+        let work = MinuteWork(target: 75, generation: 3, stream: 2, pending: false, deferred: false, roots: ["/a/b","/c"])
+        work.enqueue(["/unrelated"], active: "/c")
+        work.enqueue(["/a"], active: "/c")
+        XCTAssertEqual(work.roots, ["/a","/c"])
+        XCTAssertTrue(work.complete("/a"))
+        XCTAssertTrue(work.complete("/c"))
+        XCTAssertTrue(work.finished)
+        work.inheriting = true
+        work.includeExisting(["/new/sub"], queued: ["/new", "/other"])
+        work.enqueue(["/followup"], active: "/other")
+        XCTAssertEqual(work.roots, ["/new", "/followup"])
+    }
+
+    func testMinuteProgressWaitsForDeferredBatchWithoutAdvancingCursor() async throws {
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: DirectoryScanner(), factory: factory)
+        try controller.start()
+        defer { controller.stop() }
+        let file = temporaryDirectory.appendingPathComponent("created")
+        try Data([1]).write(to: file)
+        let watcher = try XCTUnwrap(factory.watchers.last)
+        watcher.emit([FileSystemEvent(path: file.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 2)])
+        XCTAssertTrue(waitUntil { controller.currentStatus().deferredEventCount > 0 })
+        let early = await controller.minuteProgress(timeout: 0.01)
+        XCTAssertEqual(early["boundaryStatus"], "timeout")
+        XCTAssertEqual(early["boundaryEventID"], "2")
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
+        let complete = await controller.minuteProgress()
+        XCTAssertEqual(complete["queueEmptyAtSample"], "false")
+        XCTAssertEqual(complete["boundaryStatus"], "complete")
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 2)
+    }
+}
+
+extension RecoveryTransactionTests {
+    func testMinuteProgressDoesNotWaitForLaterIndependentScan() async throws {
+        let a = temporaryDirectory.appendingPathComponent("a")
+        let b = temporaryDirectory.appendingPathComponent("b")
+        for url in [a,b] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            entered.signal()
+            _ = resume.wait(timeout: .now() + 6)
+        }
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        defer { resume.signal(); resume.signal(); controller.stop() }
+        let watcher = try XCTUnwrap(factory.watchers.last)
+        let scan = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
+        watcher.emit([FileSystemEvent(path: a.path, flags: scan, eventID: 2)])
+        guard waitUntil(timeout: 3, condition: { entered.wait(timeout: .now()) == .success }) else {
+            return XCTFail("First scan not running")
+        }
+        let answer: [String: String] = await withCheckedContinuation { continuation in
+            controller.observeMinute(timeout: 3) { continuation.resume(returning: $0) }
+            // Both operations enqueue synchronously on the same serial queue.
+            watcher.emit([FileSystemEvent(path: b.path, flags: scan, eventID: 3)])
+            XCTAssertTrue(waitUntil { controller.currentStatus().queuedDeepScanCount == 2 })
+            resume.signal()
+        }
+        XCTAssertEqual(answer["boundaryEventID"], "2")
+        XCTAssertEqual(answer["boundaryStatus"], "complete")
+        XCTAssertEqual(answer["queueEmptyAtCompletion"], "false")
+        XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
+        resume.signal()
+        XCTAssertTrue(waitUntil { controller.withStore { $0.lastEventID == 3 } })
+    }
+}
+
+extension RecoveryTransactionTests {
+    func testMinuteProgressInvalidatedByStop() async throws {
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: DirectoryScanner(), factory: factory)
+        try controller.start()
+        defer { controller.stop() }
+        let file = temporaryDirectory.appendingPathComponent("created")
+        try Data([1]).write(to: file)
+        try XCTUnwrap(factory.watchers.last).emit([
+            FileSystemEvent(path: file.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 2)
+        ])
+        XCTAssertTrue(waitUntil { controller.currentStatus().deferredEventCount > 0 })
+        let result: [String: String] = await withCheckedContinuation { continuation in
+            controller.observeMinute(timeout: 3) { continuation.resume(returning: $0) }
+            controller.stop()
+        }
+        XCTAssertEqual(result["boundaryStatus"], "interrupted")
+    }
+}

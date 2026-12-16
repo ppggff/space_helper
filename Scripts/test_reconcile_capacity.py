@@ -4,11 +4,31 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from reconcile_capacity import read_minutes, summarize
+from reconcile_capacity import read_minutes, summarize, contiguous_gaps, queue_health
 from shadow_capacity import REFERENCE_DATE, activity_minutes, capacity_minutes
 
 
 class ReconciliationTests(unittest.TestCase):
+    def test_continuous_windows_do_not_bridge_unknown_minutes(self):
+        rows = {key: (0, 100, 50) for key in range(1, 61)}
+        rows[59] = (0, 0, 50)
+        self.assertEqual(dict(contiguous_gaps(rows, 60)), {1: 50, 5: 150, 15: 650, 60: 2900})
+        rows[58] = None
+        self.assertEqual(dict(contiguous_gaps(rows, 60)), {1: 50, 5: None, 15: None, 60: None})
+
+    def test_health_reads_both_generations_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            row = json.dumps(dict(category='events', date='2026-01-01T00:00:00Z',
+                                  details=dict(source='live', oldestEventMilliseconds='125.5',
+                                               pendingEvents='1', deferredEvents='2', deepQueue='3',
+                                               failed='false', eventQueueCaughtUp='false')))
+            for name in ('monitor-a.previous.jsonl', 'monitor-a.jsonl', 'ui-monitor-a.jsonl'):
+                (directory / name).write_text(row + '\n{"events":')
+            rows = queue_health(directory, 1767225601)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0][1:], (125.5, 1, 2, 3, False, False))
+
     def test_legacy_shadow_excludes_gaps_partial_and_unobserved_minutes(self):
         bucket = {'paths': {'/': 17, '/private': 6}, 'limited': True}
         history = dict(root='/', began=1, saved=250, gaps=[dict(start=125, end=130)],

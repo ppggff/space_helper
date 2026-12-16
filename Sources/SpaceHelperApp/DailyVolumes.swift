@@ -15,7 +15,7 @@ final class DailyVolumes {
         var latest: DailyCapacity?
     }
 
-    var onMinute: (@MainActor (CapacityMinute) -> DiagnosticsEvent?)?
+    var onMinute: (@MainActor (CapacityMinute) async -> DiagnosticsEvent?)?
     private let base: URL
     private var sources: [UUID: Source] = [:]
     private let startup = MountedDisk.startup.location.id
@@ -53,7 +53,7 @@ final class DailyVolumes {
                                             mountPath: disk.path, volumeUUID: disk.volumeUUID)
             sources[key] = Source(disk: disk, sampler: sampler)
             sampler.start(retentionDays: days, diagnosticsEnabled: primary && enabled, onMinute: { [weak self] minute in
-                self?.onMinute?(minute)
+                await self?.onMinute?(minute)
             }) { [weak self, weak sampler] reports, start, _ in
                 Task { @MainActor in
                     guard let self, let sampler, self.sources[key]?.sampler === sampler else { return }

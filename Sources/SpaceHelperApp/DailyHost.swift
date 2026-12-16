@@ -50,7 +50,7 @@ final class DailyHost {
         volumes = DailyVolumes(base: settingsURL.deletingLastPathComponent())
         self.probe = probe
         volumes.onMinute = { [weak self] minute in
-            self?.entries.values.first { $0.root == "/" }?.model.reconcileCapacity(minute)
+            await self?.entries.values.first { $0.root == "/" }?.model.reconcileCapacity(minute)
         }
         restricted.onSample = { [weak self] tree, sample in
             guard let self, self.restrictedEnabled else { return }
@@ -136,7 +136,7 @@ final class DailyHost {
             let exclusions = MonitoringCatalog.exclusions(for: spec, settings: settingsURL)
             let url = base.appendingPathComponent("locations/\(id.uuidString).shidx")
             let recorder = DiagnosticsRecorder(rotatingAt: base.appendingPathComponent("Diagnostics/monitor-\(id.uuidString).jsonl"),
-                                               limitBytes: 8 * 1024 * 1024, enabled: options.diagnosticsEnabled ?? false)
+                                               limitBytes: 8 * 1024 * 1024, enabled: options.diagnosticsEnabled ?? false, minimumHistory: 3600)
             let model = IndexViewModel(snapshotURL: url, calibrationInterval: max(1440, options.calibrationMinutes) * 60,
                                        historyRetentionDays: options.historyRetentionDays,
                                        lowIOCalibration: options.lowIOCalibration ?? true,

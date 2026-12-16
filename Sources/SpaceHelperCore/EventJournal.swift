@@ -30,6 +30,8 @@ struct EventJournal {
         self.limit = max(1, limit)
     }
 
+    var receivedThrough: UInt64 { max(latestEventID, filteredThrough) }
+
     var isEmpty: Bool {
         eventsByPath.isEmpty && uncertaintyEvent == nil && historyDoneEvent == nil && filteredThrough == 0
     }

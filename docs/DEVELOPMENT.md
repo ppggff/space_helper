@@ -112,15 +112,18 @@ Scripts/run_startup_volume_test.sh 300
 
 脚本监控 `/`，排除 `benchmarks/results`，保存 JSONL、控制台输出、每秒 CPU/RSS/VSZ 采样和每 15 秒 `phys_footprint`，结束后从同一快照重启 2 秒，用于确认是否发生不必要重扫。挂载边界仍由 `stat.st_dev` 检查。原始产物保留在本机 `benchmarks/results`，不提交。
 
-在应用的「设置 → 诊断」开启记录，可立即为正在运行的监控收集诊断。开关保存在 `settings.json`。没有保存过开关的设置仍可用 `--record-diagnostics` 启动诊断。每个监控位置的 JSONL 日志保存在设置中的日志文件夹，按大小轮换。除核心事件外，`ui_content` 记录视图模型发布内容，`ui_catchup` 记录队列追平及覆盖状态。事件批次记录索引分配量和处理到的事件 ID，省略搜索词和文件名。
+在应用的「设置 → 诊断」开启记录，可立即为正在运行的监控收集诊断。开关保存在 `settings.json`。没有保存过开关的设置仍可用 `--record-diagnostics` 启动诊断。每个监控位置的 JSONL 日志保存在设置中的日志文件夹。详细事件日志达到 8 MiB 后尝试轮换，只有旧文件最后一次写入已满一小时才允许覆盖。应用重启后仍按修改时间检查。每组保留当前和上一份文件，高负载时允许超过 8 MiB。停用、手动清除或磁盘写入失败可能导致缺口。除核心事件外，`ui_content` 记录视图模型发布内容，`ui_catchup` 记录队列追平及覆盖状态。事件批次记录索引分配量和处理到的事件 ID，省略搜索词和文件名。
 
 开启诊断并监控启动卷根目录时，应用内监控和后台服务都在容量日志 `volume-capacity.jsonl` 中写入 `capacity_reconciliation`。每条记录对应刚结束的一分钟，使用分钟边界前最后一次容量采样。它复用容量采样和索引历史，不额外枚举目录。首个不完整分钟不做对账。采样间隔超过 10 秒、缺少 Data 卷读数或监控跨越重启时，不把缺失的一侧记为零。
 
 - `diskDeltaBytes` 是整盘已用变化，`dataDeltaBytes` 是 Data 卷变化，`outsideDataBytes` 为两者之差。能取得 VM 卷读数时另记 `vmDeltaBytes`。
 - `directoryDeltaBytes` 是根目录的净分配量变化，已含补读和受限统计。各 `source.*` 是其中的来源分量，不能再加一次。
-- `unexplainedBytes` 为 Data 卷减目录的变化，绝对值达到 500 MB 时标记 `largeResidual`。先检查 `status`、`limited`、`incompleteCoverage`、前后分钟是否相互抵消，再对照 `largestStepBytes` 和同一时段的事件日志。队列未追平或状态过期时为 `unverified`。共享块、排除路径和延迟补放都可能造成差额，不能把差额直接归到某个目录。
+- `unexplainedBytes` 为 Data 卷减目录的变化，绝对值达到 500 MB 时标记 `largeResidual`。先检查 `status`、`limited`、`incompleteCoverage`、前后分钟是否相互抵消，再对照 `largestStepBytes` 和同一时段的事件日志。分钟边界工作未完成时为 `unverified`。共享块、排除路径和延迟补放都可能造成差额，不能把差额直接归到某个目录。
 
-运行 `python3 Scripts/reconcile_capacity.py` 可只读汇总最近 1、6、12、24 小时的可比分钟，也可传入复制出的诊断目录。输出包含匹配分钟数、净差额、绝对差额之和和大额差异最大的 10 个分钟。相邻分钟合计能帮助识别跨分钟延迟。日志轮换或采样不足时，只统计匹配分钟，不外推整段。
+- `boundaryEventID` 为跨分钟采样到达索引队列时已接收的游标，包含待处理和已过滤的事件。只跟踪当时的工作及其衍生任务，后来的独立扫描不阻塞。队列可持续接收新事件。每 100 毫秒异步检查一次，等待预算 10 秒。等待超时、恢复、失败和中断由 `boundaryStatus` 区分。该检查不会推进持久化游标，也不强制刷新事件流。
+- `queueEmptyAtSample` 和 `queueEmptyAtCompletion` 描述全队列状态，`boundaryWaitMilliseconds` 表示本次检查耗时。队列健康另看批次中最老事件的年龄、待处理数量趋势和处理失败。跨分钟时仍按实际入账时间统计，延迟写入不倒填至上一分钟。完成检查只证明已收到的工作处理完毕，不能证明系统尚未投递的变化也已入账。
+
+运行 `python3 Scripts/reconcile_capacity.py` 可只读汇总最近 1、6、12、24 小时的可比分钟，也可传入复制出的诊断目录。输出包含匹配分钟数、净差额、绝对差额之和和大额差异最大的 10 个分钟。相邻分钟合计能帮助识别跨分钟延迟。另列最近连续 1、5、15、60 分钟的差额，存在缺口时标记为不完整。队列趋势使用当前和上一份详细日志的实时批次样本，按五分钟分组，不代表队列空闲时间的占比。日志轮换或采样不足时，只统计匹配分钟，不外推整段。
 
 ### 目录变化的核对方法
 

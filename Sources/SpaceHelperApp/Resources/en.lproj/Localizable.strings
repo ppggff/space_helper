@@ -87,7 +87,7 @@
 "前进" = "Forward";
 "诊断" = "Diagnostics";
 "记录诊断信息" = "Record Diagnostics";
-"在后台记录文件事件处理和启动盘各卷容量。日志保存在本机，按大小轮换。" = "Records file-event processing and startup disk volume usage in the background. Logs stay on this Mac and rotate by size.";
+"在后台记录文件事件处理和启动盘各卷容量。日志保存在本机，轮换时至少保留最近一小时的事件记录。" = "Records file-event processing and startup disk volume usage in the background. Logs stay on this Mac. Rotation keeps at least the last hour of event records.";
 "打开日志文件夹" = "Open Log Folder";
 "清理诊断记录" = "Clear Diagnostic Logs";
 "清理所有本地诊断记录？" = "Clear All Local Diagnostic Logs?";

@@ -14,7 +14,8 @@ final class VolumeDiagnostics: @unchecked Sendable {
     private var lastPublishedUptime: TimeInterval?
     private var diagnosticsEnabled = false
     private var reconciliation = CapacityReconciliation()
-    private var onMinute: (@MainActor @Sendable (CapacityMinute) -> DiagnosticsEvent?)?
+    private var recordingGeneration = 0
+    private var onMinute: (@MainActor @Sendable (CapacityMinute) async -> DiagnosticsEvent?)?
 
     init(url: URL, historyDirectory: URL, mountPath: String = "/", volumeUUID: String? = nil) {
         recorder = DiagnosticsRecorder(rotatingAt: url, limitBytes: 16 * 1024 * 1024, enabled: false)
@@ -26,12 +27,13 @@ final class VolumeDiagnostics: @unchecked Sendable {
     var logURLs: [URL] { [recorder.url, recorder.previousURL] }
 
     func start(retentionDays: Int, diagnosticsEnabled: Bool,
-               onMinute: (@MainActor @Sendable (CapacityMinute) -> DiagnosticsEvent?)? = nil,
+               onMinute: (@MainActor @Sendable (CapacityMinute) async -> DiagnosticsEvent?)? = nil,
                publish: @escaping @Sendable ([ChangeInterval: VolumeCapacityReport], Date?, Bool) -> Void) {
         queue.async { [self] in
             guard timer == nil else { return }
             self.diagnosticsEnabled = diagnosticsEnabled
             self.onMinute = onMinute
+            recordingGeneration &+= 1
             reconciliation = CapacityReconciliation()
             lastPublishedUptime = nil
             recorder.setEnabled(diagnosticsEnabled)
@@ -52,6 +54,7 @@ final class VolumeDiagnostics: @unchecked Sendable {
         queue.async { [self] in
             guard diagnosticsEnabled != enabled else { return }
             diagnosticsEnabled = enabled
+            recordingGeneration &+= 1
             reconciliation = CapacityReconciliation()
             recorder.setEnabled(enabled)
             if let timer { Self.schedule(timer, diagnostics: enabled) }
@@ -68,6 +71,7 @@ final class VolumeDiagnostics: @unchecked Sendable {
 
     func stop() {
         queue.async { [self] in
+            recordingGeneration &+= 1
             timer?.cancel()
             timer = nil
             history?.flush()
@@ -98,7 +102,11 @@ final class VolumeDiagnostics: @unchecked Sendable {
     }
 
     func clear() throws {
-        try queue.sync { try recorder.clear() }
+        try queue.sync {
+            recordingGeneration &+= 1
+            reconciliation = CapacityReconciliation()
+            try recorder.clear()
+        }
     }
 
     deinit { timer?.cancel() }
@@ -122,9 +130,14 @@ final class VolumeDiagnostics: @unchecked Sendable {
             recorder.record(event)
             if let onMinute, let minute = reconciliation.observe(sample) {
                 // Keep these sparse rows with the long-lived capacity samples,
-                // not the high-volume event log that can rotate in minutes.
-                Task { @MainActor [recorder] in
-                    if let event = onMinute(minute) { recorder.record(event) }
+                // separate from the high-volume per-location event logs.
+                let generation = recordingGeneration
+                Task { @MainActor [weak self] in
+                    guard let event = await onMinute(minute) else { return }
+                    self?.queue.async { [weak self] in
+                        guard let self, recordingGeneration == generation else { return }
+                        recorder.record(event)
+                    }
                 }
             }
         }

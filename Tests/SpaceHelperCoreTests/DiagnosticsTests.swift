@@ -77,3 +77,33 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual(events.first { $0.category == "initial_scan" }?.records, 1)
     }
 }
+
+extension DiagnosticsTests {
+    func testMinimumHistorySurvivesRotationRestartAndClear() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("events.jsonl")
+        func write(_ names: [String]) -> DiagnosticsRecorder {
+            let recorder = DiagnosticsRecorder(rotatingAt: url, limitBytes: 1, enabled: true, minimumHistory: 3600)
+            for name in names { recorder.record(DiagnosticsEvent(category: name)) }
+            recorder.flush()
+            recorder.setEnabled(false)
+            recorder.flush()
+            return recorder
+        }
+        let previous = write(["first", "second", "third"]).previousURL
+        func contents(_ file: URL) throws -> String { try String(contentsOf: file, encoding: .utf8) }
+        XCTAssertTrue(try contents(previous).contains("first"))
+        _ = write(["fourth"])
+        XCTAssertTrue(try contents(previous).contains("first"))
+        XCTAssertTrue(try contents(url).contains("second"))
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3601)], ofItemAtPath: previous.path)
+        let recorder = write(["fifth"])
+        XCTAssertTrue(try contents(previous).contains("second"))
+        XCTAssertTrue(try contents(previous).contains("fourth"))
+        XCTAssertTrue(try contents(url).contains("fifth"))
+        try recorder.clear()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: previous.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+}

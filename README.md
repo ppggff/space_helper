@@ -111,7 +111,7 @@ After an update or restart, Space Helper normally reuses the saved index and cat
 
 If rescans recur, turn on **Record Diagnostics** before the next restart. Starting with 0.3.0, the logs record why a startup scan was needed and, if index recovery failed, where it failed. These entries omit file names and paths. See [snapshot recovery diagnostics](docs/BINARY_FORMAT.md#快照和增量) (Chinese).
 
-**Record Diagnostics** and **Allow Local Diagnostics** under **Settings → Advanced → Diagnostics** are separate and off by default on a fresh install. Recording keeps rotating logs on this Mac. The connection lets processes running as the same macOS user query the running app and turn recording on or off. See [the diagnostics commands](docs/DEVELOPMENT.md) for details.
+**Record Diagnostics** and **Allow Local Diagnostics** under **Settings → Advanced → Diagnostics** are separate and off by default on a fresh install. Logs rotate locally and retain at least the last hour of detailed events. Busy periods can use more disk space. The connection lets processes running as the same macOS user query the running app and turn recording on or off. See [the diagnostics commands](docs/DEVELOPMENT.md) for details.
 
 ## Build from source
 

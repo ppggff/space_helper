@@ -552,7 +552,7 @@ final class MonitoringCatalog: ObservableObject {
         } else {
             volumeDiagnostics.start(retentionDays: historyRetentionDays, diagnosticsEnabled: diagnosticsEnabled,
                                     onMinute: { [weak self] minute in
-                self?.models.values.first { $0.rootPath == "/" && $0.isMonitoring }?.reconcileCapacity(minute)
+                await self?.models.values.first { $0.rootPath == "/" && $0.isMonitoring }?.reconcileCapacity(minute)
             }) { [weak self] reports, historyStart, jump in
                 Task { @MainActor in
                     guard let self, !self.isTerminating else { return }
@@ -1003,7 +1003,7 @@ final class MonitoringCatalog: ObservableObject {
         let recorder = DiagnosticsRecorder(
             rotatingAt: diagnosticsDirectory.appendingPathComponent(prefix + "\(location.id.uuidString).jsonl"),
             limitBytes: 8 * 1024 * 1024,
-            enabled: diagnosticsEnabled
+            enabled: diagnosticsEnabled, minimumHistory: 3600
         )
         diagnosticRecorders[location.id] = recorder
         let model = IndexViewModel(

@@ -182,7 +182,7 @@ struct SettingsView: View {
     private var diagnosticsCard: some View {
         settingsSection(language.text("诊断")) {
             switchRow("记录诊断信息", isOn: $catalog.diagnosticsEnabled)
-            Text(language.text("在后台记录文件事件处理和启动盘各卷容量。日志保存在本机，按大小轮换。"))
+            Text(language.text("在后台记录文件事件处理和启动盘各卷容量。日志保存在本机，轮换时至少保留最近一小时的事件记录。"))
                 .font(zoom.formDetail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

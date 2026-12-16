@@ -3761,14 +3761,13 @@ extension IndexViewModel {
         if let path { calibrate(scope: .directory(path)) } else { calibrate() }
     }
 
-    func reconcileCapacity(_ minute: CapacityMinute) -> DiagnosticsEvent? {
-        guard rootPath == "/", isMonitoring, !isStopping, diagnostics != nil, let activity else { return nil }
-        let ready = cachedMonitoringStatus.flatMap { sample -> Bool? in
-            guard ProcessInfo.processInfo.systemUptime - sample.sampledUptime < 10 else { return nil }
-            let status = sample.status
-            return !isStarting && !status.isRebuilding && !status.isWaitingForStartupHistory && status.eventQueueCaughtUp
-        }
-        return minute.event(activity: activity, caughtUp: ready)
+    func reconcileCapacity(_ minute: CapacityMinute) async -> DiagnosticsEvent? {
+        guard rootPath == "/", isMonitoring, !isStopping, diagnostics != nil, let activity, let controller else { return nil }
+        let progress = await controller.minuteProgress()
+        guard self.controller === controller, self.activity === activity, isMonitoring, !isStopping else { return nil }
+        var event = minute.event(activity: activity, caughtUp: progress["boundaryStatus"] == "complete")
+        event.details.merge(progress) { _, new in new }
+        return event
     }
 
     func restrictedCandidates() -> Set<RestrictedRoot> {

@@ -212,6 +212,8 @@ public final class IndexController: @unchecked Sendable {
     private var recoveryNeedsRestart = false
     private var recoveryRequested = false
     private var recoveryReason = "unspecified"
+    private var minuteWork: MinuteWork?
+    private var minuteFailures = 0
     private var latestReceivedEventID: UInt64 = 0
     private var recentDirectoryWork: [String: Date] = [:]
     private var lastDirectoryWorkPrune = Date.distantPast
@@ -745,6 +747,7 @@ public final class IndexController: @unchecked Sendable {
                 if !recoveryRequested, !pendingEvents.isEmpty {
                     let pruned = pendingEvents.didPrune
                     let batch = pendingEvents.drain()
+                    beginPendingMinuteSlice()
                     processLocked(batch.events, filteredThrough: batch.filteredThrough, earlierSliceFailed: batch.earlierSliceFailed,
                                   allowFullRebuild: !pruned)
                     didReconcile = true
@@ -914,6 +917,7 @@ public final class IndexController: @unchecked Sendable {
         }
         let pruned = pendingEvents.didPrune || pendingEvents.slicingRemovals
         let batch = pendingEvents.drainLive()
+        beginPendingMinuteSlice()
         processLocked(batch.events, filteredThrough: batch.filteredThrough, earlierSliceFailed: batch.earlierSliceFailed,
                       allowFullRebuild: !pruned)
         processingScheduled = false
@@ -1032,6 +1036,71 @@ public final class IndexController: @unchecked Sendable {
         status.processedEventID = store.lastEventID
         status.overlayMutationCount = store.overlayMutationCount
         status.mappedByteCount = store.mappedByteCount
+    }
+
+    /// Capture work already received, including journal entries that haven't
+    /// reached processLocked yet. New independent callbacks do not extend it.
+    package func minuteProgress(timeout: TimeInterval = 10) async -> [String: String] {
+        await withCheckedContinuation { continuation in
+            observeMinute(timeout: timeout) { continuation.resume(returning: $0) }
+        }
+    }
+
+    func observeMinute(timeout: TimeInterval, reply: @escaping @Sendable ([String: String]) -> Void) {
+        let start = ProcessInfo.processInfo.systemUptime
+        queue.async { [self] in
+            guard minuteWork == nil else {
+                reply(["boundaryStatus": "busy"])
+                return
+            }
+            updateQueueMetricsLocked()
+            let target = max(latestReceivedEventID, pendingEvents.receivedThrough, store.lastEventID)
+            let work = MinuteWork(target: target, generation: workGeneration, stream: streamGeneration,
+                                  pending: !pendingEvents.isEmpty, deferred: !deferredEvents.isEmpty, roots: deepWorkQueue)
+            work.failed = minuteFailures > 0
+            let details = [
+                "boundaryEventID": String(work.target),
+                "queueEmptyAtSample": String(status.eventQueueCaughtUp && work.finished),
+                "pendingEvents": String(status.pendingEventCount),
+                "deferredEvents": String(status.deferredEventCount),
+                "deepQueue": String(status.queuedDeepScanCount),
+                "oldestEventMilliseconds": String(status.oldestEventAgeMilliseconds),
+                "activeDeepScanMilliseconds": String(status.activeDeepScanElapsedMilliseconds),
+                "processingFailures": String(minuteFailures)
+            ]
+            minuteFailures = 0
+            minuteWork = work
+            checkMinute(work, start: start, timeout: timeout, details: details, reply: reply)
+        }
+    }
+
+    private func checkMinute(_ work: MinuteWork, start: TimeInterval, timeout: TimeInterval,
+                             details: [String: String], reply: @escaping @Sendable ([String: String]) -> Void) {
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        let outcome: String
+        if !status.isWatching || work.generation != workGeneration || work.stream != streamGeneration {
+            outcome = "interrupted"
+        } else if awaitingHistory || historyTailCursor != nil || rebuildInProgress || activeRecoveryGeneration != nil || recoveryRequested {
+            outcome = "recovering"
+        } else if work.failed {
+            outcome = "failed"
+        } else if elapsed >= timeout {
+            outcome = "timeout"
+        } else if work.finished {
+            // An empty work set alone is insufficient after an aborted batch.
+            outcome = max(latestReceivedEventID, store.lastEventID) >= work.target ? "complete" : "incomplete"
+        } else {
+            queue.asyncAfter(deadline: .now() + 0.1) { [self] in
+                checkMinute(work, start: start, timeout: timeout, details: details, reply: reply)
+            }
+            return
+        }
+        minuteWork = nil
+        var result = details
+        result["boundaryStatus"] = outcome
+        result["boundaryWaitMilliseconds"] = String(elapsed * 1000)
+        result["queueEmptyAtCompletion"] = String(status.eventQueueCaughtUp)
+        reply(result)
     }
 
     public func currentStatus() -> MonitoringStatus {
@@ -1433,6 +1502,12 @@ public final class IndexController: @unchecked Sendable {
         status.isWatching = true
     }
 
+    private func beginPendingMinuteSlice() {
+        guard let work = minuteWork, work.pending else { return }
+        work.inheriting = true
+        work.pending = !pendingEvents.isEmpty
+    }
+
     private func bufferPendingEventsLocked(_ events: [FileSystemEvent], filteredThrough: UInt64 = 0) {
         let liveBatch: EventJournal.Batch?
         if rebuildInProgress {
@@ -1453,6 +1528,7 @@ public final class IndexController: @unchecked Sendable {
             diagnostics.record(event)
         }
         if let liveBatch {
+            beginPendingMinuteSlice()
             // Remaining removal slices go through the normal pending-work queue.
             processLocked(liveBatch.events, filteredThrough: liveBatch.filteredThrough,
                           earlierSliceFailed: liveBatch.earlierSliceFailed, allowFullRebuild: false)
@@ -1793,6 +1869,7 @@ public final class IndexController: @unchecked Sendable {
         comparedDirectoryListing: Bool = false,
         preparedListings: [String: PreparedListing] = [:]
     ) {
+        defer { minuteWork?.inheriting = false }
         latestReceivedEventID = max(latestReceivedEventID, filteredThrough)
         guard !events.isEmpty else {
             if filteredThrough > 0, finishEventCursorLocked(through: filteredThrough) {
@@ -2062,6 +2139,10 @@ public final class IndexController: @unchecked Sendable {
             }
         }
         scheduleDeepWork()
+        if processingFailed {
+            minuteFailures += 1
+            minuteWork?.failed = true
+        }
         if processingFailed && pendingEvents.slicingRemovals { pendingEvents.earlierSliceFailed = true }
         finishEventCursorLocked(through: maximumEventID, processingFailed: processingFailed)
         if let recorder {
@@ -2118,6 +2199,7 @@ public final class IndexController: @unchecked Sendable {
     }
 
     private func deferEventLocked(_ event: FileSystemEvent, at path: String) {
+        if minuteWork?.inheriting == true { minuteWork?.deferred = true }
         if let previous = deferredEvents[path] {
             deferredEvents[path] = FileSystemEvent(path: path, flags: previous.flags | event.flags,
                                                    eventID: max(previous.eventID, event.eventID))
@@ -2228,6 +2310,10 @@ public final class IndexController: @unchecked Sendable {
     }
 
     private func drainDeferredEvents(prepared: [String: PreparedListing] = [:]) {
+        if let work = minuteWork, work.deferred {
+            work.deferred = false
+            work.inheriting = true
+        }
         let events = Array(deferredEvents.values)
         store.trackDeferredDirectories([])
         deferredWork = nil
@@ -2245,6 +2331,7 @@ public final class IndexController: @unchecked Sendable {
     private func enqueueDeepWorkLocked(_ paths: Set<String>, delayable: Set<String>) {
         guard !paths.isEmpty else { return }
         let queued = Set(deepWorkQueue)
+        minuteWork?.includeExisting(paths, queued: queued)
         var additions = Set<String>()
         // Applying metadata can add new ancestors after the first planning pass.
         let ordered = paths.map { (path: $0, length: $0.count) }.sorted { $0.length < $1.length }
@@ -2268,6 +2355,9 @@ public final class IndexController: @unchecked Sendable {
         }
         let active = deepWorkQueue.prefix(activeCount)
         let waiting = deepWorkQueue.dropFirst(activeCount).filter { !ReconciliationPlanner.covers($0, roots: additions) }
+        if let work = minuteWork {
+            work.enqueue(additions, active: deepWorkInProgress ? deepWorkQueue.first : nil)
+        }
         deepWorkQueue = Array(active) + waiting
         for (path, _) in ordered where additions.contains(path) { deepWorkQueue.append(path) }
     }
@@ -2421,6 +2511,7 @@ public final class IndexController: @unchecked Sendable {
         if !deepWorkQueue.isEmpty {
             deepWorkQueue.removeFirst()
         }
+        let tracked = minuteWork?.complete(path) == true
         let journal = deepWorkJournal?.drain().events ?? []
         deepWorkJournal = nil
         replaceIssues(under: path, with: unreadable)
@@ -2428,6 +2519,7 @@ public final class IndexController: @unchecked Sendable {
         let relevantEvents = journal.filter { PathRules.contains($0.path, under: path) }
         let replayStarted = ProcessInfo.processInfo.systemUptime
         if !relevantEvents.isEmpty {
+            minuteWork?.inheriting = tracked
             processLocked(relevantEvents, allowDeferral: false, allowFullRebuild: false)
         }
         let replayedAt = ProcessInfo.processInfo.systemUptime
@@ -2481,7 +2573,11 @@ public final class IndexController: @unchecked Sendable {
             deepWorkQueue.removeFirst()
         }
         deepWorkJournal = nil
+        let tracked = minuteWork?.complete(path) == true
         if case ScanError.cancelled = error {
+            if tracked, let work = minuteWork, !ReconciliationPlanner.covers(path, roots: work.roots) {
+                work.failed = true
+            }
             if diagnostics != nil {
                 var event = DiagnosticsEvent(category: "deep_cancelled")
                 event.eventID = store.lastEventID
@@ -2492,6 +2588,8 @@ public final class IndexController: @unchecked Sendable {
             replaceIssues(under: path)
         } else {
             recordFailure(error, under: path)
+            minuteFailures += 1
+            minuteWork?.failed = true
             status.isCaughtUp = false
             status.eventQueueCaughtUp = false
             scheduleSaveLocked()
