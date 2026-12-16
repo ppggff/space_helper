@@ -103,6 +103,14 @@ final class SavedDirectoryAuditTests: XCTestCase {
             if net > current { impossible += 1 }
             if actual != net {
                 mismatches += 1
+                if mismatches <= 10 {
+                    let detail = history.minutes.keys.sorted().filter { (start...end).contains($0) }.compactMap { minute -> String? in
+                        guard let bucket = history.minutes[minute], let value = bucket.paths[key] else { return nil }
+                        let sources = bucket.sources.keys.filter { bucket.sources[$0]?[key] != nil }.sorted()
+                        return "\(minute - start):\(value) \(sources)"
+                    }
+                    print("Mismatch before=\(before[key] ?? 0) after=\(current) recorded=\(net) minutes=\(detail)")
+                }
                 maxError = max(maxError, abs(actual - net))
             }
         }
@@ -128,7 +136,10 @@ final class SavedDirectoryAuditTests: XCTestCase {
                     if row.delta != normal.net { disagreement += 1 }
                     if let bytes = after[key], row.delta > bytes {
                         over += 1
-                        print("Whole candidate h=\(hours) delta=\(row.delta) indexed=\(bytes) restrictedOrUnavailable=\(uncertain(key)) gap=\(normal.gap)")
+                        let later = history.minutes.filter { $0.key > end }.values.reduce(Int64(0)) {
+                            $0 + ($1.paths[key] ?? 0)
+                        }
+                        print("Whole candidate h=\(hours) delta=\(row.delta) indexed=\(bytes) restrictedOrUnavailable=\(uncertain(key)) gap=\(normal.gap) laterMinutes=\(later)")
                     }
                 }
             }
