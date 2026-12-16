@@ -24,9 +24,15 @@ struct DirectoryAnalysisView: View {
             if let page {
                 AnalysisTable(page: page, direction: direction, toggle: { id in
                     if !settings.toggled.insert(id).inserted { settings.toggled.remove(id) }
+                    settings.pinnedDepth = settings.toggled.isEmpty ? nil : page.initialDepth
                 }, open: { model.openDirectory($0) }, more: {
                     settings.limit = min(50_000, settings.limit + 600)
-                }, atLimit: settings.limit >= 50_000)
+                }, atLimit: settings.limit >= 50_000, expansion: settings.expansion, changeExpansion: { choice in
+                    settings.expansion = choice
+                    settings.toggled.removeAll()
+                    settings.pinnedDepth = nil
+                    settings.limit = 600
+                })
             } else if failed {
                 Text(language.text("暂时无法读取变化分析")).font(zoom.caption).foregroundStyle(.secondary)
             } else {
@@ -81,6 +87,8 @@ struct AnalysisTable: View {
     let open: (String) -> Void
     let more: () -> Void
     let atLimit: Bool
+    let expansion: AnalysisOptions.Expansion
+    let changeExpansion: (AnalysisOptions.Expansion) -> Void
     @Environment(\.interfaceLanguage) private var language
     @Environment(\.interfaceScale) private var zoom
 
@@ -99,11 +107,22 @@ struct AnalysisTable: View {
 
     private func name(_ row: DirectoryAnalysis.Row) -> String {
         switch row.kind {
-        case .folder: PathRules.name(of: row.path)
+        case .folder:
+            if row.level >= 6, let parent = PathRules.parentOfNormalizedPath(row.path) {
+                "…/" + PathRules.name(of: parent) + "/" + PathRules.name(of: row.path)
+            } else { PathRules.name(of: row.path) }
         case .files: language.text(row.delta > 0 ? "直属文件增长" : "直属文件缩小")
         case .otherGrowth: language.text("其他增长")
         case .otherShrinkage: language.text("其他缩小")
         case .unknown: language.text("无法定位")
+        }
+    }
+
+    private func label(_ choice: AnalysisOptions.Expansion) -> String {
+        switch choice {
+        case .automatic: language.text("自动")
+        case .top: language.text("仅顶层")
+        case .expanded: language.text("展开更多层")
         }
     }
 
@@ -140,7 +159,7 @@ struct AnalysisTable: View {
             .buttonStyle(.plain)
             .disabled(row.expanded == nil && !canOpen)
             .accessibilityValue(row.expanded.map { language.text($0 ? "已展开" : "已折叠") } ?? "")
-            .padding(.leading, zoom.points(CGFloat(min(row.level, 8)) * 11))
+            .padding(.leading, zoom.points(CGFloat(min(row.level, 6)) * 10))
             if review {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     .accessibilityLabel(language.text("待核对"))
@@ -173,26 +192,54 @@ struct AnalysisTable: View {
             .padding(.horizontal, zoom.points(6))
             .padding(.vertical, zoom.points(3))
             .help(language.text("汇总始终包含全部方向。每条路径只按时段净额计一次，无法定位的差额单独计入净变化。"))
-            HStack(spacing: zoom.points(4)) {
-                Text(language.text("目录")).frame(maxWidth: .infinity, alignment: .leading)
-                Text(language.text("当前占用")).frame(width: zoom.points(72), alignment: .trailing)
-                Text(language.text(direction == .all ? "净变化" : direction.label))
-                    .frame(width: zoom.points(78), alignment: .trailing)
-                Color.clear.frame(width: zoom.points(16), height: 1)
-            }
-            .foregroundStyle(.secondary)
-            Divider()
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(page.rows) { row in line(row) }
-                    if page.truncated {
-                        if atLimit { Text(language.text("请进入子目录继续查看")).foregroundStyle(.secondary) }
-                        else { Button(language.text("显示更多"), action: more).buttonStyle(.borderless) }
+            ScrollViewReader { proxy in
+                HStack(spacing: zoom.points(4)) {
+                    Menu {
+                        ForEach(AnalysisOptions.Expansion.allCases, id: \.self) { choice in
+                            Button { changeExpansion(choice) } label: {
+                                if expansion == choice { Label(label(choice), systemImage: "checkmark") }
+                                else { Text(label(choice)) }
+                            }
+                        }
+                    } label: {
+                        Label(label(expansion), systemImage: "list.bullet.indent")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .accessibilityLabel(language.text("展开层级"))
+                    .help(language.text("自动模式优先保留同级目录。选择展开层级可重置手动展开状态。"))
+                    if page.rows.count > 20 {
+                        Button {
+                            if let first = page.rows.first { proxy.scrollTo(first.id, anchor: .top) }
+                        } label: {
+                            Image(systemName: "arrow.up.to.line")
+                        }
+                        .buttonStyle(.plain)
+                        .help(language.text("返回顶部"))
+                        .accessibilityLabel(language.text("返回顶部"))
+                    }
+                    Spacer(minLength: 0)
+                    Text(language.text("当前占用")).frame(width: zoom.points(72), alignment: .trailing)
+                    Text(language.text(direction == .all ? "净变化" : direction.label))
+                        .frame(width: zoom.points(78), alignment: .trailing)
+                    Color.clear.frame(width: zoom.points(16), height: 1)
+                }
+                .foregroundStyle(.secondary)
+                Divider()
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(page.rows) { row in line(row) }
+                        if page.truncated {
+                            if atLimit { Text(language.text("请进入子目录继续查看")).foregroundStyle(.secondary) }
+                            else { Button(language.text("显示更多"), action: more).buttonStyle(.borderless) }
+                        }
                     }
                 }
-            }
-            .overlay {
-                if page.rows.isEmpty { Text(language.text("此筛选下暂无变化")).foregroundStyle(.secondary) }
+                .overlay {
+                    if page.rows.isEmpty { Text(language.text("此筛选下暂无变化")).foregroundStyle(.secondary) }
+                }
+                .id(expansion)
             }
         }
         .font(zoom.caption2.monospacedDigit())

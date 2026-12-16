@@ -323,6 +323,11 @@
 "目录面板模式" = "Folder Panel Mode";
 "快速变化" = "Rapid Changes";
 "变化分析" = "Change Analysis";
+"仅顶层" = "Top Level";
+"展开更多层" = "More Levels";
+"展开层级" = "Expansion Depth";
+"自动模式优先保留同级目录。选择展开层级可重置手动展开状态。" = "Automatic mode keeps sibling folders in view. Select a depth to reset manual changes.";
+"返回顶部" = "Back to Top";
 "暂时无法读取变化分析" = "Change analysis is temporarily unavailable.";
 "直属文件增长" = "Direct file growth";
 "直属文件缩小" = "Direct file shrinkage";

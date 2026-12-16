@@ -2,6 +2,9 @@ import Foundation
 
 package struct AnalysisOptions: Codable, Equatable, Sendable {
     package enum Direction: String, Codable, Sendable { case all, growth, shrinkage }
+    package enum Expansion: String, Codable, Sendable, CaseIterable { case automatic, top, expanded }
+    package var expansion: Expansion = .automatic
+    package var pinnedDepth: Int?
     package var direction: Direction
     package var toggled: Set<String>
     package var limit: Int
@@ -33,6 +36,7 @@ package struct DirectoryAnalysis: Codable, Equatable, Sendable {
     package let net: Int64
     package var rows: [Row]
     package let truncated: Bool
+    package let initialDepth: Int
 }
 
 private struct AnalysisBranch: Sendable {
@@ -122,10 +126,45 @@ extension SpaceActivity {
             try Task.checkCancellation()
             cache?.save(root, history: self, interval: interval, blocked: blocked)
         }
-        var outline = AnalysisOutline(minimum: minimum, options: options)
-        try outline.list(root.children, parent: directory, level: 0, direction: options.direction, groupSmall: true)
+        func layout(_ depth: Int, _ settings: AnalysisOptions) throws -> AnalysisOutline {
+            var result = AnalysisOutline(minimum: minimum, options: settings, depth: depth)
+            try result.list(root.children, parent: directory, level: 0,
+                            direction: settings.direction, groupSmall: true)
+            return result
+        }
+        let depth: Int
+        var initial: AnalysisOutline?
+        switch options.expansion {
+        case .top: depth = 0
+        case .expanded: depth = 10
+        case .automatic:
+            // Don't cut off later siblings just because the first subtree
+            // is deep. Probe without manual overrides so clicks stay local.
+            if let pinned = options.pinnedDepth, [0, 2, 10].contains(pinned), !options.toggled.isEmpty {
+                depth = pinned
+            } else {
+                var probe = options
+                probe.toggled = []
+                probe.limit = 60
+                let full = try layout(10, probe)
+                if !full.truncated {
+                    depth = 10
+                    initial = full
+                } else {
+                    let compact = try layout(2, probe)
+                    depth = compact.truncated ? 0 : 2
+                    if !compact.truncated { initial = compact }
+                }
+            }
+        }
+        let outline: AnalysisOutline
+        if let initial, options.toggled.isEmpty, initial.rows.count <= options.limit {
+            outline = initial
+        } else {
+            outline = try layout(depth, options)
+        }
         return DirectoryAnalysis(growth: root.up, shrinkage: root.down, unknown: root.unknown, net: root.amount(.all),
-                                 rows: outline.rows, truncated: outline.truncated)
+                                 rows: outline.rows, truncated: outline.truncated, initialDepth: depth)
     }
 
     private func analysisTree(directory: String, interval: TimeInterval?, now: Date,
@@ -133,65 +172,84 @@ extension SpaceActivity {
         var buckets = [ActivityBucket]()
         let report = readReport(directory: directory, interval: interval, summaryOnly: false,
                                 now: now, includeTrend: false) { buckets.append($0) }
-        var totals = [String: Int64]()
-        var children = [String: [String]]()
-        var folders = Set<String>()
-        var folded = Set<String>()
+        // A path always has the same parent across buckets. Intern it once,
+        // before its children. Reverse insertion order is then a postorder
+        // without a second path walk or a dictionary of completed subtrees.
+        struct Node {
+            let parent: Int
+            var branch: AnalysisBranch
+            var net: Int64 = 0
+            var directory = false
+            var folded: Bool?
+            var positive: Int64 = 0
+            var negative: Int64 = 0
+        }
+        var nodes = [Node(parent: -1, branch: AnalysisBranch(path: directory), net: report.net, directory: true)]
+        var indices = [String: Int]()
         let hidden = blocked.contains { PathRules.contains(directory, under: $0) }
         for bucket in buckets where !hidden {
-            var stack = [directory]
-            while let parent = stack.popLast() {
-                try Task.checkCancellation()
-                if bucket.folded.contains(parent) { folded.insert(parent) }
-                if blocked.contains(parent) { continue }
-                for path in bucket.children(of: parent) {
-                    if totals[path] == nil { children[parent, default: []].append(path) }
-                    totals[path, default: 0] += bucket.paths[path] ?? 0
-                    if bucket.owners.contains(path) || !bucket.children(of: path).isEmpty {
-                        folders.insert(path)
-                        stack.append(path)
+            try Task.checkCancellation()
+            var stack = [(0, bucket.children(of: directory))]
+            var visited = 0
+            while let (parent, items) = stack.popLast() {
+                for path in items {
+                    let id: Int
+                    if let existing = indices[path] {
+                        id = existing
+                    } else {
+                        id = nodes.count
+                        indices[path] = id
+                        nodes.append(Node(parent: parent, branch: AnalysisBranch(path: path)))
+                    }
+                    visited += 1
+                    if visited.isMultiple(of: 1024) { try Task.checkCancellation() }
+                    nodes[id].net += bucket.paths[path] ?? 0
+                    let descendants = bucket.children(of: path)
+                    if !descendants.isEmpty {
+                        nodes[id].directory = true
+                        if !blocked.contains(path) { stack.append((id, descendants)) }
+                    } else if bucket.owners.contains(path) {
+                        nodes[id].directory = true
                     }
                 }
             }
         }
-        totals[directory] = report.net
 
-        // Iterative postorder also handles very deep chains whose parent
-        // balances are all zero. An incomplete set of files is never summed.
-        var stack = [(directory, false)]
-        var branches = [String: AnalysisBranch]()
-        while let (key, visited) = stack.popLast() {
-            try Task.checkCancellation()
-            let items = children[key] ?? []
-            if !visited {
-                stack.append((key, true))
-                for child in items where folders.contains(child) { stack.append((child, false)) }
+        // Consume each file's net once, after all minutes and hours have
+        // merged. Folding in any bucket invalidates all direct file details.
+        while var node = nodes.popLast() {
+            if nodes.count.isMultiple(of: 1024) { try Task.checkCancellation() }
+            if !node.directory {
+                if nodes[node.parent].folded == nil {
+                    // Even a net-zero fold can leave no path in that bucket.
+                    // Only parents with direct file evidence need this check.
+                    let parent = nodes[node.parent].branch.path
+                    nodes[node.parent].folded = buckets.contains { $0.folded.contains(parent) }
+                }
+                if nodes[node.parent].folded == false {
+                    if node.net > 0 { nodes[node.parent].positive += node.net }
+                    else { nodes[node.parent].negative += node.net }
+                }
                 continue
             }
-            var branch = AnalysisBranch(path: key)
-            var positive: Int64 = 0, negative: Int64 = 0
-            for path in items {
-                if let child = branches.removeValue(forKey: path) {
-                    if child.peak > 0 || child.hasUnknown { branch.append(child) }
-                } else if !folded.contains(key) {
-                    let bytes = totals[path] ?? 0
-                    positive += max(0, bytes)
-                    negative += min(0, bytes)
-                }
+            let key = node.branch.path
+            if node.positive > 0 {
+                node.branch.append(AnalysisBranch(path: key, kind: .files, up: node.positive, peak: node.positive.magnitude))
             }
-            for value in [positive, negative] where value != 0 {
-                branch.append(AnalysisBranch(path: key, kind: .files, up: max(0, value),
-                                             down: min(0, value), peak: value.magnitude))
+            if node.negative < 0 {
+                node.branch.append(AnalysisBranch(path: key, kind: .files, down: node.negative, peak: node.negative.magnitude))
             }
-            let net = totals[key] ?? 0
-            let residual = net - branch.amount(.all)
+            let residual = node.net - node.branch.amount(.all)
             if residual != 0 {
-                branch.append(AnalysisBranch(path: key, kind: .unknown, unknown: residual, hasUnknown: true))
+                node.branch.append(AnalysisBranch(path: key, kind: .unknown, unknown: residual, hasUnknown: true))
             }
-            branch.peak = max(branch.peak, net.magnitude)
-            branches[key] = branch
+            node.branch.peak = max(node.branch.peak, node.net.magnitude)
+            if node.parent < 0 { return node.branch }
+            if node.branch.peak > 0 || node.branch.hasUnknown {
+                nodes[node.parent].branch.append(node.branch)
+            }
         }
-        return branches[directory]!
+        preconditionFailure("Missing analysis root")
     }
 }
 
@@ -199,6 +257,7 @@ private struct AnalysisOutline {
     typealias Direction = AnalysisOptions.Direction
     let minimum: UInt64
     let options: AnalysisOptions
+    let depth: Int
     var rows = [DirectoryAnalysis.Row]()
     var truncated = false
 
@@ -238,7 +297,7 @@ private struct AnalysisOutline {
             let sign = item.kind == .files && amount < 0 ? "-" : ""
             let id = item.kind.rawValue + sign + ":" + side.rawValue + ":" + item.path
             let leaf = item.children.isEmpty || (item.children.count == 1 && item.children[0].kind == .files && !group)
-            let open = (!group && groupSmall && level < 10) != options.toggled.contains(id)
+            let open = (!group && groupSmall && level < depth) != options.toggled.contains(id)
             rows.append(.init(id: id, path: item.path, kind: item.kind, level: level,
                               delta: amount, expanded: leaf ? nil : open))
             if !leaf && open {

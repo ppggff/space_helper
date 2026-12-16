@@ -114,6 +114,68 @@ final class DirectoryAnalysisTests: XCTestCase {
         try verify(other, expected: 20)
     }
 
+    func testAdaptiveOutlineKeepsSiblingsAndManualOverrides() throws {
+        let history = SpaceActivity(root: "/r", now: now)
+        var updates = [String: Int64]()
+        for i in 0..<20 {
+            let base = "/r/parent/branch\(i)/path/deep/last"
+            updates[base + "/up/item"] = 70
+            updates[base + "/down/item"] = -70
+        }
+        updates["/r/sibling/file"] = 90
+        history.record(updates, source: .live, now: now)
+        let automatic = try read(history)
+        XCTAssertEqual(automatic.initialDepth, 2)
+        XCTAssertLessThanOrEqual(automatic.rows.count, 60)
+        XCTAssertTrue(automatic.rows.contains { $0.path == "/r/sibling" })
+        try verify(automatic, expected: 90)
+        let collapsed = try XCTUnwrap(automatic.rows.first { $0.expanded == false })
+        let opened = try read(history, .init(toggled: [collapsed.id]))
+        XCTAssertEqual(opened.rows.count, automatic.rows.count + 1)
+        try verify(opened, expected: 90)
+        var options = AnalysisOptions()
+        options.expansion = .top
+        let top = try read(history, options)
+        XCTAssertEqual(top.rows.count, 2)
+        XCTAssertEqual(top.growth, automatic.growth)
+        options.expansion = .expanded
+        let full = try read(history, options)
+        XCTAssertGreaterThan(full.rows.count, 100)
+        try verify(full, expected: 90)
+        options.limit = 60
+        let page = try read(history, options)
+        XCTAssertTrue(page.truncated)
+        XCTAssertEqual(page.rows, Array(full.rows.prefix(60)))
+    }
+
+    func testManualExpansionDoesNotInvertWhenHistoryCrossesAutomaticLimit() throws {
+        let history = fixture()
+        let initial = try read(history)
+        XCTAssertEqual(initial.initialDepth, 10)
+        let id = try XCTUnwrap(initial.rows.first { $0.path == "/r/Developer" }?.id)
+        var settings = AnalysisOptions(toggled: [id])
+        settings.pinnedDepth = initial.initialDepth
+        let values = Dictionary(uniqueKeysWithValues: (0..<80).map { ("/r/wide/folder\($0)/file", Int64(100)) })
+        history.record(values, source: .live, now: now)
+        XCTAssertEqual(try read(history).initialDepth, 0)
+        let refreshed = try read(history, settings)
+        XCTAssertEqual(refreshed.initialDepth, 10)
+        XCTAssertEqual(refreshed.rows.first { $0.id == id }?.expanded, false)
+        XCTAssertTrue(refreshed.rows.contains { $0.path == "/r/wide/folder1" })
+        try verify(refreshed, expected: 8030)
+    }
+
+    func testSilentFoldDoesNotLeakOnlyOneSideFromAnotherMinute() throws {
+        let history = SpaceActivity(root: "/r", now: now)
+        history.record(["/r/a/f": 25], source: .live, now: now)
+        history.record(["/r/b/f": 6], source: .live, limited: true, now: now + 65, owners: ["/r/a"])
+        let page = try history.analysis(directory: "/r", interval: 3600, now: now + 66,
+                                        minimum: 0, options: .init())
+        XCTAssertEqual(page.growth, 6)
+        XCTAssertEqual(page.unknown, 25)
+        try verify(page, expected: 31)
+    }
+
     func testRollingScopeAgreesWithOrdinaryAndRapidWindows() throws {
         let history = fixture()
         for path in ["/r", "/r/Developer", "/r/Caches", "/r/Support"] {
