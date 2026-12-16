@@ -6,7 +6,7 @@ Space Helper shows how much space your Mac is using and which folders have grown
 
 [What’s new in 0.3.0](docs/releases/0.3.0.md) · [Install](#install) · [First steps](#first-steps) · [Background monitoring](#background-monitoring) · [Updates](#updates-and-removal)
 
-![Space Helper dashboard with a treemap, a disk used-space trend, and recent folder changes in a sample workspace](docs/images/dashboard.png)
+![Sample workspace showing a space usage treemap, the last hour of net changes, and folders that grew or shrank in Rapid Changes](docs/images/dashboard.png)
 
 ## Install
 
@@ -85,7 +85,7 @@ The first measurement sets a baseline. Later comparable changes appear in trends
 
 ## Updates and removal
 
-- **In-app update.** Choose **Space Helper → Check for Updates…** or **Settings → General → Software Update → Check Now**. Follow the prompts to install and relaunch. The updater coordinates both services and preserves your choices. macOS may ask for approval again.
+- **In-app update (recommended).** Choose **Space Helper → Check for Updates…** or **Settings → General → Software Update → Check Now**. Leave the separate monitoring service and Restricted Folder Statistics enabled if you use them. Follow the prompts to install and relaunch. Space Helper automatically restarts the services you had enabled. If macOS asks for approval again, allow **Space Helper** in **System Settings → General → Login Items & Extensions**.
 - **Automatic checks.** The default interval is 24 hours. Change the interval or disable checks in **Software Update**. You can still check manually and see the last check’s time and result.
 - **Manual replacement, Homebrew upgrade or uninstall.** If the privileged service is registered, choose **Disable and Remove Privileged Service** first. If the separate service is on, turn it off, quit from the menu bar, reopen the app, and confirm **Monitoring in the app**. Quit before replacing or removing the app. For older builds without an updater, install the new app in the same location.
 
@@ -98,7 +98,15 @@ The first measurement sets a baseline. Later comparable changes appear in trends
 
 ## Startup and diagnostics
 
-When monitoring resumes from a saved index, **Verifying Startup History** can appear after the local queues have drained. Space Helper is still waiting for or checking the macOS file-event archive before it can advance the saved checkpoint.
+After an update or restart, Space Helper normally reuses the saved index and catches up on changes since the last checkpoint. You can follow progress in the status bar.
+
+| Status | What it means |
+| --- | --- |
+| **Verifying Startup History** | Space Helper waits for macOS to archive file events, then checks the archive for gaps. |
+| **Catching Up** | Space Helper is processing pending changes. This can happen during normal monitoring and does not by itself indicate a full scan. |
+| **Rescanning** | Space Helper is rebuilding the index for the monitored location. This can happen if the saved index is missing or damaged, a saved change cannot be replayed, or the macOS event history no longer matches the saved checkpoint. |
+
+If rescans recur, turn on **Record Diagnostics** before the next restart. Starting with 0.3.0, the logs record why a startup scan was needed and, if index recovery failed, where it failed. These entries omit file names and paths. See [snapshot recovery diagnostics](docs/BINARY_FORMAT.md#快照和增量) (Chinese).
 
 **Record Diagnostics** and **Allow Local Diagnostics** under **Settings → Advanced → Diagnostics** are separate and off by default on a fresh install. Recording keeps rotating logs on this Mac. The connection lets processes running as the same macOS user query the running app and turn recording on or off. See [the diagnostics commands](docs/DEVELOPMENT.md) for details.
 
