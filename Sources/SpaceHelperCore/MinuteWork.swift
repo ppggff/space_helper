@@ -10,7 +10,7 @@ final class MinuteWork {
     var deferred: Bool
     private(set) var roots: Set<String>
     var inheriting = false
-    var failed = false
+    var failures = 0
 
     init(target: UInt64, generation: UInt64, stream: UInt64, pending: Bool, deferred: Bool, roots: [String]) {
         self.target = target

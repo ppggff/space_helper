@@ -1066,7 +1066,7 @@ public final class IndexController: @unchecked Sendable {
             let target = max(latestReceivedEventID, pendingEvents.receivedThrough, store.lastEventID)
             let work = MinuteWork(target: target, generation: workGeneration, stream: streamGeneration,
                                   pending: !pendingEvents.isEmpty, deferred: !deferredEvents.isEmpty, roots: deepWorkQueue)
-            work.failed = minuteFailures > 0
+            work.failures = minuteFailures
             let details = [
                 "boundaryEventID": String(work.target),
                 "queueEmptyAtSample": String(status.eventQueueCaughtUp && work.finished),
@@ -1075,7 +1075,7 @@ public final class IndexController: @unchecked Sendable {
                 "deepQueue": String(status.queuedDeepScanCount),
                 "oldestEventMilliseconds": String(status.oldestEventAgeMilliseconds),
                 "activeDeepScanMilliseconds": String(status.activeDeepScanElapsedMilliseconds),
-                "processingFailures": String(minuteFailures)
+                "processingFailuresAtSample": String(minuteFailures)
             ]
             minuteFailures = 0
             minuteWork = work
@@ -1091,7 +1091,7 @@ public final class IndexController: @unchecked Sendable {
             outcome = "interrupted"
         } else if awaitingHistory || historyTailCursor != nil || rebuildInProgress || activeRecoveryGeneration != nil || recoveryRequested {
             outcome = "recovering"
-        } else if work.failed {
+        } else if work.failures > 0 {
             outcome = "failed"
         } else if elapsed >= timeout {
             outcome = "timeout"
@@ -1106,6 +1106,7 @@ public final class IndexController: @unchecked Sendable {
         }
         minuteWork = nil
         var result = details
+        result["processingFailures"] = String(work.failures)
         result["boundaryStatus"] = outcome
         result["boundaryWaitMilliseconds"] = String(elapsed * 1000)
         result["queueEmptyAtCompletion"] = String(status.eventQueueCaughtUp)
@@ -1844,6 +1845,32 @@ public final class IndexController: @unchecked Sendable {
         }
     }
 
+    /// A tracked failure belongs to the observation already waiting for its work.
+    /// Independent work belongs to the next observation, even while this one waits.
+    private func recordMinuteFailure(_ error: Error, under path: String, stage: String,
+                                     source: ActivitySource?, cursor: UInt64?, tracked: Bool) {
+        let observation = tracked ? minuteWork : nil
+        if let observation { observation.failures += 1 }
+        else { minuteFailures += 1 }
+
+        guard let diagnostics, diagnostics.isEnabled else { return }
+        var event = DiagnosticsEvent(category: "minute_processing_failure")
+        event.eventID = cursor
+        event.details = ["stage": stage, "scopeID": String(path.hashValue),
+                         "source": source?.rawValue ?? "unknown",
+                         "ownership": observation == nil ? "next" : "active"]
+        if let observation { event.details["boundaryEventID"] = String(observation.target) }
+        if case let ScanError.posix(operation, _, code) = error {
+            event.details["operation"] = operation
+            event.details["errno"] = String(code)
+        } else if case ScanError.cancelled = error {
+            event.details["reason"] = "cancelled"
+        } else {
+            event.details["reason"] = String(describing: type(of: error))
+        }
+        diagnostics.record(event)
+    }
+
     private func recordIssue(_ issue: ScanIssue) {
         guard store.coverage.retryPaths[issue.path] != issue.code else { return }
         store.coverage.retryPaths[issue.path] = issue.code
@@ -1929,6 +1956,25 @@ public final class IndexController: @unchecked Sendable {
         var shallowPaths = Set<String>()
         var directMetadata: [String: FileMetadata?] = [:]
         var processingFailed = earlierSliceFailed
+        var firstFailure: (error: Error, path: String, stage: String, tracked: Bool)?
+        func noteFailure(_ error: Error, path: String, stage: String, eventID: UInt64?) {
+            processingFailed = true
+            recordFailure(error, under: path)
+            let tracked = minuteWork.map { work in
+                if work.inheriting { return true }
+                if let eventID { return eventID != 0 && eventID <= work.target }
+                return events.contains { $0.eventID != 0 && $0.eventID <= work.target }
+            } ?? false
+            if firstFailure == nil || (tracked && firstFailure?.tracked == false) {
+                firstFailure = (error, path, stage, tracked)
+            }
+        }
+        defer {
+            if let failure = firstFailure {
+                recordMinuteFailure(failure.error, under: failure.path, stage: failure.stage,
+                                    source: source, cursor: maximumEventID, tracked: failure.tracked)
+            }
+        }
         var uncertaintyFlags: UInt32 = 0
         var plannedDeepRootCount = 0
         var estimatedDeepRecordCount = 0
@@ -1982,8 +2028,7 @@ public final class IndexController: @unchecked Sendable {
                         deepPaths.insert(highest)
                     }
                 } catch {
-                    processingFailed = true
-                    recordFailure(error, under: highest)
+                    noteFailure(error, path: highest, stage: "ancestor_metadata", eventID: event.eventID)
                     continue
                 }
             }
@@ -1995,8 +2040,7 @@ public final class IndexController: @unchecked Sendable {
                         deepPaths.insert(path)
                     }
                 } catch {
-                    processingFailed = true
-                    recordFailure(error, under: path)
+                    noteFailure(error, path: path, stage: "deep_root_metadata", eventID: event.eventID)
                 }
                 continue
             }
@@ -2044,8 +2088,7 @@ public final class IndexController: @unchecked Sendable {
                     }
                 }
             } catch {
-                processingFailed = true
-                recordFailure(error, under: path)
+                noteFailure(error, path: path, stage: "event_metadata", eventID: event.eventID)
             }
         }
 
@@ -2149,15 +2192,10 @@ public final class IndexController: @unchecked Sendable {
                 try reconcileLocked(path: path, deep: false, prepared: preparedListings[path])
                 recentDirectoryWork[path] = Date()
             } catch {
-                processingFailed = true
-                recordFailure(error, under: path)
+                noteFailure(error, path: path, stage: "shallow_reconcile", eventID: nil)
             }
         }
         scheduleDeepWork()
-        if processingFailed {
-            minuteFailures += 1
-            minuteWork?.failed = true
-        }
         if processingFailed && pendingEvents.slicingRemovals { pendingEvents.earlierSliceFailed = true }
         finishEventCursorLocked(through: maximumEventID, processingFailed: processingFailed)
         if let recorder {
@@ -2591,7 +2629,8 @@ public final class IndexController: @unchecked Sendable {
         let tracked = minuteWork?.complete(path) == true
         if case ScanError.cancelled = error {
             if tracked, let work = minuteWork, !ReconciliationPlanner.covers(path, roots: work.roots) {
-                work.failed = true
+                recordMinuteFailure(error, under: path, stage: "deep_reconcile", source: activityDeepSources[path],
+                                    cursor: nil, tracked: true)
             }
             if diagnostics != nil {
                 var event = DiagnosticsEvent(category: "deep_cancelled")
@@ -2603,8 +2642,8 @@ public final class IndexController: @unchecked Sendable {
             replaceIssues(under: path)
         } else {
             recordFailure(error, under: path)
-            minuteFailures += 1
-            minuteWork?.failed = true
+            recordMinuteFailure(error, under: path, stage: "deep_reconcile", source: activityDeepSources[path],
+                                cursor: nil, tracked: tracked)
             status.isCaughtUp = false
             status.eventQueueCaughtUp = false
             scheduleSaveLocked()

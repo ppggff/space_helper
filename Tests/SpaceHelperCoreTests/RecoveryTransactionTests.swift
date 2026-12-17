@@ -1681,6 +1681,93 @@ extension RecoveryTransactionTests {
 }
 
 extension RecoveryTransactionTests {
+    func testIndependentFailureBelongsToNextMinuteObservation() async throws {
+        let watched = temporaryDirectory.appendingPathComponent("scanning")
+        let locked = temporaryDirectory.appendingPathComponent("unrelated")
+        for url in [watched, locked] {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            entered.signal()
+            _ = resume.wait(timeout: .now() + 5)
+        }
+        let log = temporaryDirectory.appendingPathComponent("minute-diagnostics.jsonl")
+        let recorder = try DiagnosticsRecorder(url: log)
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: scanner, factory: factory, diagnostics: recorder)
+        try controller.start()
+        defer { resume.signal(); controller.stop(); chmod(locked.path, 0o700) }
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        let watcher = try XCTUnwrap(factory.watchers.last)
+        watcher.emit([FileSystemEvent(path: watched.path,
+                                     flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs), eventID: 2)])
+        guard waitUntil(timeout: 3, condition: { entered.wait(timeout: .now()) == .success }) else {
+            return XCTFail("Tracked scan did not start")
+        }
+        let denied = locked.appendingPathComponent("denied")
+        let observed: [String: String] = await withCheckedContinuation { continuation in
+            controller.observeMinute(timeout: 3) { continuation.resume(returning: $0) }
+            // This runs after registering the observation, while event 2 is still scanning.
+            watcher.emit([FileSystemEvent(path: denied.path,
+                                         flags: UInt32(kFSEventStreamEventFlagItemModified), eventID: 3)])
+            XCTAssertTrue(waitUntil(timeout: 2) { controller.currentStatus().issueCounts[EACCES] == 1 })
+            resume.signal()
+        }
+        XCTAssertEqual(observed["boundaryEventID"], "2")
+        XCTAssertEqual(observed["boundaryStatus"], "complete")
+        XCTAssertEqual(observed["processingFailures"], "0")
+        let next = await controller.minuteProgress()
+        XCTAssertEqual(next["boundaryStatus"], "failed")
+        XCTAssertEqual(next["processingFailuresAtSample"], "1")
+        XCTAssertEqual(next["processingFailures"], "1")
+        let following = await controller.minuteProgress()
+        XCTAssertEqual(following["processingFailures"], "0")
+
+        recorder.flush()
+        let rows = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+        let failures = try rows.filter { $0.contains("minute_processing_failure") }.map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+        XCTAssertEqual(failures.count, 1)
+        let details = try XCTUnwrap(failures.first?["details"] as? [String: String])
+        XCTAssertEqual(details["errno"], String(EACCES))
+        XCTAssertEqual(details["ownership"], "next")
+        XCTAssertNotNil(details["scopeID"])
+        XCTAssertFalse(rows.contains { $0.contains(denied.path) })
+    }
+
+    func testTrackedScanFailureIsReportedAtCompletionOnlyOnce() async throws {
+        let url = temporaryDirectory.appendingPathComponent("tracked")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            entered.signal()
+            _ = resume.wait(timeout: .now() + 5)
+        }
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        defer { resume.signal(); controller.stop(); chmod(url.path, 0o700) }
+        try XCTUnwrap(factory.watchers.last).emit([FileSystemEvent(path: url.path,
+            flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs), eventID: 2)])
+        guard waitUntil(timeout: 3, condition: { entered.wait(timeout: .now()) == .success }) else {
+            return XCTFail("Tracked scan did not start")
+        }
+        let result: [String: String] = await withCheckedContinuation { continuation in
+            controller.observeMinute(timeout: 3) { continuation.resume(returning: $0) }
+            XCTAssertEqual(chmod(url.path, 0), 0)
+            resume.signal()
+        }
+        XCTAssertEqual(result["boundaryStatus"], "failed")
+        XCTAssertEqual(result["processingFailuresAtSample"], "0")
+        XCTAssertEqual(result["processingFailures"], "1")
+        let next = await controller.minuteProgress()
+        XCTAssertEqual(next["processingFailures"], "0")
+    }
+
     func testMinuteProgressDoesNotWaitForLaterIndependentScan() async throws {
         let a = temporaryDirectory.appendingPathComponent("a")
         let b = temporaryDirectory.appendingPathComponent("b")
