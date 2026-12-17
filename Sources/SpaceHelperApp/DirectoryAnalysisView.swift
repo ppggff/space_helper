@@ -5,6 +5,11 @@ struct DirectoryAnalysisView: View {
     let model: IndexViewModel
     let threshold: RapidChangeThreshold
     let direction: RapidChangeDirection
+    @Binding var sort: RapidChangeSort
+    let total: Int64
+    let scroll: RapidScrollState
+    @Binding var pending: RapidFileVisit?
+    let showFiles: (String) -> Void
     @State private var settings = AnalysisOptions()
     @State private var page: DirectoryAnalysis?
     @State private var failed = false
@@ -22,7 +27,9 @@ struct DirectoryAnalysisView: View {
     var body: some View {
         Group {
             if let page {
-                AnalysisTable(page: page, direction: direction, toggle: { id in
+                AnalysisTable(page: page, direction: direction, sort: $sort, total: total,
+                              directory: model.currentDirectoryPath, scroll: scroll, pending: $pending,
+                              showFiles: showFiles, toggle: { id in
                     if !settings.toggled.insert(id).inserted { settings.toggled.remove(id) }
                     settings.pinnedDepth = settings.toggled.isEmpty ? nil : page.initialDepth
                 }, open: { model.openDirectory($0) }, more: {
@@ -34,7 +41,7 @@ struct DirectoryAnalysisView: View {
                     settings.limit = 600
                 })
             } else if failed {
-                Text(language.text("暂时无法读取变化分析")).font(zoom.caption).foregroundStyle(.secondary)
+                Text(language.text("暂时无法读取快速变化")).font(zoom.caption).foregroundStyle(.secondary)
             } else {
                 ProgressView().controlSize(.small)
             }
@@ -83,6 +90,12 @@ struct DirectoryAnalysisView: View {
 struct AnalysisTable: View {
     let page: DirectoryAnalysis
     let direction: RapidChangeDirection
+    @Binding var sort: RapidChangeSort
+    let total: Int64
+    let directory: String
+    let scroll: RapidScrollState
+    @Binding var pending: RapidFileVisit?
+    let showFiles: (String) -> Void
     let toggle: (String) -> Void
     let open: (String) -> Void
     let more: () -> Void
@@ -135,54 +148,113 @@ struct AnalysisTable: View {
         }
     }
 
+    private var rows: [DirectoryAnalysis.Row] {
+        let field = sort.field
+        guard field == .name || field == .allocated || field == .change else { return page.rows }
+        var children: [String: [DirectoryAnalysis.Row]] = [:]
+        var parents = [String]()
+        for row in page.rows {
+            if parents.count > row.level { parents.removeLast(parents.count - row.level) }
+            children[parents.last ?? "", default: []].append(row)
+            parents.append(row.id)
+        }
+        func append(_ parent: String, to result: inout [DirectoryAnalysis.Row]) {
+            let siblings = children[parent, default: []].sorted {
+                let order: ComparisonResult
+                switch field {
+                case .name: order = name($0).localizedStandardCompare(name($1))
+                case .allocated: order = ($0.allocated ?? 0).compareBytes($1.allocated ?? 0)
+                default: order = $0.delta.magnitude.compareBytes($1.delta.magnitude)
+                }
+                if order == .orderedSame { return $0.id < $1.id }
+                return sort.ascending ? order == .orderedAscending : order == .orderedDescending
+            }
+            for row in siblings { result.append(row); append(row.id, to: &result) }
+        }
+        var result = [DirectoryAnalysis.Row]()
+        append("", to: &result)
+        return result
+    }
+
+    private func heading(_ field: DirectorySort, _ title: String) -> some View {
+        let arrow = sort.field == field ? (sort.ascending ? " ↑" : " ↓") : ""
+        return Button(title + arrow) { sort.select(field) }.buttonStyle(.plain)
+    }
+
     private func line(_ row: DirectoryAnalysis.Row) -> some View {
         let folder = row.kind == .folder
         let review = direction == .all && row.allocated.map { row.delta > $0 } == true
         let canOpen = folder && row.allocated != nil
-        return HStack(spacing: zoom.points(4)) {
-            Button {
-                if row.expanded != nil { toggle(row.id) }
-                else if canOpen { open(row.path) }
-            } label: {
-                HStack(spacing: zoom.points(4)) {
-                    Image(systemName: row.expanded == true ? "chevron.down" : "chevron.right")
-                        .font(zoom.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                        .frame(width: zoom.points(11)).opacity(row.expanded == nil ? 0 : 1)
-                    Image(systemName: symbol(row)).frame(width: zoom.points(14))
-                        .foregroundStyle(folder ? Color.yellow : Color.secondary)
-                    Text(verbatim: name(row)).truncationMode(.middle)
-                        .foregroundStyle(folder ? Color.primary : Color.secondary)
-                    Spacer(minLength: 0)
+        let files = row.kind == .files
+        return VStack(spacing: zoom.points(2)) {
+            HStack(spacing: zoom.points(4)) {
+                Button {
+                    if (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.option) && (canOpen || files) {
+                        showFiles(row.path)
+                    } else if row.expanded != nil { toggle(row.id) }
+                    else if canOpen { open(row.path) }
+                    else if files { showFiles(row.path) }
+                } label: {
+                    HStack(spacing: zoom.points(4)) {
+                        Image(systemName: row.expanded == true ? "chevron.down" : "chevron.right")
+                            .font(zoom.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                            .frame(width: zoom.points(11)).opacity(row.expanded == nil ? 0 : 1)
+                        Image(systemName: symbol(row)).frame(width: zoom.points(14))
+                            .foregroundStyle(folder ? Color.yellow : Color.secondary)
+                        Text(verbatim: name(row)).truncationMode(.middle)
+                            .foregroundStyle(folder ? Color.primary : Color.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .disabled(row.expanded == nil && !canOpen && !files)
+                .accessibilityValue(row.expanded.map { language.text($0 ? "已展开" : "已折叠") } ?? "")
+                .padding(.leading, zoom.points(CGFloat(min(row.level, 6)) * 10))
+                if review {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        .accessibilityLabel(language.text("待核对"))
+                        .help(language.text("增长超过当前占用。请核对所选时段的记录是否完整，或等待索引更新。"))
+                }
+                Text(row.allocated.map { language.bytes($0) } ?? (folder ? "—" : ""))
+                    .foregroundStyle(.secondary).frame(width: zoom.points(72), alignment: .trailing)
+                Text(amount(row.delta)).foregroundStyle(MetricView.changeTint(row.delta))
+                    .frame(width: zoom.points(78), alignment: .trailing)
+                Button { open(row.path) } label: {
+                    Image(systemName: "arrow.right.circle").frame(width: zoom.points(16))
+                }
+                .buttonStyle(.plain).foregroundStyle(.secondary).opacity(canOpen ? 1 : 0)
+                .disabled(!canOpen).accessibilityHidden(!canOpen)
+                .help(language.text("进入目录"))
             }
-            .buttonStyle(.plain)
-            .disabled(row.expanded == nil && !canOpen)
-            .accessibilityValue(row.expanded.map { language.text($0 ? "已展开" : "已折叠") } ?? "")
-            .padding(.leading, zoom.points(CGFloat(min(row.level, 6)) * 10))
-            if review {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    .accessibilityLabel(language.text("待核对"))
-                    .help(language.text("增长超过当前占用。请核对所选时段的记录是否完整，或等待索引更新。"))
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2).fill(.quaternary.opacity(0.2))
+                    if let allocated = row.allocated {
+                        RoundedRectangle(cornerRadius: 2).fill(.blue.opacity(0.65))
+                            .frame(width: geometry.size.width * min(1, Double(allocated) / Double(total)))
+                        if row.delta != 0 && !review {
+                            RoundedRectangle(cornerRadius: 2).fill(MetricView.changeTint(row.delta))
+                                .frame(width: geometry.size.width * min(0.2, Double(row.delta.magnitude) / Double(max(1, allocated))))
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                    }
+                }
             }
-            Text(row.allocated.map { language.bytes($0) } ?? (folder ? "—" : ""))
-                .foregroundStyle(.secondary).frame(width: zoom.points(72), alignment: .trailing)
-            Text(amount(row.delta)).foregroundStyle(MetricView.changeTint(row.delta))
-                .frame(width: zoom.points(78), alignment: .trailing)
-            Button { open(row.path) } label: {
-                Image(systemName: "arrow.right.circle").frame(width: zoom.points(16))
-            }
-            .buttonStyle(.plain).foregroundStyle(.secondary).opacity(canOpen ? 1 : 0)
-            .disabled(!canOpen).accessibilityHidden(!canOpen)
-            .help(language.text("进入目录"))
+            .frame(height: zoom.points(3))
         }
-        .frame(minHeight: zoom.points(25))
-        .background(row.level == 0 ? Color.primary.opacity(0.035) : .clear)
+        .padding(.vertical, zoom.points(4))
+        .contextMenu {
+            if canOpen || files {
+                Button(language.text("查看文件列表")) { showFiles(row.path) }
+            }
+        }
         .help(row.path + (row.kind == .unknown ? "\n" + language.text("历史明细不足，仅能确定这部分净变化。") : ""))
     }
 
     var body: some View {
-        VStack(spacing: zoom.points(4)) {
+        let visibleRows = rows
+        return VStack(spacing: zoom.points(4)) {
             HStack(spacing: zoom.points(8)) {
                 metric("增长", page.growth)
                 metric("缩小", page.shrinkage)
@@ -211,7 +283,7 @@ struct AnalysisTable: View {
                     .help(language.text("自动模式优先保留同级目录。选择展开层级可重置手动展开状态。"))
                     if page.rows.count > 20 {
                         Button {
-                            if let first = page.rows.first { proxy.scrollTo(first.id, anchor: .top) }
+                            if let first = visibleRows.first { proxy.scrollTo(first.id, anchor: .top) }
                         } label: {
                             Image(systemName: "arrow.up.to.line")
                         }
@@ -219,22 +291,26 @@ struct AnalysisTable: View {
                         .help(language.text("返回顶部"))
                         .accessibilityLabel(language.text("返回顶部"))
                     }
-                    Spacer(minLength: 0)
-                    Text(language.text("当前占用")).frame(width: zoom.points(72), alignment: .trailing)
-                    Text(language.text(direction == .all ? "净变化" : direction.label))
+                    heading(.name, language.text("名称")).frame(maxWidth: .infinity, alignment: .leading)
+                    heading(.allocated, language.text("当前占用")).frame(width: zoom.points(72), alignment: .trailing)
+                    heading(.change, language.text(direction == .all ? "净变化" : direction.label))
                         .frame(width: zoom.points(78), alignment: .trailing)
                     Color.clear.frame(width: zoom.points(16), height: 1)
                 }
+                .frame(height: zoom.points(24))
+                .background(.quaternary.opacity(0.12))
                 .foregroundStyle(.secondary)
-                Divider()
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(page.rows) { row in line(row) }
+                        ForEach(visibleRows) { row in line(row) }
                         if page.truncated {
                             if atLimit { Text(language.text("请进入子目录继续查看")).foregroundStyle(.secondary) }
                             else { Button(language.text("显示更多"), action: more).buttonStyle(.borderless) }
                         }
                     }
+                    .modifier(RapidScrollTracking(enabled: true, state: scroll,
+                                                  rows: visibleRows.map(\.id), proxy: proxy,
+                                                  directory: directory, pending: $pending))
                 }
                 .overlay {
                     if page.rows.isEmpty { Text(language.text("此筛选下暂无变化")).foregroundStyle(.secondary) }
@@ -244,5 +320,12 @@ struct AnalysisTable: View {
         }
         .font(zoom.caption2.monospacedDigit())
         .lineLimit(1).minimumScaleFactor(0.8)
+    }
+}
+
+private extension BinaryInteger {
+    func compareBytes(_ other: Self) -> ComparisonResult {
+        if self == other { return .orderedSame }
+        return self < other ? .orderedAscending : .orderedDescending
     }
 }

@@ -78,13 +78,15 @@ final class ActivitySegment: @unchecked Sendable {
             return id
         }
 
-        func walk(from path: String, cancellable: Bool = false, _ visit: (Int, String, Node) -> Void) {
+        func walk(from path: String, cancellable: Bool = false,
+                  descend: (String) -> Bool = { _ in true }, _ visit: (Int, String, Node) -> Void) {
             guard let root = find(path) else { return }
             var stack = [(root, path)]
             while let (id, key) = stack.popLast() {
                 if cancellable && Task.isCancelled { return }
                 let row = nodes[id]
                 visit(id, key, row)
+                guard descend(key) else { continue }
                 for child in row.first..<(row.first + row.count) {
                     stack.append((child, spellings[child] ?? PathRules.join(key, nodes[child].name)))
                 }

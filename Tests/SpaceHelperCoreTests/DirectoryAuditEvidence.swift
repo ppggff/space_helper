@@ -63,14 +63,14 @@ struct DirectoryAuditEvidence {
          history: ActivityArchive, selected: [ActivityBucket], unavailable: Set<String>,
          ledgerSince: Date? = nil) {
         excess = delta - indexed
-        restricted = selected.reduce(0) { $0 + scope.value($1.sources[ActivitySource.restricted.rawValue] ?? [:]) }
+        restricted = selected.reduce(0) { $0 + scope.value($1.expanded().sources[ActivitySource.restricted.rawValue] ?? [:]) }
         affectedByCoverage = unavailable.contains(where: scope.intersects)
         let end = Int(checkpoint.timeIntervalSince1970) / 60
         let minute = history.minutes[end]
-        boundary = history.saved > checkpoint ? scope.value(minute?.paths ?? [:]) : 0
+        boundary = history.saved > checkpoint ? scope.value(minute?.expanded().paths ?? [:]) : 0
         later = history.minutes.reduce(0) { sum, pair in
             guard pair.key > end, pair.key <= Int(history.saved.timeIntervalSince1970) / 60 else { return sum }
-            return sum + scope.value(pair.value.paths)
+            return sum + scope.value(pair.value.expanded().paths)
         }
         let lastGap = history.gaps.filter { $0.end > from && $0.start <= history.saved }
             .map(\.start).max()
@@ -84,13 +84,13 @@ struct DirectoryAuditEvidence {
             let stop = Int(cutoff.timeIntervalSince1970 / 3600)
             let hours = history.hours.reduce(Int64(0)) { sum, pair in
                 guard pair.key >= first && pair.key < stop else { return sum }
-                return sum + scope.value(pair.value.paths)
+                return sum + scope.value(pair.value.expanded().paths)
             }
             return history.minutes.reduce(hours) { sum, pair in
                 guard pair.key / 60 < first || pair.key / 60 >= stop,
                       Double(pair.key * 60) >= from.timeIntervalSince1970,
                       Double((pair.key + 1) * 60) <= cutoff.timeIntervalSince1970 else { return sum }
-                return sum + scope.value(pair.value.paths)
+                return sum + scope.value(pair.value.expanded().paths)
             }
         }
         beforeLedger = earlier(ledgerSince)

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Compare two naturally saved checkpoints without requesting a save or scan."""
 import argparse
+import json
+import shutil
 import os
 from datetime import datetime
 from pathlib import Path
@@ -9,10 +11,29 @@ import tempfile
 import time
 
 
+def segment_ids(document):
+    identifiers = set()
+    pending = [document.get("activity")]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            part = value.get("segment")
+            if isinstance(part, str):
+                if len(part) != 64 or any(c not in "0123456789abcdef" for c in part):
+                    raise ValueError("Invalid activity segment identifier")
+                identifiers.add(part)
+            pending.extend(item for item in value.values() if isinstance(item, (dict, list)))
+        elif isinstance(value, list):
+            pending.extend(item for item in value if isinstance(item, (dict, list)))
+    return identifiers
+
+
 def capture(index, folder, label, earliest, deadline):
     base = index.with_suffix(".activity.json")
     recent = base.with_suffix(".json.recent")
     files = [index, index.with_suffix(".shidx.delta"), base, recent]
+    segments = base.with_suffix(".json.segments")
+    copied_segments = folder / (label + ".activity.json.segments")
 
     def stamps():
         def stamp(path):
@@ -36,7 +57,21 @@ def capture(index, folder, label, earliest, deadline):
                             subprocess.run(["/bin/cp", "-c", path, target], check=True)
                         elif target.exists():
                             target.unlink()
-                except subprocess.CalledProcessError:
+                    if segments.is_dir():
+                        copied_segments.mkdir(exist_ok=True)
+                        with (folder / (label + ".activity.json")).open("rb") as stream:
+                            document = json.load(stream)
+                        identifiers = segment_ids(document)
+                        tail = folder / (label + ".activity.json.recent")
+                        if document.get("baseID") and tail.is_file():
+                            with tail.open("rb") as stream:
+                                overlay = json.load(stream)
+                            if overlay.get("baseID") == document["baseID"]:
+                                identifiers.update(segment_ids(overlay))
+                        for part in identifiers:
+                            name = "space-v2-" + part + ".shb"
+                            shutil.copyfile(segments / name, copied_segments / name)
+                except (subprocess.CalledProcessError, FileNotFoundError):
                     if stamps() == before:
                         raise
                 if stamps() == before:

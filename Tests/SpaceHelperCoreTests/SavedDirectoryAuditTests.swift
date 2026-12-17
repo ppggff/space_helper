@@ -65,7 +65,8 @@ final class SavedDirectoryAuditTests: XCTestCase {
         let end = Int(b.savedAt.timeIntervalSince1970) / 60
         guard end > start + 1 else { return XCTFail("No complete minute between snapshots") }
         var edge = Set<String>(), restricted = Set<String>(), recorded = [String: Int64]()
-        for (minute, bucket) in history.minutes where (start...end).contains(minute) {
+        for (minute, stored) in history.minutes where (start...end).contains(minute) {
+            let bucket = stored.expanded()
             if minute == start || minute == end {
                 edge.formUnion(bucket.paths.keys)
             } else {
@@ -115,7 +116,7 @@ final class SavedDirectoryAuditTests: XCTestCase {
                 mismatches += 1
                 if mismatches <= 10 {
                     let detail = history.minutes.keys.sorted().filter { (start...end).contains($0) }.compactMap { minute -> String? in
-                        guard let bucket = history.minutes[minute], let value = bucket.paths[key] else { return nil }
+                        guard let bucket = history.minutes[minute]?.expanded(), let value = bucket.paths[key] else { return nil }
                         let sources = bucket.sources.keys.filter { bucket.sources[$0]?[key] != nil }.sorted()
                         return "\(minute - start):\(value) \(sources)"
                     }

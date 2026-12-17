@@ -47,6 +47,14 @@ final class ActivityStorageTests: XCTestCase {
         for (hour, slices) in before { try compare(slices, after[hour] ?? [:]) }
         let old = restore(a), new = restore(b)
         for path in paths {
+            for hours in [1.0, 6, 12, 24] {
+                let options = AnalysisOptions()
+                let left = try old.analysis(directory: path, interval: hours * 3600, now: a.saved,
+                                            minimum: 1, options: options)
+                let right = try new.analysis(directory: path, interval: hours * 3600, now: b.saved,
+                                             minimum: 1, options: options)
+                XCTAssertTrue(left == right, "rapid changes differ after compression at \(hours)h")
+            }
             let first = old.chartHistory(directory: path, now: a.saved)
             let second = new.chartHistory(directory: path, now: b.saved)
             XCTAssertTrue(first.points == second.points, "pan series changed")

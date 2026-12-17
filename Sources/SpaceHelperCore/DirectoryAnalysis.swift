@@ -180,36 +180,51 @@ extension SpaceActivity {
             var branch: AnalysisBranch
             var net: Int64 = 0
             var directory = false
-            var folded: Bool?
             var positive: Int64 = 0
             var negative: Int64 = 0
         }
         var nodes = [Node(parent: -1, branch: AnalysisBranch(path: directory), net: report.net, directory: true)]
         var indices = [String: Int]()
+        var folded = Set<String>()
         let hidden = blocked.contains { PathRules.contains(directory, under: $0) }
         for bucket in buckets where !hidden {
             try Task.checkCancellation()
-            var stack = [(0, bucket.children(of: directory))]
-            var visited = 0
-            while let (parent, items) = stack.popLast() {
-                for path in items {
-                    let id: Int
-                    if let existing = indices[path] {
-                        id = existing
-                    } else {
-                        id = nodes.count
-                        indices[path] = id
-                        nodes.append(Node(parent: parent, branch: AnalysisBranch(path: path)))
-                    }
-                    visited += 1
-                    if visited.isMultiple(of: 1024) { try Task.checkCancellation() }
-                    nodes[id].net += bucket.paths[path] ?? 0
-                    let descendants = bucket.children(of: path)
-                    if !descendants.isEmpty {
-                        nodes[id].directory = true
-                        if !blocked.contains(path) { stack.append((id, descendants)) }
-                    } else if bucket.owners.contains(path) {
-                        nodes[id].directory = true
+            func accumulate(_ path: String, parent: Int, delta: Int64, directory: Bool) -> Int {
+                let id: Int
+                if let existing = indices[path] {
+                    id = existing
+                } else {
+                    id = nodes.count
+                    indices[path] = id
+                    nodes.append(Node(parent: parent, branch: AnalysisBranch(path: path)))
+                }
+                nodes[id].net += delta
+                nodes[id].directory = nodes[id].directory || directory
+                return id
+            }
+            if let cold = bucket.cold {
+                let tree = cold.tree()
+                tree.walk(from: directory, cancellable: true, descend: { !blocked.contains($0) }) { _, path, row in
+                    if row.flags & 4 != 0 { folded.insert(path) }
+                    guard path != directory, row.flags & 8 != 0,
+                          let parent = PathRules.parentOfNormalizedPath(path) else { return }
+                    let hasChildren = (row.first..<(row.first + row.count)).contains { tree.nodes[$0].flags & 8 != 0 }
+                    _ = accumulate(path, parent: indices[parent] ?? 0, delta: row.bytes,
+                                   directory: hasChildren || row.flags & 2 != 0)
+                }
+                try Task.checkCancellation()
+            } else {
+                folded.formUnion(bucket.folded)
+                var stack = [(0, bucket.children(of: directory))]
+                var visited = 0
+                while let (parent, items) = stack.popLast() {
+                    for path in items {
+                        visited += 1
+                        if visited.isMultiple(of: 1024) { try Task.checkCancellation() }
+                        let descendants = bucket.children(of: path)
+                        let id = accumulate(path, parent: parent, delta: bucket.paths[path] ?? 0,
+                                            directory: !descendants.isEmpty || bucket.owners.contains(path))
+                        if !descendants.isEmpty && !blocked.contains(path) { stack.append((id, descendants)) }
                     }
                 }
             }
@@ -220,13 +235,7 @@ extension SpaceActivity {
         while var node = nodes.popLast() {
             if nodes.count.isMultiple(of: 1024) { try Task.checkCancellation() }
             if !node.directory {
-                if nodes[node.parent].folded == nil {
-                    // Even a net-zero fold can leave no path in that bucket.
-                    // Only parents with direct file evidence need this check.
-                    let parent = nodes[node.parent].branch.path
-                    nodes[node.parent].folded = buckets.contains { $0.folded.contains(parent) }
-                }
-                if nodes[node.parent].folded == false {
+                if !folded.contains(nodes[node.parent].branch.path) {
                     if node.net > 0 { nodes[node.parent].positive += node.net }
                     else { nodes[node.parent].negative += node.net }
                 }

@@ -620,23 +620,6 @@ struct SettingsView: View {
             ))
             switchRow("启动时显示主窗口", isOn: $catalog.showWindowAtLaunch)
             Divider()
-            settingRow("快速变化定位深度") {
-                Picker(language.text("快速变化定位深度"), selection: $catalog.dashboardView.rapidChangeDepth) {
-                    Text(RapidDepth.smart.label(language)).tag(RapidDepth.smart)
-                    Text(RapidDepth.deepest.label(language)).tag(RapidDepth.deepest)
-                    Divider()
-                    ForEach(RapidDepth.allCases.filter { $0.limit != nil }, id: \.self) { depth in
-                        Text(depth.label(language)).tag(depth)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
-                .accessibilityIdentifier("rapid-change-depth")
-            }
-            Text(language.text("智能模式合并分散的小项。最深模式保留达标的最深目录。限制层级从当前目录的下一层开始计算。"))
-                .font(zoom.formDetail).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Divider()
             switchRow("实时变化图使用稳定纵轴", isOn: $catalog.dashboardView.stableTrendAxis)
                 .accessibilityIdentifier("stable-trend-axis")
             Text(language.text("点击图表左下角的「纵轴」设置初始范围。超出范围时立即调整，波动持续变小 30 秒后收窄。"))
