@@ -1,0 +1,309 @@
+import Foundation
+
+package struct AnalysisOptions: Codable, Equatable, Sendable {
+    package enum Direction: String, Codable, Sendable { case all, growth, shrinkage }
+    package enum Expansion: String, Codable, Sendable, CaseIterable { case automatic, top, expanded }
+    package var expansion: Expansion = .automatic
+    package var pinnedDepth: Int?
+    package var direction: Direction
+    package var toggled: Set<String>
+    package var limit: Int
+    package var reuse = false
+
+    package init(direction: Direction = .all, toggled: Set<String> = [], limit: Int = 600) {
+        self.direction = direction
+        self.toggled = toggled
+        self.limit = limit
+    }
+}
+
+package struct DirectoryAnalysis: Codable, Equatable, Sendable {
+    package enum Kind: String, Codable, Sendable {
+        case folder, files, otherGrowth, otherShrinkage, unknown
+    }
+    package struct Row: Identifiable, Codable, Equatable, Sendable {
+        package let id: String
+        package let path: String
+        package let kind: Kind
+        package let level: Int
+        package let delta: Int64
+        package let expanded: Bool?
+        package var allocated: Int64?
+    }
+    package let growth: Int64
+    package let shrinkage: Int64
+    package let unknown: Int64
+    package let net: Int64
+    package var rows: [Row]
+    package let truncated: Bool
+    package let initialDepth: Int
+}
+
+private struct AnalysisBranch: Sendable {
+    let path: String
+    var kind: DirectoryAnalysis.Kind = .folder
+    var children = [AnalysisBranch]()
+    var up: Int64 = 0
+    var down: Int64 = 0
+    var unknown: Int64 = 0
+    var hasUnknown = false
+    var peak: UInt64 = 0
+
+    func amount(_ direction: AnalysisOptions.Direction) -> Int64 {
+        switch direction {
+        case .all: up + down + unknown
+        case .growth: up
+        case .shrinkage: down
+        }
+    }
+
+    mutating func append(_ child: AnalysisBranch) {
+        children.append(child)
+        up += child.up
+        down += child.down
+        unknown += child.unknown
+        hasUnknown = hasUnknown || child.hasUnknown
+        peak = max(peak, child.peak)
+    }
+}
+
+/// Retain one outline briefly for interactive regrouping. No history bucket
+/// or index is held alive by the cache. Background refreshes always read anew.
+package final class AnalysisCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var history: SpaceActivity?
+    private var token = UUID()
+    private var interval: TimeInterval?
+    private var blocked = Set<String>()
+    private var tree: AnalysisBranch?
+    package init() {}
+
+    fileprivate func read(_ activity: SpaceActivity, directory: String, interval: TimeInterval?,
+                          blocked: Set<String>) -> AnalysisBranch? {
+        lock.withLock {
+            guard history === activity, self.interval == interval, self.blocked == blocked,
+                  tree?.path == directory else { return nil }
+            return tree
+        }
+    }
+
+    fileprivate func save(_ root: AnalysisBranch, history: SpaceActivity, interval: TimeInterval?,
+                          blocked: Set<String>) {
+        let id = UUID()
+        lock.withLock {
+            token = id
+            self.history = history
+            self.interval = interval
+            self.blocked = blocked
+            tree = root
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self else { return }
+            self.lock.withLock {
+                if self.token == id { self.tree = nil; self.blocked = [] }
+            }
+        }
+    }
+}
+
+extension IndexStore {
+    package func analysisBlockedPaths() -> Set<String> {
+        Set(coverage.retryPaths.keys.filter { accessDenied(at: $0) })
+    }
+}
+
+extension SpaceActivity {
+    /// Read the same buckets as the normal table. Keep paths until they have
+    /// netted across the entire window, then split by sign exactly once.
+    package func analysis(directory: String, interval: TimeInterval?, now: Date, minimum: UInt64,
+                          options: AnalysisOptions, blocked: Set<String> = [],
+                          cache: AnalysisCache? = nil, reuse: Bool = false) throws -> DirectoryAnalysis {
+        let root: AnalysisBranch
+        if reuse, let hit = cache?.read(self, directory: directory, interval: interval, blocked: blocked) {
+            root = hit
+        } else {
+            root = try analysisTree(directory: directory, interval: interval, now: now, blocked: blocked)
+            try Task.checkCancellation()
+            cache?.save(root, history: self, interval: interval, blocked: blocked)
+        }
+        func layout(_ depth: Int, _ settings: AnalysisOptions) throws -> AnalysisOutline {
+            var result = AnalysisOutline(minimum: minimum, options: settings, depth: depth)
+            try result.list(root.children, parent: directory, level: 0,
+                            direction: settings.direction, groupSmall: true)
+            return result
+        }
+        let depth: Int
+        var initial: AnalysisOutline?
+        switch options.expansion {
+        case .top: depth = 0
+        case .expanded: depth = 10
+        case .automatic:
+            // Don't cut off later siblings just because the first subtree
+            // is deep. Probe without manual overrides so clicks stay local.
+            if let pinned = options.pinnedDepth, [0, 2, 10].contains(pinned), !options.toggled.isEmpty {
+                depth = pinned
+            } else {
+                var probe = options
+                probe.toggled = []
+                probe.limit = 60
+                let full = try layout(10, probe)
+                if !full.truncated {
+                    depth = 10
+                    initial = full
+                } else {
+                    let compact = try layout(2, probe)
+                    depth = compact.truncated ? 0 : 2
+                    if !compact.truncated { initial = compact }
+                }
+            }
+        }
+        let outline: AnalysisOutline
+        if let initial, options.toggled.isEmpty, initial.rows.count <= options.limit {
+            outline = initial
+        } else {
+            outline = try layout(depth, options)
+        }
+        return DirectoryAnalysis(growth: root.up, shrinkage: root.down, unknown: root.unknown, net: root.amount(.all),
+                                 rows: outline.rows, truncated: outline.truncated, initialDepth: depth)
+    }
+
+    private func analysisTree(directory: String, interval: TimeInterval?, now: Date,
+                              blocked: Set<String>) throws -> AnalysisBranch {
+        var buckets = [ActivityBucket]()
+        let report = readReport(directory: directory, interval: interval, summaryOnly: false,
+                                now: now, includeTrend: false) { buckets.append($0) }
+        // A path always has the same parent across buckets. Intern it once,
+        // before its children. Reverse insertion order is then a postorder
+        // without a second path walk or a dictionary of completed subtrees.
+        struct Node {
+            let parent: Int
+            var branch: AnalysisBranch
+            var net: Int64 = 0
+            var directory = false
+            var folded: Bool?
+            var positive: Int64 = 0
+            var negative: Int64 = 0
+        }
+        var nodes = [Node(parent: -1, branch: AnalysisBranch(path: directory), net: report.net, directory: true)]
+        var indices = [String: Int]()
+        let hidden = blocked.contains { PathRules.contains(directory, under: $0) }
+        for bucket in buckets where !hidden {
+            try Task.checkCancellation()
+            var stack = [(0, bucket.children(of: directory))]
+            var visited = 0
+            while let (parent, items) = stack.popLast() {
+                for path in items {
+                    let id: Int
+                    if let existing = indices[path] {
+                        id = existing
+                    } else {
+                        id = nodes.count
+                        indices[path] = id
+                        nodes.append(Node(parent: parent, branch: AnalysisBranch(path: path)))
+                    }
+                    visited += 1
+                    if visited.isMultiple(of: 1024) { try Task.checkCancellation() }
+                    nodes[id].net += bucket.paths[path] ?? 0
+                    let descendants = bucket.children(of: path)
+                    if !descendants.isEmpty {
+                        nodes[id].directory = true
+                        if !blocked.contains(path) { stack.append((id, descendants)) }
+                    } else if bucket.owners.contains(path) {
+                        nodes[id].directory = true
+                    }
+                }
+            }
+        }
+
+        // Consume each file's net once, after all minutes and hours have
+        // merged. Folding in any bucket invalidates all direct file details.
+        while var node = nodes.popLast() {
+            if nodes.count.isMultiple(of: 1024) { try Task.checkCancellation() }
+            if !node.directory {
+                if nodes[node.parent].folded == nil {
+                    // Even a net-zero fold can leave no path in that bucket.
+                    // Only parents with direct file evidence need this check.
+                    let parent = nodes[node.parent].branch.path
+                    nodes[node.parent].folded = buckets.contains { $0.folded.contains(parent) }
+                }
+                if nodes[node.parent].folded == false {
+                    if node.net > 0 { nodes[node.parent].positive += node.net }
+                    else { nodes[node.parent].negative += node.net }
+                }
+                continue
+            }
+            let key = node.branch.path
+            if node.positive > 0 {
+                node.branch.append(AnalysisBranch(path: key, kind: .files, up: node.positive, peak: node.positive.magnitude))
+            }
+            if node.negative < 0 {
+                node.branch.append(AnalysisBranch(path: key, kind: .files, down: node.negative, peak: node.negative.magnitude))
+            }
+            let residual = node.net - node.branch.amount(.all)
+            if residual != 0 {
+                node.branch.append(AnalysisBranch(path: key, kind: .unknown, unknown: residual, hasUnknown: true))
+            }
+            node.branch.peak = max(node.branch.peak, node.net.magnitude)
+            if node.parent < 0 { return node.branch }
+            if node.branch.peak > 0 || node.branch.hasUnknown {
+                nodes[node.parent].branch.append(node.branch)
+            }
+        }
+        preconditionFailure("Missing analysis root")
+    }
+}
+
+private struct AnalysisOutline {
+    typealias Direction = AnalysisOptions.Direction
+    let minimum: UInt64
+    let options: AnalysisOptions
+    let depth: Int
+    var rows = [DirectoryAnalysis.Row]()
+    var truncated = false
+
+    mutating func list(_ children: [AnalysisBranch], parent: String, level: Int,
+                       direction: Direction, groupSmall: Bool) throws {
+        try Task.checkCancellation()
+        var visible = [AnalysisBranch]()
+        var unknown: Int64 = 0
+        var up = AnalysisBranch(path: parent, kind: .otherGrowth)
+        var down = AnalysisBranch(path: parent, kind: .otherShrinkage)
+        for child in children {
+            if direction != .all && child.amount(direction) == 0 { continue }
+            if child.kind == .unknown {
+                unknown += child.unknown
+            } else if groupSmall && child.peak < minimum {
+                if direction == .all { unknown += child.unknown }
+                if direction != .shrinkage && child.up > 0 { up.append(child) }
+                if direction != .growth && child.down < 0 { down.append(child) }
+            } else { visible.append(child) }
+        }
+        visible.sort {
+            let a = max($0.peak, $0.unknown.magnitude), b = max($1.peak, $1.unknown.magnitude)
+            if a != b { return a > b }
+            if $0.path != $1.path { return $0.path < $1.path }
+            return $0.amount(direction) > $1.amount(direction)
+        }
+        if !up.children.isEmpty { visible.append(up) }
+        if !down.children.isEmpty { visible.append(down) }
+        if unknown != 0 {
+            visible.append(AnalysisBranch(path: parent, kind: .unknown, unknown: unknown, hasUnknown: true))
+        }
+        for item in visible {
+            if rows.count >= options.limit { truncated = true; return }
+            let group = item.kind == .otherGrowth || item.kind == .otherShrinkage
+            let side: Direction = group ? (item.kind == .otherGrowth ? .growth : .shrinkage) : direction
+            let amount = item.amount(side)
+            let sign = item.kind == .files && amount < 0 ? "-" : ""
+            let id = item.kind.rawValue + sign + ":" + side.rawValue + ":" + item.path
+            let leaf = item.children.isEmpty || (item.children.count == 1 && item.children[0].kind == .files && !group)
+            let open = (!group && groupSmall && level < depth) != options.toggled.contains(id)
+            rows.append(.init(id: id, path: item.path, kind: item.kind, level: level,
+                              delta: amount, expanded: leaf ? nil : open))
+            if !leaf && open {
+                try list(item.children, parent: item.path, level: level + 1, direction: side, groupSmall: !group)
+                if truncated { return }
+            }
+        }
+    }
+}

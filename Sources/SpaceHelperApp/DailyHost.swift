@@ -233,6 +233,14 @@ final class DailyHost {
                   let direction = request.rapidDirection,
                   ChangeInterval.allCases.contains(where: { $0.seconds == request.interval })
             else { throw ServiceFailure.invalid }
+            if let options = request.analysisOptions {
+                guard (1...50_000).contains(options.limit), options.toggled.count <= 50_000 else {
+                    throw ServiceFailure.invalid
+                }
+                response.analysis = try await model.analysisPage(directory: path, interval: request.interval,
+                    threshold: minimum, options: options, samples: restrictedEnabled ? restricted.samples : nil)
+                return response
+            }
             response.rapid = try await model.rapidPage(directory: path, interval: request.interval,
                                                        threshold: minimum, direction: direction, depth: request.rapidDepth ?? .smart,
                                                        samples: restrictedEnabled ? restricted.samples : nil)

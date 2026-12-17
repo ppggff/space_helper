@@ -370,6 +370,7 @@ final class IndexViewModel {
     private var calibrationJournal = CalibrationJournal()
     private var lastAutomaticLocalCalibration = Date.distantPast
     private var activity: SpaceActivity?
+    private var analysisCache = AnalysisCache()
     private var changeMetricsTask: Task<Void, Never>?
     private(set) var lastReportDate: Date?
     private(set) var activitySources: [String: Int64] = [:]
@@ -1869,6 +1870,7 @@ final class IndexViewModel {
         historyGeneration &+= 1
         let current = historyURL ?? snapshotURLOverride.map(ChangeHistoryStore.activityURL(for:))
         let legacy = legacyHistoryURL ?? snapshotURLOverride.map(ChangeHistoryStore.legacyURL(for:))
+        analysisCache = AnalysisCache()
         activity?.clear()
         historyWriter = ChangeHistoryStore.Writer()
         observedHistoryRevision = activity?.persistenceRevision ?? 0
@@ -2335,6 +2337,9 @@ enum SelfTest {
         let a = SearchResult(metadata: directory.replacing(path: "/a/z", name: "z"), totals: source[1].totals)
         let b = SearchResult(metadata: directory.replacing(path: "/b/a", name: "a"), totals: source[2].totals)
         let rapid = RapidChangePage(rows: [b, a], changes: [a.id: -200, b.id: 100])
+        guard b.rapidGrowthNeedsReview(3), !b.rapidGrowthNeedsReview(2),
+              !a.rapidGrowthNeedsReview(-200), !SearchResult(metadata: a.metadata, totals: nil).rapidGrowthNeedsReview(1)
+        else { throw Failure("Rapid growth review must require a known size below a positive change") }
         guard rapid.growth == 100, rapid.shrinkage == -200, rapid.listed == -100,
               rapid.ordered(by: .init()).rows == [a, b],
               rapid.ordered(by: .init(field: .name, ascending: true)).rows == [a, b],
@@ -3878,6 +3883,40 @@ extension IndexViewModel {
         return response
     }
 
+    func analysisPage(directory: String, interval: TimeInterval?, threshold: RapidChangeThreshold,
+                      options: AnalysisOptions, samples: [RestrictedRoot: TreeSize]? = nil) async throws -> DirectoryAnalysis {
+        if let id = connectedID {
+            let reply = try await DailyConnection.send(.init(op: .rapid, id: id, directory: directory, interval: interval,
+                rapidMinimumMB: threshold.rawValue, rapidDirection: .all, analysisOptions: options))
+            guard reply.root == rootPath, let page = reply.analysis else { throw ServiceFailure.busy }
+            return page
+        }
+        guard let controller, let activity else { throw ServiceFailure.busy }
+        let now = stoppedAt ?? Date()
+        let exclusions = configuredExcludedPaths
+        let cache = analysisCache
+        let work = Task.detached(priority: .userInitiated) {
+            let blocked = controller.withPresentationStore { $0.analysisBlockedPaths() }
+            var result = try activity.analysis(directory: directory, interval: interval, now: now,
+                minimum: threshold.bytes, options: options, blocked: blocked, cache: cache, reuse: options.reuse)
+            try Task.checkCancellation()
+            let paths = Set(result.rows.compactMap { $0.kind == .folder ? $0.path : nil })
+            let sizes = controller.withPresentationStore { store -> [String: Int64] in
+                guard blocked == store.analysisBlockedPaths() else { return [:] }
+                var rows = store.activityDirectoryRows(paths)
+                if let samples, !samples.isEmpty, !rows.isEmpty {
+                    rows = Overlay(store: store, samples: samples, excluding: exclusions).rows(rows, store: store)
+                }
+                return Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.displayAllocatedSize) })
+            }
+            for i in result.rows.indices where result.rows[i].kind == .folder {
+                result.rows[i].allocated = sizes[result.rows[i].path]
+            }
+            return result
+        }
+        return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+    }
+
     // Only the visible Rapid Changes panel asks for this result. The regular
     // page, charts and directory summaries remain single-level queries.
     func rapidPage(directory: String, interval: TimeInterval?, threshold: RapidChangeThreshold,
@@ -3896,21 +3935,15 @@ extension IndexViewModel {
             let window = activity.directoryWindow(directory: directory, interval: interval, now: now)
             try Task.checkCancellation()
             return controller.withPresentationStore { store -> RapidChangePage in
-                let located = window.locate(in: store, minimum: threshold.bytes, smart: depth == .smart,
-                                            maxDepth: depth.limit)
-                let entries = located.filter { direction.includes($0.value.delta) }
+                let resolved = window.resolvedRows(in: store, minimum: threshold.bytes, smart: depth == .smart,
+                                                   maxDepth: depth.limit) { rows in
+                    guard let samples, !samples.isEmpty, !rows.isEmpty else { return rows }
+                    return Overlay(store: store, samples: samples, excluding: exclusions).rows(rows, store: store)
+                }
+                let entries = resolved.entries.filter { direction.includes($0.value.delta) }
                 let deltas = entries.mapValues(\.delta)
                 let other = Set(entries.compactMap { $0.value.remainder ? $0.key : nil })
-                var rows = store.activityDirectoryRows(deltas.keys)
-                if let samples, !samples.isEmpty, !rows.isEmpty {
-                    let overlay = Overlay(store: store, samples: samples, excluding: exclusions)
-                    rows = overlay.rows(rows, store: store)
-                }
-                // Apply restricted overlays only to whole directories. A remainder
-                // must not inherit the parent's complete sizes and file count.
-                for i in rows.indices where other.contains(rows[i].id) {
-                    rows[i] = SearchResult(metadata: rows[i].metadata, totals: entries[rows[i].id]?.remainingTotals)
-                }
+                let rows = resolved.rows.filter { entries[$0.id] != nil }
                 return RapidChangePage(rows: rows, changes: deltas, other: other, net: window.net)
             }
         }

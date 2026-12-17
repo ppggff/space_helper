@@ -2,7 +2,7 @@ import SwiftUI
 import SpaceHelperCore
 
 enum DirectoryTableMode: String, Codable {
-    case contents, rapidChanges
+    case contents, rapidChanges, analysis
 }
 
 struct RapidChangeSort: Codable, Equatable {
@@ -78,6 +78,13 @@ struct RapidFileVisit {
     let topRow: String?
     let openedRow: String
     var rowFraction: CGFloat = 0
+}
+
+extension SearchResult {
+    func rapidGrowthNeedsReview(_ delta: Int64) -> Bool {
+        guard delta > 0, let totals else { return false }
+        return delta > totals.allocatedSize
+    }
 }
 
 struct RapidChangePage: Codable, Sendable, Equatable {
