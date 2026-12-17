@@ -59,6 +59,30 @@ final class DirectoryAnalysisTests: XCTestCase {
         }
     }
 
+    func testStrictThresholdFiltersSmallGroupsAndKeepsMatchingDescendants() throws {
+        let history = fixture()
+        let cache = AnalysisCache()
+        var options = AnalysisOptions()
+        options.meetsMinimumOnly = true
+        func page(_ minimum: UInt64) throws -> DirectoryAnalysis {
+            try history.analysis(directory: "/r", interval: nil, now: now, minimum: minimum,
+                                 options: options, cache: cache, reuse: true)
+        }
+
+        let at150 = try page(150)
+        XCTAssertEqual(at150.net, 30)
+        XCTAssertEqual(at150.growth, 340)
+        XCTAssertEqual(at150.rows.map(\.path), ["/r/Developer", "/r/Developer/Simulator", "/r/Developer/Xcode"])
+        XCTAssertEqual(at150.rows.first?.delta, 0)
+        XCTAssertTrue(try page(151).rows.isEmpty)
+
+        options.direction = .growth
+        let growth = try page(100)
+        XCTAssertTrue(growth.rows.contains { $0.path == "/r/Caches/Chrome" && $0.delta == 100 })
+        XCTAssertFalse(growth.rows.contains { $0.path == "/r/Caches/Safari" })
+        XCTAssertTrue(growth.rows.allSatisfy { $0.delta >= 100 && $0.kind == .folder })
+    }
+
     func testOppositeSmallItemsAndRepeatedWrites() throws {
         let history = SpaceActivity(root: "/r", now: now)
         history.record(["/r/a/file": 80, "/r/a/other": -12], source: .live, now: now)

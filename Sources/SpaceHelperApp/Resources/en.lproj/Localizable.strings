@@ -340,6 +340,8 @@
 "请进入子目录继续查看" = "Open a subfolder to see more.";
 "显示更多" = "Show more";
 "此筛选下暂无变化" = "No changes match this filter.";
+"没有达到门槛的变化" = "No changes meet the threshold.";
+"顶部汇总包含低于门槛的变化。列表保留达标项目及用于展开它们的上级目录。" = "Totals include changes below the threshold. The list shows matching items and their parent folders.";
 "当前目录 · 直属变化文件" = "Current folder · Changed files here";
 "剩余部分" = "Remainder";
 "待核对" = "Check growth";

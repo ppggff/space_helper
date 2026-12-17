@@ -58,6 +58,7 @@ struct DirectoryAnalysisView: View {
             guard model.windowVisible, exposed else { return }
             var query = settings
             query.reuse = true
+            query.meetsMinimumOnly = true
             switch direction {
             case .all: query.direction = .all
             case .growth: query.direction = .growth
@@ -263,7 +264,7 @@ struct AnalysisTable: View {
             }
             .padding(.horizontal, zoom.points(6))
             .padding(.vertical, zoom.points(3))
-            .help(language.text("汇总始终包含全部方向。每条路径只按时段净额计一次，无法定位的差额单独计入净变化。"))
+            .help(language.text("顶部汇总包含低于门槛的变化。列表保留达标项目及用于展开它们的上级目录。"))
             ScrollViewReader { proxy in
                 HStack(spacing: zoom.points(4)) {
                     Menu {
@@ -313,7 +314,9 @@ struct AnalysisTable: View {
                                                   directory: directory, pending: $pending))
                 }
                 .overlay {
-                    if page.rows.isEmpty { Text(language.text("此筛选下暂无变化")).foregroundStyle(.secondary) }
+                    if page.rows.isEmpty {
+                        Text(language.text("没有达到门槛的变化")).foregroundStyle(.secondary)
+                    }
                 }
                 .id(expansion)
             }

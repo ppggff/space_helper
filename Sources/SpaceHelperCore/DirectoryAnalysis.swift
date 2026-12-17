@@ -9,6 +9,8 @@ package struct AnalysisOptions: Codable, Equatable, Sendable {
     package var toggled: Set<String>
     package var limit: Int
     package var reuse = false
+    // Older clients and offline audits can still request the complete grouped breakdown.
+    package var meetsMinimumOnly: Bool?
 
     package init(direction: Direction = .all, toggled: Set<String> = [], limit: Int = 600) {
         self.direction = direction
@@ -270,6 +272,12 @@ private struct AnalysisOutline {
     var rows = [DirectoryAnalysis.Row]()
     var truncated = false
 
+    private func meetsMinimum(_ branch: AnalysisBranch, direction: Direction) -> Bool {
+        if direction == .all { return branch.peak >= minimum }
+        let amount = branch.amount(direction)
+        return amount != 0 && amount.magnitude >= minimum
+    }
+
     mutating func list(_ children: [AnalysisBranch], parent: String, level: Int,
                        direction: Direction, groupSmall: Bool) throws {
         try Task.checkCancellation()
@@ -279,9 +287,10 @@ private struct AnalysisOutline {
         var down = AnalysisBranch(path: parent, kind: .otherShrinkage)
         for child in children {
             if direction != .all && child.amount(direction) == 0 { continue }
+            if options.meetsMinimumOnly == true && !meetsMinimum(child, direction: direction) { continue }
             if child.kind == .unknown {
                 unknown += child.unknown
-            } else if groupSmall && child.peak < minimum {
+            } else if options.meetsMinimumOnly != true && groupSmall && child.peak < minimum {
                 if direction == .all { unknown += child.unknown }
                 if direction != .shrinkage && child.up > 0 { up.append(child) }
                 if direction != .growth && child.down < 0 { down.append(child) }
@@ -305,7 +314,10 @@ private struct AnalysisOutline {
             let amount = item.amount(side)
             let sign = item.kind == .files && amount < 0 ? "-" : ""
             let id = item.kind.rawValue + sign + ":" + side.rawValue + ":" + item.path
-            let leaf = item.children.isEmpty || (item.children.count == 1 && item.children[0].kind == .files && !group)
+            let hasVisibleChildren = options.meetsMinimumOnly != true ||
+                item.children.contains { meetsMinimum($0, direction: side) }
+            let leaf = !hasVisibleChildren || item.children.isEmpty ||
+                (item.children.count == 1 && item.children[0].kind == .files && !group)
             let open = (!group && groupSmall && level < depth) != options.toggled.contains(id)
             rows.append(.init(id: id, path: item.path, kind: item.kind, level: level,
                               delta: amount, expanded: leaf ? nil : open))
