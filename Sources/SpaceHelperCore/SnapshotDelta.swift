@@ -16,6 +16,7 @@ struct SnapshotDelta: Codable {
     let savedAt: Date
     let coverage: SnapshotCoverage
     let recordCount: Int
+    var checkpointID: UUID? = UUID()
 
     static let minimumBaseBytes = 1024 * 1024
     private static let magic = Data("SHDELTA1".utf8)

@@ -17,8 +17,9 @@ struct ActivityBoundaries: Codable, Sendable {
     }
     private var cache = SplitCache()
     private var pending: [Int: ActivityBucket] = [:]
+    private var unavailableHours: Set<Int>?
     private var firstCompleteHour = Int.min
-    private enum CodingKeys: CodingKey { case closed }
+    private enum CodingKeys: CodingKey { case closed, unavailableHours }
 
     mutating func resume(at hour: Int) {
         // Only the saved hour is guaranteed to have all its minutes. In
@@ -34,6 +35,23 @@ struct ActivityBoundaries: Codable, Sendable {
         pending[key] = slice
     }
 
+    mutating func postLate(_ posting: ActivityPosting, minute: Int, currentHour: Int,
+                           source: ActivitySource, limited: Bool, root: String, minuteBucket: ActivityBucket?) {
+        let hour = minute / 60
+        if var slices = closed[hour] {
+            var slice = slices[minute] ?? ActivityBucket()
+            slice.post(posting, source: source, limited: limited)
+            slice.compact(root: root, limit: 64)
+            slices[minute] = slice
+            closed[hour] = slices
+            cache = SplitCache()
+        } else if hour == currentHour, let minuteBucket {
+            finishMinute(minute, bucket: minuteBucket, root: root)
+        } else if hour >= currentHour - 24 {
+            invalidate(hour: hour)
+        }
+    }
+
     mutating func seal(before hour: Int, minutes: [Int: ActivityBucket], hours: [Int: ActivityBucket], root: String) {
         for key in closed.keys {
             for minute in closed[key]!.keys where closed[key]![minute]!.cold == nil {
@@ -41,26 +59,32 @@ struct ActivityBoundaries: Codable, Sendable {
             }
         }
         let oldest = hour - 24
+        unavailableHours = unavailableHours?.filter { $0 >= oldest }
         if closed.keys.contains(where: { $0 < oldest }) {
             closed = closed.filter { $0.key >= oldest }
             cache = SplitCache()
         }
         // Normally only the last active minute remains. Also handle a
         // checkpoint restored after sleep without a live rollover.
-        for key in Set(minutes.keys.map { $0 / 60 }) where key < hour && key >= max(oldest, firstCompleteHour) && closed[key] == nil {
+        let candidates = Set(minutes.keys.map { $0 / 60 }).union(pending.keys.map { $0 / 60 })
+        for key in candidates where key < hour && key >= max(oldest, firstCompleteHour) &&
+            closed[key] == nil && unavailableHours?.contains(key) != true {
             guard let whole = hours[key] else { continue }
-            let slices = minutes.filter { $0.key / 60 == key }
-            let net = slices.values.reduce(Int64(0)) { $0 + ($1.amount(root) ?? 0) }
-            guard net == (whole.amount(root) ?? 0) else { continue }
-            for (minute, bucket) in slices where pending[minute] == nil {
+            for (minute, bucket) in minutes where minute / 60 == key {
                 finishMinute(minute, bucket: bucket, root: root)
             }
-            closed[key] = pending.filter { $0.key / 60 == key }
+            let slices = pending.filter { $0.key / 60 == key }
+            let net = slices.values.reduce(Int64(0)) { $0 + ($1.amount(root) ?? 0) }
+            guard net == (whole.amount(root) ?? 0) else { continue }
+            closed[key] = slices
         }
         pending = pending.filter { $0.key / 60 == hour }
     }
 
     mutating func invalidate(hour: Int) {
+        if unavailableHours == nil { unavailableHours = [] }
+        unavailableHours?.insert(hour)
+        pending = pending.filter { $0.key / 60 != hour }
         if closed.removeValue(forKey: hour) != nil { cache = SplitCache() }
     }
 

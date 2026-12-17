@@ -50,12 +50,18 @@ package final class MonitoringEngine {
         activity = SpaceActivity(root: root)
         journal = [FSEventsWatcher.volumeUUID(for: root) ?? "unknown"] + exclusions.sorted()
         volume = try? URL(fileURLWithPath: root).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
-        if let archive = ChangeHistoryStore.load(from: history)?.activity {
+        let opened = writer.prepare(history)
+        if let archive = opened.history?.activity {
             activity.restore(archive, scope: journal, fileSystemVolumeUUID: volume,
                              eventID: store.lastEventID, records: store.recordCount,
-                             allocated: store.totals(at: root)?.allocatedSize ?? 0)
+                             allocated: store.totals(at: root)?.allocatedSize ?? 0, indexSavedAt: saved?.savedAt,
+                             checkpointID: saved?.checkpointID)
         }
-        controller.observeActivity(activity)
+        if opened.issue != nil { activity.markHistoryUnavailable(since: opened.history?.activity?.lastSavedDate) }
+        controller.observeActivity(activity, indexSavedAt: saved?.savedAt, checkpointID: saved?.checkpointID,
+                                   baseCheckpointID: saved?.baseCheckpointID,
+                                   persistence: ChangeHistoryStore.IndexHistory(url: history, writer: writer,
+                                                                                scope: journal, volume: volume))
         do { try controller.start() }
         catch { controller.stop(); throw error }
         controller.configurePersistence(at: snapshot, options: PersistenceOptions(initialSaveDelay: 1))

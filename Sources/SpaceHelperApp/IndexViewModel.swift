@@ -41,15 +41,17 @@ private struct HistoryCheckpoint: Sendable {
     let url: URL
 
     let writer: ChangeHistoryStore.Writer
+    let writerGeneration: UInt64
 
     func save(stoppedAt: Date? = nil, periodic: Bool = false) throws {
+        guard writer.currentGeneration == writerGeneration else { return }
         let archive = controller.withStore { store in
             activity.archive(scope: scope.journal, fileSystemVolumeUUID: scope.fileSystemVolumeUUID,
                              eventID: store.lastEventID, records: store.recordCount,
                              allocated: store.totals(at: store.rootPath)?.allocatedSize ?? 0,
                              now: stoppedAt ?? Date(), stopped: stoppedAt != nil)
         }
-        try writer.save(archive, to: url, periodic: periodic)
+        try writer.save(archive, to: url, periodic: periodic, expectedGeneration: writerGeneration)
     }
 }
 
@@ -537,7 +539,7 @@ final class IndexViewModel {
         let retention = historyRetentionInterval
         let recorder = diagnosticRecorder
         let diagnosticDirectory = recorder?.url.deletingLastPathComponent()
-        var exclusions = configuredExcludedPaths.union([snapshotURL, SnapshotStore.deltaURL(for: snapshotURL), history, ChangeHistoryStore.recentURL(for: history), ChangeHistoryStore.segmentURL(for: history), legacyHistory, journal].map(\.path))
+        var exclusions = configuredExcludedPaths.union([snapshotURL, SnapshotStore.deltaURL(for: snapshotURL), history, ChangeHistoryStore.recentURL(for: history), ChangeHistoryStore.segmentURL(for: history), ChangeHistoryStore.recoveryURL(for: history), legacyHistory, journal].map(\.path))
         if let diagnosticDirectory, PathRules.contains(diagnosticDirectory.path, under: normalized),
            !configuredExcludedPaths.contains(where: { PathRules.contains(diagnosticDirectory.path, under: $0) }) {
             if diagnosticDirectory.path == normalized {
@@ -609,6 +611,7 @@ final class IndexViewModel {
         let historyPollMaximumDelay = historyPollMaximumDelay
         let reuseSnapshotExclusions = reuseSnapshotExclusions
         let historyQueue = historyQueue
+        let writer = historyWriter
         let load = Task.detached(priority: windowVisible ? .userInitiated : .utility) {
             let snapshots = SnapshotStore()
             let saved = try? snapshots.load(from: snapshotURL, expectedRoot: normalized,
@@ -628,19 +631,31 @@ final class IndexViewModel {
                 [eventLogUUID ?? "unknown"] + selfExclusions.union(savedExclusions).sorted(),
                 try? URL(fileURLWithPath: normalized).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
             )
-            let oldHistory = historyQueue.sync {
-                ChangeHistoryStore.load(from: history) ?? ChangeHistoryStore.load(from: legacyHistory)
-            }
+            let opened = historyQueue.sync { writer.prepare(history) }
+            let oldHistory = opened.history ?? (opened.issue == nil ? ChangeHistoryStore.load(from: legacyHistory) : nil)
             if let old = oldHistory {
                 if let archive = old.activity {
-                    controller.withStore { store in
+                    let restoration = controller.withStore { store in
                         activity.restore(archive, scope: scope.journal, fileSystemVolumeUUID: scope.fileSystemVolumeUUID,
                                          eventID: store.lastEventID, records: store.recordCount,
-                                         allocated: store.totals(at: normalized)?.allocatedSize ?? 0, indexSavedAt: saved?.savedAt)
+                                         allocated: store.totals(at: normalized)?.allocatedSize ?? 0, indexSavedAt: saved?.savedAt,
+                                         checkpointID: saved?.checkpointID)
                     }
+                    var event = DiagnosticsEvent(category: "activity_restore")
+                    event.details["mode"] = restoration.rawValue
+                    recorder?.record(event)
                 } else { ChangeHistoryStore.migrate(old, into: activity, root: normalized) }
             }
-            controller.observeActivity(activity, indexSavedAt: saved?.savedAt)
+            if let issue = opened.issue {
+                activity.markHistoryUnavailable(since: opened.history?.activity?.lastSavedDate)
+                var event = DiagnosticsEvent(category: "activity_history_recovery")
+                event.details = ["reason": issue.rawValue, "writes": "separate"]
+                recorder?.record(event)
+            }
+            controller.observeActivity(activity, indexSavedAt: saved?.savedAt, checkpointID: saved?.checkpointID,
+                baseCheckpointID: saved?.baseCheckpointID,
+                persistence: ChangeHistoryStore.IndexHistory(url: history, writer: writer,
+                                                            scope: scope.journal, volume: scope.fileSystemVolumeUUID))
             return (controller, CalibrationStore.load(from: journal, expectedVolumeUUID: eventLogUUID), scope, recorder)
         }
         startupTask = Task {
@@ -879,7 +894,7 @@ final class IndexViewModel {
                     activity.restore(archive, scope: [saved.fsEventsUUID ?? "unknown"] + scopeExclusions.sorted(),
                                      fileSystemVolumeUUID: fileSystemVolume, eventID: store.lastEventID,
                                      records: store.recordCount, allocated: store.totals(at: root)?.allocatedSize ?? 0,
-                                     stopped: true, indexSavedAt: saved.savedAt)
+                                     stopped: true, indexSavedAt: saved.savedAt, checkpointID: saved.checkpointID)
                 } else {
                     ChangeHistoryStore.migrate(history, into: activity, root: root)
                 }
@@ -1871,12 +1886,14 @@ final class IndexViewModel {
         let current = historyURL ?? snapshotURLOverride.map(ChangeHistoryStore.activityURL(for:))
         let legacy = legacyHistoryURL ?? snapshotURLOverride.map(ChangeHistoryStore.legacyURL(for:))
         analysisCache = AnalysisCache()
-        activity?.clear()
-        historyWriter = ChangeHistoryStore.Writer()
+        let now = Date()
+        // Fence outstanding saves first. No I/O or index-queue wait on the
+        // main actor, and any newly captured archive follows the deletion.
+        if let current { historyWriter.clear(current, starting: now) }
+        activity?.clear(now: now)
         observedHistoryRevision = activity?.persistenceRevision ?? 0
         historyIsDirty = false
         historyQueue.async {
-            if let current { ChangeHistoryStore.delete(at: current) }
             if let legacy { ChangeHistoryStore.delete(at: legacy) }
         }
         updateChangeMetrics()
@@ -1893,7 +1910,8 @@ final class IndexViewModel {
 
     private func historyCheckpoint(controller: IndexController?) -> HistoryCheckpoint? {
         guard let controller, let activity, let historyURL else { return nil }
-        return HistoryCheckpoint(controller: controller, activity: activity, scope: activityScope, url: historyURL, writer: historyWriter)
+        return HistoryCheckpoint(controller: controller, activity: activity, scope: activityScope, url: historyURL,
+                                 writer: historyWriter, writerGeneration: historyWriter.currentGeneration)
     }
 
     private func persistChangeHistory() {

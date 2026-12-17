@@ -136,6 +136,7 @@ final class MappedBinaryBase {
     let coverage: SnapshotCoverage
     let fsEventsUUID: String?
     let savedAt: Date
+    let checkpointID: UUID?
     let calibrationDate: Date
     let recordCount: Int
     let directoryCount: Int
@@ -275,6 +276,7 @@ final class MappedBinaryBase {
             rootPath = layout.rootPath
             lastEventID = layout.eventID
             coverage = layout.coverage
+            checkpointID = layout.checkpointID
             fsEventsUUID = layout.uuid
             savedAt = layout.savedAt
             calibrationDate = layout.calibrationDate
@@ -542,6 +544,7 @@ final class MappedBinaryBase {
         let savedAt: Date
         let calibrationDate: Date
         let coverage: SnapshotCoverage
+        let checkpointID: UUID?
         let columns: [[SnapshotBlockLocation]]
 
         init(address: UnsafeRawPointer, count: Int) throws {
@@ -595,8 +598,10 @@ final class MappedBinaryBase {
             eventID = read(40)
             savedAt = Date(timeIntervalSince1970: TimeInterval(read(64) as Int64))
             calibrationDate = Date(timeIntervalSince1970: TimeInterval(read(80) as Int64))
-            coverage = try JSONDecoder().decode(SnapshotCoverage.self,
-                from: Data(bytes: address + coverageOffset, count: Int(coverageLength)))
+            let coverageData = Data(bytes: address + coverageOffset, count: Int(coverageLength))
+            coverage = try JSONDecoder().decode(SnapshotCoverage.self, from: coverageData)
+            struct Identifier: Decodable { let generation: UUID? }
+            checkpointID = (try? JSONDecoder().decode(Identifier.self, from: coverageData))?.generation
             guard coverage.retryPaths.keys.allSatisfy({ $0.hasPrefix("/") && PathRules.contains($0, under: normalizedRoot) }) else {
                 throw BinaryFormatError.invalid("Invalid retry scope")
             }

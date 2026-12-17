@@ -12,6 +12,7 @@ final class HistoryParts {
     private(set) var used = Set<String>()
     private var loaded: [String: ActivitySegment] = [:]
     private var checked = false
+    private var wroteParts = false
 
     init(_ history: URL) {
         directory = history.appendingPathExtension("segments")
@@ -48,7 +49,13 @@ final class HistoryParts {
         try check(create: false)
         let path = file(id)
         var st = stat()
-        guard lstat(path.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+        if lstat(path.path, &st) != 0 {
+            if errno == EACCES || errno == EPERM {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
+            }
+            throw HistoryFormatError.invalidSegment
+        }
+        guard st.st_mode & S_IFMT == S_IFREG,
               st.st_size > 8, st.st_size <= 536_870_912 else { throw HistoryFormatError.invalidSegment }
         let segment = try ActivitySegment(validating: Data(contentsOf: path, options: .uncached), expected: id)
         loaded[id] = segment
@@ -66,7 +73,28 @@ final class HistoryParts {
             if st.st_size == segment.bytes.count, try Data(contentsOf: path) == segment.bytes { return id }
         }
         try segment.bytes.write(to: path, options: .atomic)
+        try Self.synchronizeFile(path)
+        wroteParts = true
         return id
+    }
+
+    func synchronizeParts() throws {
+        if wroteParts { try Self.synchronizeDirectory(directory) }
+    }
+
+    static func synchronizeFile(_ url: URL) throws {
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        try file.synchronize()
+    }
+
+    static func synchronizeDirectory(_ url: URL) throws {
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        guard fsync(fd) == 0 || errno == EINVAL || errno == ENOTSUP else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     // Never recurse or follow a directory link. Leave foreign entries alone.

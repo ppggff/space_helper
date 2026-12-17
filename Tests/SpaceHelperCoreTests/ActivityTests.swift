@@ -227,9 +227,12 @@ final class ActivityTests: XCTestCase {
 
         let report = resumed.report(directory: "/r", interval: 86_400, now: start + 90)
         XCTAssertEqual(report.net, 4608)
-        XCTAssertEqual(report.trend?.gaps, [(start + 8)..<(start + 15)])
+        XCTAssertEqual(report.trend?.gaps.count, 1)
+        let gap = try XCTUnwrap(report.trend?.gaps.first)
+        XCTAssertEqual(gap.lowerBound, start + 8)
+        XCTAssertGreaterThan(gap.upperBound, start + 15)
 
-        resumed.caughtUp()
+        resumed.caughtUp(now: start + 91)
         resumed.record(["/r/file": 128], source: .recovery, now: start + 95)
         XCTAssertEqual(resumed.report(directory: "/r", interval: 86_400, now: start + 100).net, 4736)
     }

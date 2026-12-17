@@ -158,6 +158,38 @@ final class ActivityStorageTests: XCTestCase {
         }
     }
 
+    func testUnreadableHistoryPreservesOriginalAndWritesASeparateContinuation() throws {
+        try fixture { url in
+            let live = SpaceActivity(root: "/r", now: start)
+            live.record(["/r/old": 100], source: .live, now: start + 1)
+            live.record(["/r/other": -50], source: .live, now: start + 3601)
+            try ChangeHistoryStore.Writer().save(
+                live.archive(scope: [], eventID: 1, records: 1, allocated: 50, now: start + 3602),
+                to: url, periodic: false)
+            let manifest = try Data(contentsOf: url)
+            let originalParts = try FileManager.default.contentsOfDirectory(
+                at: ChangeHistoryStore.segmentURL(for: url), includingPropertiesForKeys: nil)
+            XCTAssertGreaterThan(originalParts.count, 1)
+            try Data([0]).write(to: try XCTUnwrap(originalParts.first))
+            let remaining = try originalParts.map { try Data(contentsOf: $0) }
+
+            let recovery = ChangeHistoryStore.Writer()
+            let opened = recovery.prepare(url)
+            XCTAssertNil(opened.history)
+            XCTAssertEqual(opened.issue, .damaged)
+            let continuation = SpaceActivity(root: "/r", now: start + 3700)
+            continuation.record(["/r/new": 70], source: .live, now: start + 3701)
+            try recovery.save(continuation.archive(scope: [], eventID: 2, records: 2, allocated: 120, now: start + 3702),
+                              to: url, periodic: true)
+            XCTAssertEqual(try Data(contentsOf: url), manifest)
+            XCTAssertEqual(try originalParts.map { try Data(contentsOf: $0) }, remaining)
+            let reloaded = try XCTUnwrap(ChangeHistoryStore.Writer().prepare(url).history?.activity)
+            XCTAssertEqual(reloaded.hours[reloaded.hour]?.amount("/r/new"), 70)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: ChangeHistoryStore.recoveryURL(for: url)
+                .appendingPathComponent("1.activity.json").path))
+        }
+    }
+
     func testSegmentDirectoryCannotRedirectWrites() throws {
         try fixture { url in
             let dir = ChangeHistoryStore.segmentURL(for: url)

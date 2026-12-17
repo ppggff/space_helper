@@ -303,8 +303,10 @@ public struct ActivityArchive: Codable, Sendable {
     var boundaries: ActivityBoundaries?
     var anchors: [ActivityAnchor]?
     var pendingOverlap: [String: Int64]?
+    var writeOrder: UInt64?
     fileprivate var stopped: StoppedActivity?
 
+    package var lastSavedDate: Date { saved }
     public var hour: Int { Int(saved.timeIntervalSince1970) / 3600 }
     public var hasClosedHours: Bool { hours.keys.contains { $0 < hour } }
 
@@ -687,19 +689,81 @@ public final class SpaceActivity: @unchecked Sendable {
     private var retentionDays = 7
     private var skipStartupCorrections = false
     private var anchors: [ActivityAnchor] = []
+    private var durableCheckpoint: UUID?
+    private var durableBase: UUID?
     private var startupOverlap: [String: Int64] = [:]
+    private var uncertainRecoveryStart: Date?
 
-    func markIndexFreeze(savedAt: Date? = nil, fallbackDate: Date? = nil, eventID: UInt64, records: Int, allocated: Int64) {
+    func markIndexFreeze(savedAt: Date? = nil, fallbackDate: Date? = nil, eventID: UInt64, records: Int,
+                         allocated: Int64, checkpointID: UUID? = nil, alternate: (Date, UUID)? = nil) {
         lock.withLock {
             guard records > 0 else { return }
-            let anchor = ActivityAnchor(savedAt: savedAt, fallbackDate: fallbackDate, eventID: eventID, records: records, allocated: allocated,
-                                        direct: startupOverlap)
-            anchors = Array(anchors.suffix(1)) + [anchor]
+            let anchor = ActivityAnchor(savedAt: savedAt, fallbackDate: fallbackDate, eventID: eventID, records: records,
+                                        allocated: allocated, direct: startupOverlap, checkpointID: checkpointID)
+            if checkpointID != nil {
+                anchors = anchors.filter { $0.checkpointID != nil &&
+                    ($0.checkpointID == durableCheckpoint || $0.checkpointID == durableBase) }
+            } else {
+                anchors = Array(anchors.suffix(1))
+            }
+            anchors.append(anchor)
+            if let (date, id) = alternate {
+                var alternative = anchor
+                alternative.savedAt = date
+                alternative.fallbackDate = nil
+                alternative.checkpointID = id
+                anchors.append(alternative)
+            }
+            revision &+= 1
         }
+    }
+
+    func commitIndexFreeze(_ checkpointID: UUID?, base: Bool) {
+        guard let checkpointID else { return }
+        lock.withLock {
+            durableCheckpoint = checkpointID
+            if base { durableBase = checkpointID }
+        }
+    }
+
+    // On a resumed index the old base may still be needed if its delta is
+    // later rejected. Keep both usable anchors across subsequent freezes.
+    func attachIndexCheckpoint(savedAt: Date?, checkpointID: UUID?, baseID: UUID?,
+                               eventID: UInt64, records: Int, allocated: Int64) {
+        lock.withLock {
+            durableCheckpoint = checkpointID
+            durableBase = baseID
+            guard records > 0 else { return }
+            let anchor = ActivityAnchor(savedAt: savedAt, eventID: eventID, records: records,
+                                        allocated: allocated, direct: startupOverlap, checkpointID: checkpointID)
+            anchors.removeAll { checkpointID != nil && $0.checkpointID == checkpointID }
+            anchors.append(anchor)
+        }
+    }
+
+    package func markHistoryUnavailable(since: Date?) {
+        lock.withLock {
+            let start = since ?? started.addingTimeInterval(-Double(retentionDays * 86400))
+            uncertainRecoveryStart = min(start, uncertainRecoveryStart ?? start)
+            revision &+= 1
+        }
+    }
+
+    private func visibleGaps(through now: Date) -> [MonitoringGap] {
+        guard let uncertainRecoveryStart, uncertainRecoveryStart < now else { return gaps }
+        let ranges = (gaps + [MonitoringGap(start: uncertainRecoveryStart, end: now)]).sorted { $0.start < $1.start }
+        var merged = [MonitoringGap]()
+        for range in ranges {
+            if let last = merged.last, range.start <= last.end {
+                merged[merged.count - 1] = MonitoringGap(start: last.start, end: max(last.end, range.end))
+            } else { merged.append(range) }
+        }
+        return merged
     }
 
     private var hasShortHistory = true
     private var revision: UInt64 = 0
+    private var archiveSequence: UInt64 = 0
     // Session-only baselines. Never infer a delta across a restart or opt-out.
     private var restrictedBaselines: [String: (bytes: Int64, indexed: Int64, date: Date, inode: UInt64, generation: UInt64?)] = [:]
     public var persistenceRevision: UInt64 { lock.withLock { revision } }
@@ -768,28 +832,35 @@ public final class SpaceActivity: @unchecked Sendable {
             let second = Int(now.timeIntervalSince1970)
             retainIssues(through: second / 3600)
             prune(at: second)
+            archiveSequence &+= 1
             return ActivityArchive(root: root, scope: scope, fileSystemVolumeUUID: fileSystemVolumeUUID, began: began, saved: now,
-                                   hours: hours, minutes: minutes, gaps: gaps, unavailable: unavailable,
+                                   hours: hours, minutes: minutes, gaps: visibleGaps(through: now), unavailable: unavailable,
                                    eventID: eventID, records: records, allocated: allocated,
                                    boundaries: boundaries, anchors: anchors.isEmpty ? nil : anchors,
                                    pendingOverlap: startupOverlap.isEmpty ? nil : startupOverlap,
-                                   stopped: stopped ? StoppedActivity(started: started, seconds: seconds,
+                                   writeOrder: archiveSequence, stopped: stopped ? StoppedActivity(started: started, seconds: seconds,
                                                                       session: session, startMinute: archivedStartMinute) : nil)
         }
     }
 
+    public enum Restoration: String, Sendable {
+        case incompatible, exact, anchored, indexAhead, unverified
+    }
+
+    @discardableResult
     public func restore(_ archive: ActivityArchive, scope: [String], fileSystemVolumeUUID: String? = nil,
-                        eventID: UInt64, records: Int, allocated: Int64, stopped: Bool = false, indexSavedAt: Date? = nil) {
+                        eventID: UInt64, records: Int, allocated: Int64, stopped: Bool = false, indexSavedAt: Date? = nil,
+                        checkpointID: UUID? = nil) -> Restoration {
         lock.withLock {
             hasShortHistory = !stopped
-            guard archive.root == root, archive.began <= archive.saved else { return }
+            guard archive.root == root, archive.began <= archive.saved else { return .incompatible }
             let sameJournalScope = archive.scope == scope
             if let savedVolumeUUID = archive.fileSystemVolumeUUID, let fileSystemVolumeUUID {
                 // The first scope entry identifies the FSEvents journal. The rest are exclusions.
                 guard savedVolumeUUID == fileSystemVolumeUUID,
-                      archive.scope.dropFirst() == scope.dropFirst() else { return }
+                      archive.scope.dropFirst() == scope.dropFirst() else { return .incompatible }
             } else {
-                guard sameJournalScope else { return }
+                guard sameJournalScope else { return .incompatible }
             }
             liveCache = nil
             lastSecond = Int.min
@@ -808,20 +879,27 @@ public final class SpaceActivity: @unchecked Sendable {
                     gaps.replaceSubrange(0..<2, with: [combined])
                 }
             }
-            let exact = sameJournalScope && archive.eventID == eventID
-                && archive.records == records && archive.allocated == allocated
-            anchors.removeAll()
+            anchors = (archive.anchors ?? []).filter { $0.checkpointID != nil }
             startupOverlap.removeAll()
-            let anchor = sameJournalScope && records > 0 ? archive.anchors?.last {
-                $0.matches(savedAt: indexSavedAt, eventID: eventID, records: records, allocated: allocated, archive: archive)
+            uncertainRecoveryStart = nil
+            let anchor = records > 0 ? archive.anchors?.last {
+                (sameJournalScope || ($0.checkpointID != nil && $0.checkpointID == checkpointID)) &&
+                    $0.matches(savedAt: indexSavedAt, checkpointID: checkpointID,
+                           eventID: eventID, records: records, allocated: allocated, archive: archive)
             } : nil
+            let exact = sameJournalScope && archive.eventID == eventID &&
+                archive.records == records && archive.allocated == allocated &&
+                (checkpointID == nil || anchors.isEmpty || anchor != nil)
             // A different journal cannot share a cursor. When the history is
             // ahead, subtract only changes proven to be in both histories.
             // With a newer index, replay starts after the archived cursor.
-            skipStartupCorrections = !sameJournalScope || (!exact && anchor == nil && eventID <= archive.eventID)
+            skipStartupCorrections = anchor == nil && (!sameJournalScope || (!exact && eventID <= archive.eventID))
             // Identical counts, cursor and net bytes can still conceal a
             // balanced move. A time-matched freeze distinguishes that case.
-            if let anchor, !exact || indexSavedAt != nil {
+            if skipStartupCorrections {
+                uncertainRecoveryStart = min(archive.saved, indexSavedAt ?? archive.saved)
+            }
+            if let anchor, !exact || indexSavedAt != nil || checkpointID != nil {
                 startupOverlap = anchor.direct
             } else if exact, let pending = archive.pendingOverlap,
                       pending.allSatisfy({ PathRules.contains($0.key, under: root) && $0.value != Int64.min }) {
@@ -838,6 +916,9 @@ public final class SpaceActivity: @unchecked Sendable {
                 archivedStartMinute = frozen.startMinute
                 hasShortHistory = true
             }
+            if skipStartupCorrections { return .unverified }
+            if anchor != nil { return .anchored }
+            return exact ? .exact : .indexAhead
         }
     }
 
@@ -847,9 +928,9 @@ public final class SpaceActivity: @unchecked Sendable {
         lock.withLock {
             let start = Date(timeIntervalSince1970: Double(key * 60))
             guard root == "/", start >= started, start >= began, key >= lastSecond / 60 - 60,
-                  !gaps.contains(where: { $0.end > start && $0.start < start + 60 }) else { return nil }
+                  !visibleGaps(through: start + 60).contains(where: { $0.end > start && $0.start < start + 60 }) else { return nil }
             var result = ActivityReport()
-            result.incompleteCoverage = !currentIssues.isEmpty
+            result.incompleteCoverage = !currentIssues.isEmpty || unavailable[key / 60]?.isEmpty == false
             if let bucket = minutes[key] {
                 result.net = bucket.amount(root) ?? 0
                 result.limited = bucket.limited
@@ -859,15 +940,20 @@ public final class SpaceActivity: @unchecked Sendable {
         }
     }
 
-    func caughtUp() {
+    func caughtUp(now: Date = Date()) {
         lock.withLock {
             skipStartupCorrections = false
+            if uncertainRecoveryStart != nil {
+                gaps = visibleGaps(through: now)
+                uncertainRecoveryStart = nil
+                revision &+= 1
+            }
             // A path can return to its checkpoint size while offline. In that
             // case replay produces no mutation for it; settle its prior delta.
             guard !startupOverlap.isEmpty else { return }
             let remaining = startupOverlap.mapValues { -$0 }
             startupOverlap.removeAll()
-            commitLocked(remaining, source: .recovery, limited: true, now: Date(), owners: Set(remaining.keys))
+            commitLocked(remaining, source: .recovery, limited: true, now: now, owners: Set(remaining.keys))
         }
     }
 
@@ -876,6 +962,8 @@ public final class SpaceActivity: @unchecked Sendable {
             restrictedBaselines.removeAll()
             startupOverlap.removeAll()
             anchors.removeAll()
+            uncertainRecoveryStart = nil
+            lastSecond = Int.min
             skipStartupCorrections = false
             revision &+= 1
             began = now
@@ -990,11 +1078,34 @@ public final class SpaceActivity: @unchecked Sendable {
     private func recordLocked(_ posting: ActivityPosting, source: ActivitySource, limited: Bool, now: Date) {
         let second = Int(now.timeIntervalSince1970)
         revision &+= 1
+        if second < lastSecond {
+            let hour = second / 3600, minute = second / 60
+            let latestHour = lastSecond / 3600
+            if hour >= latestHour - retentionDays * 24 {
+                hours[hour, default: ActivityBucket()].post(posting, source: source, limited: limited)
+                hours[hour]?.detail = nil
+                hours[hour]?.compact(root: root, limit: 1024)
+            }
+            if second >= Int(started.timeIntervalSince1970) {
+                session.post(posting, source: source, limited: limited)
+                session.compact(root: root, limit: 8192)
+            }
+            if second > lastSecond - 60 {
+                seconds[second, default: ActivityBucket()].post(posting, source: source, limited: limited)
+                seconds[second]?.compact(root: root, limit: 1024)
+            }
+            if minute >= lastSecond / 60 - 60 {
+                minutes[minute, default: ActivityBucket()].post(posting, source: source, limited: limited)
+                minutes[minute]?.compact(root: root, limit: 1024)
+            }
+            boundaries.postLate(posting, minute: minute, currentHour: latestHour, source: source,
+                                limited: limited, root: root, minuteBucket: minutes[minute])
+            return
+        }
         if lastSecond / 60 != second / 60, let previous = minutes[lastSecond / 60] {
             boundaries.finishMinute(lastSecond / 60, bucket: previous, root: root)
         }
         if lastSecond / 3600 != second / 3600 {
-            boundaries.invalidate(hour: second / 3600)
             prune(at: second)
         }
         if lastSecond != second {
@@ -1016,6 +1127,10 @@ public final class SpaceActivity: @unchecked Sendable {
         minutes[second / 60, default: ActivityBucket()].post(posting, source: source, limited: limited)
         hours[second / 3600]?.compact(root: root, limit: 1024)
         minutes[second / 60]?.compact(root: root, limit: 1024)
+        if boundaries.closed[hour] != nil {
+            boundaries.postLate(posting, minute: second / 60, currentHour: hour, source: source,
+                                limited: limited, root: root, minuteBucket: minutes[second / 60])
+        }
         seconds[second]?.compact(root: root, limit: 1024)
         session.compact(root: root, limit: 8192)
 
@@ -1032,7 +1147,7 @@ public final class SpaceActivity: @unchecked Sendable {
     public func chartHistory(directory: String, now: Date = Date()) -> ActivityTrendHistory {
         let second = Int(now.timeIntervalSince1970)
         let (hours, minutes, seconds, gaps, earliest, started, closed) = lock.withLock {
-            (self.hours, self.minutes, self.seconds, self.gaps, trendHistoryStart(atHour: second / 3600), self.started, boundaries.closed)
+            (self.hours, self.minutes, self.seconds, self.visibleGaps(through: now), trendHistoryStart(atHour: second / 3600), self.started, boundaries.closed)
         }
         return Self.timeline(directory, hours: hours, minutes: minutes, seconds: seconds, gaps: gaps,
                              earliest: earliest, started: started, now: now, closed: closed)
@@ -1188,7 +1303,7 @@ public final class SpaceActivity: @unchecked Sendable {
         let (seconds, minutes, archivedHours, edges, session, gaps, unavailable, currentIssues,
              started, began, retentionDays, revision, cached) =
             lock.withLock { (self.seconds, self.minutes, self.hours, self.boundaries,
-                             self.session, self.gaps, self.unavailable,
+                             self.session, self.visibleGaps(through: now), self.unavailable,
                              self.currentIssues, self.started, self.began, self.retentionDays, self.revision, self.liveCache) }
         // Decoding a rolling edge can touch 60 minute segments. Do that
         // on the reader's snapshot, outside the event ingestion lock.

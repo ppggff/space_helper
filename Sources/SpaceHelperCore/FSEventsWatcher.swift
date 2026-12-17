@@ -6,6 +6,9 @@ public struct FileSystemEvent: Sendable, Equatable {
     public let path: String
     public let flags: UInt32
     public let eventID: UInt64
+    // Keep the first cursor when several notifications share one pending read.
+    // eventID is still the upper cursor used for persistence.
+    let firstEventID: UInt64
 
     var uncertaintyFlags: UInt32 {
         flags & UInt32(kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped |
@@ -13,9 +16,14 @@ public struct FileSystemEvent: Sendable, Equatable {
     }
 
     public init(path: String, flags: UInt32, eventID: UInt64) {
+        self.init(path: path, flags: flags, eventID: eventID, firstEventID: eventID)
+    }
+
+    init(path: String, flags: UInt32, eventID: UInt64, firstEventID: UInt64) {
         self.path = path
         self.flags = flags
         self.eventID = eventID
+        self.firstEventID = firstEventID
     }
 }
 

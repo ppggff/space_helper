@@ -57,6 +57,7 @@ struct ActivityAnchor: Codable, Sendable {
     var records: Int
     var allocated: Int64
     var direct: [String: Int64] = [:]
+    var checkpointID: UUID?
 
     mutating func add(_ changes: [String: Int64], owners: Set<String>, root: String) {
         for (path, bytes) in changes where bytes != 0 {
@@ -66,12 +67,13 @@ struct ActivityAnchor: Codable, Sendable {
         }
     }
 
-    func matches(savedAt: Date?, eventID: UInt64, records: Int, allocated: Int64, archive: ActivityArchive) -> Bool {
+    func matches(savedAt: Date?, checkpointID: UUID? = nil, eventID: UInt64, records: Int, allocated: Int64, archive: ActivityArchive) -> Bool {
         // A rejected delta reopens the validated base and sets only its
         // resume cursor to zero. Match that base by its own timestamp and
         // totals, without ever treating zero as a usable stream cursor.
-        guard self.savedAt == savedAt || (savedAt != nil && fallbackDate == savedAt),
-              self.eventID == eventID || (eventID == 0 && savedAt != nil),
+        let sameCheckpoint = if let ownID = self.checkpointID { checkpointID == ownID }
+            else { self.savedAt == savedAt || (savedAt != nil && fallbackDate == savedAt) }
+        guard sameCheckpoint, self.eventID == eventID || (eventID == 0 && savedAt != nil),
               self.records == records, self.allocated == allocated else { return false }
         var total = allocated
         for (path, delta) in direct {

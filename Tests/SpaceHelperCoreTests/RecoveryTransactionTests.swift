@@ -1646,16 +1646,15 @@ final class RecoveryTransactionTests: XCTestCase {
 
 extension RecoveryTransactionTests {
     func testMinuteWorkFollowsReplacementAndIgnoresNewSiblings() {
-        let work = MinuteWork(target: 75, generation: 3, stream: 2, pending: false, deferred: false, roots: ["/a/b","/c"])
+        let work = MinuteWork(target: 75, generation: 3, stream: 2, pending: false, deferredPaths: [], roots: ["/a/b","/c"])
         work.enqueue(["/unrelated"], active: "/c")
         work.enqueue(["/a"], active: "/c")
         XCTAssertEqual(work.roots, ["/a","/c"])
         XCTAssertTrue(work.complete("/a"))
         XCTAssertTrue(work.complete("/c"))
         XCTAssertTrue(work.finished)
-        work.inheriting = true
         work.includeExisting(["/new/sub"], queued: ["/new", "/other"])
-        work.enqueue(["/followup"], active: "/other")
+        work.enqueue(["/followup"], active: "/other", tracked: ["/followup"])
         XCTAssertEqual(work.roots, ["/new", "/followup"])
     }
 
@@ -1681,6 +1680,72 @@ extension RecoveryTransactionTests {
 }
 
 extension RecoveryTransactionTests {
+    func testMixedDeferredBatchKeepsTheLaterDirectoryFailureOutOfTheEarlierMinute() async throws {
+        let wide = try makeLargeDeferredDirectory()
+        let other = temporaryDirectory.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let read = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.deferredReadFinishedObserver = { _ in
+            read.signal()
+            _ = release.wait(timeout: .now() + 6)
+        }
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        defer { release.signal(); chmod(other.path, 0o700); controller.stop() }
+        let watcher = try XCTUnwrap(factory.watchers.last)
+        watcher.emit([FileSystemEvent(path: wide.appendingPathComponent("f0").path,
+            flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 2)])
+        guard waitUntil(timeout: 5, condition: { read.wait(timeout: .now()) == .success }) else {
+            return XCTFail("The deferred listing did not start")
+        }
+        let flags = UInt32(kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemIsDir)
+        watcher.emit([FileSystemEvent(path: other.path, flags: flags, eventID: 3)])
+        XCTAssertTrue(waitUntil { controller.currentStatus().pendingEventCount == 0 })
+        _ = controller.currentStatus()
+        XCTAssertEqual(chmod(other.path, 0), 0)
+        let result: [String: String] = await withCheckedContinuation { continuation in
+            controller.observeMinute(timeout: 4) { continuation.resume(returning: $0) }
+            watcher.emit([FileSystemEvent(path: other.path, flags: flags, eventID: 4)])
+            XCTAssertTrue(waitUntil(timeout: 2) { controller.currentStatus().deferredEventCount == 2 })
+            release.signal()
+        }
+        XCTAssertEqual(result["boundaryEventID"], "3")
+        XCTAssertEqual(result["boundaryStatus"], "complete")
+        let next = await controller.minuteProgress()
+        XCTAssertEqual(next["boundaryStatus"], "failed")
+        XCTAssertEqual(next["processingFailures"], "1")
+    }
+
+    func testIndexIsPublishedOnlyWhenMatchingHistoryIsWritable() throws {
+        let root = temporaryDirectory.appendingPathComponent("root")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let controller = IndexController(rootPath: root.path,
+            store: IndexStore(rootPath: root.path, records: try DirectoryScanner().scan(root: root.path).records))
+        let output = temporaryDirectory.appendingPathComponent("checkpoints")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let index = output.appendingPathComponent("index.shidx")
+        let parent = output.appendingPathComponent("history")
+        try Data([0]).write(to: parent)
+        let history = parent.appendingPathComponent("root.activity.json")
+        let writer = ChangeHistoryStore.Writer()
+        let activity = SpaceActivity(root: root.path)
+        controller.observeActivity(activity, indexSavedAt: nil, checkpointID: nil, baseCheckpointID: nil,
+            persistence: ChangeHistoryStore.IndexHistory(url: history, writer: writer, scope: ["journal"], volume: nil))
+        XCTAssertThrowsError(try controller.saveSnapshot(to: index))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: index.path))
+        try FileManager.default.removeItem(at: parent)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+        // Reopen the storage after the path has been repaired.
+        _ = writer.prepare(history)
+        try controller.saveSnapshot(to: index)
+        let saved = try SnapshotStore().load(from: index)
+        let archive = try XCTUnwrap(ChangeHistoryStore.load(from: history)?.activity)
+        XCTAssertNotNil(saved.checkpointID)
+        XCTAssertTrue(archive.anchors?.contains { $0.checkpointID == saved.checkpointID } == true)
+    }
+
     func testIndependentFailureBelongsToNextMinuteObservation() async throws {
         let watched = temporaryDirectory.appendingPathComponent("scanning")
         let locked = temporaryDirectory.appendingPathComponent("unrelated")

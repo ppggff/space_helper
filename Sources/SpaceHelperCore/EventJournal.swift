@@ -40,6 +40,12 @@ struct EventJournal {
         eventsByPath.count + (uncertaintyEvent == nil ? 0 : 1) + (historyDoneEvent == nil ? 0 : 1)
     }
 
+    func hasWork(through cursor: UInt64) -> Bool {
+        eventsByPath.values.contains { $0.firstEventID <= cursor } ||
+            uncertaintyEvent.map { $0.firstEventID <= cursor } == true ||
+            historyDoneEvent.map { $0.firstEventID <= cursor } == true
+    }
+
     var containsUncertainty: Bool {
         uncertaintyEvent != nil
     }
@@ -57,7 +63,7 @@ struct EventJournal {
             result.append(historyDoneEvent)
         }
         guard let first = result.first, !result.contains(where: { $0.eventID == latestEventID }) else { return result }
-        result[0] = FileSystemEvent(path: first.path, flags: first.flags, eventID: latestEventID)
+        result[0] = FileSystemEvent(path: first.path, flags: first.flags, eventID: latestEventID, firstEventID: first.firstEventID)
         return result
     }
 
@@ -114,7 +120,8 @@ struct EventJournal {
                 uncertaintyEvent = FileSystemEvent(
                     path: rootPath,
                     flags: (uncertaintyEvent?.flags ?? 0) | event.uncertaintyFlags | UInt32(kFSEventStreamEventFlagMustScanSubDirs),
-                    eventID: latestEventID
+                    eventID: latestEventID,
+                    firstEventID: min(uncertaintyEvent?.firstEventID ?? event.firstEventID, event.firstEventID)
                 )
                 continue
             }
@@ -130,10 +137,11 @@ struct EventJournal {
                 eventsByPath[path] = FileSystemEvent(
                     path: path,
                     flags: existing.flags | event.flags,
-                    eventID: max(existing.eventID, event.eventID)
+                    eventID: max(existing.eventID, event.eventID),
+                    firstEventID: min(existing.firstEventID, event.firstEventID)
                 )
             } else {
-                eventsByPath[path] = FileSystemEvent(path: path, flags: event.flags, eventID: event.eventID)
+                eventsByPath[path] = event
             }
         }
     }
@@ -154,6 +162,15 @@ struct EventJournal {
             for event in eventsByPath.values where event.path != rootPath {
                 let parent = PathRules.parentOfNormalizedPath(event.path) ?? rootPath
                 if !covered.isEmpty && isCovered(parent) {
+                    var ancestor: String? = parent
+                    while let key = ancestor {
+                        if let owner = eventsByPath[key], covered.contains(key) {
+                            eventsByPath[key] = FileSystemEvent(path: key, flags: owner.flags, eventID: max(owner.eventID, event.eventID),
+                                                                firstEventID: min(owner.firstEventID, event.firstEventID))
+                            break
+                        }
+                        ancestor = key == rootPath ? nil : PathRules.parentOfNormalizedPath(key)
+                    }
                     eventsByPath.removeValue(forKey: event.path)
                 } else {
                     groups[parent, default: []].append(event)
@@ -182,14 +199,15 @@ struct EventJournal {
                 for event in siblings { eventsByPath.removeValue(forKey: event.path) }
                 let leafFlags = UInt32(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemIsSymlink)
                 let onlyLeaves = siblings.allSatisfy { $0.flags & (mustScan | UInt32(kFSEventStreamEventFlagItemIsDir)) == 0 && $0.flags & leafFlags != 0 }
-                promoted.append(FileSystemEvent(path: path, flags: onlyLeaves ? 0 : mustScan, eventID: siblings.map(\.eventID).max()!))
+                promoted.append(FileSystemEvent(path: path, flags: onlyLeaves ? 0 : mustScan, eventID: siblings.map(\.eventID).max()!, firstEventID: siblings.map(\.firstEventID).min()!))
                 projected -= siblings.count - 1
                 if projected <= target { break }
             }
             for event in promoted {
                 let existing = eventsByPath[event.path]
                 eventsByPath[event.path] = FileSystemEvent(path: event.path, flags: event.flags | ((existing?.flags ?? 0) & mustScan),
-                    eventID: max(eventsByPath[event.path]?.eventID ?? 0, event.eventID))
+                    eventID: max(existing?.eventID ?? 0, event.eventID),
+                    firstEventID: min(existing?.firstEventID ?? event.firstEventID, event.firstEventID))
             }
         }
     }

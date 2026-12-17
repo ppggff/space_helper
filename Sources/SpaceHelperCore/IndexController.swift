@@ -352,17 +352,37 @@ public final class IndexController: @unchecked Sendable {
         makeWatcher = watcherFactory
     }
 
+    private var activityPersistence: ChangeHistoryStore.IndexHistory?
+
     public func observeActivity(_ activity: SpaceActivity, indexSavedAt: Date? = nil) {
+        observeActivity(activity, indexSavedAt: indexSavedAt, checkpointID: nil, baseCheckpointID: nil, persistence: nil)
+    }
+
+    package func observeActivity(_ activity: SpaceActivity, indexSavedAt: Date?, checkpointID: UUID?,
+                                 baseCheckpointID: UUID?, persistence: ChangeHistoryStore.IndexHistory?) {
         queue.sync {
             store.activity = activity
-            markActivityFreeze(indexSavedAt)
+            activityPersistence = persistence
+            activity.attachIndexCheckpoint(savedAt: indexSavedAt, checkpointID: checkpointID, baseID: baseCheckpointID,
+                                           eventID: store.lastEventID, records: store.recordCount,
+                                           allocated: store.totals(at: store.rootPath)?.allocatedSize ?? 0)
             activity.setIssues(Set(store.coverage.retryPaths.keys))
         }
     }
 
-    private func markActivityFreeze(_ date: Date?, fallbackDate: Date? = nil) {
-        store.activity?.markIndexFreeze(savedAt: date, fallbackDate: fallbackDate, eventID: store.lastEventID, records: store.recordCount,
-                                        allocated: store.totals(at: store.rootPath)?.allocatedSize ?? 0)
+    private func freezeActivity(for snapshot: IndexSnapshot, delta: SnapshotDelta?) -> ActivityArchive? {
+        guard let activity = store.activity else { return nil }
+        // The base timestamp is stored as whole Unix seconds. New files use
+        // a unique ID so equal timestamps, cursors and totals cannot alias.
+        let fullDate = Date(timeIntervalSince1970: snapshot.savedAt.timeIntervalSince1970.rounded(.down))
+        let alternate: (Date, UUID)? = delta == nil ? nil : snapshot.checkpointID.map { (fullDate, $0) }
+        let total = store.totals(at: store.rootPath)?.allocatedSize ?? 0
+        activity.markIndexFreeze(savedAt: delta?.savedAt ?? fullDate, eventID: store.lastEventID,
+                                 records: store.recordCount, allocated: total,
+                                 checkpointID: delta?.checkpointID ?? snapshot.checkpointID, alternate: alternate)
+        guard let persistence = activityPersistence else { return nil }
+        return activity.archive(scope: persistence.scope, fileSystemVolumeUUID: persistence.volume,
+                                eventID: store.lastEventID, records: store.recordCount, allocated: total)
     }
 
     public func start(onSnapshotRescan: (@Sendable () -> Void)? = nil) throws {
@@ -900,7 +920,7 @@ public final class IndexController: @unchecked Sendable {
                 excluded += 1
                 batch.filteredThrough = max(batch.filteredThrough, event.eventID)
             } else {
-                batch.events.append(FileSystemEvent(path: path, flags: event.flags, eventID: event.eventID))
+                batch.events.append(FileSystemEvent(path: path, flags: event.flags, eventID: event.eventID, firstEventID: event.firstEventID))
             }
         }
         if countForDiagnostics {
@@ -1065,7 +1085,8 @@ public final class IndexController: @unchecked Sendable {
             updateQueueMetricsLocked()
             let target = max(latestReceivedEventID, pendingEvents.receivedThrough, store.lastEventID)
             let work = MinuteWork(target: target, generation: workGeneration, stream: streamGeneration,
-                                  pending: !pendingEvents.isEmpty, deferred: !deferredEvents.isEmpty, roots: deepWorkQueue)
+                                  pending: pendingEvents.hasWork(through: target),
+                                  deferredPaths: Set(deferredEvents.keys), roots: deepWorkQueue)
             work.failures = minuteFailures
             let details = [
                 "boundaryEventID": String(work.target),
@@ -1193,13 +1214,17 @@ public final class IndexController: @unchecked Sendable {
         } else {
             delta = allowDelta ? deltaForSave(volumeUUID: uuid) : nil
         }
+        let snapshot = snapshotStore.makeSnapshot(from: store, fsEventsUUID: uuid)
+        if let archive = freezeActivity(for: snapshot, delta: delta) {
+            try activityPersistence?.protect(archive)
+        }
         if let delta, try delta.write(beside: snapshotURL) {
-            markActivityFreeze(delta.savedAt)
+            store.activity?.commitIndexFreeze(delta.checkpointID, base: false)
             completeDeltaSave(revision: store.revision, eventID: delta.eventID, started: started)
             return
         }
-        let result = try snapshotStore.write(snapshotStore.makeSnapshot(from: store, fsEventsUUID: uuid), to: snapshotURL)
-        markActivityFreeze(result.base.savedAt)
+        let result = try snapshotStore.write(snapshot, to: snapshotURL)
+        store.activity?.commitIndexFreeze(snapshot.checkpointID, base: true)
         let publishStarted = Date()
         var installReason: String?
         let installed = installBase && store.installSavedBase(IndexStore(mappedBase: result.base)) {
@@ -1301,10 +1326,9 @@ public final class IndexController: @unchecked Sendable {
         let uuid = FSEventsWatcher.volumeUUID(for: store.rootPath)
         let delta = deltaForSave(volumeUUID: uuid)
         let snapshot = snapshotStore.makeFrozenSnapshot(from: store, fsEventsUUID: uuid)
-        // Full snapshot headers store whole Unix seconds; delta timestamps
-        // retain fractional precision. Oversized deltas fall back to full.
-        let fullDate = Date(timeIntervalSince1970: snapshot.savedAt.timeIntervalSince1970.rounded(.down))
-        markActivityFreeze(delta?.savedAt ?? fullDate, fallbackDate: delta == nil ? nil : fullDate)
+        let activity = store.activity
+        let persistence = activityPersistence
+        let history = freezeActivity(for: snapshot, delta: delta)
         let savedEventID = snapshot.lastEventID
         let changes = store.beginSaveChanges(coalesceUpdates: true)
         saveGeneration &+= 1
@@ -1322,7 +1346,9 @@ public final class IndexController: @unchecked Sendable {
         DispatchQueue.global(qos: .utility).async {
             do {
                 let started = Date()
+                if let history { try persistence?.protect(history) }
                 if let delta, try delta.write(beside: snapshotURL) {
+                    activity?.commitIndexFreeze(delta.checkpointID, base: false)
                     checkpoint.commit.withLock { $0 = .delta(started: started) }
                     checkpoint.written.leave()
                     self.saveGroup.leave()
@@ -1338,6 +1364,7 @@ public final class IndexController: @unchecked Sendable {
                     return
                 }
                 let result = try self.snapshotStore.write(snapshot, to: snapshotURL, background: true)
+                activity?.commitIndexFreeze(snapshot.checkpointID, base: true)
                 checkpoint.commit.withLock { $0 = .full(result) }
                 checkpoint.written.leave()
                 if checkpoint.skipPreparation.isCancelled {
@@ -1407,7 +1434,8 @@ public final class IndexController: @unchecked Sendable {
                     guard saveGeneration == self.saveGeneration else { return }
                     self.inFlightCheckpoint = nil
                     self.saveInProgress = false
-                    self.status.lastError = String(describing: error)
+                    if error is CancellationError { self.scheduleSaveLocked() }
+                    else { self.status.lastError = String(describing: error) }
                 }
             }
         }
@@ -1520,8 +1548,7 @@ public final class IndexController: @unchecked Sendable {
 
     private func beginPendingMinuteSlice() {
         guard let work = minuteWork, work.pending else { return }
-        work.inheriting = true
-        work.pending = !pendingEvents.isEmpty
+        work.pending = pendingEvents.hasWork(through: work.target)
     }
 
     private func bufferPendingEventsLocked(_ events: [FileSystemEvent], filteredThrough: UInt64 = 0) {
@@ -1909,9 +1936,10 @@ public final class IndexController: @unchecked Sendable {
         allowFullRebuild: Bool = true,
         isRecoveryReplay: Bool = false,
         comparedDirectoryListing: Bool = false,
-        preparedListings: [String: PreparedListing] = [:]
+        preparedListings: [String: PreparedListing] = [:],
+        trackedDeferredPaths: Set<String> = [],
+        fromTrackedScan: Bool = false
     ) {
-        defer { minuteWork?.inheriting = false }
         latestReceivedEventID = max(latestReceivedEventID, filteredThrough)
         guard !events.isEmpty else {
             if filteredThrough > 0, finishEventCursorLocked(through: filteredThrough) {
@@ -1956,15 +1984,34 @@ public final class IndexController: @unchecked Sendable {
         var shallowPaths = Set<String>()
         var directMetadata: [String: FileMetadata?] = [:]
         var processingFailed = earlierSliceFailed
+        func belongsToMinute(_ event: FileSystemEvent) -> Bool {
+            guard let work = minuteWork else { return false }
+            return fromTrackedScan || trackedDeferredPaths.contains(event.path) ||
+                (event.firstEventID != 0 && event.firstEventID <= work.target)
+        }
+        let trackedPaths = minuteWork == nil ? [] : Set(events.lazy.filter(belongsToMinute).map(\.path))
+        var trackedAncestors = Set<String>()
+        for path in trackedPaths {
+            var parent = PathRules.parentOfNormalizedPath(path)
+            while let key = parent, trackedAncestors.insert(key).inserted, key != store.rootPath {
+                parent = PathRules.parentOfNormalizedPath(key)
+            }
+        }
+        func trackedScope(_ path: String) -> Bool {
+            guard !trackedPaths.isEmpty else { return false }
+            if trackedAncestors.contains(path) { return true }
+            var candidate: String? = path
+            while let key = candidate {
+                if trackedPaths.contains(key) { return true }
+                candidate = key == store.rootPath ? nil : PathRules.parentOfNormalizedPath(key)
+            }
+            return false
+        }
+
         var firstFailure: (error: Error, path: String, stage: String, tracked: Bool)?
-        func noteFailure(_ error: Error, path: String, stage: String, eventID: UInt64?) {
+        func noteFailure(_ error: Error, path: String, stage: String, tracked: Bool) {
             processingFailed = true
             recordFailure(error, under: path)
-            let tracked = minuteWork.map { work in
-                if work.inheriting { return true }
-                if let eventID { return eventID != 0 && eventID <= work.target }
-                return events.contains { $0.eventID != 0 && $0.eventID <= work.target }
-            } ?? false
             if firstFailure == nil || (tracked && firstFailure?.tracked == false) {
                 firstFailure = (error, path, stage, tracked)
             }
@@ -2028,7 +2075,7 @@ public final class IndexController: @unchecked Sendable {
                         deepPaths.insert(highest)
                     }
                 } catch {
-                    noteFailure(error, path: highest, stage: "ancestor_metadata", eventID: event.eventID)
+                    noteFailure(error, path: highest, stage: "ancestor_metadata", tracked: belongsToMinute(event))
                     continue
                 }
             }
@@ -2040,7 +2087,7 @@ public final class IndexController: @unchecked Sendable {
                         deepPaths.insert(path)
                     }
                 } catch {
-                    noteFailure(error, path: path, stage: "deep_root_metadata", eventID: event.eventID)
+                    noteFailure(error, path: path, stage: "deep_root_metadata", tracked: belongsToMinute(event))
                 }
                 continue
             }
@@ -2049,7 +2096,7 @@ public final class IndexController: @unchecked Sendable {
                let parent = PathRules.parentOfNormalizedPath(path),
                let last = recentDirectoryWork[parent],
                Date().timeIntervalSince(last) < 1 {
-                deferEventLocked(event, at: path)
+                deferEventLocked(event, at: path, tracked: belongsToMinute(event))
                 scheduleDeferredEvents()
                 continue
             }
@@ -2065,7 +2112,11 @@ public final class IndexController: @unchecked Sendable {
                    let parent = PathRules.parentOfNormalizedPath(path) {
                     if allowDeferral {
                         if deferredEvents[parent] == nil {
-                            deferEventLocked(FileSystemEvent(path: parent, flags: 0, eventID: event.eventID), at: parent)
+                            deferEventLocked(FileSystemEvent(path: parent, flags: 0, eventID: event.eventID,
+                                                             firstEventID: event.firstEventID), at: parent,
+                                             tracked: belongsToMinute(event))
+                        } else if belongsToMinute(event) {
+                            minuteWork?.deferredPaths.insert(parent)
                         }
                         scheduleDeferredEvents()
                     } else {
@@ -2081,14 +2132,14 @@ public final class IndexController: @unchecked Sendable {
                         delayableDeepPaths.insert(path)
                     } else if allowDeferral, let last = recentDirectoryWork[path], Date().timeIntervalSince(last) < 1 {
                         directMetadata.removeValue(forKey: path)
-                        deferEventLocked(event, at: path)
+                        deferEventLocked(event, at: path, tracked: belongsToMinute(event))
                         scheduleDeferredEvents()
                     } else {
                         shallowPaths.insert(path)
                     }
                 }
             } catch {
-                noteFailure(error, path: path, stage: "event_metadata", eventID: event.eventID)
+                noteFailure(error, path: path, stage: "event_metadata", tracked: belongsToMinute(event))
             }
         }
 
@@ -2184,7 +2235,7 @@ public final class IndexController: @unchecked Sendable {
             for path in deepPaths { activityDeepSources[path] = source }
         }
         let enqueueStart = mark()
-        enqueueDeepWorkLocked(deepPaths, delayable: delayableDeepPaths)
+        enqueueDeepWorkLocked(deepPaths, delayable: delayableDeepPaths, tracked: Set(deepPaths.filter(trackedScope)))
         scheduleDeepWork()
         let shallowStart = mark()
         for path in shallowPaths where !ReconciliationPlanner.covers(path, roots: deepPaths) {
@@ -2192,7 +2243,7 @@ public final class IndexController: @unchecked Sendable {
                 try reconcileLocked(path: path, deep: false, prepared: preparedListings[path])
                 recentDirectoryWork[path] = Date()
             } catch {
-                noteFailure(error, path: path, stage: "shallow_reconcile", eventID: nil)
+                noteFailure(error, path: path, stage: "shallow_reconcile", tracked: trackedScope(path))
             }
         }
         scheduleDeepWork()
@@ -2251,11 +2302,12 @@ public final class IndexController: @unchecked Sendable {
         scheduleSaveLocked()
     }
 
-    private func deferEventLocked(_ event: FileSystemEvent, at path: String) {
-        if minuteWork?.inheriting == true { minuteWork?.deferred = true }
+    private func deferEventLocked(_ event: FileSystemEvent, at path: String, tracked: Bool) {
+        if tracked { minuteWork?.deferredPaths.insert(path) }
         if let previous = deferredEvents[path] {
             deferredEvents[path] = FileSystemEvent(path: path, flags: previous.flags | event.flags,
-                                                   eventID: max(previous.eventID, event.eventID))
+                                                   eventID: max(previous.eventID, event.eventID),
+                                                   firstEventID: min(previous.firstEventID, event.firstEventID))
         } else {
             deferredEventDates[path] = Date()
             deferredEvents[path] = event
@@ -2363,17 +2415,15 @@ public final class IndexController: @unchecked Sendable {
     }
 
     private func drainDeferredEvents(prepared: [String: PreparedListing] = [:]) {
-        if let work = minuteWork, work.deferred {
-            work.deferred = false
-            work.inheriting = true
-        }
+        let tracked = minuteWork?.deferredPaths ?? []
+        minuteWork?.deferredPaths.removeAll()
         let events = Array(deferredEvents.values)
         store.trackDeferredDirectories([])
         deferredWork = nil
         deferredEvents.removeAll()
         deferredEventDates.removeAll()
         let started = diagnostics.map { _ in ProcessInfo.processInfo.systemUptime }
-        processLocked(events, allowDeferral: false, preparedListings: prepared)
+        processLocked(events, allowDeferral: false, preparedListings: prepared, trackedDeferredPaths: tracked)
         if let started { diagnostics?.recordStage("deferred_batch", since: started) }
     }
 
@@ -2381,10 +2431,10 @@ public final class IndexController: @unchecked Sendable {
         enqueueDeepWorkLocked([path], delayable: [])
     }
 
-    private func enqueueDeepWorkLocked(_ paths: Set<String>, delayable: Set<String>) {
+    private func enqueueDeepWorkLocked(_ paths: Set<String>, delayable: Set<String>, tracked: Set<String> = []) {
         guard !paths.isEmpty else { return }
         let queued = Set(deepWorkQueue)
-        minuteWork?.includeExisting(paths, queued: queued)
+        minuteWork?.includeExisting(tracked, queued: queued)
         var additions = Set<String>()
         // Applying metadata can add new ancestors after the first planning pass.
         let ordered = paths.map { (path: $0, length: $0.count) }.sorted { $0.length < $1.length }
@@ -2409,7 +2459,7 @@ public final class IndexController: @unchecked Sendable {
         let active = deepWorkQueue.prefix(activeCount)
         let waiting = deepWorkQueue.dropFirst(activeCount).filter { !ReconciliationPlanner.covers($0, roots: additions) }
         if let work = minuteWork {
-            work.enqueue(additions, active: deepWorkInProgress ? deepWorkQueue.first : nil)
+            work.enqueue(additions, active: deepWorkInProgress ? deepWorkQueue.first : nil, tracked: tracked)
         }
         deepWorkQueue = Array(active) + waiting
         for (path, _) in ordered where additions.contains(path) { deepWorkQueue.append(path) }
@@ -2572,8 +2622,7 @@ public final class IndexController: @unchecked Sendable {
         let relevantEvents = journal.filter { PathRules.contains($0.path, under: path) }
         let replayStarted = ProcessInfo.processInfo.systemUptime
         if !relevantEvents.isEmpty {
-            minuteWork?.inheriting = tracked
-            processLocked(relevantEvents, allowDeferral: false, allowFullRebuild: false)
+            processLocked(relevantEvents, allowDeferral: false, allowFullRebuild: false, fromTrackedScan: tracked)
         }
         let replayedAt = ProcessInfo.processInfo.systemUptime
         // The journal only covers callbacks already delivered. Ask the stream

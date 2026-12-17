@@ -5,14 +5,18 @@ import Foundation
 public final class IndexSnapshot {
     public let rootPath: String
     public let savedAt: Date
+    public let checkpointID: UUID?
+    public let baseCheckpointID: UUID?
     public let lastEventID: UInt64
     public let fsEventsUUID: String?
     public let excludedPaths: Set<String>
     let store: IndexStore
 
-    init(store: IndexStore, savedAt: Date, fsEventsUUID: String?) {
+    init(store: IndexStore, savedAt: Date, fsEventsUUID: String?, checkpointID: UUID? = UUID(), baseCheckpointID: UUID? = nil) {
         self.rootPath = store.rootPath
         self.savedAt = savedAt
+        self.checkpointID = checkpointID
+        self.baseCheckpointID = baseCheckpointID ?? checkpointID
         self.lastEventID = store.lastEventID
         self.fsEventsUUID = fsEventsUUID
         self.excludedPaths = store.coverage.excludedPaths
@@ -116,7 +120,8 @@ public struct SnapshotStore {
             checkpoint = try SnapshotDelta.read(beside: url)
             if let delta = checkpoint, delta.baseHeader == base.header {
                 try store.restore(delta)
-                return IndexSnapshot(store: store, savedAt: delta.savedAt, fsEventsUUID: base.fsEventsUUID)
+                return IndexSnapshot(store: store, savedAt: delta.savedAt, fsEventsUUID: base.fsEventsUUID,
+                                     checkpointID: delta.checkpointID, baseCheckpointID: base.checkpointID)
             }
         } catch {
             if let diagnostics {
@@ -136,9 +141,9 @@ public struct SnapshotStore {
             // memory and force reconciliation before trusting any new cursor.
             let previous = IndexStore(mappedBase: base)
             previous.requireRecoveryAfterInvalidDelta()
-            return IndexSnapshot(store: previous, savedAt: base.savedAt, fsEventsUUID: base.fsEventsUUID)
+            return IndexSnapshot(store: previous, savedAt: base.savedAt, fsEventsUUID: base.fsEventsUUID, checkpointID: base.checkpointID)
         }
-        return IndexSnapshot(store: store, savedAt: base.savedAt, fsEventsUUID: base.fsEventsUUID)
+        return IndexSnapshot(store: store, savedAt: base.savedAt, fsEventsUUID: base.fsEventsUUID, checkpointID: base.checkpointID)
     }
 
     // Keep paths, file names and decoder payloads out of diagnostics.
@@ -475,7 +480,7 @@ private func writeBinary<Rows: Sequence>(
     appendScalar(UInt64(directoryCount), to: &header)
     appendScalar(Int64((store.lastCalibrationDate ?? snapshot.savedAt).timeIntervalSince1970), to: &header)
     let coverage = try JSONEncoder().encode(StoredCoverage(
-        excludedPaths: store.coverage.excludedPaths, retryPaths: store.coverage.retryPaths, generation: UUID()
+        excludedPaths: store.coverage.excludedPaths, retryPaths: store.coverage.retryPaths, generation: snapshot.checkpointID ?? UUID()
     ))
     appendScalar(UInt32(coverage.count), to: &header)
     header.count = MappedBinaryBase.headerSize

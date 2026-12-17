@@ -247,6 +247,43 @@ extension AttributionTests {
 }
 
 extension AttributionTests {
+    func testLateBalancedChangeUpdatesSealedWindowAndItsCache() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        history.record(["/r/y/f": 70], source: .live, now: start + 1601)
+        history.record(["/r/y/f": -70], source: .live, now: start + 1701)
+        history.record(["/r/x/f": 1], source: .live, now: start + 3401)
+        _ = history.archive(scope: [], eventID: 1, records: 2, allocated: 1, now: start + 3601)
+        let query = start + 6 * 3600 + 1650
+        XCTAssertEqual(history.report(directory: "/r/y", interval: 21600, now: query).net, -70)
+        history.record(["/r/y/f": 90, "/r/z/f": -90], source: .restricted, now: start + 1801)
+        let updated = history.report(directory: "/r/y", interval: 21600, now: query)
+        XCTAssertEqual(updated.net, 20)
+        XCTAssertFalse(updated.limited)
+        let gap = history.report(directory: "/r", interval: 21600, now: query)
+        XCTAssertEqual(gap.net, -69)
+    }
+
+    func testCheckpointIdentityDisambiguatesEqualTimesAndTotals() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let old = SpaceActivity(root: "/r", now: start)
+        let first = UUID(), second = UUID()
+        old.attachIndexCheckpoint(savedAt: start, checkpointID: first, baseID: first,
+                                  eventID: 7, records: 4, allocated: 100)
+        old.record(["/r/a/f": -100, "/r/b/f": 100], source: .live, now: start + 1)
+        old.markIndexFreeze(savedAt: start, eventID: 7, records: 4, allocated: 100, checkpointID: second)
+        let archive = old.archive(scope: ["journal"], eventID: 7, records: 4, allocated: 100, now: start + 2)
+        let restored = SpaceActivity(root: "/r", now: start + 3)
+        XCTAssertEqual(restored.restore(archive, scope: ["journal"], eventID: 7, records: 4, allocated: 100,
+                                        indexSavedAt: start, checkpointID: first), .anchored)
+        restored.record(["/r/a/f": -100, "/r/b/f": 100], source: .replay, now: start + 4)
+        XCTAssertEqual(restored.report(directory: "/r/b", interval: 3600, now: start + 5).net, 100)
+        let unknown = SpaceActivity(root: "/r", now: start + 3)
+        XCTAssertEqual(unknown.restore(archive, scope: ["journal"], eventID: 7, records: 4, allocated: 100,
+                                       indexSavedAt: start, checkpointID: UUID()), .unverified)
+        XCTAssertTrue(unknown.report(directory: "/r", interval: 3600, now: start + 5).gap)
+    }
+
     func testBalancedMoveAndSecondInterruptionShareOnlyMatchedCheckpoint() throws {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
         let first = SpaceActivity(root: "/")
