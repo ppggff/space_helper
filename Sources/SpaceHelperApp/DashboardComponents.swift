@@ -781,6 +781,7 @@ struct DirectoryTableView: View {
     var rapidChangeDirection: Binding<RapidChangeDirection> = .constant(.all)
     var rapidChangeDepth: Binding<RapidDepth> = .constant(.smart)
     var rapidChangeSort: Binding<RapidChangeSort> = .constant(RapidChangeSort())
+    var analysisSort: Binding<RapidChangeSort> = .constant(RapidChangeSort())
 
     @State private var rapidScroll = RapidScrollState()
     @State private var pendingScroll: RapidFileVisit?
@@ -797,11 +798,13 @@ struct DirectoryTableView: View {
 
     private func showFiles(_ path: String) {
         let position = rapidScroll.position()
+        let mode = directoryMode.wrappedValue
+        let sort = mode == .analysis ? analysisSort.wrappedValue : rapidChangeSort.wrappedValue
         model.openRapidFiles(RapidFileVisit(directory: model.currentDirectoryPath, interval: model.changeInterval,
                                             threshold: rapidChangeThreshold.wrappedValue,
                                             direction: rapidChangeDirection.wrappedValue, depth: rapidChangeDepth.wrappedValue,
-                                            sort: rapidChangeSort.wrappedValue, topRow: position.row, openedRow: path,
-                                            rowFraction: position.fraction))
+                                            sort: sort, topRow: position.row, openedRow: path,
+                                            rowFraction: position.fraction, mode: mode))
     }
 
     private var returnButton: some View {
@@ -811,8 +814,9 @@ struct DirectoryTableView: View {
                 rapidChangeThreshold.wrappedValue = visit.threshold
                 rapidChangeDirection.wrappedValue = visit.direction
                 rapidChangeDepth.wrappedValue = visit.depth
-                rapidChangeSort.wrappedValue = visit.sort
-                directoryMode.wrappedValue = .rapidChanges
+                if visit.mode == .analysis { analysisSort.wrappedValue = visit.sort }
+                else { rapidChangeSort.wrappedValue = visit.sort }
+                directoryMode.wrappedValue = visit.mode
                 pendingScroll = visit
             }
         } label: {
@@ -831,11 +835,19 @@ struct DirectoryTableView: View {
         .accessibilityIdentifier("return-to-rapid-changes")
     }
 
-    private func sortButton(_ field: DirectorySort) -> some View {
-        let arrow = model.tableSortField == field ? (model.tableAscending ? " ↑" : " ↓") : ""
-        return Button(language.text(field.label) + arrow) { model.sort(by: field) }
-            .buttonStyle(BrowseButtonStyle())
-            .help(language.text("按\(language.text(field.label))排序"))
+    private func sortButton(_ field: DirectorySort, showsRapid: Bool) -> some View {
+        let active = showsRapid ? rapidChangeSort.wrappedValue.field : model.tableSortField
+        let ascending = showsRapid ? rapidChangeSort.wrappedValue.ascending : model.tableAscending
+        let arrow = active == field ? (ascending ? " ↑" : " ↓") : ""
+        return Button(language.text(field.label) + arrow) {
+            if showsRapid {
+                rapidChangeSort.wrappedValue.select(field)
+            } else {
+                model.sort(by: field)
+            }
+        }
+        .buttonStyle(BrowseButtonStyle())
+        .help(language.text("按\(language.text(field.label))排序"))
     }
 
     var body: some View {
@@ -843,13 +855,14 @@ struct DirectoryTableView: View {
             let compact = geometry.size.width < zoom.points(480)
             let isSearching = storageScope == nil && !model.query.isEmpty
             let showsDisk = !isSearching && storageScope?.wrappedValue != .directory
+            let showsAnalysis = storageScope?.wrappedValue == .directory && displayedMode.wrappedValue == .analysis
             let showsRapid = storageScope?.wrappedValue == .directory && displayedMode.wrappedValue == .rapidChanges
             let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
             DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates,
                                 title: isSearching ? language.text("搜索结果")
                                     : language.text(showsDisk ? "容量变化" : "当前目录与变化"),
                                 storageScope: storageScope,
-                                allowsSwipe: !showsDisk && !isSearching, usesVisitHistory: showsRapid, trailing: {
+                                allowsSwipe: !showsDisk && !isSearching, usesVisitHistory: showsRapid || showsAnalysis, trailing: {
                 if storageScope?.wrappedValue == .directory {
                     if model.openingDirectory != nil {
                         ProgressView().controlSize(.small).help(language.text("正在打开目录…"))
@@ -861,6 +874,7 @@ struct DirectoryTableView: View {
                     Picker(language.text("目录面板模式"), selection: displayedMode) {
                         Text(language.text("目录列表")).tag(DirectoryTableMode.contents)
                         Text(language.text("快速变化")).tag(DirectoryTableMode.rapidChanges)
+                        Text(language.text("树形变化")).tag(DirectoryTableMode.analysis)
                     }
                     .pickerStyle(.menu)
                     .labelsHidden()
@@ -883,19 +897,33 @@ struct DirectoryTableView: View {
                         }
                     }
                 } else if isSearching || model.hasDirectoryContents && model.currentDirectoryTotals != nil {
-                    if showsRapid {
+                    if showsAnalysis {
                         VStack(spacing: zoom.points(4)) {
                             DirectoryAnalysisView(model: model, threshold: rapidChangeThreshold.wrappedValue,
-                                                  direction: rapidChangeDirection.wrappedValue, sort: rapidChangeSort,
+                                                  direction: rapidChangeDirection.wrappedValue, sort: analysisSort,
                                                   total: total, scroll: rapidScroll, pending: $pendingScroll,
                                                   showFiles: showFiles)
                                 .id(model.trendIdentity + [String(rapidChangeThreshold.wrappedValue.rawValue),
                                                            rapidChangeDirection.wrappedValue.rawValue])
                             RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection)
                         }
+                    } else if showsRapid {
+                        VStack(spacing: zoom.points(4)) {
+                            let threshold = rapidChangeThreshold.wrappedValue
+                            let direction = rapidChangeDirection.wrappedValue
+                            let depth = rapidChangeDepth.wrappedValue
+                            RapidChangeList(model: model, threshold: threshold, direction: direction, depth: depth,
+                                            sort: rapidChangeSort) { page in
+                                fileTable(page?.rows ?? [], changes: page?.changes ?? [:], compact: compact, isSearching: false,
+                                          showsRapid: true, total: total, isPreview: false, other: page?.other ?? [],
+                                          loadingRapid: page == nil)
+                            }
+                            .id(model.trendIdentity + [String(threshold.rawValue), direction.rawValue, String(depth.rawValue)])
+                            RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection)
+                        }
                     } else {
                         fileTable(model.tableResults, changes: isSearching ? [:] : model.directoryChanges,
-                                  compact: compact, isSearching: isSearching,
+                                  compact: compact, isSearching: isSearching, showsRapid: false,
                                   total: total, isPreview: false)
                             .id(model.currentDirectoryPath)
                     }
@@ -904,7 +932,7 @@ struct DirectoryTableView: View {
                                                    didReadDirectory: model.hasDirectoryContents)
                 }
             } preview: { content in
-                if showsRapid {
+                if showsRapid || showsAnalysis {
                     // A swipe preview has only immediate children. Never show those
                     // as deep matches or start a query for an uncommitted swipe.
                     ProgressView().controlSize(zoom.smallControl)
@@ -912,7 +940,7 @@ struct DirectoryTableView: View {
                 } else if let content, let totals = content.totals {
                     let changes = content.interval == model.changeInterval ? content.changes : [:]
                     fileTable(model.tableRows(for: content), changes: changes, compact: compact, isSearching: false,
-                              total: max(1, totals.allocatedSize), isPreview: true)
+                              showsRapid: false, total: max(1, totals.allocatedSize), isPreview: true)
                 } else {
                     DirectoryMonitoringPlaceholder(isMonitoring: model.isMonitoring, didReadDirectory: content != nil)
                 }
@@ -921,20 +949,21 @@ struct DirectoryTableView: View {
     }
 
     private func fileTable(_ results: [SearchResult], changes: [String: Int64], compact: Bool, isSearching: Bool,
-                           total: Int64, isPreview: Bool) -> some View {
+                           showsRapid: Bool, total: Int64, isPreview: Bool, other: Set<String> = [],
+                           loadingRapid: Bool = false) -> some View {
         return VStack(spacing: 0) {
             HStack {
-                sortButton(.name).frame(maxWidth: .infinity, alignment: .leading)
-                sortButton(.allocated).frame(width: zoom.points(72), alignment: .trailing)
+                sortButton(.name, showsRapid: showsRapid).frame(maxWidth: .infinity, alignment: .leading)
+                sortButton(.allocated, showsRapid: showsRapid).frame(width: zoom.points(72), alignment: .trailing)
                 if !compact {
                     Text(isSearching ? language.text("占根目录") : language.text("占比")).frame(width: zoom.points(46), alignment: .trailing)
-                    sortButton(.logical).frame(width: zoom.points(65), alignment: .trailing)
-                    sortButton(.files).frame(width: zoom.points(58), alignment: .trailing)
+                    sortButton(.logical, showsRapid: showsRapid).frame(width: zoom.points(65), alignment: .trailing)
+                    sortButton(.files, showsRapid: showsRapid).frame(width: zoom.points(58), alignment: .trailing)
                 }
                 if isSearching {
                     Text(language.text("位置")).frame(width: zoom.points(FileListLayout.searchLocationWidth), alignment: .trailing)
                 } else {
-                    sortButton(.change).frame(width: zoom.points(68), alignment: .trailing)
+                    sortButton(.change, showsRapid: showsRapid).frame(width: zoom.points(68), alignment: .trailing)
                 }
             }
             .font(zoom.caption2)
@@ -954,27 +983,34 @@ struct DirectoryTableView: View {
                         ScrollView {
                             LazyVStack(spacing: 0) {
                                 ForEach(results) { result in
+                                    let remainder = other.contains(result.id)
                                     DirectoryRowView(
                                         result: result, model: model, compact: compact,
                                         share: min(1, Double(result.displayAllocatedSize) / Double(total)),
                                         delta: changes[result.id] ?? 0,
                                         isSelected: model.locatedPath == result.id,
                                         searchLocation: isSearching ? model.relativePath(result.id) : nil,
-                                        searchHighlight: isSearching ? model.searchHighlights[result.id] : nil
+                                        searchHighlight: isSearching ? model.searchHighlights[result.id] : nil,
+                                        isRemainder: remainder,
+                                        showsRapid: showsRapid, showFiles: showsRapid ? showFiles : nil
                                     ).equatable()
                                 }
                             }
-
+                            .modifier(RapidScrollTracking(enabled: showsRapid && !loadingRapid,
+                                                          state: rapidScroll, rows: results.map(\.id), proxy: proxy,
+                                                          directory: model.currentDirectoryPath, pending: $pendingScroll))
                         }
                         .onChange(of: model.isLoading, initial: true) { _, loading in
-                            if !loading, let path = model.locatedPath { proxy.scrollTo(path, anchor: .center) }
+                            if !loading, !showsRapid, let path = model.locatedPath { proxy.scrollTo(path, anchor: .center) }
                         }
                     }
                 }
             }
             .overlay(alignment: .topLeading) {
-                if results.isEmpty && (isPreview || !isSearching || !model.isLoading) {
-                    Text(language.text(isSearching ? "没有匹配的文件" : "当前目录为空"))
+                if loadingRapid {
+                    ProgressView().controlSize(zoom.smallControl).frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if results.isEmpty && (isPreview || !isSearching || !model.isLoading) {
+                    Text(language.text(showsRapid ? "没有达到门槛的目录" : isSearching ? "没有匹配的文件" : "当前目录为空"))
                         .font(zoom.caption).foregroundStyle(.secondary).padding(.top, zoom.points(5))
                 }
             }
@@ -1052,6 +1088,9 @@ private struct DirectoryRowView: View, Equatable {
     let isSelected: Bool
     let searchLocation: String?
     let searchHighlight: FileSearchHighlight?
+    var isRemainder = false
+    var showsRapid = false
+    var showFiles: ((String) -> Void)? = nil
     var isPreview = false
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1061,6 +1100,8 @@ private struct DirectoryRowView: View, Equatable {
         lhs.result == rhs.result && lhs.model === rhs.model && lhs.compact == rhs.compact && lhs.isPreview == rhs.isPreview
             && lhs.share == rhs.share && lhs.delta == rhs.delta && lhs.isSelected == rhs.isSelected
             && lhs.searchLocation == rhs.searchLocation && lhs.searchHighlight == rhs.searchHighlight
+            && lhs.isRemainder == rhs.isRemainder
+            && lhs.showsRapid == rhs.showsRapid
     }
 
     private func dedupTooltip(allocated: String) -> String {
@@ -1070,7 +1111,12 @@ private struct DirectoryRowView: View, Equatable {
     }
 
     @ViewBuilder private var rowName: some View {
-        if searchLocation == nil {
+        if showsRapid {
+            let base = model.currentDirectoryPath == "/" ? "/" : model.currentDirectoryPath + "/"
+            let path = result.id.hasPrefix(base) ? String(result.id.dropFirst(base.count)) : result.id
+            Text(verbatim: result.id == model.currentDirectoryPath ? language.text("当前目录 · 直属变化文件") : path)
+                .lineLimit(1).truncationMode(.middle)
+        } else if searchLocation == nil {
             Text(result.metadata.name).lineLimit(1).truncationMode(.middle)
         } else {
             let hit = searchHighlight
@@ -1113,19 +1159,44 @@ private struct DirectoryRowView: View, Equatable {
         return Text(value)
     }
 
+    private func rowHelp(allocated: String, needsReview: Bool) -> String {
+        var lines = [isRemainder ? result.id : dedupTooltip(allocated: allocated)]
+        if needsReview {
+            lines.append(language.text("增长超过当前占用。请核对所选时段的记录是否完整，或等待索引更新。"))
+        }
+        if isRemainder {
+            if result.id == model.currentDirectoryPath {
+                lines.append(language.text("仅统计当前目录中仍有索引的直属变化文件。"))
+            } else {
+                lines.append(language.text("剩余部分已扣除单列的子目录，包括被方向筛选隐藏的子目录。大小和文件数包含其余未变化的文件。"))
+            }
+        }
+        if showsRapid { lines.append(language.text("按住 ⌥ 点按可查看文件列表")) }
+        return lines.joined(separator: "\n")
+    }
+
     var body: some View {
-        let allocated = language.bytes(result.displayAllocatedSize)
+        let missing = isRemainder && result.totals == nil
+        let needsReview = showsRapid && result.rapidGrowthNeedsReview(delta)
+        let allocated = missing ? "—" : language.bytes(result.displayAllocatedSize)
         let row = VStack(spacing: zoom.points(2)) {
             HStack {
                 Image(systemName: result.metadata.kind == .directory ? "folder.fill" : "doc")
                     .foregroundStyle(result.metadata.kind == .directory ? .yellow : .secondary)
                     .frame(width: zoom.points(14))
                 rowName.frame(maxWidth: .infinity, alignment: .leading)
+                if isRemainder && result.id != model.currentDirectoryPath {
+                    Text(language.text("剩余部分")).foregroundStyle(.secondary).fixedSize()
+                }
+                if needsReview {
+                    Label(language.text("待核对"), systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange).fixedSize()
+                }
                 Text(allocated).frame(width: zoom.points(72), alignment: .trailing)
                 if !compact {
-                    Text(UIFormat.percent(share)).frame(width: zoom.points(46), alignment: .trailing)
-                    Text(language.bytes(result.displayLogicalSize)).frame(width: zoom.points(65), alignment: .trailing)
-                    Text(result.displayFileCount.formatted()).frame(width: zoom.points(58), alignment: .trailing)
+                    Text(missing ? "—" : UIFormat.percent(share)).frame(width: zoom.points(46), alignment: .trailing)
+                    Text(missing ? "—" : language.bytes(result.displayLogicalSize)).frame(width: zoom.points(65), alignment: .trailing)
+                    Text(missing ? "—" : result.displayFileCount.formatted()).frame(width: zoom.points(58), alignment: .trailing)
                 }
                 if let searchLocation {
                     Button {
@@ -1153,7 +1224,7 @@ private struct DirectoryRowView: View, Equatable {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(.blue.opacity(0.65))
                         .frame(width: geometry.size.width * share)
-                    if delta != 0 {
+                    if delta != 0 && !missing && !needsReview {
                         RoundedRectangle(cornerRadius: 2)
                             .fill(delta > 0 ? .orange : .green)
                             .frame(width: geometry.size.width * min(0.2, abs(Double(delta)) / Double(max(1, result.displayAllocatedSize))))
@@ -1171,16 +1242,21 @@ private struct DirectoryRowView: View, Equatable {
                 .background(Color.accentColor.opacity(isSelected ? 0.19 : hovering ? 0.10 : 0))
                 .contentShape(Rectangle())
                 .onHover { hovering = $0 }
-                .help(dedupTooltip(allocated: allocated))
+                .help(rowHelp(allocated: allocated, needsReview: needsReview))
                 .onTapGesture { if startsBrowseClick() { activateRow() } }
                 .accessibilityAction { activateRow() }
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
-                .pathContextMenu(for: result.metadata, model: model)
+                .pathContextMenu(for: result.metadata, model: model, showFiles: showFiles)
         }
     }
 
     private func activateRow() {
-        model.select(result.metadata)
+        let option = (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.option)
+        if let showFiles, option || result.id == model.currentDirectoryPath {
+            showFiles(result.id)
+        } else {
+            model.select(result.metadata)
+        }
     }
 }
 

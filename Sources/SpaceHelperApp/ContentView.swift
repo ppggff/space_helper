@@ -135,7 +135,8 @@ struct ContentView: View {
                                    rapidChangeThreshold: $catalog.rapidChangeThreshold,
                                    rapidChangeDirection: $catalog.dashboardView.rapidChangeDirection,
                                    rapidChangeDepth: $catalog.dashboardView.rapidChangeDepth,
-                                   rapidChangeSort: $catalog.dashboardView.rapidChangeSort)
+                                   rapidChangeSort: $catalog.dashboardView.rapidChangeSort,
+                                   analysisSort: $catalog.dashboardView.analysisSort)
             case .map: SpaceMapView(model: model, volumeHistory: catalog.selectedVolumeHistory,
                                     style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
                                     minimumMB: $catalog.spaceMapMinimumMB)

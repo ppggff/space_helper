@@ -322,7 +322,7 @@
 "⌘F 或 / 展开搜索，Esc 收起。名称和目录可以用空格或 / 组合。" = "Press ⌘F or / to open search and Esc to close it. Use spaces or / to combine names and folders.";
 "目录面板模式" = "Folder Panel Mode";
 "快速变化" = "Rapid Changes";
-"变化分析" = "Change Analysis";
+"树形变化" = "Change Tree";
 "仅顶层" = "Top Level";
 "展开更多层" = "More Levels";
 "展开层级" = "Expansion Depth";

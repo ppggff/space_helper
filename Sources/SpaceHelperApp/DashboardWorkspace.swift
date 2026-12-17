@@ -75,6 +75,11 @@ struct DashboardViewPreferences: Codable, Equatable {
         set { rapidDepth = newValue == .smart ? nil : newValue }
     }
     var rapidChangeSort = RapidChangeSort()
+    private var treeSort: RapidChangeSort?
+    var analysisSort: RapidChangeSort {
+        get { treeSort ?? RapidChangeSort() }
+        set { treeSort = newValue }
+    }
     private var stableAxis: Bool?
     var stableTrendAxis: Bool {
         get { stableAxis ?? true }

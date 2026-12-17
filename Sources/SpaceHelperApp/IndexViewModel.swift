@@ -2353,7 +2353,7 @@ enum SelfTest {
                                                  changes: rapid.changes, interval: model.changeInterval,
                                                  revision: nil, order: nil)
         model.openRapidFiles(.init(directory: origin, interval: model.changeInterval, threshold: .mb500,
-                                   direction: .all, depth: .smart, sort: .init(), topRow: nil, openedRow: origin))
+                                   direction: .all, depth: .smart, sort: .init(), topRow: nil, openedRow: origin, mode: .analysis))
         guard model.tableRows(for: presentation) == [a, b, source[0]] else {
             throw Failure("Temporary file list must rank large decreases before smaller increases")
         }
@@ -2361,8 +2361,9 @@ enum SelfTest {
         guard model.tableRows(for: presentation) == [source[0], b, a] else {
             throw Failure("Temporary file list did not reverse magnitude order")
         }
-        model.returnToRapidChanges { _ in }
-        guard model.viewPreferences == original, model.rapidFileVisit == nil else {
+        var restoredMode: DirectoryTableMode?
+        model.returnToRapidChanges { restoredMode = $0.mode }
+        guard restoredMode == .analysis, model.viewPreferences == original, model.rapidFileVisit == nil else {
             throw Failure("Temporary file list changed the saved directory preferences")
         }
         print("RAPID_FILE_RETURN PASS (magnitude, reverse, unchanged preferences)")
@@ -3458,7 +3459,8 @@ enum SelfTest {
         catalog.dashboardView.folderRangeMB = 137
         catalog.dashboardView.diskRangeMB = 0
         catalog.dashboardView[.changes] = .directory
-        catalog.dashboardView.directoryMode = .rapidChanges
+        catalog.dashboardView.directoryMode = .analysis
+        catalog.dashboardView.analysisSort.select(.allocated)
         catalog.dashboardView.rapidChangeDirection = .shrinkage
         catalog.dashboardView.rapidChangeDepth = .three
         catalog.dashboardView.rapidChangeSort.select(.name)

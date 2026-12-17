@@ -2,12 +2,7 @@ import SwiftUI
 import SpaceHelperCore
 
 enum DirectoryTableMode: String, Codable {
-    case contents, rapidChanges
-
-    init(from decoder: Decoder) throws {
-        let value = try decoder.singleValueContainer().decode(String.self)
-        self = value == "analysis" ? .rapidChanges : Self(rawValue: value) ?? .contents
-    }
+    case contents, rapidChanges, analysis
 }
 
 struct RapidChangeSort: Codable, Equatable {
@@ -83,6 +78,7 @@ struct RapidFileVisit {
     let topRow: String?
     let openedRow: String
     var rowFraction: CGFloat = 0
+    var mode = DirectoryTableMode.rapidChanges
 }
 
 extension SearchResult {
@@ -124,6 +120,94 @@ struct RapidChangePage: Codable, Sendable, Equatable {
         var result = self
         result.rows = sorted
         return result
+    }
+}
+
+struct RapidChangeList<Content: View>: View {
+    @Environment(\.interfaceLanguage) private var language
+    @Environment(\.interfaceScale) private var zoom
+    let model: IndexViewModel
+    let threshold: RapidChangeThreshold
+    let direction: RapidChangeDirection
+    let depth: RapidDepth
+    @Binding var sort: RapidChangeSort
+    @ViewBuilder let content: (RapidChangePage?) -> Content
+
+    private func amount(_ value: Int64) -> String {
+        value == 0 ? language.bytes(0) : language.signedBytes(value)
+    }
+
+    @State private var page: RapidChangePage?
+    @State private var failed = false
+
+    @State private var exposed = false
+
+    private func updateExposure() {
+        exposed = !NSApp.isHidden && NSApp.windows.contains {
+            $0.identifier?.rawValue == "main" && $0.isVisible && !$0.isMiniaturized &&
+                $0.occlusionState.contains(.visible)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if let page {
+                VStack(alignment: .leading, spacing: zoom.points(3)) {
+                    content(page)
+                    let up = page.growth
+                    let down = page.shrinkage
+                    let listed = up + down
+                    let totals = language.text("已列增长 \(amount(up)) · 缩小 \(amount(down))")
+                    let balance = language.text("已列净额 \(amount(listed)) · 未列净额 \(amount(page.net - listed))")
+                    ViewThatFits(in: .horizontal) {
+                        Text(totals + " · " + balance).fixedSize()
+                        VStack(alignment: .leading, spacing: zoom.points(1)) {
+                            Text(totals)
+                            Text(balance)
+                        }
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                    .font(zoom.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    .help(language.text("未列净额包括未通过筛选的变化和无法单独定位的记录。"))
+                }
+            } else if failed {
+                Text(language.text("暂时无法读取快速变化")).font(zoom.caption).foregroundStyle(.secondary)
+            } else {
+                content(nil)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: sort) { _, value in page = page?.ordered(by: value) }
+        .onAppear { updateExposure() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
+            if (note.object as? NSWindow)?.identifier?.rawValue == "main" { updateExposure() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in exposed = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in updateExposure() }
+        .onChange(of: model.windowVisible) { updateExposure() }
+        .task(id: model.windowVisible && exposed) {
+            guard model.windowVisible, exposed else { return }
+            failed = false
+            // The view identity includes path, interval and filters. Query those
+            // immediately, then allow a quiet period even after a slow read.
+            let directory = model.currentDirectoryPath
+            let interval = model.changeInterval.seconds
+            while !Task.isCancelled && model.windowVisible && exposed {
+                do {
+                    let result = try await model.rapidPage(directory: directory, interval: interval,
+                                                           threshold: threshold, direction: direction, depth: depth)
+                    guard !Task.isCancelled else { return }
+                    let ordered = result.ordered(by: sort)
+                    if page != ordered { page = ordered }
+                    failed = false
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    page = nil
+                    failed = true
+                }
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            }
+        }
     }
 }
 
