@@ -20,7 +20,7 @@ public struct ActivityBucket: Codable, Sendable {
         var segment: ActivitySegment? { lock.withLock { prepared } }
         func publish(_ value: ActivitySegment) { lock.withLock { prepared = value } }
     }
-    fileprivate var version = Version()
+    private(set) var version = Version()
     private(set) var cold: ActivitySegment?
 
     struct Reading {
@@ -471,6 +471,7 @@ public struct ActivityReport: Codable, Sendable {
 /// An inclusive history tree, assembled once outside the index read lock.
 package struct DirectoryActivityWindow: Sendable {
     fileprivate var directory: String
+    private let coverageRoot: String
     package var net: Int64 { totals[directory] ?? 0 }
     fileprivate var pathCount: Int { totals.count }
     fileprivate var identity = UUID()
@@ -478,7 +479,10 @@ package struct DirectoryActivityWindow: Sendable {
     private var children: [String: [String]] = [:]
     private var folded = Set<String>()
 
-    fileprivate init(directory: String) { self.directory = directory }
+    fileprivate init(directory: String) {
+        self.directory = directory
+        coverageRoot = directory
+    }
 
     fileprivate mutating func merge(_ buckets: ArraySlice<ActivityBucket>) {
         guard !buckets.isEmpty else { return }
@@ -607,11 +611,25 @@ package struct DirectoryActivityWindow: Sendable {
         // no descendant can claim a row. Only the scope root needs file sizes.
         var ancestors = Set<String>()
         if minimum > 0 {
-            for (path, delta) in totals where qualifies(delta) && path != directory {
-                guard PathRules.contains(path, under: directory) else { continue }
+            func markAncestors(of path: String) {
                 var parent = PathRules.parentOfNormalizedPath(path)
                 while let key = parent, key != directory, ancestors.insert(key).inserted {
                     parent = PathRules.parentOfNormalizedPath(key)
+                }
+            }
+            if directory == coverageRoot {
+                for (path, delta) in totals where path != directory && qualifies(delta) {
+                    if Task.isCancelled { return [:] }
+                    markAncestors(of: path)
+                }
+            } else {
+                // A cached parent window may contain many unrelated branches.
+                // A drill-down only needs the paths in the selected subtree.
+                var pending = children[directory] ?? []
+                while let path = pending.popLast() {
+                    if Task.isCancelled { return [:] }
+                    if qualifies(totals[path] ?? 0) { markAncestors(of: path) }
+                    if let descendants = children[path] { pending.append(contentsOf: descendants) }
                 }
             }
         }
@@ -1275,10 +1293,7 @@ public final class SpaceActivity: @unchecked Sendable {
     private var liveCache: (key: LiveKey, trend: ActivityTrend)?
 
     package func directoryWindow(directory: String, interval: TimeInterval?, now: Date) -> DirectoryActivityWindow {
-        var buckets = [ActivityBucket]()
-        _ = readReport(directory: directory, interval: interval, summaryOnly: false, now: now, includeTrend: false) {
-            buckets.append($0)
-        }
+        let buckets = directoryBuckets(interval: interval, now: now)
         let versions = buckets.map(\.version)
         let cached = windowLock.withLock { windowCache }
         var prefix = DirectoryActivityWindow(directory: directory)
@@ -1318,6 +1333,30 @@ public final class SpaceActivity: @unchecked Sendable {
         var selected = hours
         selected[minute / 60] = edge
         return (selected, true)
+    }
+
+    // Both change views need the exact report window, without materializing
+    // the immediate-child summary, trend, rates or coverage for each query.
+    func directoryBuckets(interval: TimeInterval?, now: Date) -> [ActivityBucket] {
+        let second = Int(now.timeIntervalSince1970)
+        switch interval {
+        case nil:
+            return [lock.withLock { session }]
+        case .some(let span) where span <= 60:
+            let values = lock.withLock { seconds }
+            return Self.buckets(values, from: second - Int(span) + 1, through: second)
+        case .some(let span) where span <= 3600:
+            let values = lock.withLock { minutes }
+            return Self.buckets(values, from: (second - Int(span)) / 60, through: second / 60)
+        case .some(let span):
+            let (values, edges) = lock.withLock { (hours, boundaries) }
+            let (aligned, _) = Self.reportHours(values, boundaries: edges, interval: span, now: now)
+            return Self.buckets(aligned, from: (second - Int(span)) / 3_600, through: second / 3_600)
+        }
+    }
+
+    private static func buckets(_ source: [Int: ActivityBucket], from first: Int, through last: Int) -> [ActivityBucket] {
+        source.keys.filter { $0 >= first && $0 <= last }.sorted().compactMap { source[$0] }
     }
 
     func readReport(directory: String, interval: TimeInterval?, summaryOnly: Bool, now: Date, includeTrend: Bool,
@@ -1379,27 +1418,18 @@ public final class SpaceActivity: @unchecked Sendable {
         case nil:
             include(session)
         case .some(let span) where span <= 60:
-            for key in seconds.keys.sorted() where key > cutoff && key <= second {
-                let bucket = seconds[key]!
-                include(bucket)
-            }
+            Self.buckets(seconds, from: cutoff + 1, through: second).forEach(include)
         case .some(let span) where span <= 3600:
             result.resolution = 60
             result.from = Date(timeIntervalSince1970: Double(cutoff / 60 * 60))
-            for key in minutes.keys.sorted() where key >= cutoff / 60 && key * 60 <= second {
-                let bucket = minutes[key]!
-                include(bucket)
-            }
+            Self.buckets(minutes, from: cutoff / 60, through: second / 60).forEach(include)
         default:
             result.resolution = 3600
             let start = aligned ? cutoff / 60 * 60 : firstHour * 3600
             result.from = Date(timeIntervalSince1970: Double(start))
             result.complete = Int(began.timeIntervalSince1970) <= cutoff && (interval ?? 0) <= Double(retentionDays * 86400)
             if !aligned && (interval ?? .infinity) <= 86400 { result.limited = true }
-            for key in hours.keys.sorted() where key >= firstHour && key <= hour {
-                let bucket = hours[key]!
-                include(bucket)
-            }
+            Self.buckets(hours, from: firstHour, through: hour).forEach(include)
         }
         // A file name can be present on only one side of a compacted
         // move or deletion. Keep the owner balance and intact subdirectories.

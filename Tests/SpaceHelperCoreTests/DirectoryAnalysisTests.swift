@@ -138,6 +138,44 @@ final class DirectoryAnalysisTests: XCTestCase {
         try verify(other, expected: 20)
     }
 
+    func testChangeViewsMatchReportAtRollingBoundaries() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        for minute in [0, 22, 23, 59, 60, 310, 383, 385, 386, 387] {
+            history.record(["/r/a/growth": Int64(10 + minute), "/r/b/shrinkage": -4],
+                           source: .live, now: start + Double(minute * 60 + 15))
+        }
+        let check = start + Double(387 * 60 + 26)
+        let cache = AnalysisCache()
+        for date in [check, check + 60, check + 120] {
+            for interval: TimeInterval? in [nil, 60, 3_600, 21_600, 43_200, 86_400] {
+                for directory in ["/r", "/r/a"] {
+                    let report = history.report(directory: directory, interval: interval, now: date, includeTrend: false)
+                    let window = history.directoryWindow(directory: directory, interval: interval, now: date)
+                    let page = try history.analysis(directory: directory, interval: interval, now: date, minimum: 1,
+                                                    options: .init(), cache: cache)
+                    XCTAssertEqual(window.net, report.net)
+                    XCTAssertEqual(page.net, report.net)
+                }
+            }
+        }
+    }
+
+    func testExactAnalysisCacheUpdatesWhenBucketExpiresWithoutNewWrites() throws {
+        let history = SpaceActivity(root: "/r", now: now)
+        history.record(["/r/a/first": 40], source: .live, now: now)
+        history.record(["/r/b/second": 70], source: .live, now: now + 35)
+        let cache = AnalysisCache()
+        func read(at date: Date) throws -> DirectoryAnalysis {
+            try history.analysis(directory: "/r", interval: 60, now: date, minimum: 1, options: .init(), cache: cache)
+        }
+        let full = try read(at: now + 40)
+        XCTAssertEqual(full.net, 110)
+        XCTAssertEqual(try read(at: now + 41), full)
+        XCTAssertEqual(try read(at: now + 61).net, 70)
+        XCTAssertEqual(try read(at: now + 96).net, 0)
+    }
+
     func testAdaptiveOutlineKeepsSiblingsAndManualOverrides() throws {
         let history = SpaceActivity(root: "/r", now: now)
         var updates = [String: Int64]()

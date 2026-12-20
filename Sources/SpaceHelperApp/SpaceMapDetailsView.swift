@@ -72,21 +72,23 @@ struct SpaceMapDetailsView: View {
                     .foregroundStyle(.secondary)
             } else {
                 Text(language.text("\(rows.count) 项")).font(zoom.formDetail).foregroundStyle(.secondary)
-                FileListTable(title: {
+                let allocated = FileColumn("allocated", 72)
+                let ordered = Self.ordered(rows, by: sort)
+                FileListTable(id: "space-map", sizes: [allocated], title: {
                     FileListHeading(label: "名称", field: .name, sort: $sort, ascendingFirst: true,
                                     identifier: "space-map-sort-name")
-                }, columns: {
-                    FileListHeading(label: "已分配", field: .allocated, sort: $sort, width: 72,
-                                    identifier: "space-map-sort-allocated")
-                }) {
-                    ForEach(Self.ordered(rows, by: sort)) { item in
+                }, columns: { layout in
+                    FileListHeading(label: "已分配", field: .allocated, sort: $sort,
+                                    identifier: "space-map-sort-allocated", resize: (layout, allocated))
+                }) { layout in
+                    ForEach(ordered) { item in
                         Button {
                             guard startsBrowseClick() else { return }
                             if item.metadata.kind != .directory { selected = item }
                             model.select(item.metadata)
                         } label: {
                             FileListRow(name: item.metadata.name, symbol: item.metadata.kind == .directory ? "folder" : "doc") {
-                                FileListCell(value: language.bytes(item.displayAllocatedSize), width: 72)
+                                FileListCell(value: language.bytes(item.displayAllocatedSize), width: layout.width(allocated))
                             }
                         }
                         .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == item.id))

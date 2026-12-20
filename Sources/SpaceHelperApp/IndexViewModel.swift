@@ -55,7 +55,7 @@ private struct HistoryCheckpoint: Sendable {
     }
 }
 
-enum DirectorySort: String, Codable {
+enum DirectorySort: String, Codable, Sendable {
     case name = "名称", allocated = "已分配", logical = "逻辑", files = "文件数", change = "变化"
 
     var label: String.LocalizationValue { String.LocalizationValue(rawValue) }
@@ -2547,6 +2547,7 @@ enum SelfTest {
         try await IndexViewModel.verifyLargeDirectoryConfirmation()
         try IndexViewModel.verifyRestrictedCounts()
         try RestrictedGuidance.verifyRouting()
+        try FileColumnWidths.verify()
         try verifyDetailTables()
         try verifyRapidMinimum()
         var swipe = DirectorySwipeGesture()

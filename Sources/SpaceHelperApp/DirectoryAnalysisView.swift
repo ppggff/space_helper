@@ -105,6 +105,21 @@ struct AnalysisTable: View {
     let changeExpansion: (AnalysisOptions.Expansion) -> Void
     @Environment(\.interfaceLanguage) private var language
     @Environment(\.interfaceScale) private var zoom
+    @State private var projection: Projection?
+    private let allocatedColumn = FileColumn("allocated", 72)
+    private let changeColumn = FileColumn("change", 78)
+
+    private struct Order: Equatable, Sendable {
+        let rows: [DirectoryAnalysis.Row]
+        let sort: RapidChangeSort
+        let language: InterfaceLanguage
+    }
+
+    private struct Projection: Sendable {
+        let order: Order
+        let rows: [DirectoryAnalysis.Row]
+        let ids: [String]
+    }
 
     private func amount(_ bytes: Int64) -> String {
         bytes == 0 ? language.bytes(0) : language.signedBytes(bytes)
@@ -119,7 +134,7 @@ struct AnalysisTable: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func name(_ row: DirectoryAnalysis.Row) -> String {
+    private nonisolated static func name(_ row: DirectoryAnalysis.Row, language: InterfaceLanguage) -> String {
         switch row.kind {
         case .folder:
             if row.level >= 6, let parent = PathRules.parentOfNormalizedPath(row.path) {
@@ -149,21 +164,26 @@ struct AnalysisTable: View {
         }
     }
 
-    private var rows: [DirectoryAnalysis.Row] {
+    private nonisolated static func orderedRows(_ order: Order) -> [DirectoryAnalysis.Row] {
+        let sort = order.sort
         let field = sort.field
-        guard field == .name || field == .allocated || field == .change else { return page.rows }
+        guard field == .name || field == .allocated || field == .change else { return order.rows }
         var children: [String: [DirectoryAnalysis.Row]] = [:]
+        var names = [String: String]()
         var parents = [String]()
-        for row in page.rows {
+        for row in order.rows {
+            if Task.isCancelled { return [] }
             if parents.count > row.level { parents.removeLast(parents.count - row.level) }
             children[parents.last ?? "", default: []].append(row)
             parents.append(row.id)
+            if field == .name { names[row.id] = name(row, language: order.language) }
         }
         func append(_ parent: String, to result: inout [DirectoryAnalysis.Row]) {
-            let siblings = children[parent, default: []].sorted {
+            guard !Task.isCancelled, let children = children[parent] else { return }
+            let siblings = children.sorted {
                 let order: ComparisonResult
                 switch field {
-                case .name: order = name($0).localizedStandardCompare(name($1))
+                case .name: order = (names[$0.id] ?? "").localizedStandardCompare(names[$1.id] ?? "")
                 case .allocated: order = ($0.allocated ?? 0).compareBytes($1.allocated ?? 0)
                 default: order = $0.delta.magnitude.compareBytes($1.delta.magnitude)
                 }
@@ -173,6 +193,7 @@ struct AnalysisTable: View {
             for row in siblings { result.append(row); append(row.id, to: &result) }
         }
         var result = [DirectoryAnalysis.Row]()
+        result.reserveCapacity(order.rows.count)
         append("", to: &result)
         return result
     }
@@ -182,45 +203,48 @@ struct AnalysisTable: View {
         return Button(title + arrow) { sort.select(field) }.buttonStyle(.plain)
     }
 
-    private func line(_ row: DirectoryAnalysis.Row) -> some View {
+    private func line(_ row: DirectoryAnalysis.Row, layout: FileColumnLayout) -> some View {
         let folder = row.kind == .folder
         let review = direction == .all && row.allocated.map { row.delta > $0 } == true
         let canOpen = folder && row.allocated != nil
         let files = row.kind == .files
         return VStack(spacing: zoom.points(2)) {
             HStack(spacing: zoom.points(4)) {
-                Button {
-                    if (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.option) && (canOpen || files) {
-                        showFiles(row.path)
-                    } else if row.expanded != nil { toggle(row.id) }
-                    else if canOpen { open(row.path) }
-                    else if files { showFiles(row.path) }
-                } label: {
-                    HStack(spacing: zoom.points(4)) {
-                        Image(systemName: row.expanded == true ? "chevron.down" : "chevron.right")
-                            .font(zoom.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                            .frame(width: zoom.points(11)).opacity(row.expanded == nil ? 0 : 1)
-                        Image(systemName: symbol(row)).frame(width: zoom.points(14))
-                            .foregroundStyle(folder ? Color.yellow : Color.secondary)
-                        Text(verbatim: name(row)).truncationMode(.middle)
-                            .foregroundStyle(folder ? Color.primary : Color.secondary)
-                        Spacer(minLength: 0)
+                HStack(spacing: zoom.points(4)) {
+                    Button {
+                        if (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.option) && (canOpen || files) {
+                            showFiles(row.path)
+                        } else if row.expanded != nil { toggle(row.id) }
+                        else if canOpen { open(row.path) }
+                        else if files { showFiles(row.path) }
+                    } label: {
+                        HStack(spacing: zoom.points(4)) {
+                            Image(systemName: row.expanded == true ? "chevron.down" : "chevron.right")
+                                .font(zoom.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                                .frame(width: zoom.points(11)).opacity(row.expanded == nil ? 0 : 1)
+                            Image(systemName: symbol(row)).frame(width: zoom.points(14))
+                                .foregroundStyle(folder ? Color.yellow : Color.secondary)
+                            Text(verbatim: Self.name(row, language: language)).truncationMode(.middle)
+                                .foregroundStyle(folder ? Color.primary : Color.secondary)
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .disabled(row.expanded == nil && !canOpen && !files)
+                    .accessibilityValue(row.expanded.map { language.text($0 ? "已展开" : "已折叠") } ?? "")
+                    .padding(.leading, zoom.points(CGFloat(min(row.level, 6)) * 10))
+                    if review {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                            .accessibilityLabel(language.text("待核对"))
+                            .help(language.text("增长超过当前占用。请核对所选时段的记录是否完整，或等待索引更新。"))
+                    }
                 }
-                .buttonStyle(.plain)
-                .disabled(row.expanded == nil && !canOpen && !files)
-                .accessibilityValue(row.expanded.map { language.text($0 ? "已展开" : "已折叠") } ?? "")
-                .padding(.leading, zoom.points(CGFloat(min(row.level, 6)) * 10))
-                if review {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        .accessibilityLabel(language.text("待核对"))
-                        .help(language.text("增长超过当前占用。请核对所选时段的记录是否完整，或等待索引更新。"))
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Text(row.allocated.map { language.bytes($0) } ?? (folder ? "—" : ""))
-                    .foregroundStyle(.secondary).frame(width: zoom.points(72), alignment: .trailing)
+                    .foregroundStyle(.secondary).frame(width: zoom.points(layout.width(allocatedColumn)), alignment: .trailing)
                 Text(amount(row.delta)).foregroundStyle(MetricView.changeTint(row.delta))
-                    .frame(width: zoom.points(78), alignment: .trailing)
+                    .frame(width: zoom.points(layout.width(changeColumn)), alignment: .trailing)
                 Button { open(row.path) } label: {
                     Image(systemName: "arrow.right.circle").frame(width: zoom.points(16))
                 }
@@ -254,7 +278,10 @@ struct AnalysisTable: View {
     }
 
     var body: some View {
-        let visibleRows = rows
+        let order = Order(rows: page.rows, sort: sort, language: language)
+        let current = projection?.order == order ? projection : nil
+        let visibleRows = current?.rows ?? page.rows
+        let ids = current?.ids ?? page.rows.map(\.id)
         return VStack(spacing: zoom.points(4)) {
             HStack(spacing: zoom.points(8)) {
                 metric("增长", page.growth)
@@ -265,64 +292,77 @@ struct AnalysisTable: View {
             .padding(.horizontal, zoom.points(6))
             .padding(.vertical, zoom.points(3))
             .help(language.text("顶部汇总包含低于门槛的变化。列表保留达标项目及用于展开它们的上级目录。"))
-            ScrollViewReader { proxy in
-                HStack(spacing: zoom.points(4)) {
-                    Menu {
-                        ForEach(AnalysisOptions.Expansion.allCases, id: \.self) { choice in
-                            Button { changeExpansion(choice) } label: {
-                                if expansion == choice { Label(label(choice), systemImage: "checkmark") }
-                                else { Text(label(choice)) }
+            FileColumnSizing("tree-changes", columns: [allocatedColumn, changeColumn], reserved: 28) { layout in
+                ScrollViewReader { proxy in
+                    VStack(spacing: 0) {
+                        HStack(spacing: zoom.points(4)) {
+                            Menu {
+                                ForEach(AnalysisOptions.Expansion.allCases, id: \.self) { choice in
+                                    Button { changeExpansion(choice) } label: {
+                                        if expansion == choice { Label(label(choice), systemImage: "checkmark") }
+                                        else { Text(label(choice)) }
+                                    }
+                                }
+                            } label: {
+                                Label(label(expansion), systemImage: "list.bullet.indent")
+                            }
+                            .menuStyle(.borderlessButton)
+                            .controlSize(.small)
+                            .fixedSize()
+                            .accessibilityLabel(language.text("展开层级"))
+                            .help(language.text("自动模式优先保留同级目录。选择展开层级可重置手动展开状态。"))
+                            if page.rows.count > 20 {
+                                Button {
+                                    if let first = visibleRows.first { proxy.scrollTo(first.id, anchor: .top) }
+                                } label: {
+                                    Image(systemName: "arrow.up.to.line")
+                                }
+                                .buttonStyle(.plain)
+                                .help(language.text("返回顶部"))
+                                .accessibilityLabel(language.text("返回顶部"))
+                            }
+                            heading(.name, language.text("名称")).frame(maxWidth: .infinity, alignment: .leading)
+                            layout.heading(allocatedColumn, zoom: zoom) { heading(.allocated, language.text("当前占用")) }
+                            layout.heading(changeColumn, zoom: zoom) {
+                                heading(.change, language.text(direction == .all ? "净变化" : direction.label))
+                            }
+                            Color.clear.frame(width: zoom.points(16), height: 1)
+                        }
+                        .frame(height: zoom.points(24))
+                        .background(.quaternary.opacity(0.12))
+                        .foregroundStyle(.secondary)
+                        ScrollView {
+                            LazyVStack(spacing: 0) {
+                                ForEach(visibleRows) { row in line(row, layout: layout) }
+                                if page.truncated {
+                                    if atLimit { Text(language.text("请进入子目录继续查看")).foregroundStyle(.secondary) }
+                                    else { Button(language.text("显示更多"), action: more).buttonStyle(.borderless) }
+                                }
+                            }
+                            .modifier(RapidScrollTracking(enabled: true, state: scroll,
+                                                          rows: ids, proxy: proxy,
+                                                          directory: directory, pending: $pending))
+                        }
+                        .overlay {
+                            if page.rows.isEmpty {
+                                Text(language.text("没有达到门槛的变化")).foregroundStyle(.secondary)
                             }
                         }
-                    } label: {
-                        Label(label(expansion), systemImage: "list.bullet.indent")
-                    }
-                    .menuStyle(.borderlessButton)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .accessibilityLabel(language.text("展开层级"))
-                    .help(language.text("自动模式优先保留同级目录。选择展开层级可重置手动展开状态。"))
-                    if page.rows.count > 20 {
-                        Button {
-                            if let first = visibleRows.first { proxy.scrollTo(first.id, anchor: .top) }
-                        } label: {
-                            Image(systemName: "arrow.up.to.line")
-                        }
-                        .buttonStyle(.plain)
-                        .help(language.text("返回顶部"))
-                        .accessibilityLabel(language.text("返回顶部"))
-                    }
-                    heading(.name, language.text("名称")).frame(maxWidth: .infinity, alignment: .leading)
-                    heading(.allocated, language.text("当前占用")).frame(width: zoom.points(72), alignment: .trailing)
-                    heading(.change, language.text(direction == .all ? "净变化" : direction.label))
-                        .frame(width: zoom.points(78), alignment: .trailing)
-                    Color.clear.frame(width: zoom.points(16), height: 1)
-                }
-                .frame(height: zoom.points(24))
-                .background(.quaternary.opacity(0.12))
-                .foregroundStyle(.secondary)
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(visibleRows) { row in line(row) }
-                        if page.truncated {
-                            if atLimit { Text(language.text("请进入子目录继续查看")).foregroundStyle(.secondary) }
-                            else { Button(language.text("显示更多"), action: more).buttonStyle(.borderless) }
-                        }
-                    }
-                    .modifier(RapidScrollTracking(enabled: true, state: scroll,
-                                                  rows: visibleRows.map(\.id), proxy: proxy,
-                                                  directory: directory, pending: $pending))
-                }
-                .overlay {
-                    if page.rows.isEmpty {
-                        Text(language.text("没有达到门槛的变化")).foregroundStyle(.secondary)
+                        .id(expansion)
                     }
                 }
-                .id(expansion)
             }
         }
         .font(zoom.caption2.monospacedDigit())
         .lineLimit(1).minimumScaleFactor(0.8)
+        .task(id: order) {
+            let work = Task.detached(priority: .userInitiated) {
+                let rows = Self.orderedRows(order)
+                return Projection(order: order, rows: rows, ids: rows.map(\.id))
+            }
+            let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            if !Task.isCancelled { projection = result }
+        }
     }
 }
 

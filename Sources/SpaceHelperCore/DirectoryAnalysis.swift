@@ -70,39 +70,46 @@ private struct AnalysisBranch: Sendable {
 }
 
 /// Retain one outline briefly for interactive regrouping. No history bucket
-/// or index is held alive by the cache. Background refreshes always read anew.
+/// or index is held alive by the cache. Refreshes can reuse an outline when
+/// the exact selected bucket versions are still current.
 package final class AnalysisCache: @unchecked Sendable {
     private let lock = NSLock()
     private weak var history: SpaceActivity?
     private var token = UUID()
     private var interval: TimeInterval?
     private var blocked = Set<String>()
+    private var versions = [ActivityBucket.Version]()
     private var tree: AnalysisBranch?
     package init() {}
 
     fileprivate func read(_ activity: SpaceActivity, directory: String, interval: TimeInterval?,
-                          blocked: Set<String>) -> AnalysisBranch? {
+                          blocked: Set<String>, versions: [ActivityBucket.Version]? = nil) -> AnalysisBranch? {
         lock.withLock {
             guard history === activity, self.interval == interval, self.blocked == blocked,
-                  tree?.path == directory else { return nil }
+                  tree?.path == directory, versions.map({ $0 == self.versions }) ?? true else { return nil }
             return tree
         }
     }
 
     fileprivate func save(_ root: AnalysisBranch, history: SpaceActivity, interval: TimeInterval?,
-                          blocked: Set<String>) {
+                          blocked: Set<String>, versions: [ActivityBucket.Version]) {
         let id = UUID()
         lock.withLock {
             token = id
             self.history = history
             self.interval = interval
             self.blocked = blocked
+            self.versions = versions
             tree = root
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30) { [weak self] in
             guard let self else { return }
             self.lock.withLock {
-                if self.token == id { self.tree = nil; self.blocked = [] }
+                if self.token == id {
+                    self.tree = nil
+                    self.blocked = []
+                    self.versions = []
+                }
             }
         }
     }
@@ -124,9 +131,15 @@ extension SpaceActivity {
         if reuse, let hit = cache?.read(self, directory: directory, interval: interval, blocked: blocked) {
             root = hit
         } else {
-            root = try analysisTree(directory: directory, interval: interval, now: now, blocked: blocked)
-            try Task.checkCancellation()
-            cache?.save(root, history: self, interval: interval, blocked: blocked)
+            let buckets = directoryBuckets(interval: interval, now: now)
+            let versions = cache == nil ? [] : buckets.map(\.version)
+            if let hit = cache?.read(self, directory: directory, interval: interval, blocked: blocked, versions: versions) {
+                root = hit
+            } else {
+                root = try analysisTree(directory: directory, buckets: buckets, blocked: blocked)
+                try Task.checkCancellation()
+                cache?.save(root, history: self, interval: interval, blocked: blocked, versions: versions)
+            }
         }
         func layout(_ depth: Int, _ settings: AnalysisOptions) throws -> AnalysisOutline {
             var result = AnalysisOutline(minimum: minimum, options: settings, depth: depth)
@@ -169,11 +182,8 @@ extension SpaceActivity {
                                  rows: outline.rows, truncated: outline.truncated, initialDepth: depth)
     }
 
-    private func analysisTree(directory: String, interval: TimeInterval?, now: Date,
+    private func analysisTree(directory: String, buckets: [ActivityBucket],
                               blocked: Set<String>) throws -> AnalysisBranch {
-        var buckets = [ActivityBucket]()
-        let report = readReport(directory: directory, interval: interval, summaryOnly: false,
-                                now: now, includeTrend: false) { buckets.append($0) }
         // A path always has the same parent across buckets. Intern it once,
         // before its children. Reverse insertion order is then a postorder
         // without a second path walk or a dictionary of completed subtrees.
@@ -185,7 +195,8 @@ extension SpaceActivity {
             var positive: Int64 = 0
             var negative: Int64 = 0
         }
-        var nodes = [Node(parent: -1, branch: AnalysisBranch(path: directory), net: report.net, directory: true)]
+        let net = buckets.reduce(Int64(0)) { $0 + ($1.amount(directory) ?? 0) }
+        var nodes = [Node(parent: -1, branch: AnalysisBranch(path: directory), net: net, directory: true)]
         var indices = [String: Int]()
         var folded = Set<String>()
         let hidden = blocked.contains { PathRules.contains(directory, under: $0) }

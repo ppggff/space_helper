@@ -5,7 +5,7 @@ enum DirectoryTableMode: String, Codable {
     case contents, rapidChanges, analysis
 }
 
-struct RapidChangeSort: Codable, Equatable {
+struct RapidChangeSort: Codable, Equatable, Sendable {
     var field = DirectorySort.change
     var ascending = false
 
@@ -137,6 +137,12 @@ struct RapidChangeList<Content: View>: View {
         value == 0 ? language.bytes(0) : language.signedBytes(value)
     }
 
+    private struct Ordering: Equatable, Sendable {
+        let page: RapidChangePage
+        let sort: RapidChangeSort
+    }
+
+    @State private var rawPage: RapidChangePage?
     @State private var page: RapidChangePage?
     @State private var failed = false
 
@@ -150,6 +156,7 @@ struct RapidChangeList<Content: View>: View {
     }
 
     var body: some View {
+        let ordering = rawPage.map { Ordering(page: $0, sort: sort) }
         Group {
             if let page {
                 VStack(alignment: .leading, spacing: zoom.points(3)) {
@@ -177,7 +184,12 @@ struct RapidChangeList<Content: View>: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: sort) { _, value in page = page?.ordered(by: value) }
+        .task(id: ordering) {
+            guard let ordering else { return }
+            let work = Task.detached(priority: .userInitiated) { ordering.page.ordered(by: ordering.sort) }
+            let ordered = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            if !Task.isCancelled { page = ordered }
+        }
         .onAppear { updateExposure() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { note in
             if (note.object as? NSWindow)?.identifier?.rawValue == "main" { updateExposure() }
@@ -197,11 +209,11 @@ struct RapidChangeList<Content: View>: View {
                     let result = try await model.rapidPage(directory: directory, interval: interval,
                                                            threshold: threshold, direction: direction, depth: depth)
                     guard !Task.isCancelled else { return }
-                    let ordered = result.ordered(by: sort)
-                    if page != ordered { page = ordered }
+                    if rawPage != result { rawPage = result }
                     failed = false
                 } catch {
                     guard !Task.isCancelled else { return }
+                    rawPage = nil
                     page = nil
                     failed = true
                 }

@@ -12,7 +12,12 @@ struct AllocationProbeList: View {
     @State private var page = 0
     private let pageSize = 80
 
-    enum Column: String { case name, logical, allocated, last, next, status }
+    enum Column: String {
+        case name, logical, allocated, last, next, status
+
+        var size: FileColumn { FileColumn(rawValue, self == .last || self == .next ? 84 : 72) }
+    }
+    private let columns: [Column] = [.logical, .allocated, .last, .next, .status]
     @State private var sort = FileListSort<Column>(field: .name)
 
     static func ordered(_ rows: [AllocationProbeRow], by sort: FileListSort<Column>) -> [AllocationProbeRow] {
@@ -60,14 +65,15 @@ struct AllocationProbeList: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    FileListTable(title: { header("名称", .name) }, columns: {
-                        header("逻辑", .logical, width: 72)
-                        header("已分配", .allocated, width: 72)
-                        header("上次复测", .last, width: 84)
-                        header("预计下次", .next, width: 84)
-                        header("状态", .status, width: 72)
-                    }) {
-                        ForEach(rows.dropFirst(visiblePage * pageSize).prefix(pageSize)) { row in rowView(row) }
+                    FileListTable(id: "allocation-probes", sizes: columns.map(\.size), title: { header("名称", .name) },
+                                  columns: { layout in
+                        header("逻辑", .logical, layout)
+                        header("已分配", .allocated, layout)
+                        header("上次复测", .last, layout)
+                        header("预计下次", .next, layout)
+                        header("状态", .status, layout)
+                    }) { layout in
+                        ForEach(rows.dropFirst(visiblePage * pageSize).prefix(pageSize)) { row in rowView(row, layout) }
                     }
                 }
                 if lastPage > 0 {
@@ -100,20 +106,20 @@ struct AllocationProbeList: View {
         .onChange(of: lastPage) { _, limit in page = min(page, limit) }
     }
 
-    private func header(_ label: String.LocalizationValue, _ column: Column, width: CGFloat? = nil) -> some View {
-        FileListHeading(label: label, field: column, sort: $sort, width: width,
+    private func header(_ label: String.LocalizationValue, _ column: Column, _ layout: FileColumnLayout? = nil) -> some View {
+        FileListHeading(label: label, field: column, sort: $sort,
                         ascendingFirst: column == .name || column == .next || column == .status,
-                        identifier: "probe-sort-" + column.rawValue)
+                        identifier: "probe-sort-" + column.rawValue, resize: layout.map { ($0, column.size) })
     }
 
-    private func rowView(_ row: AllocationProbeRow) -> some View {
+    private func rowView(_ row: AllocationProbeRow, _ layout: FileColumnLayout) -> some View {
         FileListRow(name: PathRules.name(of: row.path), detail: (row.path as NSString).deletingLastPathComponent) {
-            FileListCell(value: language.bytes(Int64(clamping: row.logical)), width: 72)
-            FileListCell(value: language.bytes(Int64(clamping: row.allocated)), width: 72)
-            FileListCell(value: row.lastAttempt.map(time) ?? "—", width: 84)
-            FileListCell(value: time(row.nextAttempt), width: 84)
+            FileListCell(value: language.bytes(Int64(clamping: row.logical)), width: layout.width(Column.logical.size))
+            FileListCell(value: language.bytes(Int64(clamping: row.allocated)), width: layout.width(Column.allocated.size))
+            FileListCell(value: row.lastAttempt.map(time) ?? "—", width: layout.width(Column.last.size))
+            FileListCell(value: time(row.nextAttempt), width: layout.width(Column.next.size))
             FileListCell(value: language.text(row.probeStatus.label),
-                         width: 72, tint: row.unreadable ? .orange : .secondary)
+                         width: layout.width(Column.status.size), tint: row.unreadable ? .orange : .secondary)
         }
         .help(row.path)
         .pathContextMenu(row.path)

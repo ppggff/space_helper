@@ -18,6 +18,7 @@ struct ActivityPathRow: View {
     let locate: (FileMetadata) -> Void
     var selected = false
     var usesFileList = false
+    var changeWidth: CGFloat = 90
 
     var body: some View {
         activityRow.pathContextMenu(path, detail: spaceDetail, canReveal: canReveal)
@@ -65,7 +66,7 @@ struct ActivityPathRow: View {
     @ViewBuilder private func row(status: String? = nil, icon: String? = nil) -> some View {
         if usesFileList {
             FileListRow(name: PathRules.name(of: path), detail: status, symbol: fileSymbol) {
-                FileListCell(value: language.signedBytes(delta), width: 90, tint: MetricView.changeTint(delta))
+                FileListCell(value: language.signedBytes(delta), width: changeWidth, tint: MetricView.changeTint(delta))
             }
             .help(path)
         } else {
@@ -151,18 +152,19 @@ struct ActivityBrowser: View {
             if rows.isEmpty {
                 Text(language.text("没有已记录的子项变化")).font(zoom.formDetail).foregroundStyle(.secondary)
             } else {
-                FileListTable(title: {
+                let change = FileColumn("change", 90)
+                FileListTable(id: "all-changes", sizes: [change], title: {
                     FileListHeading(label: "名称", field: .name, sort: $sort, ascendingFirst: true,
                                     identifier: "activity-sort-name")
-                }, columns: {
-                    FileListHeading(label: "净变化", field: .change, sort: $sort, width: 90,
-                                    identifier: "activity-sort-change")
-                }) {
+                }, columns: { layout in
+                    FileListHeading(label: "净变化", field: .change, sort: $sort,
+                                    identifier: "activity-sort-change", resize: (layout, change))
+                }) { layout in
                     ForEach(rows, id: \.key) { row in
                         ActivityPathRow(path: row.key, delta: row.value, status: statuses[row.key], model: model,
                                         openDirectory: browseDirectory, locate: { record in
                                             model.locate(record, afterOpening: { dismiss() })
-                                        }, usesFileList: true)
+                                        }, usesFileList: true, changeWidth: layout.width(change))
                     }
                 }
             }

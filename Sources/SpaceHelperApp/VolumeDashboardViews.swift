@@ -191,39 +191,44 @@ struct VolumeChangeTable: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
+    private let usedColumn = FileColumn("used", 70)
+    private let changeColumn = FileColumn("change", 68)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            row(language.text("卷"), used: language.text("已用"), change: language.text("变化"))
-                .foregroundStyle(.secondary)
-                .frame(height: zoom.points(24))
-                .background(.quaternary.opacity(0.12))
-            ScrollView {
-                VStack(alignment: .leading, spacing: zoom.points(6)) {
-                    ForEach(VolumeDisplayRow.rows(for: report, includesAvailable: false)) { volume in
-                        row(language.text(volume.name), used: language.bytes(volume.bytes),
-                            change: volume.change.map(language.signedBytes) ?? "—",
-                            tint: volume.change.map(MetricView.changeTint) ?? .secondary)
+        let rows = VolumeDisplayRow.rows(for: report, includesAvailable: false)
+        FileColumnSizing("volume-changes", columns: [usedColumn, changeColumn], reserved: 24) { layout in
+            VStack(alignment: .leading, spacing: 0) {
+                row(language.text("卷"), used: language.text("已用"), change: language.text("变化"), layout: layout, heading: true)
+                    .foregroundStyle(.secondary)
+                    .frame(height: zoom.points(24))
+                    .background(.quaternary.opacity(0.12))
+                ScrollView {
+                    VStack(alignment: .leading, spacing: zoom.points(6)) {
+                        ForEach(rows) { volume in
+                            row(language.text(volume.name), used: language.bytes(volume.bytes),
+                                change: volume.change.map(language.signedBytes) ?? "—",
+                                tint: volume.change.map(MetricView.changeTint) ?? .secondary, layout: layout)
+                        }
+                        if !report.complete {
+                            Text(language.text("卷历史未覆盖完整区间"))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, zoom.points(3))
+                        }
                     }
-                    if !report.complete {
-                        Text(language.text("卷历史未覆盖完整区间"))
-                            .foregroundStyle(.secondary)
-                            .padding(.top, zoom.points(3))
-                    }
+                    .padding(.top, zoom.points(5))
                 }
-                .padding(.top, zoom.points(5))
             }
         }
         .font(zoom.caption)
         .accessibilityIdentifier("volume-change-table")
     }
 
-    private func row(_ name: String, used: String, change: String, tint: Color = .secondary) -> some View {
+    private func row(_ name: String, used: String, change: String, tint: Color = .secondary,
+                     layout: FileColumnLayout, heading: Bool = false) -> some View {
         HStack(spacing: zoom.points(8)) {
-            Text(name).lineLimit(1)
-            Spacer(minLength: zoom.points(4))
-            Text(used).lineLimit(1).frame(width: zoom.points(70), alignment: .trailing)
-            Text(change).lineLimit(1).foregroundStyle(tint).frame(width: zoom.points(68), alignment: .trailing)
+            Text(name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            layout.heading(usedColumn, zoom: zoom, resizable: heading) { Text(used) }
+            layout.heading(changeColumn, zoom: zoom, resizable: heading) { Text(change).foregroundStyle(tint) }
         }
         .monospacedDigit()
         .padding(.horizontal, zoom.points(4))

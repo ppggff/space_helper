@@ -103,6 +103,16 @@ struct ScanIssueDetailsView: View {
     private enum Column: String {
         case path, bytes, files, status, reason
         var numeric: Bool { self == .bytes || self == .files }
+        var size: FileColumn {
+            let width: CGFloat
+            switch self {
+            case .path, .reason: width = 152
+            case .bytes: width = 82
+            case .files: width = 68
+            case .status: width = 104
+            }
+            return FileColumn(rawValue, width)
+        }
     }
 
     private enum StateLabel: Int {
@@ -147,9 +157,9 @@ struct ScanIssueDetailsView: View {
 
     @State private var sort = FileListSort<Column>(field: .status)
 
-    private func heading(_ key: String.LocalizationValue, _ column: Column, _ width: CGFloat? = nil) -> some View {
-        FileListHeading(label: key, field: column, sort: $sort, width: width,
-                        ascendingFirst: !column.numeric, identifier: "issue-sort-" + column.rawValue)
+    private func heading(_ key: String.LocalizationValue, _ column: Column, _ layout: FileColumnLayout? = nil) -> some View {
+        FileListHeading(label: key, field: column, sort: $sort, ascendingFirst: !column.numeric,
+                        identifier: "issue-sort-" + column.rawValue, resize: layout.map { ($0, column.size) })
     }
 
     private func state(_ tree: RestrictedRoot?, size: TreeSize?) -> StateLabel {
@@ -188,11 +198,12 @@ struct ScanIssueDetailsView: View {
         }
     }
 
-    @ViewBuilder private func resultCells(_ row: Row) -> some View {
+    @ViewBuilder private func resultCells(_ row: Row, _ layout: FileColumnLayout) -> some View {
         let prefix = row.size?.partialGeneration == nil ? "" : "≥"
-        FileListCell(value: row.size.map { prefix + language.bytes($0.bytes) } ?? "—", width: 82)
-        FileListCell(value: row.size.map { prefix + $0.files.formatted(.number.locale(language.locale)) } ?? "—", width: 68)
-        FileListCell(value: language.text(row.state.label), width: 104,
+        FileListCell(value: row.size.map { prefix + language.bytes($0.bytes) } ?? "—", width: layout.width(Column.bytes.size))
+        FileListCell(value: row.size.map { prefix + $0.files.formatted(.number.locale(language.locale)) } ?? "—",
+                     width: layout.width(Column.files.size))
+        FileListCell(value: language.text(row.state.label), width: layout.width(Column.status.size),
                      tint: row.state == .included ? .green : row.state.rawValue < StateLabel.idle.rawValue ? .orange : .secondary)
             .help(language.text(row.state.explanation))
     }
@@ -257,19 +268,22 @@ struct ScanIssueDetailsView: View {
                 if issues.isEmpty {
                     Text(language.text("暂无待处理路径")).font(zoom.formDetail).foregroundStyle(.secondary)
                 } else {
-                    FileListTable(title: { heading("路径", .path) }, columns: {
+                    let columns: [Column] = showResults ? [.bytes, .files, .status, .reason] : [.reason]
+                    let rows = ordered(issues)
+                    FileListTable(id: category == .permissions ? "restricted-paths" : "scan-errors",
+                                  sizes: columns.map(\.size), title: { heading("路径", .path) }, columns: { layout in
                         if showResults {
-                            heading("已分配", .bytes, 82)
-                            heading("文件数", .files, 68)
-                            heading("补充统计", .status, 104)
+                            heading("已分配", .bytes, layout)
+                            heading("文件数", .files, layout)
+                            heading("补充统计", .status, layout)
                         }
-                        heading("原因", .reason, 152)
-                    }) {
-                        ForEach(ordered(issues), id: \.issue.path) { row in
+                        heading("原因", .reason, layout)
+                    }) { layout in
+                        ForEach(rows, id: \.issue.path) { row in
                             let issue = row.issue
                             FileListRow(name: PathRules.name(of: issue.path), detail: issue.path) {
-                                if showResults { resultCells(row) }
-                                FileListCell(value: row.reason, width: 152, tint: .secondary)
+                                if showResults { resultCells(row, layout) }
+                                FileListCell(value: row.reason, width: layout.width(Column.reason.size), tint: .secondary)
                             }
                             .textSelection(.enabled)
                             .help(showResults ? issue.path + "\n" + language.text(row.state.explanation) : issue.path)

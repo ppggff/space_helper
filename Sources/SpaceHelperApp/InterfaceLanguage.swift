@@ -8,7 +8,7 @@ enum AppResources {
         .flatMap(Bundle.init(url:)) ?? Bundle.module
 }
 
-enum InterfaceLanguage: String, CaseIterable {
+enum InterfaceLanguage: String, CaseIterable, Sendable {
     case simplifiedChinese = "zh-Hans"
     case english = "en"
 
