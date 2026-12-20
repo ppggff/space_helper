@@ -26,6 +26,7 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
     public var previousURL: URL { url.deletingPathExtension().appendingPathExtension("previous.jsonl") }
     private let limitBytes: UInt64?
     private let minimumHistory: TimeInterval
+    private let incidents: DiagnosticsRecorder?
     private var nextRotation: Date?
     private var enabled: Bool
     private var handle: FileHandle?
@@ -38,6 +39,7 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
         self.url = url
         limitBytes = nil
         minimumHistory = 0
+        incidents = nil
         enabled = true
         encoder.dateEncodingStrategy = .iso8601
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -46,11 +48,16 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
     }
 
     /// Opens the file on the writer queue only when the first event is recorded.
-    public init(rotatingAt url: URL, limitBytes: UInt64, enabled: Bool, minimumHistory: TimeInterval = 0) {
+    public init(rotatingAt url: URL, limitBytes: UInt64, enabled: Bool, minimumHistory: TimeInterval = 0,
+                preserveIncidents: Bool = false) {
         self.minimumHistory = minimumHistory
         self.url = url
         self.limitBytes = limitBytes
         self.enabled = enabled
+        incidents = preserveIncidents ? DiagnosticsRecorder(
+            rotatingAt: url.deletingLastPathComponent().appendingPathComponent("incidents-" + url.lastPathComponent),
+            limitBytes: 4 * 1024 * 1024, enabled: enabled
+        ) : nil
         encoder.dateEncodingStrategy = .iso8601
     }
 
@@ -58,14 +65,16 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
         lock.withLock {
             guard self.enabled != enabled else { return }
             self.enabled = enabled
+            incidents?.setEnabled(enabled)
             if !enabled { queue.async { self.close() } }
         }
     }
 
-    public func record(_ event: DiagnosticsEvent) {
+    public func record(_ event: DiagnosticsEvent, preserve: Bool = false) {
         lock.withLock {
             guard enabled else { return }
             queue.async { self.append(event) }
+            if preserve { incidents?.record(event) }
         }
     }
 
@@ -129,10 +138,15 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
     package static func clearInactive(in directory: URL, prefix: String, except recorders: [DiagnosticsRecorder]) throws {
         let files = FileManager.default
         guard files.fileExists(atPath: directory.path) else { return }
-        let current = Set(recorders.flatMap { [$0.url.path, $0.previousURL.path] })
+        let current = Set(recorders.flatMap { recorder in
+            [recorder.url, recorder.previousURL, recorder.incidents?.url, recorder.incidents?.previousURL]
+                .compactMap { $0?.resolvingSymlinksInPath().path }
+        })
         for file in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) {
-            let name = file.deletingPathExtension().lastPathComponent
-            guard file.pathExtension == "jsonl", name.hasPrefix(prefix), !current.contains(file.path) else { continue }
+            let stem = file.deletingPathExtension().lastPathComponent
+            let name = stem.hasPrefix("incidents-") ? String(stem.dropFirst("incidents-".count)) : stem
+            guard file.pathExtension == "jsonl", name.hasPrefix(prefix),
+                  !current.contains(file.resolvingSymlinksInPath().path) else { continue }
             var id = name.dropFirst(prefix.count)
             if id.hasSuffix(".previous") { id = id.dropLast(".previous".count) }
             guard UUID(uuidString: String(id)) != nil,
@@ -148,6 +162,7 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
             try removeIfPresent(url)
             try removeIfPresent(previousURL)
         }
+        try incidents?.clear()
     }
 
     func recordStage(_ category: String, since start: TimeInterval,
@@ -162,5 +177,6 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
         queue.sync {
             try? handle?.synchronize()
         }
+        incidents?.flush()
     }
 }

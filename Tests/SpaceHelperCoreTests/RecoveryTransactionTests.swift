@@ -942,6 +942,62 @@ final class RecoveryTransactionTests: XCTestCase {
         controller.stop()
     }
 
+    func testLargeDeepScanWaitsForCheckpointAndThenReconciles() throws {
+        let root = temporaryDirectory.appendingPathComponent("watch")
+        let subtree = root.appendingPathComponent("wide")
+        try FileManager.default.createDirectory(at: subtree, withIntermediateDirectories: true)
+        for i in 0..<50_000 {
+            let fd = open(subtree.path + "/item-\(i)", O_WRONLY | O_CREAT | O_EXCL, 0o600)
+            guard fd >= 0 else { throw POSIXError(.EIO) }
+            close(fd)
+        }
+        let initial = try DirectoryScanner().scan(root: root.path)
+        let store = IndexStore(rootPath: root.path, records: initial.records, lastEventID: 1)
+        let watcher = FakeWatcherFactory()
+        let scanStarted = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = { scanStarted.signal() }
+        let controller = IndexController(rootPath: root.path, store: store,
+            savedFSEventsUUID: FSEventsWatcher.volumeUUID(for: root.path), scanner: scanner,
+            snapshotStore: SnapshotStore(), excludedPaths: [], latency: 0.01,
+            diagnostics: nil, eventClock: { 1 }, watcherFactory: watcher.make)
+        try controller.start()
+        defer { controller.stop() }
+        XCTAssertTrue(waitUntil { controller.currentStatus().eventQueueCaughtUp })
+        let checkpoint = temporaryDirectory.appendingPathComponent("index.shidx")
+        let newPath = subtree.appendingPathComponent("grown")
+        try withCheckpointDirectoryLock(checkpoint) {
+            controller.configurePersistence(at: checkpoint)
+            XCTAssertTrue(waitUntil { controller.currentStatus().isSaving })
+            try Data(repeating: 1, count: 8192).write(to: newPath)
+            let source = try XCTUnwrap(watcher.watchers.first)
+            source.emit([FileSystemEvent(path: subtree.path,
+                                        flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs), eventID: 2)])
+            XCTAssertTrue(waitUntil { controller.currentStatus().queuedDeepScanCount == 1 })
+            XCTAssertEqual(scanStarted.wait(timeout: .now() + 0.15), .timedOut)
+            XCTAssertEqual(controller.withStore { $0.lastEventID }, 1)
+        }
+        XCTAssertEqual(scanStarted.wait(timeout: .now() + 10), .success)
+        XCTAssertTrue(waitUntil { controller.currentStatus().eventQueueCaughtUp && controller.withStore { $0.lastEventID == 2 } })
+        let fresh = try DirectoryScanner().scan(root: root.path)
+        let expected = IndexStore(rootPath: root.path, records: fresh.records)
+        controller.withStore { current in
+            let records = current.records
+            XCTAssertEqual(records.count, expected.recordCount)
+            // APFS reports different directory link counts for a direct stat
+            // and a bulk listing. Compare directory allocation and identity.
+            let mismatches = fresh.records.filter { item in
+                guard let row = records[item.path], row.kind == item.kind else { return true }
+                if item.kind != .directory { return row != item }
+                return row.identity != item.identity || row.allocatedSize != item.allocatedSize
+            }
+            XCTAssertEqual(mismatches.count, 0)
+            XCTAssertEqual(current.totals, expected.totals)
+        }
+        try controller.flushCheckpoint()
+        XCTAssertEqual(try SnapshotStore().load(from: checkpoint, expectedRoot: root.path).lastEventID, 2)
+    }
+
     func testChangesAfterScanBeforeInstallAreReplayedAndMatchFreshScan() throws {
         let movedFrom = temporaryDirectory.appendingPathComponent("old")
         try FileManager.default.createDirectory(at: movedFrom, withIntermediateDirectories: true)

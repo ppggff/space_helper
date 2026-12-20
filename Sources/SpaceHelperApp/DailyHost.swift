@@ -136,7 +136,8 @@ final class DailyHost {
             let exclusions = MonitoringCatalog.exclusions(for: spec, settings: settingsURL)
             let url = base.appendingPathComponent("locations/\(id.uuidString).shidx")
             let recorder = DiagnosticsRecorder(rotatingAt: base.appendingPathComponent("Diagnostics/monitor-\(id.uuidString).jsonl"),
-                                               limitBytes: 8 * 1024 * 1024, enabled: options.diagnosticsEnabled ?? false, minimumHistory: 3600)
+                                               limitBytes: 8 * 1024 * 1024, enabled: options.diagnosticsEnabled ?? false,
+                                               minimumHistory: 3600, preserveIncidents: true)
             let model = IndexViewModel(snapshotURL: url, calibrationInterval: max(1440, options.calibrationMinutes) * 60,
                                        historyRetentionDays: options.historyRetentionDays,
                                        lowIOCalibration: options.lowIOCalibration ?? true,
@@ -323,7 +324,7 @@ private final class DailyClient: NSObject, DailyAPI {
             reply((try? JSONEncoder().encode(DailyResponse(error: ServiceFailure.invalid.localizedDescription))) ?? Data())
             return
         }
-        let queryID = value.op == .page || value.op == .rapid ? value.queryID ?? UUID() : nil
+        let queryID = value.op.supportsCancellation ? (value.queryID ?? UUID()) : nil
         let accepted = lock.withLock {
             guard !closed, queryID.map({ queries[$0] == nil }) != false else { return false }
             let work = Task.detached { [self] in

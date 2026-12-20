@@ -13,6 +13,8 @@ import SpaceHelperProtocol
 struct DailyRequest: Codable, Sendable {
     enum Operation: String, Codable {
         case probe, synchronize, page, directoryCount, chart, activity, rapid, paths, coverage, calibrate, clear, probes, drain, capacity, clearDiagnostics
+
+        var supportsCancellation: Bool { self == .page || self == .rapid || self == .activity }
     }
     var version = 1
     var op: Operation
@@ -25,6 +27,7 @@ struct DailyRequest: Codable, Sendable {
     var interval: TimeInterval?
     var paths: [String] = []
     var includeHistory = false
+    var omitPageHistory: Bool?
     var knownRevision: UInt64?
     var knownSession: UUID?
     var knownSupplements: [RestrictedRoot: TreeSize]?
@@ -168,9 +171,9 @@ enum DailyConnection {
         guard available, !isService else { throw ServiceFailure.invalid }
         var wire = request
         if request.op == .page && request.search.isEmpty { wire.acceptsDirectoryBatchV1 = true }
-        let cancellable = request.op == .page || request.op == .rapid
+        let cancellable = request.op.supportsCancellation
         let dedicated = cancellable && !querySupport.canCancel
-        if cancellable && !dedicated { wire.queryID = UUID() }
+        if cancellable && !dedicated, wire.queryID == nil { wire.queryID = UUID() }
         let queryID = wire.queryID
         let data = try JSONEncoder().encode(wire)
         let timeout: Double = [.synchronize, .drain].contains(request.op) ? 180 : (request.op == .probe ? 8 : 45)

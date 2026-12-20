@@ -1004,7 +1004,7 @@ final class MonitoringCatalog: ObservableObject {
         let recorder = DiagnosticsRecorder(
             rotatingAt: diagnosticsDirectory.appendingPathComponent(prefix + "\(location.id.uuidString).jsonl"),
             limitBytes: 8 * 1024 * 1024,
-            enabled: diagnosticsEnabled, minimumHistory: 3600
+            enabled: diagnosticsEnabled, minimumHistory: 3600, preserveIncidents: true
         )
         diagnosticRecorders[location.id] = recorder
         let model = IndexViewModel(

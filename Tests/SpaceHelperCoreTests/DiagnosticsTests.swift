@@ -79,6 +79,29 @@ final class DiagnosticsTests: XCTestCase {
 }
 
 extension DiagnosticsTests {
+    func testIncidentsSurviveDetailRotationAndRespectCleanupAndDisable() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let name = "monitor-\(UUID().uuidString).jsonl"
+        let url = folder.appendingPathComponent(name)
+        let incident = folder.appendingPathComponent("incidents-" + name)
+        let recorder = DiagnosticsRecorder(rotatingAt: url, limitBytes: 1, enabled: true, preserveIncidents: true)
+        recorder.record(DiagnosticsEvent(category: "actionable"), preserve: true)
+        for _ in 0..<5 { recorder.record(DiagnosticsEvent(category: "routine")) }
+        recorder.setEnabled(false)
+        recorder.record(DiagnosticsEvent(category: "disabled"), preserve: true)
+        recorder.flush()
+        XCTAssertFalse(try String(contentsOf: recorder.previousURL, encoding: .utf8).contains("actionable"))
+        let retained = try String(contentsOf: incident, encoding: .utf8)
+        XCTAssertTrue(retained.contains("actionable"))
+        XCTAssertFalse(retained.contains("routine"))
+        XCTAssertFalse(retained.contains("disabled"))
+        try DiagnosticsRecorder.clearInactive(in: folder, prefix: "monitor-", except: [recorder])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: incident.path))
+        try recorder.clear()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: incident.path))
+    }
+
     func testMinimumHistorySurvivesRotationRestartAndClear() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

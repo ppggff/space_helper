@@ -1367,6 +1367,7 @@ public final class IndexController: @unchecked Sendable {
                     self.saveGroup.leave()
                     self.queue.async {
                         guard saveGeneration == self.saveGeneration else { return }
+                        defer { self.scheduleDeepWork() }
                         self.inFlightCheckpoint = nil
                         self.saveInProgress = false
                         if self.snapshotURL == snapshotURL {
@@ -1411,6 +1412,7 @@ public final class IndexController: @unchecked Sendable {
                 self.queue.async { [replay, replayMilliseconds] in
                     let publishStarted = Date()
                     guard saveGeneration == self.saveGeneration else { return }
+                    defer { self.scheduleDeepWork() }
                     self.inFlightCheckpoint = nil
                     self.saveInProgress = false
                     var installed = false
@@ -1445,6 +1447,7 @@ public final class IndexController: @unchecked Sendable {
                 self.saveGroup.leave()
                 self.queue.async {
                     guard saveGeneration == self.saveGeneration else { return }
+                    defer { self.scheduleDeepWork() }
                     self.inFlightCheckpoint = nil
                     self.saveInProgress = false
                     if error is CancellationError { self.scheduleSaveLocked() }
@@ -1470,7 +1473,7 @@ public final class IndexController: @unchecked Sendable {
                          "backgroundReplayCount": String(replayCount), "backgroundReplayMilliseconds": String(replayMilliseconds),
                          "publishWaitMilliseconds": String(status.lastSavePublishQueueWaitMilliseconds),
                          "publishMilliseconds": String(status.lastSavePublishDurationMilliseconds)]
-        diagnostics?.record(event)
+        diagnostics?.record(event, preserve: format == "full" || writeMilliseconds >= 500)
     }
 
     private func resetHistoryTail() {
@@ -1921,7 +1924,7 @@ public final class IndexController: @unchecked Sendable {
         } else {
             event.details["reason"] = String(describing: type(of: error))
         }
-        diagnostics.record(event)
+        diagnostics.record(event, preserve: !coverageDenial)
     }
 
     private func recordIssue(_ issue: ScanIssue) {
@@ -2533,6 +2536,17 @@ public final class IndexController: @unchecked Sendable {
             }
             return
         }
+        let knownTotals = store.totals(at: path)
+        let knownRecords = Int(knownTotals?.fileCount ?? 0) + Int(knownTotals?.directoryCount ?? 0)
+        // A large replacement and a checkpoint each retain a frozen view of
+        // the live index. Let the in-flight save finish before creating another.
+        // A save forced by overlay pressure can still take priority.
+        if knownRecords >= Self.largeSubtreeRecordCount {
+            if pendingSave && store.overlayMutationCount >= persistenceOptions.overlayLimit {
+                startDueSaveIfPossible()
+            }
+            guard !saveInProgress else { return }
+        }
         deepWorkReadyAt = .distantPast
         deepWorkStartScheduled = false
         deepWorkInProgress = true
@@ -2541,8 +2555,6 @@ public final class IndexController: @unchecked Sendable {
         status.eventQueueCaughtUp = false
         let generation = workGeneration
         let started = Date()
-        let knownTotals = store.totals(at: path)
-        let knownRecords = Int(knownTotals?.fileCount ?? 0) + Int(knownTotals?.directoryCount ?? 0)
         deepWorkStarted = started
         deepWorkKnownRecords = knownRecords
         let cancellation = ScanCancellation()
@@ -2552,7 +2564,7 @@ public final class IndexController: @unchecked Sendable {
             event.records = knownRecords
             event.eventID = store.lastEventID
             event.details = ["queue": String(deepWorkQueue.count)]
-            diagnostics?.record(event)
+            diagnostics?.record(event, preserve: knownRecords >= Self.largeSubtreeRecordCount)
         }
         let controller = UncheckedTransfer(self)
         Task.detached(priority: .utility) {
@@ -2722,7 +2734,8 @@ public final class IndexController: @unchecked Sendable {
                 "receivedRootScanHint": String(receivedRootScanHint),
                 "promotedRootToDeepScan": String(promotedRootToDeepScan)
             ]
-            diagnostics?.record(event)
+            diagnostics?.record(event, preserve: max(knownRecords, replacement.recordCount) >= Self.largeSubtreeRecordCount
+                                || status.lastRebuildDurationMilliseconds >= 1000)
         }
         scheduleSaveLocked()
         scheduleDeepWork()

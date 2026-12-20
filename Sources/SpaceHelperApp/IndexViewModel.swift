@@ -332,6 +332,7 @@ final class IndexViewModel {
     private(set) var restrictedFailures: [RestrictedRoot: RestrictedFailure] = [:]
     private var remoteEarliest: Date?
     private var remoteHistory: ActivityReport?
+    private var remoteHistoryTask: Task<Void, Never>?
     private var controller: IndexController?
     private let diagnosticRecorder: DiagnosticsRecorder?
     private var diagnostics: DiagnosticsRecorder? {
@@ -1348,8 +1349,8 @@ final class IndexViewModel {
                              history: DirectoryNavigationHistory, interval: ChangeInterval?, onArrival: (() -> Void)?) {
         if let id = connectedID, prepared == nil, path != currentDirectoryPath,
            windowVisible, query.isEmpty, hasDirectoryContents {
-            // Keep the old breadcrumb, totals, rows and chart together until a
-            // single reply can replace them. Superseded requests never enter history.
+            // Keep the outgoing page visible until its replacement rows arrive.
+            // Superseded requests never enter navigation history.
             let visit = RemoteVisit(path: path, item: item, history: history, interval: interval, onArrival: onArrival)
             refreshRemote(id: id, requested: true, visit: visit)
             return
@@ -1424,6 +1425,8 @@ final class IndexViewModel {
         queryGeneration &+= 1
         contentTask?.cancel()
         contentTask = nil
+        remoteHistoryTask?.cancel()
+        remoteHistoryTask = nil
         displayedPage = nil
         displayedRowOrder = nil
         requiredBrowseRevision = 0
@@ -1728,7 +1731,7 @@ final class IndexViewModel {
                              "publishMilliseconds": String((published - publishStarted) * 1000)]
             if let changes = snapshot.changedPaths { event.details["changedDirectoryRows"] = String(changes.count) }
             if let scanned = snapshot.scannedSearchIndex { event.details["fullSearch"] = String(scanned) }
-            diagnostics.record(event)
+            diagnostics.record(event, preserve: queryMilliseconds >= 500)
         }
         if query.isEmpty && snapshot.revision < requiredBrowseRevision {
             refreshContent(userInitiated: false)
@@ -2740,6 +2743,17 @@ enum SelfTest {
             throw Failure("SpaceHelperApp directory listing self-test failed")
         }
         try verifyDirectoryOrdering(directory: folder.metadata)
+        let fullPage = try await model.readForClient(.init(op: .page), directory: folder.id, response: DailyResponse())
+        let rowsOnly = try await model.readForClient(.init(op: .page, omitPageHistory: true), directory: folder.id,
+                                                     response: DailyResponse())
+        let deferredReport = try await model.readForClient(.init(op: .activity), directory: folder.id,
+                                                           response: DailyResponse())
+        guard rowsOnly.rows?.map(\.id) == [folder.id + "/beta.bin"],
+              rowsOnly.rows == fullPage.rows, rowsOnly.directoryTotals == fullPage.directoryTotals,
+              rowsOnly.history == nil, let history = fullPage.history, let deferredHistory = deferredReport.history,
+              history.net == deferredHistory.net, history.children == deferredHistory.children else {
+            throw Failure("Daily directory rows and deferred history disagree with the combined page")
+        }
         guard let upcoming = await model.prepareSwipe(to: folder.id),
               upcoming.content.rows.map(\.metadata.name) == ["beta.bin"],
               model.currentDirectoryPath == root.path, model.results.contains(folder),
@@ -3842,18 +3856,49 @@ extension IndexViewModel {
         let root = rootPath
         let exclusions = configuredExcludedPaths
         let prior = servedDirectory
+        let recorder = diagnostics
         let work = Task.detached(priority: .userInitiated) { [output] in
+            try Task.checkCancellation()
             var value = output
             var next: TrackedDirectory?
+            let clock = ProcessInfo.processInfo
+            let started = clock.systemUptime
+            var historyMilliseconds = 0.0
+            var storeWaitMilliseconds = 0.0
+            var storeStarted: TimeInterval?
+            defer {
+                let finished = clock.systemUptime
+                let elapsed = (finished - started) * 1000
+                if elapsed >= 250, let recorder {
+                    var event = DiagnosticsEvent(category: "daily_read")
+                    event.durationMilliseconds = elapsed
+                    event.queueWaitMilliseconds = storeWaitMilliseconds
+                    event.records = value.rows?.count
+                    event.details = ["operation": request.op.rawValue, "historyMilliseconds": String(historyMilliseconds),
+                                     "storeMilliseconds": String(storeStarted.map { (finished - $0) * 1000 } ?? 0),
+                                     "cancelled": String(Task.isCancelled)]
+                    if let id = request.queryID { event.details["queryID"] = id.uuidString }
+                    recorder.record(event, preserve: true)
+                }
+            }
             if request.op == .chart {
                 value.chart = activity.chartHistory(directory: directory)
+                historyMilliseconds = (clock.systemUptime - started) * 1000
                 return (value, next)
             }
-            value.history = activity.report(directory: directory, interval: request.interval, summaryOnly: !request.visible)
+            if request.op == .activity || request.omitPageHistory != true {
+                value.history = activity.report(directory: directory, interval: request.interval, summaryOnly: !request.visible)
+                historyMilliseconds = (clock.systemUptime - started) * 1000
+            }
             if request.op == .activity { return (value, next) }
+            try Task.checkCancellation()
             value.earliest = activity.trendHistoryStart()
             value.status = controller.currentStatus()
+            let waitingForStore = clock.systemUptime
             controller.withPresentationStore { store in
+                let entered = clock.systemUptime
+                storeStarted = entered
+                storeWaitMilliseconds = (entered - waitingForStore) * 1000
                 guard !Task.isCancelled else { return }
                 let candidates = samples == nil ? [] : Overlay.candidates(in: store, excluding: exclusions)
                 let overlay = samples.map { Overlay(store: store, samples: $0, candidates: candidates) }
@@ -3901,7 +3946,7 @@ extension IndexViewModel {
             }
             return (value, next)
         }
-        let (response, next) = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        let (response, next) = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
         try Task.checkCancellation()
         if let next { servedDirectory = next }
         return response
@@ -3993,8 +4038,11 @@ extension IndexViewModel {
     }
 
     private nonisolated static func sortedPage(_ request: DailyRequest, order: DirectoryRowOrder,
-                                               previous: [SearchResult]) async throws -> DailyResponse {
+                                               previous: [SearchResult]) async throws -> (DailyResponse, Double, Double) {
+        let clock = ProcessInfo.processInfo
+        let started = clock.systemUptime
         var page = try await DailyConnection.send(request)
+        let received = clock.systemUptime
         try Task.checkCancellation()
         if let paths = page.changedPaths {
             guard request.directoryToken != nil, request.knownSession == page.session,
@@ -4013,7 +4061,23 @@ extension IndexViewModel {
         } else {
             page.rows?.sort(using: order.comparators)
         }
-        return page
+        return (page, (received - started) * 1000, (clock.systemUptime - received) * 1000)
+    }
+
+    private func requestRemoteHistory(id: UUID, path: String, interval: ChangeInterval, session: UUID?) {
+        remoteHistoryTask?.cancel()
+        let token = generation
+        remoteHistoryTask = Task { [weak self] in
+            let reply = try? await DailyConnection.send(.init(op: .activity, id: id, directory: path, interval: interval.seconds))
+            guard let self, !Task.isCancelled else { return }
+            remoteHistoryTask = nil
+            guard generation == token, connectedID == id, windowVisible, currentDirectoryPath == path,
+                  changeInterval == interval, remoteSession == session, reply?.session == session,
+                  reply?.root == rootPath, let history = reply?.history else { return }
+            remoteHistory = history
+            lastReportDate = Date()
+            applyChangeMetrics(history)
+        }
     }
 
     private func refreshRemote(id: UUID, requested: Bool, visit: RemoteVisit? = nil) {
@@ -4026,10 +4090,17 @@ extension IndexViewModel {
         let window = windowVisible
         let base = !requested && window && query.isEmpty && hasDirectoryContents ? remoteDirectoryToken : nil
         let previous = base == nil ? [] : results
+        let interval = visit?.interval ?? changeInterval
+        if requested {
+            remoteHistoryTask?.cancel()
+            remoteHistoryTask = nil
+        }
         let request = DailyRequest(op: .page, id: id, directory: path, search: query, fuzzy: fuzzySearch,
-                                   scoped: searchScope == .directory, visible: window, interval: (visit?.interval ?? changeInterval).seconds,
+                                   scoped: searchScope == .directory, visible: window, interval: interval.seconds,
+                                   omitPageHistory: visit != nil || remoteHistoryTask != nil,
                                    knownRevision: requested ? nil : lastRevision, knownSession: remoteSession,
-                                   knownSupplements: restrictedSizes, directoryToken: base)
+                                   knownSupplements: restrictedSizes, directoryToken: base,
+                                   queryID: diagnostics == nil ? nil : UUID())
         queryGeneration &+= 1
         let serial = queryGeneration
         contentTask?.cancel()
@@ -4037,8 +4108,17 @@ extension IndexViewModel {
         if requested && window { isLoading = true }
         contentTask = Task { [weak self] in
             do {
-                let page = try await Self.sortedPage(request, order: order, previous: previous)
+                let (page, ipcMilliseconds, sortMilliseconds) = try await Self.sortedPage(request, order: order, previous: previous)
                 guard let self, !Task.isCancelled, generation == token, queryGeneration == serial else { return }
+                if let diagnostics, ipcMilliseconds + sortMilliseconds >= 250 {
+                    var event = DiagnosticsEvent(category: "daily_page")
+                    event.durationMilliseconds = ipcMilliseconds + sortMilliseconds
+                    event.records = page.rows?.count
+                    event.details = ["ipcMilliseconds": String(ipcMilliseconds), "sortMilliseconds": String(sortMilliseconds),
+                                     "navigation": String(visit != nil)]
+                    if let id = request.queryID { event.details["queryID"] = id.uuidString }
+                    diagnostics.record(event, preserve: true)
+                }
                 contentTask = nil
                 openingDirectory = nil
                 if page.warming {
@@ -4051,7 +4131,7 @@ extension IndexViewModel {
                     throw DailyFailure(message: "后台监控位置不匹配")
                 }
                 if let visit {
-                    guard page.rows != nil, page.directoryTotals != nil, page.history != nil else {
+                    guard page.rows != nil, page.directoryTotals != nil else {
                         directoryOpenFailed = true
                         isLoading = false
                         return
@@ -4059,9 +4139,10 @@ extension IndexViewModel {
                     if let outgoing = visibleDirectoryPresentation { rememberDirectory(outgoing, at: currentDirectoryPath) }
                     directoryHistory = visit.history
                     if let interval = visit.interval { viewPreferences.changeInterval = interval }
+                    remoteHistory = nil
+                    resetDirectoryChangeTracking()
                     commitDirectoryPath(visit.path)
                     locatedPath = visit.item
-                    visit.onArrival?()
                 }
                 if remoteSession != page.session {
                     directoryCache.removeAll()
@@ -4120,6 +4201,12 @@ extension IndexViewModel {
                     for row in sorted { snapshot.searchHighlights[row.id] = search.highlight(for: row.metadata, relativeTo: root) }
                 }
                 applyContent(snapshot, order: order, controller: nil, generation: token, queryGeneration: serial)
+                if let visit {
+                    if page.history == nil {
+                        requestRemoteHistory(id: id, path: path, interval: interval, session: page.session)
+                    }
+                    visit.onArrival?()
+                }
             } catch {
                 guard let self, !Task.isCancelled, generation == token, queryGeneration == serial else { return }
                 contentTask = nil
