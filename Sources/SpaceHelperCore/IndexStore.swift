@@ -155,6 +155,7 @@ public final class IndexStore {
         activityBatch = nil
         var changes = batch.changes
         var owners = batch.owners
+        var possiblyShared = batch.possiblyShared
         defer { restoredAccess.removeAll() }
         guard let activity else { return }
         for path in restoredAccess where !accessDenied(at: path) {
@@ -171,19 +172,33 @@ public final class IndexStore {
                 changes[key, default: 0] += delta
                 owners.remove(child)
             }
+            if !possiblyShared.isEmpty {
+                // The amount previously supplied by the privileged service
+                // did not carry block-sharing metadata.
+                possiblyShared = possiblyShared.filter { !PathRules.contains($0.key, under: key) }
+            }
             owners.insert(key)
             changes[key, default: 0] -= adjustment
         }
-        activity.record(changes, source: activitySource, limited: activityLimitedBatch || !owners.isEmpty, owners: owners)
+        activity.record(changes, source: activitySource, limited: activityLimitedBatch || !owners.isEmpty,
+                        owners: owners, possiblyShared: possiblyShared)
     }
 
-    private func noteActivity(_ path: String, _ bytes: Int64, subtree: Bool = false) {
+    private func noteActivity(_ path: String, _ bytes: Int64, subtree: Bool = false, possiblyShared: Int64 = 0) {
         guard bytes != 0, let activity else { return }
         guard activityBatch != nil else {
-            activity.record([path: bytes], source: .live, limited: subtree, owners: subtree ? [path] : [])
+            activity.record([path: bytes], source: .live, limited: subtree, owners: subtree ? [path] : [],
+                            possiblyShared: possiblyShared == 0 ? [:] : [path: possiblyShared])
             return
         }
-        activityBatch!.add(path, bytes: bytes, directory: subtree)
+        activityBatch!.add(path, bytes: bytes, directory: subtree, possiblyShared: possiblyShared)
+    }
+
+    private func possiblySharedAllocation(of row: UInt32, allocated: Int64? = nil) -> Int64 {
+        guard FileMetadata.mayShareAllocation(linkCount: value(.linkCounts, row, as: UInt32.self),
+            cloneCount: value(.cloneReferenceCounts, row, as: UInt32.self),
+            flags: value(.extendedFlags, row, as: UInt64.self)) else { return 0 }
+        return allocated ?? Int64(clamping: value(.allocatedSizes, row, as: UInt64.self))
     }
 
     /// Preserve small branches down to the files, including paths that no longer exist.
@@ -210,24 +225,30 @@ public final class IndexStore {
             activityLimitedBatch = true
             var stack: [(UInt32, String)] = [(id, "")]
             while let (node, suffix) = stack.popLast() {
-                var direct = totals(of: node).allocatedSize
+                let current = totals(of: node)
+                var direct = current.allocatedSize
+                var shared: Int64 = 0
                 var child = firstChild(of: node)
                 while child >= 0 {
                     let row = UInt32(child)
-                    if value(.kinds, row, as: UInt8.self) == ItemKind.directory.rawValue {
+                    let kind = value(.kinds, row, as: UInt8.self)
+                    if kind == ItemKind.directory.rawValue {
                         direct -= totals(of: row).allocatedSize
                         stack.append((row, suffix + "/" + name(of: row)))
+                    } else if kind == ItemKind.file.rawValue, current.freeableSize != current.allocatedSize {
+                        shared += possiblySharedAllocation(of: row)
                     }
                     child = nextSiblings[Int(row)]
                 }
-                noteActivity(path + suffix, -direct, subtree: true)
-                if let movedTo { noteActivity(movedTo + suffix, direct, subtree: true) }
+                noteActivity(path + suffix, -direct, subtree: true, possiblyShared: -shared)
+                if let movedTo { noteActivity(movedTo + suffix, direct, subtree: true, possiblyShared: shared) }
             }
         } else {
             for (node, suffix) in queue where value(.kinds, node, as: UInt8.self) == ItemKind.file.rawValue {
                 let size = Int64(clamping: value(.allocatedSizes, node, as: UInt64.self))
-                noteActivity(path + suffix, -size)
-                if let movedTo { noteActivity(movedTo + suffix, size) }
+                let shared = possiblySharedAllocation(of: node, allocated: size)
+                noteActivity(path + suffix, -size, possiblyShared: -shared)
+                if let movedTo { noteActivity(movedTo + suffix, size, possiblyShared: shared) }
             }
         }
     }
@@ -2153,6 +2174,7 @@ public final class IndexStore {
         }
         if previous.kind != .directory {
             let delta = DirectoryTotals.file(metadata) - .file(previous)
+            let shared = previous.mayShareAllocation || metadata.mayShareAllocation ? delta.allocatedSize : 0
             // A write during shutdown can reach FSEvents after HistoryDone.
             // Use the advancing modification time of the same file to keep
             // that allocation change out of the current live rate.
@@ -2161,9 +2183,10 @@ public final class IndexStore {
                (previous.modificationSeconds, previous.modificationNanoseconds) <
                    (metadata.modificationSeconds, metadata.modificationNanoseconds),
                activity.modificationPredatesSession(metadata) {
-                activity.record([metadata.path: delta.allocatedSize], source: .replay)
+                activity.record([metadata.path: delta.allocatedSize], source: .replay,
+                                possiblyShared: shared == 0 ? [:] : [metadata.path: shared])
             } else {
-                noteActivity(metadata.path, delta.allocatedSize)
+                noteActivity(metadata.path, delta.allocatedSize, possiblyShared: shared)
             }
             if delta != .zero { propagate(delta, from: id) }
         }
@@ -2198,7 +2221,8 @@ public final class IndexStore {
         let id = append(metadata, parent: parent)
         if parent == -1 { root = id }
         let contribution: DirectoryTotals = metadata.kind == .directory ? .directory : .file(metadata)
-        noteActivity(metadata.path, contribution.allocatedSize)
+        noteActivity(metadata.path, contribution.allocatedSize,
+                     possiblyShared: metadata.mayShareAllocation ? contribution.allocatedSize : 0)
         revision &+= 1
         return contribution
     }
@@ -2266,7 +2290,7 @@ public final class IndexStore {
                        checkpointMerge: transient ? .transientRemove(existing.identity) : .barrier)
         let delta = existing.kind == .directory ? totals(of: id) : .file(existing)
         if existing.kind == .directory { noteBranch(id, at: existing.path, bytes: delta.allocatedSize) }
-        else { noteActivity(existing.path, -delta.allocatedSize) }
+        else { noteActivity(existing.path, -delta.allocatedSize, possiblyShared: existing.mayShareAllocation ? -delta.allocatedSize : 0) }
         removeCachedName(existing.name, parent: value(.parents, id, as: Int32.self))
         // Only the subtree root has a surviving parent. Its descendants can
         // drop their links directly instead of scanning a shrinking sibling list.
@@ -2321,8 +2345,9 @@ public final class IndexStore {
         defer { finishActivityBatch(ownsBatch) }
         if existing.kind == .directory { noteBranch(oldID, at: oldPath, bytes: delta.allocatedSize, movedTo: newPath) }
         else {
-            noteActivity(oldPath, -delta.allocatedSize)
-            noteActivity(newPath, DirectoryTotals.file(metadata).allocatedSize)
+            let inserted = DirectoryTotals.file(metadata)
+            noteActivity(oldPath, -delta.allocatedSize, possiblyShared: existing.mayShareAllocation ? -delta.allocatedSize : 0)
+            noteActivity(newPath, inserted.allocatedSize, possiblyShared: metadata.mayShareAllocation ? inserted.allocatedSize : 0)
         }
         let previousParent = value(.parents, oldID, as: Int32.self)
         if existing.kind == .directory, !deniedRows.isEmpty {

@@ -184,7 +184,7 @@ struct ActivityBrowser: View {
     private func summary(_ report: ActivityReport) -> some View {
         let notes = details(report)
         return HStack(spacing: zoom.points(10)) {
-            Text(language.text("净变化")).foregroundStyle(.secondary)
+            Text(language.text("目录净变化")).foregroundStyle(.secondary)
             Text(language.signedBytes(report.net)).foregroundStyle(MetricView.changeTint(report.net))
                 .font(zoom.formBody.bold()).monospacedDigit()
             Divider().frame(height: zoom.points(14))
@@ -227,7 +227,11 @@ struct ActivityBrowser: View {
         let labels = ["coverage": language.text("权限补读"), "replay": language.text("启动补放"),
                       "calibration": language.text("校准"), "recovery": language.text("恢复重扫"),
                       "allocationProbe": language.text("复测发现"), "restricted": language.text("受限目录")]
-        for key in report.sources.keys.sorted() {
+        if report.possiblySharedAllocationDelta != 0 {
+            notes.append(language.text("涉及可能共享块的文件 \(language.signedBytes(report.possiblySharedAllocationDelta))"))
+            notes.append(language.text("共享文件按路径记录，物理空间变化请查看磁盘统计。"))
+        }
+        for key in report.sources.keys.sorted() where key != ActivityReport.sharedAllocationKey {
             guard let value = report.sources[key], value != 0 else { continue }
             notes.append((labels[key] ?? language.text("其他")) + " " + language.signedBytes(value))
         }

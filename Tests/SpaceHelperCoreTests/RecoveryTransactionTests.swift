@@ -602,7 +602,7 @@ final class RecoveryTransactionTests: XCTestCase {
         }
     }
 
-    func testFailedRecoveryReplayStaysIncompleteUntilDirectoryEventRepairsIt() throws {
+    func testRecoveryReplayDrainsQueueWithCoveragePendingUntilDirectoryIsReadable() throws {
         let dir = temporaryDirectory.appendingPathComponent("locked")
         let file = dir.appendingPathComponent("after")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -624,7 +624,8 @@ final class RecoveryTransactionTests: XCTestCase {
         XCTAssertTrue(controller.currentStatus().hasIncompleteSubtrees)
         XCTAssertNil(controller.currentStatus().lastError)
         XCTAssertFalse(controller.currentStatus().isCaughtUp)
-        XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
+        XCTAssertTrue(controller.currentStatus().eventQueueCaughtUp)
+        XCTAssertEqual(controller.currentStatus().processedEventID, 22)
         XCTAssertEqual(chmod(dir.path, 0o700), 0)
         try Data([1]).write(to: file)
         controller.process([FileSystemEvent(path: dir.path, flags: flags, eventID: 23)])
@@ -1680,7 +1681,7 @@ extension RecoveryTransactionTests {
 }
 
 extension RecoveryTransactionTests {
-    func testMixedDeferredBatchKeepsTheLaterDirectoryFailureOutOfTheEarlierMinute() async throws {
+    func testMixedDeferredBatchKeepsTheLaterDenialOutOfTheEarlierMinute() async throws {
         let wide = try makeLargeDeferredDirectory()
         let other = temporaryDirectory.appendingPathComponent("other")
         try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
@@ -1714,8 +1715,10 @@ extension RecoveryTransactionTests {
         XCTAssertEqual(result["boundaryEventID"], "3")
         XCTAssertEqual(result["boundaryStatus"], "complete")
         let next = await controller.minuteProgress()
-        XCTAssertEqual(next["boundaryStatus"], "failed")
-        XCTAssertEqual(next["processingFailures"], "1")
+        XCTAssertEqual(result["coverageDenials"], "0")
+        XCTAssertEqual(next["boundaryStatus"], "complete")
+        XCTAssertEqual(next["processingFailures"], "0")
+        XCTAssertEqual(next["coverageDenials"], "1")
     }
 
     func testIndexIsPublishedOnlyWhenMatchingHistoryIsWritable() throws {
@@ -1746,7 +1749,7 @@ extension RecoveryTransactionTests {
         XCTAssertTrue(archive.anchors?.contains { $0.checkpointID == saved.checkpointID } == true)
     }
 
-    func testIndependentFailureBelongsToNextMinuteObservation() async throws {
+    func testIndependentDenialBelongsToNextMinuteWithoutFailingQueue() async throws {
         let watched = temporaryDirectory.appendingPathComponent("scanning")
         let locked = temporaryDirectory.appendingPathComponent("unrelated")
         for url in [watched, locked] {
@@ -1784,11 +1787,16 @@ extension RecoveryTransactionTests {
         XCTAssertEqual(observed["boundaryStatus"], "complete")
         XCTAssertEqual(observed["processingFailures"], "0")
         let next = await controller.minuteProgress()
-        XCTAssertEqual(next["boundaryStatus"], "failed")
-        XCTAssertEqual(next["processingFailuresAtSample"], "1")
-        XCTAssertEqual(next["processingFailures"], "1")
+        XCTAssertEqual(observed["coverageDenials"], "0")
+        XCTAssertEqual(next["boundaryStatus"], "complete")
+        XCTAssertEqual(next["processingFailuresAtSample"], "0")
+        XCTAssertEqual(next["processingFailures"], "0")
+        XCTAssertEqual(next["coverageDenialsAtSample"], "1")
+        XCTAssertEqual(next["coverageDenials"], "1")
+        XCTAssertTrue(controller.currentStatus().hasIncompleteSubtrees)
         let following = await controller.minuteProgress()
         XCTAssertEqual(following["processingFailures"], "0")
+        XCTAssertEqual(following["coverageDenials"], "0")
 
         recorder.flush()
         let rows = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
@@ -1799,13 +1807,13 @@ extension RecoveryTransactionTests {
         let details = try XCTUnwrap(failures.first?["details"] as? [String: String])
         XCTAssertEqual(details["errno"], String(EACCES))
         XCTAssertEqual(details["ownership"], "next")
+        XCTAssertEqual(details["outcome"], "coverageDenied")
         XCTAssertNotNil(details["scopeID"])
         XCTAssertFalse(rows.contains { $0.contains(denied.path) })
     }
 
-    func testTrackedScanFailureIsReportedAtCompletionOnlyOnce() async throws {
-        let url = temporaryDirectory.appendingPathComponent("tracked")
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    func testTrackedRootDenialStillFailsAtCompletionOnlyOnce() async throws {
+        let url = try XCTUnwrap(temporaryDirectory)
         let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
         var scanner = DirectoryScanner()
         scanner.scanStartedObserver = {
@@ -1829,8 +1837,46 @@ extension RecoveryTransactionTests {
         XCTAssertEqual(result["boundaryStatus"], "failed")
         XCTAssertEqual(result["processingFailuresAtSample"], "0")
         XCTAssertEqual(result["processingFailures"], "1")
+        XCTAssertEqual(result["coverageDenials"], "0")
         let next = await controller.minuteProgress()
         XCTAssertEqual(next["processingFailures"], "0")
+    }
+
+    func testDeepPermissionBackoffRetriesOnceAfterAccessReturns() async throws {
+        let path = temporaryDirectory.appendingPathComponent("protected")
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        let original = path.appendingPathComponent("known")
+        try Data([1]).write(to: original)
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: DirectoryScanner(), factory: factory)
+        controller.permissionRetryDelay = 1.5
+        try controller.start()
+        defer { chmod(path.path, 0o700); controller.stop() }
+        let watcher = try XCTUnwrap(factory.watchers.last)
+        func emit(_ cursor: UInt64) {
+            watcher.emit([FileSystemEvent(path: path.path,
+                flags: UInt32(kFSEventStreamEventFlagMustScanSubDirs), eventID: cursor)])
+        }
+        XCTAssertEqual(chmod(path.path, 0), 0)
+        emit(2)
+        XCTAssertTrue(waitUntil { controller.currentStatus().issueCounts[EACCES] == 1 })
+        let denied = await controller.minuteProgress()
+        XCTAssertEqual(denied["boundaryStatus"], "complete")
+        XCTAssertEqual(denied["coverageDenials"], "1")
+        XCTAssertNotNil(controller.withStore { $0.record(at: original.path) })
+
+        emit(3)
+        emit(4)
+        let deferred = await controller.minuteProgress()
+        XCTAssertEqual(deferred["boundaryStatus"], "complete")
+        XCTAssertEqual(deferred["coverageDenials"], "0")
+        XCTAssertEqual(controller.currentStatus().processedEventID, 4)
+        XCTAssertEqual(chmod(path.path, 0o700), 0)
+        let restored = path.appendingPathComponent("after-access")
+        try Data([2]).write(to: restored)
+        XCTAssertTrue(waitUntil(timeout: 4) {
+            controller.coverageIssues().isEmpty && controller.withStore { $0.record(at: restored.path) != nil }
+        })
     }
 
     func testMinuteProgressDoesNotWaitForLaterIndependentScan() async throws {

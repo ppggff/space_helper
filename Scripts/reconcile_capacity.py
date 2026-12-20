@@ -8,7 +8,14 @@ from pathlib import Path
 import time
 
 
-def read_minutes(directory, boundaries=None):
+def optional_integer(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def read_minutes(directory, boundaries=None, evidence=None):
     result = {}
     for name in ("volume-capacity.previous.jsonl", "volume-capacity.jsonl"):
         path = directory / name
@@ -29,6 +36,10 @@ def read_minutes(directory, boundaries=None):
                     if boundaries is not None:
                         boundaries[key] = (details.get('boundaryStatus', details.get('status', 'unknown')),
                                            details.get('queueEmptyAtSample'), details.get('boundaryWaitMilliseconds'))
+                    if evidence is not None:
+                        evidence[key] = (details.get("incompleteCoverage"),
+                                         optional_integer(details.get("coverageDenials")),
+                                         optional_integer(details.get("possiblySharedPathDeltaBytes")))
                     if details["status"] == "sampled":
                         fields = ("diskDeltaBytes", "dataDeltaBytes", "directoryDeltaBytes")
                         result[key] = tuple(int(details[field]) for field in fields)
@@ -104,15 +115,25 @@ def main():
                         default=Path.home() / "Library/Application Support/SpaceHelper/Diagnostics")
     args = parser.parse_args()
     boundaries = {}
-    minutes = read_minutes(args.directory, boundaries)
+    evidence = {}
+    minutes = read_minutes(args.directory, boundaries, evidence)
     end = int(time.time()) // 60
     hour = [v for k,v in boundaries.items() if end-60 < k <= end]
     print('Last hour, boundary outcomes:', dict(Counter(r[0] for r in hour)), 'missing', 60-len(hour))
     print('Completed after observing outstanding work:', sum(r[:2] == ('complete', 'false') for r in hour))
+    recent = [row for key, row in evidence.items() if end-60 < key <= end]
+    print('Last hour, coverage incomplete:', sum(row[0] == 'true' for row in recent),
+          'coverage unknown:', sum(row[0] is None for row in recent))
+    denials = [row[1] for row in recent if row[1] is not None]
+    print('Last hour, access denials:', sum(denials) if denials else 'unknown',
+          '(reported by', len(denials), 'samples)')
+    shared = [row[2] for row in recent if row[2] is not None]
+    if shared:
+        print(f'Possibly shared file path delta: {sum(shared)/1e6:+.2f} MB (included in folder totals)')
     print('Continuous windows ending at the last closed minute (Data - directories, MB)')
     for count, gap in contiguous_gaps(minutes, end):
         print(f'{count:2} min', 'incomplete' if gap is None else f'{gap/1e6:+.2f}')
-    print("MB, matched minutes only. Missing and unverified minutes are excluded.")
+    print("MB, queue-complete minutes only. Coverage can still be incomplete.")
     print("Window  Matched    Disk     Data   Folders  Data-Folders  SumAbsGap  >=500MB")
     for hours in (1, 6, 12, 24):
         count, disk, data, folders, gaps = summarize(minutes, end, hours)

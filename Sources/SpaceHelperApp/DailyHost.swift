@@ -192,7 +192,10 @@ final class DailyHost {
         }
         var response = DailyResponse()
         response.granted = access
-        if request.op == .probe { response.supportsDirectoryQueries = true }
+        if request.op == .probe {
+            response.supportsDirectoryQueries = true
+            response.supportsQueryCancellation = true
+        }
         if request.op == .probe || request.op == .synchronize { return response }
         guard access else { throw DailyFailure(message: "后台进程的磁盘访问验证失败，请在设置中重新验证。") }
         if request.op == .probes {
@@ -284,7 +287,7 @@ final class DailyHost {
     }
 }
 
-private final class DailyEndpoint: NSObject, NSXPCListenerDelegate, DailyAPI {
+private final class DailyEndpoint: NSObject, NSXPCListenerDelegate {
     let host: DailyHost
     let requirement: String
 
@@ -297,10 +300,22 @@ private final class DailyEndpoint: NSObject, NSXPCListenerDelegate, DailyAPI {
         guard connection.effectiveUserIdentifier == geteuid() else { return false }
         connection.setCodeSigningRequirement(requirement)
         connection.exportedInterface = NSXPCInterface(with: DailyAPI.self)
-        connection.exportedObject = self
+        let client = DailyClient(host: host)
+        connection.exportedObject = client
+        connection.invalidationHandler = { [weak client] in client?.cancelAll() }
+        connection.interruptionHandler = { [weak client] in client?.cancelAll() }
         connection.resume()
         return true
     }
+}
+
+private final class DailyClient: NSObject, DailyAPI {
+    private let host: DailyHost
+    private let lock = NSLock()
+    private var queries: [UUID: Task<Void, Never>] = [:]
+    private var closed = false
+
+    init(host: DailyHost) { self.host = host }
 
     func perform(_ request: Data, reply: @escaping (Data) -> Void) {
         guard request.count <= 8 * 1024 * 1024,
@@ -308,24 +323,42 @@ private final class DailyEndpoint: NSObject, NSXPCListenerDelegate, DailyAPI {
             reply((try? JSONEncoder().encode(DailyResponse(error: ServiceFailure.invalid.localizedDescription))) ?? Data())
             return
         }
-        let work = Task.detached {
-            var output: DailyResponse
-            do {
-                try Task.checkCancellation()
-                output = try await self.host.handle(value)
-                try Task.checkCancellation()
-                if value.op == .page, value.search.isEmpty, value.acceptsDirectoryBatchV1 == true,
-                   let rows = output.rows, rows.count >= DailyDirectoryBatch.minimumCount {
-                    output.directoryBatchV1 = DailyDirectoryBatch(rows)
-                    output.rows = nil
+        let queryID = value.op == .page || value.op == .rapid ? value.queryID ?? UUID() : nil
+        let accepted = lock.withLock {
+            guard !closed, queryID.map({ queries[$0] == nil }) != false else { return false }
+            let work = Task.detached { [self] in
+                defer {
+                    if let queryID { lock.withLock { queries[queryID] = nil } }
                 }
-            } catch { output = DailyResponse(error: error.localizedDescription) }
-            reply((try? JSONEncoder().encode(output)) ?? Data())
+                var output: DailyResponse
+                do {
+                    try Task.checkCancellation()
+                    output = try await host.handle(value)
+                    try Task.checkCancellation()
+                    if value.op == .page, value.search.isEmpty, value.acceptsDirectoryBatchV1 == true,
+                       let rows = output.rows, rows.count >= DailyDirectoryBatch.minimumCount {
+                        output.directoryBatchV1 = DailyDirectoryBatch(rows)
+                        output.rows = nil
+                    }
+                } catch { output = DailyResponse(error: error.localizedDescription) }
+                reply((try? JSONEncoder().encode(output)) ?? Data())
+            }
+            if let queryID { queries[queryID] = work }
+            return true
         }
-        // The client uses one connection per request. Disconnecting a read
-        // cancels its detached work, including a queued index traversal.
-        if value.op == .page || value.op == .rapid {
-            NSXPCConnection.current()?.invalidationHandler = { work.cancel() }
+        if !accepted { reply((try? JSONEncoder().encode(DailyResponse(error: ServiceFailure.invalid.localizedDescription))) ?? Data()) }
+    }
+
+    func cancelQuery(_ id: String) {
+        guard let id = UUID(uuidString: id) else { return }
+        lock.withLock { queries[id] }?.cancel()
+    }
+
+    func cancelAll() {
+        let active = lock.withLock {
+            closed = true
+            return Array(queries.values)
         }
+        for query in active { query.cancel() }
     }
 }

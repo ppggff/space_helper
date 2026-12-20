@@ -376,6 +376,68 @@ final class ActivityTests: XCTestCase {
         }
     }
 
+    func testUnrelatedExtendedFlagsAreNotSharingEvidence() {
+        XCTAssertFalse(FileMetadata.mayShareAllocation(linkCount: 1, cloneCount: 1,
+                                                       flags: UInt64(EF_NO_XATTRS | EF_IS_SPARSE)))
+        XCTAssertTrue(FileMetadata.mayShareAllocation(linkCount: 1, cloneCount: 1,
+                                                      flags: UInt64(EF_MAY_SHARE_BLOCKS)))
+        XCTAssertTrue(FileMetadata.mayShareAllocation(linkCount: 2, cloneCount: 1, flags: 0))
+        XCTAssertTrue(FileMetadata.mayShareAllocation(linkCount: 1, cloneCount: 2, flags: 0))
+    }
+
+    func testLargeRemovalKeepsSharedAmountAtItsDirectoryOwner() {
+        let root = "/r", folder = "/r/copies"
+        func row(_ path: String, inode: UInt64, bytes: UInt64 = 0, clones: UInt32 = 1) -> FileMetadata {
+            FileMetadata(path: path, identity: .init(deviceID: 1, fileID: inode), physicalDeviceID: 1,
+                         kind: bytes == 0 ? .directory : .file, logicalSize: bytes, allocatedSize: bytes,
+                         dataAllocatedSize: bytes, linkCount: 1, cloneID: nil, cloneReferenceCount: clones,
+                         flags: 0, extendedFlags: UInt64(EF_NO_XATTRS), modificationSeconds: 0, modificationNanoseconds: 0)
+        }
+        let records = [row(root, inode: 1), row(folder, inode: 2)] + (0..<260).map { index in
+            row(folder + "/f" + String(index), inode: UInt64(index + 3), bytes: 4096, clones: index < 2 ? 3 : 1)
+        }
+        let store = IndexStore(rootPath: root, records: records)
+        let history = SpaceActivity(root: root)
+        store.activity = history
+        XCTAssertTrue(store.remove(at: folder))
+        let report = history.report(directory: root, interval: nil)
+        XCTAssertEqual(report.net, -260 * 4096)
+        XCTAssertEqual(report.children[folder], report.net)
+        XCTAssertEqual(report.possiblySharedAllocationDelta, -8192)
+        XCTAssertEqual(history.report(directory: folder, interval: nil).possiblySharedAllocationDelta, -8192)
+    }
+
+    func testAPFSCloneRemovalKeepsPathDeltaAndMarksSharedFiles() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("activity-clone-" + UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let original = dir.appendingPathComponent("original")
+        let parent = dir.appendingPathComponent("copies")
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let copy = parent.appendingPathComponent("copy")
+        try Data(repeating: 0x37, count: 8 << 20).write(to: original)
+        let handle = try FileHandle(forWritingTo: original)
+        try handle.synchronize()
+        try handle.close()
+        guard clonefile(original.path, copy.path, 0) == 0 else { throw XCTSkip("clonefile unavailable on test volume") }
+        let scanner = DirectoryScanner()
+        let clone = try XCTUnwrap(scanner.metadata(at: copy.path))
+        XCTAssertEqual(try FileSpaceDetail.read(clone).privateBytes, 0)
+        let store = IndexStore(rootPath: dir.path, records: try scanner.scan(root: dir.path).records)
+        let history = SpaceActivity(root: store.rootPath)
+        store.activity = history
+        try fm.removeItem(at: parent)
+        XCTAssertTrue(store.remove(at: PathRules.normalize(parent.path)))
+        let report = history.report(directory: store.rootPath, interval: nil)
+        XCTAssertEqual(report.net, -Int64(clone.allocatedSize))
+        XCTAssertEqual(report.possiblySharedAllocationDelta, report.net)
+        XCTAssertEqual(report.correction, 0)
+        let surviving = try XCTUnwrap(scanner.metadata(at: original.path))
+        XCTAssertEqual(surviving.allocatedSize, clone.allocatedSize)
+        XCTAssertEqual(try FileSpaceDetail.read(surviving).privateBytes, clone.allocatedSize)
+    }
+
     func testAPFSPrivateBytesAfterCloneWriteAndExternalHardLink() throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("activity-apfs-" + UUID().uuidString)

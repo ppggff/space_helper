@@ -62,22 +62,33 @@ def prepare(temp):
         }
         let latency = options?.fileEventLatencyMS''')
     # Simulate a V1 agent that understands probe/drain but not the new queries.
-    replace(app / "DailyHost.swift", "response.supportsDirectoryQueries = true",
+    replace(app / "DailyHost.swift", "response.supportsDirectoryQueries = true\n            response.supportsQueryCancellation = true",
             """let marker = qaRoot + "/legacy-probe"
             if FileManager.default.fileExists(atPath: marker) {
                 try FileManager.default.removeItem(atPath: marker)
                 try String(getpid()).write(toFile: qaRoot + "/legacy-pid", atomically: true, encoding: .utf8)
-            } else { response.supportsDirectoryQueries = true }""")
-    replace(app / "DailyHost.swift", "output = try await self.host.handle(value)",
-            """if value.op == .page, value.directory == qaRoot + "/first/cancel-test" {
-                    FileManager.default.createFile(atPath: qaRoot + "/reading", contents: nil)
-                    do { try await Task.sleep(for: .seconds(8)) }
-                    catch {
-                        FileManager.default.createFile(atPath: qaRoot + "/cancelled", contents: nil)
-                        throw error
+            } else {
+                response.supportsDirectoryQueries = true
+                response.supportsQueryCancellation = true
+            }""")
+    replace(app / "DailyHost.swift", "output = try await host.handle(value)",
+            """if value.op == .page, value.directory == qaRoot + "/first/peer-test" {
+                    guard value.queryID != nil else { throw ServiceFailure.incompatible }
+                    FileManager.default.createFile(atPath: qaRoot + "/peer-reading", contents: nil)
+                    try await Task.sleep(for: .seconds(1.2))
+                    output = DailyResponse(granted: true)
+                } else {
+                    if value.op == .page, value.directory == qaRoot + "/first/cancel-test" {
+                        guard value.queryID != nil else { throw ServiceFailure.incompatible }
+                        FileManager.default.createFile(atPath: qaRoot + "/reading", contents: nil)
+                        do { try await Task.sleep(for: .seconds(8)) }
+                        catch {
+                            FileManager.default.createFile(atPath: qaRoot + "/cancelled", contents: nil)
+                            throw error
+                        }
                     }
-                }
-                output = try await self.host.handle(value)""")
+                    output = try await host.handle(value)
+                }""")
     return name
 
 

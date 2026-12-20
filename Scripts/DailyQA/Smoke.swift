@@ -259,13 +259,19 @@ import SpaceHelperProtocol
             try await DailyConnection.send(.init(op: .page, id: id, directory: root + "/cancel-test"))
         }
         try await wait("started read") { FileManager.default.fileExists(atPath: qaRoot + "/reading") }
+        let companion = Task {
+            try await DailyConnection.send(.init(op: .page, id: id, directory: root + "/peer-test"))
+        }
+        try await wait("started companion read") { FileManager.default.fileExists(atPath: qaRoot + "/peer-reading") }
         cancelled.cancel()
         do {
             _ = try await cancelled.value
             throw DailyFailure(message: "cancelled read unexpectedly returned")
         } catch is CancellationError {}
         try await wait("cancelled service read") { FileManager.default.fileExists(atPath: qaRoot + "/cancelled") }
-        print("DAILY PASS cancelled XPC read")
+        let companionReply = try await companion.value
+        try check(companionReply.granted, "cancelled a different query on the shared connection")
+        print("DAILY PASS cancelled one XPC read while a second read completed")
         let count = DailyDirectoryBatch.minimumCount
         let staged = qaRoot + "/staged"
         let target = root + "/wide"

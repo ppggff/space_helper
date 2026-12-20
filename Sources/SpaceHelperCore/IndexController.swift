@@ -214,6 +214,14 @@ public final class IndexController: @unchecked Sendable {
     private var recoveryReason = "unspecified"
     private var minuteWork: MinuteWork?
     private var minuteFailures = 0
+    private var minuteCoverageDenials = 0
+    private struct PermissionRetry {
+        let ready: DispatchTime
+        let identity: FileIdentity?
+        var scheduled = false
+    }
+    private var permissionRetries: [String: PermissionRetry] = [:]
+    var permissionRetryDelay: TimeInterval = 30
     private var latestReceivedEventID: UInt64 = 0
     private var recentDirectoryWork: [String: Date] = [:]
     private var lastDirectoryWorkPrune = Date.distantPast
@@ -1088,6 +1096,7 @@ public final class IndexController: @unchecked Sendable {
                                   pending: pendingEvents.hasWork(through: target),
                                   deferredPaths: Set(deferredEvents.keys), roots: deepWorkQueue)
             work.failures = minuteFailures
+            work.coverageDenials = minuteCoverageDenials
             let details = [
                 "boundaryEventID": String(work.target),
                 "queueEmptyAtSample": String(status.eventQueueCaughtUp && work.finished),
@@ -1096,9 +1105,11 @@ public final class IndexController: @unchecked Sendable {
                 "deepQueue": String(status.queuedDeepScanCount),
                 "oldestEventMilliseconds": String(status.oldestEventAgeMilliseconds),
                 "activeDeepScanMilliseconds": String(status.activeDeepScanElapsedMilliseconds),
-                "processingFailuresAtSample": String(minuteFailures)
+                "processingFailuresAtSample": String(minuteFailures),
+                "coverageDenialsAtSample": String(minuteCoverageDenials)
             ]
             minuteFailures = 0
+            minuteCoverageDenials = 0
             minuteWork = work
             checkMinute(work, start: start, timeout: timeout, details: details, reply: reply)
         }
@@ -1128,6 +1139,7 @@ public final class IndexController: @unchecked Sendable {
         minuteWork = nil
         var result = details
         result["processingFailures"] = String(work.failures)
+        result["coverageDenials"] = String(work.coverageDenials)
         result["boundaryStatus"] = outcome
         result["boundaryWaitMilliseconds"] = String(elapsed * 1000)
         result["queueEmptyAtCompletion"] = String(status.eventQueueCaughtUp)
@@ -1817,6 +1829,7 @@ public final class IndexController: @unchecked Sendable {
         let retry = store.coverage.retryPaths
         status.issues = retry.prefix(32).map { ScanIssue(path: $0.key, code: $0.value) }
         status.hasIncompleteSubtrees = !retry.isEmpty
+        permissionRetries = permissionRetries.filter { store.accessDenied(at: $0.key) }
         status.totalIssueCount = retry.count
         status.issueCounts = retry.values.reduce(into: [:]) { $0[$1, default: 0] += 1 }
         if let issue = latestCoverageFailure?.issue, retry[issue.path] != issue.code {
@@ -1872,12 +1885,22 @@ public final class IndexController: @unchecked Sendable {
         }
     }
 
-    /// A tracked failure belongs to the observation already waiting for its work.
-    /// Independent work belongs to the next observation, even while this one waits.
+    private func isCoverageDenial(_ error: Error, under path: String) -> Bool {
+        guard path != store.rootPath, case let ScanError.posix(_, failedPath, code) = error,
+              failedPath != store.rootPath else { return false }
+        return code == EACCES || code == EPERM
+    }
+
+    /// A tracked outcome belongs to the observation waiting for its work.
+    /// Keep inaccessible descendants distinct from event-processing errors.
     private func recordMinuteFailure(_ error: Error, under path: String, stage: String,
                                      source: ActivitySource?, cursor: UInt64?, tracked: Bool) {
         let observation = tracked ? minuteWork : nil
-        if let observation { observation.failures += 1 }
+        let coverageDenial = isCoverageDenial(error, under: path)
+        if coverageDenial {
+            if let observation { observation.coverageDenials += 1 }
+            else { minuteCoverageDenials += 1 }
+        } else if let observation { observation.failures += 1 }
         else { minuteFailures += 1 }
 
         guard let diagnostics, diagnostics.isEnabled else { return }
@@ -1885,7 +1908,8 @@ public final class IndexController: @unchecked Sendable {
         event.eventID = cursor
         event.details = ["stage": stage, "scopeID": String(path.hashValue),
                          "source": source?.rawValue ?? "unknown",
-                         "ownership": observation == nil ? "next" : "active"]
+                         "ownership": observation == nil ? "next" : "active",
+                         "outcome": coverageDenial ? "coverageDenied" : "processingFailed"]
         if let observation { event.details["boundaryEventID"] = String(observation.target) }
         if case let ScanError.posix(operation, _, code) = error {
             event.details["operation"] = operation
@@ -2008,16 +2032,21 @@ public final class IndexController: @unchecked Sendable {
             return false
         }
 
-        var firstFailure: (error: Error, path: String, stage: String, tracked: Bool)?
+        typealias Failure = (error: Error, path: String, stage: String, tracked: Bool)
+        var firstFailure: Failure?
+        var firstDenial: Failure?
         func noteFailure(_ error: Error, path: String, stage: String, tracked: Bool) {
-            processingFailed = true
             recordFailure(error, under: path)
-            if firstFailure == nil || (tracked && firstFailure?.tracked == false) {
-                firstFailure = (error, path, stage, tracked)
+            let failure = (error, path, stage, tracked)
+            if isCoverageDenial(error, under: path) {
+                if firstDenial == nil || (tracked && firstDenial?.tracked == false) { firstDenial = failure }
+            } else {
+                processingFailed = true
+                if firstFailure == nil || (tracked && firstFailure?.tracked == false) { firstFailure = failure }
             }
         }
         defer {
-            if let failure = firstFailure {
+            for failure in [firstFailure, firstDenial].compactMap({ $0 }) {
                 recordMinuteFailure(failure.error, under: failure.path, stage: failure.stage,
                                     source: source, cursor: maximumEventID, tracked: failure.tracked)
             }
@@ -2427,6 +2456,27 @@ public final class IndexController: @unchecked Sendable {
         if let started { diagnostics?.recordStage("deferred_batch", since: started) }
     }
 
+    private func deferPermissionRetry(_ path: String, directory: FileMetadata?) -> Bool {
+        guard var retry = permissionRetries[path], store.accessDenied(at: path),
+              directory?.identity == retry.identity, DispatchTime.now() < retry.ready else { return false }
+        activityDeepSources[path] = nil
+        if !retry.scheduled {
+            retry.scheduled = true
+            permissionRetries[path] = retry
+            let generation = workGeneration
+            let deadline = retry.ready
+            queue.asyncAfter(deadline: deadline) { [weak self] in
+                guard let self, permissionRetries[path]?.ready == deadline else { return }
+                permissionRetries[path] = nil
+                guard generation == workGeneration, status.isWatching, store.accessDenied(at: path) else { return }
+                if store.activity != nil { activityDeepSources[path] = .coverage }
+                enqueueDeepWorkLocked(path)
+                scheduleDeepWork()
+            }
+        }
+        return true
+    }
+
     private func enqueueDeepWorkLocked(_ path: String) {
         enqueueDeepWorkLocked([path], delayable: [])
     }
@@ -2441,8 +2491,10 @@ public final class IndexController: @unchecked Sendable {
         for (path, _) in ordered {
             guard !ReconciliationPlanner.covers(path, roots: queued),
                   !ReconciliationPlanner.covers(path, roots: additions) else { continue }
-            if let directory = try? scanner.metadata(at: path), directory.kind == .directory,
+            let directory = try? scanner.metadata(at: path)
+            if let directory, directory.kind == .directory,
                !scanner.canDescend(into: directory, from: store.rootPath) { continue }
+            if deferPermissionRetry(path, directory: directory) { continue }
             additions.insert(path)
         }
         guard !additions.isEmpty else { return }
@@ -2693,11 +2745,16 @@ public final class IndexController: @unchecked Sendable {
             recordFailure(error, under: path)
             recordMinuteFailure(error, under: path, stage: "deep_reconcile", source: activityDeepSources[path],
                                 cursor: nil, tracked: tracked)
-            status.isCaughtUp = false
-            status.eventQueueCaughtUp = false
-            scheduleSaveLocked()
-            scheduleDeepWork()
-            return
+            if isCoverageDenial(error, under: path) {
+                let identity = (try? scanner.metadata(at: path))?.identity
+                permissionRetries[path] = PermissionRetry(ready: .now() + permissionRetryDelay, identity: identity)
+            } else {
+                status.isCaughtUp = false
+                status.eventQueueCaughtUp = false
+                scheduleSaveLocked()
+                scheduleDeepWork()
+                return
+            }
         }
         if !awaitingHistory, deepWorkQueue.isEmpty, pendingEvents.isEmpty, deferredEvents.isEmpty, !processingScheduled, latestReceivedEventID > 0 {
             store.setLastEventID(latestReceivedEventID)

@@ -4,11 +4,12 @@ import Foundation
 /// postings. In particular, an already folded posting cannot move up again.
 struct ActivityBatch {
     private(set) var changes: [String: Int64] = [:]
+    private(set) var possiblyShared: [String: Int64] = [:]
     private(set) var owners: Set<String> = []
     private var fileCount = 0
     static let fileBudget = 8_192
 
-    mutating func add(_ path: String, bytes: Int64, directory: Bool = false) {
+    mutating func add(_ path: String, bytes: Int64, directory: Bool = false, possiblyShared shared: Int64 = 0) {
         guard bytes != 0 else { return }
         if directory {
             owners.insert(path)
@@ -16,11 +17,13 @@ struct ActivityBatch {
             if fileCount >= Self.fileBudget, let parent = PathRules.parentOfNormalizedPath(path) {
                 owners.insert(parent)
                 changes[parent, default: 0] += bytes
+                if shared != 0 { possiblyShared[parent, default: 0] += shared }
                 return
             }
             fileCount += 1
         }
         changes[path, default: 0] += bytes
+        if shared != 0 { possiblyShared[path, default: 0] += shared }
     }
 }
 
@@ -29,12 +32,16 @@ struct ActivityBatch {
 /// zero. File names are optional drill-down detail.
 struct ActivityPosting {
     var totals: [String: Int64] = [:]
+    var possiblyShared: [String: Int64] = [:]
     var directories: Set<String> = []
     var folded: Set<String> = []
 
-    init(_ changes: [String: Int64], root: String, owners: Set<String>) {
+    init(_ changes: [String: Int64], root: String, owners: Set<String>, possiblyShared: [String: Int64] = [:]) {
         folded = owners
         directories = owners
+        if !possiblyShared.isEmpty {
+            self.possiblyShared = ActivityPosting(possiblyShared, root: root, owners: owners).totals
+        }
         for (path, bytes) in changes where bytes != 0 && PathRules.contains(path, under: root) {
             var current = path
             totals[path, default: 0] += bytes

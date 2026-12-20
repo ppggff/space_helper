@@ -38,12 +38,17 @@ struct CapacityMinute: Sendable {
         }
         let residual = data - minute.net
         event.details["directoryDeltaBytes"] = String(minute.net)
+        if minute.possiblySharedAllocationDelta != 0 {
+            event.details["possiblySharedPathDeltaBytes"] = String(minute.possiblySharedAllocationDelta)
+        }
         event.details["unexplainedBytes"] = String(residual)
         event.details["largeResidual"] = String(residual.magnitude >= 500_000_000)
         event.details["limited"] = String(minute.limited)
         event.details["incompleteCoverage"] = String(minute.incompleteCoverage)
         event.details["status"] = caughtUp == true ? "sampled" : "unverified"
-        for (source, bytes) in minute.sources { event.details["source." + source] = String(bytes) }
+        for (source, bytes) in minute.sources where source != ActivityReport.sharedAllocationKey {
+            event.details["source." + source] = String(bytes)
+        }
         return event
     }
 }

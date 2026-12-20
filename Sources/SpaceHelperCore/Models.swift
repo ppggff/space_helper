@@ -79,6 +79,14 @@ public struct FileMetadata: Codable, Equatable, Sendable {
         self.modificationNanoseconds = modificationNanoseconds
     }
 
+    var mayShareAllocation: Bool {
+        kind == .file && Self.mayShareAllocation(linkCount: linkCount, cloneCount: cloneReferenceCount, flags: extendedFlags)
+    }
+
+    static func mayShareAllocation(linkCount: UInt32, cloneCount: UInt32, flags: UInt64) -> Bool {
+        linkCount > 1 || cloneCount > 1 || flags & UInt64(EF_MAY_SHARE_BLOCKS | EF_SHARES_ALL_BLOCKS) != 0
+    }
+
     public var name: String {
         String(decoding: nameBytes, as: UTF8.self)
     }

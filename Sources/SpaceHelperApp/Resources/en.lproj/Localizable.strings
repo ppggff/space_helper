@@ -642,3 +642,8 @@
 "实时监控磁盘用量，快速定位空间变化。\n查看每个文件夹增加或减少了多少空间。" = "Monitor disk usage in real time and quickly see which folders grew or shrank and by how much.";
 "版本记录" = "Release Notes";
 "反馈问题" = "Report an Issue";
+
+"目录净变化" = "Folder Net Change";
+"可能共享" = "Possibly Shared";
+"涉及可能共享块的文件 %@" = "%@ across files with potentially shared blocks";
+"共享文件按路径记录，物理空间变化请查看磁盘统计。" = "Folder history counts each path. See disk statistics for physical space changes.";

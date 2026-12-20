@@ -41,24 +41,139 @@ package enum Peers {
 package final class Pending<Value> {
     private let lock = NSLock()
     private var completion: ((Result<Value, Error>) -> Void)?
-    private let connection: NSXPCConnection
+    private var timer: DispatchWorkItem?
 
-    package init(_ connection: NSXPCConnection, timeout: Double, completion: @escaping (Result<Value, Error>) -> Void) {
-        self.connection = connection
+    package init(completion: @escaping (Result<Value, Error>) -> Void) {
         self.completion = completion
+    }
+
+    package convenience init(_ connection: NSXPCConnection, timeout: Double,
+                             completion: @escaping (Result<Value, Error>) -> Void) {
+        self.init { result in
+            connection.invalidate()
+            completion(result)
+        }
         connection.interruptionHandler = { [weak self] in self?.finish(.failure(ServiceFailure.disconnected)) }
         connection.invalidationHandler = { [weak self] in self?.finish(.failure(ServiceFailure.disconnected)) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-            self?.finish(.failure(ServiceFailure.disconnected))
+        startTimeout(timeout)
+    }
+
+    fileprivate func startTimeout(_ timeout: Double, onTimeout: (() -> Void)? = nil) {
+        let timer = DispatchWorkItem { [weak self] in
+            if self?.finish(.failure(ServiceFailure.disconnected)) == true { onTimeout?() }
+        }
+        lock.withLock {
+            guard completion != nil else { return }
+            self.timer = timer
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
         }
     }
 
-    package func finish(_ result: Result<Value, Error>) {
-        let handler = lock.withLock { defer { completion = nil }; return completion }
-        guard let handler else { return }
-        connection.invalidate()
+    @discardableResult
+    package func finish(_ result: Result<Value, Error>) -> Bool {
+        let handler = lock.withLock {
+            timer?.cancel()
+            timer = nil
+            defer { completion = nil }
+            return completion
+        }
+        guard let handler else { return false }
         handler(result)
+        return true
     }
+}
+
+/// Multiplex independent requests on a verified connection. A broken connection
+/// fails its own calls once; launchd may supply a replacement on a later call.
+package final class SharedXPC: @unchecked Sendable {
+    private final class Link {
+        let id = UUID()
+        let connection: NSXPCConnection
+        var calls: [UUID: () -> Void] = [:]
+        init(_ connection: NSXPCConnection) { self.connection = connection }
+    }
+
+    private let lock = NSLock()
+    private let makeConnection: () throws -> NSXPCConnection
+    private var link: Link?
+    private var retryAt = DispatchTime(uptimeNanoseconds: 0)
+    private var retryDelay = 0.25
+
+    package init(makeConnection: @escaping () throws -> NSXPCConnection) {
+        self.makeConnection = makeConnection
+    }
+
+    package convenience init(service: String, options: NSXPCConnection.Options = [],
+                             interface: @escaping () -> NSXPCInterface) {
+        self.init {
+            let requirement = try Peers.requirement(for: service)
+            let connection = NSXPCConnection(machServiceName: service, options: options)
+            connection.setCodeSigningRequirement(requirement)
+            connection.remoteObjectInterface = interface()
+            return connection
+        }
+    }
+
+    package func send<Value>(timeout: Double, resetOnTimeout: Bool = false, completion: @escaping (Result<Value, Error>) -> Void,
+                             perform: (NSXPCConnection, Pending<Value>, @escaping () -> Void,
+                                       @escaping () -> Void) -> Void) throws {
+        let (link, pending) = try lock.withLock {
+            let link = try activeLink()
+            let id = UUID()
+            let generation = link.id
+            let pending = Pending<Value> { [weak self] result in
+                self?.removeCall(id, from: generation)
+                completion(result)
+            }
+            link.calls[id] = { pending.finish(.failure(ServiceFailure.disconnected)) }
+            return (link, pending)
+        }
+        let generation = link.id
+        pending.startTimeout(timeout, onTimeout: resetOnTimeout ? { [weak self] in self?.disconnect(generation) } : nil)
+        perform(link.connection, pending, { [weak self] in self?.receivedReply(from: generation) },
+                { [weak self] in self?.disconnect(generation) })
+    }
+
+    private func activeLink() throws -> Link {
+        if let link { return link }
+        guard DispatchTime.now() >= retryAt else { throw ServiceFailure.disconnected }
+        let link = Link(try makeConnection())
+        let generation = link.id
+        link.connection.interruptionHandler = { [weak self] in self?.disconnect(generation) }
+        link.connection.invalidationHandler = { [weak self] in self?.disconnect(generation) }
+        self.link = link
+        link.connection.resume()
+        return link
+    }
+
+    private func removeCall(_ id: UUID, from generation: UUID) {
+        lock.withLock {
+            guard let link, link.id == generation else { return }
+            link.calls[id] = nil
+        }
+    }
+
+    private func receivedReply(from generation: UUID) {
+        lock.withLock {
+            guard link?.id == generation else { return }
+            retryDelay = 0.25
+        }
+    }
+
+    private func disconnect(_ generation: UUID) {
+        let ended = lock.withLock { () -> Link? in
+            guard let link, link.id == generation else { return nil }
+            self.link = nil
+            retryAt = .now() + retryDelay
+            retryDelay = min(5, retryDelay * 2)
+            return link
+        }
+        guard let ended else { return }
+        ended.connection.invalidate()
+        for fail in ended.calls.values { fail() }
+    }
+
+    deinit { if let generation = link?.id { disconnect(generation) } }
 }
 
 package enum Remote {
@@ -85,27 +200,29 @@ package enum Remote {
         }
     }
 
+    private static let aggregateConnection = SharedXPC(service: ServiceID.dailyHelper, options: .privileged) {
+        NSXPCInterface(with: DailyAggregateAPI.self)
+    }
+
     package static func aggregate(_ tree: RestrictedRoot,
                                   completion: @escaping (Result<TreeSize, RestrictedFailure>) -> Void) throws {
-        let service = ServiceID.dailyHelper
-        let connection = NSXPCConnection(machServiceName: service, options: .privileged)
-        connection.setCodeSigningRequirement(try Peers.requirement(for: service))
-        connection.remoteObjectInterface = NSXPCInterface(with: DailyAggregateAPI.self)
-        let call = Pending<TreeSize>(connection, timeout: 35) {
-            completion($0.mapError { $0 as? RestrictedFailure ?? .unavailable })
-        }
-        connection.resume()
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-            call.finish(.failure(ServiceFailure.disconnected))
-        }) as? DailyAggregateAPI else { call.finish(.failure(ServiceFailure.disconnected)); return }
-        proxy.aggregate(tree.inode, device: tree.device, proof: tree.proof, version: ServiceID.version) {
-            bytes, files, generation, status in
-            guard status == 0, bytes >= 0, files >= 0 else {
-                call.finish(.failure(RestrictedFailure(rawValue: status) ?? .unavailable))
+        try aggregateConnection.send(timeout: 35, resetOnTimeout: true, completion: { (result: Result<TreeSize, Error>) in
+            completion(result.mapError { $0 as? RestrictedFailure ?? .unavailable })
+        }) { connection, call, receivedReply, lostConnection in
+            guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in lostConnection() }) as? DailyAggregateAPI else {
+                lostConnection()
                 return
             }
-            call.finish(.success(TreeSize(bytes: bytes, files: files,
-                                          partialGeneration: generation == 0 ? nil : generation)))
+            proxy.aggregate(tree.inode, device: tree.device, proof: tree.proof, version: ServiceID.version) {
+                bytes, files, generation, status in
+                receivedReply()
+                guard status == 0, bytes >= 0, files >= 0 else {
+                    call.finish(.failure(RestrictedFailure(rawValue: status) ?? .unavailable))
+                    return
+                }
+                call.finish(.success(TreeSize(bytes: bytes, files: files,
+                                              partialGeneration: generation == 0 ? nil : generation)))
+            }
         }
     }
 

@@ -3791,6 +3791,9 @@ extension IndexViewModel {
         let progress = await controller.minuteProgress()
         guard self.controller === controller, self.activity === activity, isMonitoring, !isStopping else { return nil }
         var event = minute.event(activity: activity, caughtUp: progress["boundaryStatus"] == "complete")
+        if let count = Int(progress["coverageDenials"] ?? ""), count > 0, event.details["incompleteCoverage"] != nil {
+            event.details["incompleteCoverage"] = "true"
+        }
         event.details.merge(progress) { _, new in new }
         return event
     }

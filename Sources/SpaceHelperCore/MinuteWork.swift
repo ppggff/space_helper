@@ -10,6 +10,7 @@ final class MinuteWork {
     var deferredPaths: Set<String>
     private(set) var roots: Set<String>
     var failures = 0
+    var coverageDenials = 0
 
     init(target: UInt64, generation: UInt64, stream: UInt64, pending: Bool, deferredPaths: Set<String>, roots: [String]) {
         self.target = target

@@ -47,19 +47,23 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(capacity_minutes(lines + lines + ['{'], 1, 3), {1: (60, 120)})
 
     def test_rotated_logs_and_partial_minutes(self):
-        def row(key, state="sampled", delta=500_000_000):
+        def row(key, state="sampled", delta=500_000_000, **evidence):
             stamp = dt.datetime.fromtimestamp(key * 60, dt.timezone.utc).isoformat()
             return json.dumps(dict(category="capacity_reconciliation", date=stamp,
                                    details=dict(status=state, diskDeltaBytes="200", dataDeltaBytes=str(delta),
-                                                directoryDeltaBytes="0"))) + "\n"
+                                                directoryDeltaBytes="0", **evidence))) + "\n"
 
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             (directory / "volume-capacity.previous.jsonl").write_text(row(60) + row(61) + row(62))
             (directory / "volume-capacity.jsonl").write_text(
                 row(62, "unverified") + row(63, "missingCapacity") + row(120, delta=-500_000_000)
-                + row(121) + '{"category":"capacity_reconciliation",')
-            minutes = read_minutes(directory)
+                + row(121, incompleteCoverage="true", coverageDenials="2", possiblySharedPathDeltaBytes="-4096")
+                + '{"category":"capacity_reconciliation",')
+            evidence = {}
+            minutes = read_minutes(directory, evidence=evidence)
+            self.assertEqual(evidence[62], (None, None, None))
+            self.assertEqual(evidence[121], ("true", 2, -4096))
             self.assertEqual(summarize(minutes, 120, 1), (2, 400, 0, 0, {61: 500_000_000, 120: -500_000_000}))
             self.assertEqual(summarize(minutes, 120, 6)[0], 3)
             self.assertEqual(summarize(minutes, 3000, 24)[0], 0)

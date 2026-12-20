@@ -78,6 +78,34 @@ final class ActivityStorageTests: XCTestCase {
         }
     }
 
+    func testSharedAllocationSurvivesCompactHistoryWithoutChangingRates() throws {
+        try fixture { url in
+            let activity = SpaceActivity(root: "/r", now: start)
+            let directory = "/r/clone", file = directory + "/payload"
+            activity.record([file: -4096, "/r/other": 1024], source: .live,
+                            now: start + 2, possiblyShared: [file: -4096])
+            activity.record(["/r/private": 512], source: .restricted, now: start + 3)
+            let short = activity.report(directory: "/r", interval: 60, now: start + 6)
+            XCTAssertEqual(short.net, -2560)
+            XCTAssertEqual(short.possiblySharedAllocationDelta, -4096)
+            XCTAssertEqual(short.correction, 0)
+            XCTAssertEqual(short.rootRate, -2560.0 / 6)
+            let end = start + 3610
+            activity.record(["/r/live": 1], source: .live, now: end - 1)
+            let archive = activity.archive(scope: ["disk"], eventID: 2, records: 2, allocated: 1, now: end)
+            try ChangeHistoryStore.Writer().save(archive, to: url, periodic: false)
+            let saved = try XCTUnwrap(ChangeHistoryStore.load(from: url)?.activity)
+            let reopened = restore(saved)
+            let report = reopened.report(directory: directory, interval: 6 * 3600, now: end)
+            XCTAssertEqual(report.net, -4096)
+            XCTAssertEqual(report.possiblySharedAllocationDelta, -4096)
+            XCTAssertEqual(report.correction, 0)
+            let rolling = reopened.report(directory: directory, interval: 3608, now: end)
+            XCTAssertEqual(rolling.net, -4096)
+            XCTAssertEqual(rolling.possiblySharedAllocationDelta, -4096)
+        }
+    }
+
     func testLegacyMigrationAndColdQueries() throws {
         try fixture { url in
             let live = SpaceActivity(root: "/r", now: start)

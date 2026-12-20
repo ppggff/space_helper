@@ -7,6 +7,7 @@ import SpaceHelperProtocol
 /// Location IDs resolve against the catalog on disk, never an IPC-supplied storage URL.
 @objc(SHDailyMonitorV1) protocol DailyAPI {
     func perform(_ request: Data, reply: @escaping (Data) -> Void)
+    func cancelQuery(_ id: String)
 }
 
 struct DailyRequest: Codable, Sendable {
@@ -35,6 +36,7 @@ struct DailyRequest: Codable, Sendable {
     var analysisOptions: AnalysisOptions?
     var acceptsDirectoryBatchV1: Bool?
     var directoryToken: UUID?
+    var queryID: UUID?
 }
 
 struct DailyResponse: Codable, Sendable {
@@ -43,6 +45,7 @@ struct DailyResponse: Codable, Sendable {
     var error: String?
     var granted = false
     var supportsDirectoryQueries: Bool?
+    var supportsQueryCancellation: Bool?
     var session: UUID?
     var root: String?
     var revision: UInt64?
@@ -123,54 +126,105 @@ enum DailyConnection {
     @MainActor static var launchNote: String?
     @MainActor static var pid: Int32?
 
-    // Each query owns a single XPC connection. Publish it only after resume,
-    // including the race where the caller cancelled before setup completed.
+    private static let transport = SharedXPC(service: service) { NSXPCInterface(with: DailyAPI.self) }
+    private static let querySupport = QuerySupport()
+
+    private final class QuerySupport: @unchecked Sendable {
+        private let lock = NSLock()
+        private var supported = false
+        var canCancel: Bool { lock.withLock { supported } }
+        func update(_ value: Bool) { lock.withLock { supported = value } }
+    }
+
     private final class QueryCancellation: @unchecked Sendable {
         private let lock = NSLock()
-        private var call: Pending<DailyResponse>?
+        private var action: (() -> Void)?
+        private var cancelled = false
+        private var finished = false
 
-        func track(_ pending: Pending<DailyResponse>) {
-            lock.withLock { call = pending }
-            if Task.isCancelled { cancel() }
+        func track(_ action: @escaping () -> Void) {
+            let run = lock.withLock {
+                if cancelled { return true }
+                if !finished { self.action = action }
+                return false
+            }
+            if run { action() }
         }
 
         func cancel() {
-            let pending = lock.withLock { call }
-            pending?.finish(.failure(CancellationError()))
+            let action = lock.withLock {
+                guard !finished, !cancelled else { return nil as (() -> Void)? }
+                cancelled = true
+                defer { self.action = nil }
+                return self.action
+            }
+            action?()
         }
+
+        func finish() { lock.withLock { finished = true; action = nil } }
     }
 
     static func send(_ request: DailyRequest) async throws -> DailyResponse {
         guard available, !isService else { throw ServiceFailure.invalid }
         var wire = request
         if request.op == .page && request.search.isEmpty { wire.acceptsDirectoryBatchV1 = true }
+        let cancellable = request.op == .page || request.op == .rapid
+        let dedicated = cancellable && !querySupport.canCancel
+        if cancellable && !dedicated { wire.queryID = UUID() }
+        let queryID = wire.queryID
         let data = try JSONEncoder().encode(wire)
-        let connection = NSXPCConnection(machServiceName: service)
-        connection.setCodeSigningRequirement(try Peers.requirement(for: service))
-        connection.remoteObjectInterface = NSXPCInterface(with: DailyAPI.self)
         let timeout: Double = [.synchronize, .drain].contains(request.op) ? 180 : (request.op == .probe ? 8 : 45)
-        let cancellation = request.op == .page || request.op == .rapid ? QueryCancellation() : nil
+        let cancellation = cancellable ? QueryCancellation() : nil
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let pending = Pending<DailyResponse>(connection, timeout: timeout) { continuation.resume(with: $0) }
-                connection.resume()
-                guard let remote = connection.remoteObjectProxyWithErrorHandler({ _ in
-                    pending.finish(.failure(ServiceFailure.disconnected))
-                }) as? DailyAPI else { pending.finish(.failure(ServiceFailure.disconnected)); return }
-                remote.perform(data) { bytes in
-                    do {
-                        var response = try JSONDecoder().decode(DailyResponse.self, from: bytes)
-                        guard response.version == request.version else { throw ServiceFailure.incompatible }
-                        if let message = response.error { throw DailyFailure(message: message) }
-                        if let batch = response.directoryBatchV1 {
-                            guard request.op == .page, request.search.isEmpty, response.rows == nil else { throw ServiceFailure.invalid }
-                            response.rows = try batch.unpack()
-                            response.directoryBatchV1 = nil
-                        }
-                        pending.finish(.success(response))
-                    } catch { pending.finish(.failure(error)) }
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let completion: (Result<DailyResponse, Error>) -> Void = { result in
+                    if case let .failure(error) = result, case ServiceFailure.disconnected = error {
+                        cancellation?.cancel()
+                    }
+                    cancellation?.finish()
+                    continuation.resume(with: result)
                 }
-                cancellation?.track(pending)
+                func submit(_ connection: NSXPCConnection, _ pending: Pending<DailyResponse>,
+                            _ received: @escaping () -> Void, _ lost: @escaping () -> Void) {
+                    guard let remote = connection.remoteObjectProxyWithErrorHandler({ _ in lost() }) as? DailyAPI else {
+                        lost()
+                        return
+                    }
+                    remote.perform(data) { bytes in
+                        received()
+                        do {
+                            var response = try JSONDecoder().decode(DailyResponse.self, from: bytes)
+                            guard response.version == request.version else { throw ServiceFailure.incompatible }
+                            if let message = response.error { throw DailyFailure(message: message) }
+                            if request.op == .probe { querySupport.update(response.supportsQueryCancellation == true) }
+                            if let batch = response.directoryBatchV1 {
+                                guard request.op == .page, request.search.isEmpty, response.rows == nil else { throw ServiceFailure.invalid }
+                                response.rows = try batch.unpack()
+                                response.directoryBatchV1 = nil
+                            }
+                            pending.finish(.success(response))
+                        } catch { pending.finish(.failure(error)) }
+                    }
+                    cancellation?.track {
+                        pending.finish(.failure(CancellationError()))
+                        if let queryID { remote.cancelQuery(queryID.uuidString) }
+                    }
+                }
+                do {
+                    if dedicated {
+                        let requirement = try Peers.requirement(for: service)
+                        let connection = NSXPCConnection(machServiceName: service)
+                        connection.setCodeSigningRequirement(requirement)
+                        connection.remoteObjectInterface = NSXPCInterface(with: DailyAPI.self)
+                        let pending = Pending(connection, timeout: timeout, completion: completion)
+                        connection.resume()
+                        submit(connection, pending, {}, { pending.finish(.failure(ServiceFailure.disconnected)) })
+                    } else {
+                        try transport.send(timeout: timeout, resetOnTimeout: !cancellable,
+                                           completion: completion, perform: submit)
+                    }
+                } catch { completion(.failure(error)) }
             }
         } onCancel: {
             cancellation?.cancel()

@@ -162,13 +162,19 @@ public struct ActivityBucket: Codable, Sendable {
 
     func children(of path: String) -> [String] { childrenByParent[path] ?? [] }
 
+    static let sharedAllocationKey = "sharedAllocation"
+
+    static func isCorrection(_ key: String) -> Bool {
+        key != ActivitySource.restricted.rawValue && key != sharedAllocationKey
+    }
+
     // Continuous restricted samples are live observations with a source label.
     // Replay, reconciliation and sparse-file probes remain outside live rates.
     func correction(_ path: String) -> Int64 {
         if let cold {
-            return cold.reading(path).sources.reduce(0) { $0 + ($1.key == ActivitySource.restricted.rawValue ? 0 : $1.value) }
+            return cold.reading(path).sources.reduce(0) { $0 + (Self.isCorrection($1.key) ? $1.value : 0) }
         }
-        return sources.reduce(0) { $0 + ($1.key == ActivitySource.restricted.rawValue ? 0 : ($1.value[path] ?? 0)) }
+        return sources.reduce(0) { $0 + (Self.isCorrection($1.key) ? ($1.value[path] ?? 0) : 0) }
     }
 
     mutating func add(_ path: String, bytes: Int64, source: ActivitySource, chartOffset: Int? = nil) {
@@ -202,6 +208,11 @@ public struct ActivityBucket: Codable, Sendable {
             if directory { owners.insert(path) }
             else if !folded.isEmpty, let parent = PathRules.parentOfNormalizedPath(path), folded.contains(parent) { continue }
             addPrepared(path, bytes: delta, source: source, chartOffset: directory ? offset : nil)
+        }
+        // This is a subset of the path delta, independent of its event source.
+        for (path, delta) in posting.possiblyShared where delta != 0 {
+            guard paths[path] != nil || posting.directories.contains(path) else { continue }
+            sources[Self.sharedAllocationKey, default: [:]][path, default: 0] += delta
         }
     }
 
@@ -439,6 +450,10 @@ public struct ActivityTrendHistory: Codable, Sendable {
 public struct ActivityReport: Codable, Sendable {
     public var net: Int64 = 0
     public var sources: [String: Int64] = [:]
+    /// Path delta on files with possible block sharing. This is not a
+    /// measurement of unique, shared, or physically released blocks.
+    public var possiblySharedAllocationDelta: Int64 { sources[ActivityBucket.sharedAllocationKey] ?? 0 }
+    package static var sharedAllocationKey: String { ActivityBucket.sharedAllocationKey }
     public var correction: Int64 = 0
     public var rootSession: Int64 = 0
     public var rootRate: Double = 0
@@ -1044,30 +1059,37 @@ public final class SpaceActivity: @unchecked Sendable {
 
     /// One observation time and one set of inclusive amounts for every view.
     func record(_ changes: [String: Int64], source: ActivitySource, limited: Bool = false,
-                now: Date = Date(), owners: Set<String> = []) {
+                now: Date = Date(), owners: Set<String> = [], possiblyShared: [String: Int64] = [:]) {
         guard !changes.isEmpty else { return }
         lock.withLock {
             if skipStartupCorrections && (source == .replay || source == .recovery) { return }
             guard !startupOverlap.isEmpty, source != .restricted else {
-                commitLocked(changes, source: source, limited: limited, now: now, owners: owners)
+                commitLocked(changes, source: source, limited: limited, now: now, owners: owners, possiblyShared: possiblyShared)
                 return
             }
             var adjusted = changes
             var folded = owners
+            var comparableSharing = possiblyShared
             for (path, bytes) in changes where bytes != 0 {
                 let owner = path == root || owners.contains(path) ? path : PathRules.parentOfNormalizedPath(path) ?? root
                 if let overlap = startupOverlap.removeValue(forKey: owner) {
                     adjusted[owner, default: 0] -= overlap
+                    if !comparableSharing.isEmpty {
+                        comparableSharing = comparableSharing.filter {
+                            $0.key != owner && PathRules.parentOfNormalizedPath($0.key) != owner
+                        }
+                    }
                     folded.insert(owner)
                 }
             }
-            commitLocked(adjusted, source: source, limited: limited || !folded.isEmpty, now: now, owners: folded)
+            commitLocked(adjusted, source: source, limited: limited || !folded.isEmpty, now: now,
+                         owners: folded, possiblyShared: comparableSharing)
         }
     }
 
     private func commitLocked(_ changes: [String: Int64], source: ActivitySource, limited: Bool,
-                              now: Date, owners: Set<String>) {
-        let posting = ActivityPosting(changes, root: root, owners: owners)
+                              now: Date, owners: Set<String>, possiblyShared: [String: Int64] = [:]) {
+        let posting = ActivityPosting(changes, root: root, owners: owners, possiblyShared: possiblyShared)
         guard posting.totals.values.contains(where: { $0 != 0 }) else { return }
         if source != .restricted {
             for i in anchors.indices { anchors[i].add(changes, owners: owners, root: root) }
@@ -1331,7 +1353,7 @@ public final class SpaceActivity: @unchecked Sendable {
             result.net += reading.amount ?? 0
             for (source, bytes) in reading.sources {
                 result.sources[source, default: 0] += bytes
-                if source != ActivitySource.restricted.rawValue { result.correction += bytes }
+                if ActivityBucket.isCorrection(source) { result.correction += bytes }
             }
             result.limited = result.limited || bucket.limited
             for child in reading.children {

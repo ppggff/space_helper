@@ -281,3 +281,85 @@ final class EngineTests: XCTestCase {
         }
     }
 }
+
+@objc private protocol TransportEcho {
+    func receive(_ value: Int, reply: @escaping (Int) -> Void)
+}
+
+private final class TransportPeer: NSObject, NSXPCListenerDelegate, TransportEcho {
+    func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+        connection.exportedInterface = NSXPCInterface(with: TransportEcho.self)
+        connection.exportedObject = self
+        connection.resume()
+        return true
+    }
+
+    func receive(_ value: Int, reply: @escaping (Int) -> Void) { reply(value) }
+}
+
+extension EngineTests {
+    func testSharedXPCReusesAConnectionAndRecoversAfterDisconnect() async throws {
+        let peer = TransportPeer()
+        let listener = NSXPCListener.anonymous()
+        listener.delegate = peer
+        listener.resume()
+        defer { listener.invalidate(); withExtendedLifetime(peer) {} }
+        let endpoint = listener.endpoint
+        var opened = 0
+        let transport = SharedXPC {
+            opened += 1
+            let connection = NSXPCConnection(listenerEndpoint: endpoint)
+            connection.remoteObjectInterface = NSXPCInterface(with: TransportEcho.self)
+            return connection
+        }
+
+        func read(_ value: Int) async throws -> Int {
+            try await withCheckedThrowingContinuation { continuation in
+                do {
+                    try transport.send(timeout: 2, completion: { (result: Result<Int, Error>) in
+                        continuation.resume(with: result)
+                    }) { connection, call, replied, lost in
+                        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in lost() }) as? TransportEcho else {
+                            lost()
+                            return
+                        }
+                        proxy.receive(value) { result in
+                            replied()
+                            call.finish(.success(result))
+                        }
+                    }
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+
+        for value in 0..<100 {
+            let response = try await read(value)
+            XCTAssertEqual(response, value)
+        }
+        XCTAssertEqual(opened, 1)
+
+        var staleFailure: (() -> Void)?
+        let lost = expectation(description: "the interrupted request completes once")
+        try transport.send(timeout: 2, completion: { (result: Result<Int, Error>) in
+            guard case .failure(ServiceFailure.disconnected) = result else { return XCTFail("Expected disconnect") }
+            lost.fulfill()
+        }) { _, _, _, disconnect in
+            staleFailure = disconnect
+            disconnect()
+        }
+        await fulfillment(of: [lost], timeout: 2)
+        do {
+            _ = try await read(100)
+            XCTFail("Reconnect should wait for the backoff")
+        } catch ServiceFailure.disconnected {}
+        XCTAssertEqual(opened, 1)
+
+        try await Task.sleep(for: .milliseconds(300))
+        let recovered = try await read(101)
+        XCTAssertEqual(recovered, 101)
+        staleFailure?()
+        let unaffected = try await read(102)
+        XCTAssertEqual(unaffected, 102)
+        XCTAssertEqual(opened, 2)
+    }
+}
