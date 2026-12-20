@@ -59,8 +59,10 @@ struct FileColumnLayout {
 
     func width(_ column: FileColumn) -> CGFloat { widths.width(column.id, fallback: column.width) }
 
-    func handle(_ column: FileColumn) -> some View {
-        FileColumnHandle(id: column.id, width: width(column)) { width, commit in resize(column.id, width, commit) }
+    func handle(_ column: FileColumn, edge: HorizontalEdge = .leading, spansRows: Bool = false) -> some View {
+        FileColumnHandle(id: column.id, width: width(column), edge: edge, spansRows: spansRows) { width, commit in
+            resize(column.id, width, commit)
+        }
     }
 
     func heading<Label: View>(_ column: FileColumn, zoom: InterfaceScale, resizable: Bool = true,
@@ -72,11 +74,19 @@ struct FileColumnLayout {
                 if resizable { handle(column) }
             }
     }
+
+    func resizeRegion(_ column: FileColumn, zoom: InterfaceScale, edge: HorizontalEdge = .leading) -> some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .frame(width: zoom.points(width(column)))
+            .overlay(alignment: edge == .leading ? .leading : .trailing) {
+                handle(column, edge: edge, spansRows: true)
+            }
+    }
 }
 
-/// Numeric and other trailing columns resize from their left boundary.
-/// The leading name or path takes the remaining space, so the table fits
-/// the panel and keeps the existing vertical scroll and swipe behavior.
+/// Fixed-width columns take space from a flexible label or bar, keeping the
+/// panel's original scroll and swipe behavior.
 struct FileColumnSizing<Content: View>: View {
     @Environment(\.interfaceScale) private var zoom
     @AppStorage private var stored: Data
@@ -119,21 +129,25 @@ private struct FileColumnHandle: View {
     @Environment(\.interfaceLanguage) private var language
     let id: String
     let width: CGFloat
+    let edge: HorizontalEdge
+    let spansRows: Bool
     let resize: (CGFloat, Bool) -> Void
     @State private var start: CGFloat?
     @State private var hovering = false
 
+    private var dragDirection: CGFloat { edge == .leading ? -1 : 1 }
+
     var body: some View {
         Rectangle().fill(.clear)
             .overlay {
-                Rectangle().fill(.secondary.opacity(hovering || start != nil ? 0.65 : 0.2))
+                Rectangle().fill(.secondary.opacity(hovering || start != nil ? 0.65 : 0))
                     .frame(width: 1)
-                    .padding(.vertical, zoom.points(5))
+                    .padding(.vertical, zoom.points(spansRows ? 0 : 5))
                     .allowsHitTesting(false)
             }
-            .frame(width: zoom.points(9), height: zoom.points(22))
+            .frame(width: zoom.points(9), height: spansRows ? nil : zoom.points(22))
             .contentShape(Rectangle())
-            .offset(x: -zoom.points(4.5))
+            .offset(x: dragDirection * zoom.points(4.5))
             .onHover {
                 hovering = $0
                 ($0 ? NSCursor.resizeLeftRight : NSCursor.arrow).set()
@@ -141,10 +155,10 @@ private struct FileColumnHandle: View {
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
                     if start == nil { start = width }
-                    resize((start ?? width) - value.translation.width / zoom.points(1), false)
+                    resize((start ?? width) + dragDirection * value.translation.width / zoom.points(1), false)
                 }
                 .onEnded { value in
-                    resize((start ?? width) - value.translation.width / zoom.points(1), true)
+                    resize((start ?? width) + dragDirection * value.translation.width / zoom.points(1), true)
                     start = nil
                 })
             .onDisappear {

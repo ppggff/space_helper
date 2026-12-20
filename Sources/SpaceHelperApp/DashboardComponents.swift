@@ -222,21 +222,32 @@ private struct SwipePreviewRows<Row: View>: View {
 }
 
 private struct SpaceBarLabel: View, Equatable {
+    static let nameColumn = FileColumn("name", 78)
+    static let allocatedColumn = FileColumn("allocated", 64)
+    static let shareColumn = FileColumn("share", 40)
+    static let spacing: CGFloat = 5
+
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let name: String
     let bytes: Int64
     let share: Double
     let color: Color
+    let widths: FileColumnWidths
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.name == rhs.name && lhs.bytes == rhs.bytes && lhs.share == rhs.share && lhs.color == rhs.color
+            && lhs.widths == rhs.widths
+    }
+
+    private func width(_ column: FileColumn) -> CGFloat {
+        zoom.points(widths.width(column.id, fallback: column.width))
     }
 
     var body: some View {
-        HStack(spacing: zoom.points(5)) {
+        HStack(spacing: zoom.points(Self.spacing)) {
             Text(name).lineLimit(1).truncationMode(.middle)
-                .frame(minWidth: zoom.points(36), idealWidth: zoom.points(78), maxWidth: zoom.points(78), alignment: .leading)
+                .frame(width: width(Self.nameColumn), alignment: .leading)
             GeometryReader { geometry in
                 Capsule().fill(.quaternary.opacity(0.3))
                 Capsule().fill(color).frame(width: geometry.size.width * min(1, share))
@@ -244,8 +255,9 @@ private struct SpaceBarLabel: View, Equatable {
             .frame(height: zoom.points(7))
             Text(language.bytes(bytes)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.8)
-                .frame(width: zoom.points(64), alignment: .trailing)
-            Text(UIFormat.percent(share)).monospacedDigit().frame(width: zoom.points(40), alignment: .trailing)
+                .frame(width: width(Self.allocatedColumn), alignment: .trailing)
+            Text(UIFormat.percent(share)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+                .frame(width: width(Self.shareColumn), alignment: .trailing)
         }
         .font(zoom.caption2)
     }
@@ -463,12 +475,14 @@ struct SpaceMapView: View {
     private func bars(_ summary: SpaceMapSummary, total: Int64, isPreview: Bool) -> some View {
         let leadingColors = Dictionary(uniqueKeysWithValues: summary.leading.enumerated().map { ($0.element.id, $0.offset) })
         let palette = colors
-        func label(_ result: SearchResult) -> some View {
-            SpaceBarLabel(name: result.metadata.name, bytes: result.displayAllocatedSize,
-                          share: Double(result.displayAllocatedSize) / Double(total),
-                          color: palette[leadingColors[result.id] ?? palette.count - 1]).equatable()
-        }
-        return Group {
+        let columns = [SpaceBarLabel.nameColumn, SpaceBarLabel.allocatedColumn, SpaceBarLabel.shareColumn]
+        return FileColumnSizing("space-map-bars", columns: columns, reserved: 3 * SpaceBarLabel.spacing) { layout in
+            let label = { (result: SearchResult) in
+                SpaceBarLabel(name: result.metadata.name, bytes: result.displayAllocatedSize,
+                              share: Double(result.displayAllocatedSize) / Double(total),
+                              color: palette[leadingColors[result.id] ?? palette.count - 1],
+                              widths: layout.widths).equatable()
+            }
             if isPreview {
                 SwipePreviewRows(rows: summary.visible, minimumHeight: 14, spacing: 4, row: label)
             } else {
@@ -484,6 +498,14 @@ struct SpaceMapView: View {
                             .onHover { trackHover(result.id, hovering: $0) }
                             .pathContextMenu(for: result.metadata, model: model)
                             .accessibilityIdentifier("space-map-bar")
+                        }
+                    }
+                    .overlay {
+                        HStack(spacing: zoom.points(SpaceBarLabel.spacing)) {
+                            layout.resizeRegion(SpaceBarLabel.nameColumn, zoom: zoom, edge: .trailing)
+                            Color.clear.allowsHitTesting(false)
+                            layout.resizeRegion(SpaceBarLabel.allocatedColumn, zoom: zoom)
+                            layout.resizeRegion(SpaceBarLabel.shareColumn, zoom: zoom)
                         }
                     }
                 }

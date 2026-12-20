@@ -121,44 +121,49 @@ struct DiskSpaceDistribution: View {
     @Environment(\.interfaceLanguage) private var language
     let report: VolumeCapacityReport
     @State private var expandsData = false
+    private let sizeColumn = FileColumn("size", 76)
 
     var body: some View {
         let rows = VolumeDisplayRow.rows(for: report, includesAvailable: true)
         let total = max(1, rows.reduce(0) { $0 + Double($1.bytes) })
-        ScrollView {
-            VStack(alignment: .leading, spacing: zoom.points(8)) {
-                GeometryReader { geometry in
-                    HStack(spacing: 0) {
-                        ForEach(rows) { row in
-                            Rectangle().fill(row.color.opacity(0.68))
-                                .frame(width: geometry.size.width * Double(row.bytes) / total)
+        FileColumnSizing("space-map-volumes", columns: [sizeColumn], reserved: 39) { layout in
+            ScrollView {
+                VStack(alignment: .leading, spacing: zoom.points(8)) {
+                    GeometryReader { geometry in
+                        HStack(spacing: 0) {
+                            ForEach(rows) { row in
+                                Rectangle().fill(row.color.opacity(0.68))
+                                    .frame(width: geometry.size.width * Double(row.bytes) / total)
+                            }
                         }
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
-                .frame(height: zoom.points(12))
-                .accessibilityHidden(true)
+                    .frame(height: zoom.points(12))
+                    .accessibilityHidden(true)
 
-                ForEach(rows) { row in
-                    if row.id == VolumeCapacitySample.dataMount {
-                        Button { expandsData.toggle() } label: {
-                            rowLabel(row)
-                                .contentShape(Rectangle())
+                    VStack(alignment: .leading, spacing: zoom.points(8)) {
+                        ForEach(rows) { row in
+                            if row.id == VolumeCapacitySample.dataMount {
+                                Button { expandsData.toggle() } label: {
+                                    rowLabel(row, sizeWidth: layout.width(sizeColumn))
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityValue(language.text(expandsData ? "已展开" : "已折叠"))
+                                if expandsData { dataDetails }
+                            } else {
+                                rowLabel(row, sizeWidth: layout.width(sizeColumn))
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityValue(language.text(expandsData ? "已展开" : "已折叠"))
-                        if expandsData {
-                            dataDetails
-                        }
-                    } else {
-                        rowLabel(row)
                     }
+                    .overlay(alignment: .trailing) { layout.resizeRegion(sizeColumn, zoom: zoom) }
+
+                    Text(language.text("各卷共用容器的可用空间。"))
+                        .font(zoom.caption2).foregroundStyle(.secondary)
                 }
-                Text(language.text("各卷共用容器的可用空间。"))
-                    .font(zoom.caption2).foregroundStyle(.secondary)
+                .font(zoom.caption)
+                .padding(zoom.points(2))
             }
-            .font(zoom.caption)
-            .padding(zoom.points(2))
         }
     }
 
@@ -170,7 +175,7 @@ struct DiskSpaceDistribution: View {
             .padding(.leading, zoom.points(29))
     }
 
-    private func rowLabel(_ row: VolumeDisplayRow) -> some View {
+    private func rowLabel(_ row: VolumeDisplayRow, sizeWidth: CGFloat) -> some View {
         HStack(spacing: zoom.points(6)) {
             Image(systemName: expandsData ? "chevron.down" : "chevron.right")
                 .font(zoom.caption2.weight(.semibold))
@@ -180,9 +185,9 @@ struct DiskSpaceDistribution: View {
                 .accessibilityHidden(true)
             Circle().fill(row.color.opacity(0.68)).frame(width: zoom.points(7), height: zoom.points(7))
                 .accessibilityHidden(true)
-            Text(language.text(row.name)).lineLimit(1)
-            Spacer(minLength: zoom.points(4))
-            Text(language.bytes(row.bytes)).monospacedDigit().lineLimit(1)
+            Text(language.text(row.name)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            Text(language.bytes(row.bytes)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+                .frame(width: zoom.points(sizeWidth), alignment: .trailing)
         }
     }
 }
