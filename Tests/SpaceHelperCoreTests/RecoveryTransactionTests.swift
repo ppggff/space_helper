@@ -1934,3 +1934,41 @@ extension RecoveryTransactionTests {
         XCTAssertEqual(result["boundaryStatus"], "interrupted")
     }
 }
+
+
+extension RecoveryTransactionTests {
+    func testSubtreeComparisonKeepsAllocationOnlyChangesAndWideRemovals() throws {
+        let root = "/r", folder = root + "/wide"
+        func row(_ path: String, _ id: Int, _ allocated: UInt64 = 0, directory: Bool = false) -> FileMetadata {
+            FileMetadata(path: path, identity: .init(deviceID: 1, fileID: UInt64(id)), physicalDeviceID: 1,
+                         kind: directory ? .directory : .file, logicalSize: directory ? 0 : 65536,
+                         allocatedSize: allocated, dataAllocatedSize: allocated, linkCount: 1,
+                         cloneID: nil, cloneReferenceCount: 1, flags: 0, extendedFlags: 0,
+                         modificationSeconds: 42, modificationNanoseconds: 0)
+        }
+        let base = [row(root, 1, directory: true), row(folder, 2, directory: true)] + (0..<512).map {
+            row(folder + "/f" + String($0), $0 + 3, 8192)
+        }
+        let replacementRows = [row(folder, 2, directory: true)] + (0..<512).compactMap { index -> FileMetadata? in
+            if index.isMultiple(of: 5) { return nil }
+            let bytes: UInt64 = index == 1 ? 0 : index == 2 ? 16384 : 8192
+            return row(folder + "/f" + String(index), index + 3, bytes)
+        }
+        let store = IndexStore(rootPath: root, records: base)
+        let replacement = IndexStore(rootPath: folder, records: replacementRows)
+        let history = SpaceActivity(root: root)
+        store.activity = history
+        let (comparison, concurrent) = store.beginSubtreeComparison()
+        let changes = comparison.beginSaveChanges()
+        XCTAssertTrue(comparison.reconcileSubtree(from: replacement, at: folder, whileRecording: changes))
+        XCTAssertTrue(store.installComparedSubtree(from: replacement, at: folder, differences: changes, concurrent: concurrent))
+        let expected = IndexStore(rootPath: root, records: Array(base.prefix(1)) + replacementRows)
+        XCTAssertTrue(store.hasSameContent(as: expected))
+        XCTAssertEqual(store.record(at: folder + "/f1")?.allocatedSize, 0)
+        XCTAssertEqual(store.record(at: folder + "/f2")?.allocatedSize, 16384)
+        let report = history.report(directory: folder, interval: nil)
+        XCTAssertEqual(report.children[folder + "/f1"], -8192)
+        XCTAssertEqual(report.children[folder + "/f2"], 8192)
+        XCTAssertEqual(report.net, -103 * 8192)
+    }
+}

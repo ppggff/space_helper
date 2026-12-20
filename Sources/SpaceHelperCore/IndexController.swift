@@ -122,6 +122,7 @@ public final class IndexController: @unchecked Sendable {
     public static let maximumBrowsedDirectoryEntries = 32_768
     public static let defaultHistoryPollMaximumDelay: TimeInterval = 3
     private static let largeSubtreeRecordCount = 50_000
+    private static let backgroundScanWorkerLimit = 3
 
     private let queue = DispatchQueue(label: "space-helper.index", qos: .utility)
     private let store: IndexStore
@@ -1682,7 +1683,8 @@ public final class IndexController: @unchecked Sendable {
         let preview = store.recordCount == 0 && progressHandler != nil ? InitialPreview(root: rootPath) : nil
         initialPreview = preview
         preview?.store.beginReplaceAll()
-        var recoveryScanner = scanner
+        var recoveryScanner = reason == "initial" && store.recordCount == 0
+            ? scanner : scanner.limitingWorkers(to: Self.backgroundScanWorkerLimit)
         recoveryScanner.scanFocus = preview?.focus
         recoveryScanner.cancellation = cancellation
         Task.detached(priority: .utility) {
@@ -2556,7 +2558,7 @@ public final class IndexController: @unchecked Sendable {
         Task.detached(priority: .utility) {
             let controller = controller.value
             do {
-                var scanner = controller.scanner
+                var scanner = controller.scanner.limitingWorkers(to: Self.backgroundScanWorkerLimit)
                 scanner.cancellation = cancellation
                 let (replacement, progress) = try scanner.buildReplacementIndex(root: path)
                 var unreadable: [ScanIssue] = []

@@ -251,6 +251,12 @@ public struct DirectoryScanner {
                   scanStartedObserver: nil, scanFinishedObserver: nil)
     }
 
+    func limitingWorkers(to limit: Int) -> Self {
+        var scanner = self
+        scanner.configuredWorkers = min(configuredWorkers ?? limit, limit)
+        return scanner
+    }
+
     private func resolvedWorkerCount(for root: String) -> Int {
         if let configuredWorkers { return max(1, min(16, configuredWorkers)) }
         #if arch(arm64)

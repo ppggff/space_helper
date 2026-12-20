@@ -1090,11 +1090,16 @@ public final class IndexStore {
             // branch unlinks its descendants and updates ancestor totals once.
             var matched = [(oldRoot, newRoot)]
             while let (oldParent, newParent) = matched.popLast() {
+                // The replacement is immutable here. Resolve its sibling
+                // lookup once and keep live predecessor hints for removals.
+                let counterparts = replacement.childLookup(for: newParent).rows
+                var previous: UInt32?
                 for child in childIDs(of: oldParent) where isLive(child) {
-                    if let counterpart = replacement.childID(named: name(of: child), parent: newParent) {
+                    if let counterpart = counterparts[name(of: child)] {
+                        previous = child
                         if firstChild(of: child) >= 0 { matched.append((child, counterpart)) }
                     } else {
-                        remove(child)
+                        remove(child, following: previous)
                         if changes?.valid == false { return false }
                     }
                 }
@@ -1114,9 +1119,17 @@ public final class IndexStore {
             defer { publishInsertedTotals() }
             for child in replacement.childIDs(of: newParent) where replacement.isLive(child) {
                 let name = replacement.name(of: child)
-                let childPath = PathRules.join(parentPath, name)
-                let record = replacement.metadata(child, path: childPath)
                 let existing = childID(named: name, parent: oldParent)
+                // Sibling lookup already establishes the path. Compare all
+                // metadata, including allocation, before building full names.
+                let incoming = replacement.metadata(child, path: "")
+                let prior = existing.map { metadata($0, path: "") }
+                if prior?.isSemanticallyEqual(to: incoming) == true {
+                    if incoming.kind == .directory { directories.append((child, PathRules.join(parentPath, name))) }
+                    continue
+                }
+                let childPath = PathRules.join(parentPath, name)
+                let record = incoming.replacing(path: childPath)
                 if existing == nil, existingMoveSource(for: record) == nil, isLive(oldParent),
                    value(.kinds, oldParent, as: UInt8.self) == ItemKind.directory.rawValue {
                     insertedTotals = insertedTotals + appendInsertion(record, parent: Int32(oldParent), knownNew: true)
@@ -1125,7 +1138,7 @@ public final class IndexStore {
                     // that already contains rows inserted in this pass.
                     publishInsertedTotals()
                     if let existing {
-                        guard apply(record, at: existing) else { return false }
+                        guard apply(record, at: existing, changedFrom: prior?.replacing(path: childPath)) else { return false }
                     } else {
                         guard apply(record) else { return false }
                     }
@@ -2124,11 +2137,13 @@ public final class IndexStore {
 
     @discardableResult
     private func apply(_ metadata: FileMetadata, at id: UInt32, previous batch: PreparedUpdates? = nil,
-                       cacheComparison: Bool = false) -> Bool {
+                       cacheComparison: Bool = false, changedFrom: FileMetadata? = nil) -> Bool {
         // Resolve the live path first. A move, hard link, earlier update or
         // base replacement can make an identity hint inapplicable.
         let previous: FileMetadata
-        if let batch, batch.base === base, overrides[id] == nil, let cached = batch.rows[id] {
+        if let changedFrom {
+            previous = changedFrom
+        } else if let batch, batch.base === base, overrides[id] == nil, let cached = batch.rows[id] {
             previous = cached.replacing(path: metadata.path)
         } else if cacheComparison {
             previous = comparisonMetadata(id, path: metadata.path)
@@ -2139,7 +2154,7 @@ public final class IndexStore {
             remove(id)
             return insert(metadata)
         }
-        guard !previous.isSemanticallyEqual(to: metadata) else { return true }
+        if changedFrom == nil, previous.isSemanticallyEqual(to: metadata) { return true }
         if previous.identity != metadata.identity, identityID(for: previous.identity) == id {
             removeIdentity(previous.identity)
         }
@@ -3180,10 +3195,14 @@ public final class IndexStore {
     }
 
     private func childID(named name: String, parent: UInt32) -> UInt32? {
+        childLookup(for: parent).rows[name]
+    }
+
+    private func childLookup(for parent: UInt32) -> ChildLookup {
         if let cached = childLookupCache[parent] {
             if Self.smallLookupWeight(cached.rows.count) > 0 { smallLookupUse.touch(cached.slot) }
             else { childLookupUse.touch(cached.slot) }
-            return cached.rows[name]
+            return cached
         }
         var lookup = ChildLookup()
         for id in childIDs(of: parent) where isLive(id) {
@@ -3196,7 +3215,7 @@ public final class IndexStore {
         }
         lookup.slot = trackChildLookup(parent, count: lookup.rows.count)
         childLookupCache[parent] = lookup
-        return lookup.rows[name]
+        return lookup
     }
 
     private func trackChildLookup(_ parent: UInt32, count: Int) -> Int {
