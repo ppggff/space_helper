@@ -3,6 +3,7 @@ import Foundation
 
 struct EventJournal {
     static let defaultLimit = 4_096
+    static let deepReplayLimit = 16_384
 
     struct Batch {
         var events: [FileSystemEvent] = []
@@ -14,6 +15,7 @@ struct EventJournal {
     private let rootPath: String
     private let rootPrefix: String?
     private let limit: Int
+    private let prefersDescendantScopes: Bool
     private var eventsByPath: [String: FileSystemEvent] = [:]
     private(set) var slicingRemovals = false
     var earlierSliceFailed = false
@@ -23,11 +25,22 @@ struct EventJournal {
     private(set) var latestEventID: UInt64 = 0
     private var filteredThrough: UInt64 = 0
     private(set) var didPrune = false
+    private(set) var peakPathCount = 0
+    private(set) var receivedRootScanHint = false
+    private(set) var promotedRootToDeepScan = false
 
-    init(rootPath: String, limit: Int = EventJournal.defaultLimit, pathsAreScoped: Bool = false) {
+    init(rootPath: String, limit: Int = EventJournal.defaultLimit, pathsAreScoped: Bool = false,
+         prefersDescendantScopes: Bool = false) {
         self.rootPath = PathRules.normalize(rootPath)
         rootPrefix = !pathsAreScoped && self.rootPath != "/" ? self.rootPath + "/" : nil
         self.limit = max(1, limit)
+        self.prefersDescendantScopes = prefersDescendantScopes
+    }
+
+    static func deepReplay(at root: String) -> EventJournal {
+        // This buffer can span an entire background scan. Preserve more exact
+        // events before coalescing, then keep the active root as a last resort.
+        EventJournal(rootPath: root, limit: deepReplayLimit, prefersDescendantScopes: true)
     }
 
     var receivedThrough: UInt64 { max(latestEventID, filteredThrough) }
@@ -132,6 +145,9 @@ struct EventJournal {
             }
             let path = event.path
             if let rootPrefix, path != rootPath, !path.hasPrefix(rootPrefix) { continue }
+            if path == rootPath, event.flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
+                receivedRootScanHint = true
+            }
             latestEventID = max(latestEventID, event.eventID)
             if let existing = eventsByPath[path] {
                 eventsByPath[path] = FileSystemEvent(
@@ -144,10 +160,12 @@ struct EventJournal {
                 eventsByPath[path] = event
             }
         }
+        peakPathCount = max(peakPathCount, eventsByPath.count)
     }
 
     private mutating func compactToLimit() {
         let mustScan = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
+        let leafFlags = UInt32(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemIsSymlink)
         let target = max(1, limit - limit / 8)
         while eventsByPath.count > limit {
             let covered = Set(eventsByPath.values.filter { $0.flags & mustScan != 0 }.map(\.path))
@@ -178,8 +196,14 @@ struct EventJournal {
             }
             if eventsByPath.count <= limit { return }
 
-            var candidates = groups.compactMap { path, siblings in
-                siblings.count > 1 ? (path: path, count: siblings.count, length: path.count) : nil
+            // An active subtree scan is much more expensive to repeat than a
+            // follow-up beneath it. Compact deeper groups before considering
+            // the scan root itself, even if that takes more than one pass.
+            let eligible = prefersDescendantScopes && groups.keys.contains(where: { $0 != rootPath })
+                ? groups.keys.filter { $0 != rootPath } : Array(groups.keys)
+            var candidates: [(path: String, count: Int, length: Int)] = eligible.compactMap { path in
+                let siblings = groups[path]!
+                return siblings.count > 1 ? (path: path, count: siblings.count, length: path.count) : nil
             }
             candidates.sort {
                 $0.count == $1.count ? $0.length > $1.length : $0.count > $1.count
@@ -188,7 +212,7 @@ struct EventJournal {
             if parents.isEmpty {
                 // Disjoint branches must eventually meet. Advance the deepest
                 // ones first so an unrelated shallow scope need not become "/".
-                let depths = groups.keys.map { ($0, $0 == "/" ? 0 : $0.utf8.filter { $0 == 47 }.count) }
+                let depths = eligible.map { ($0, $0 == "/" ? 0 : $0.utf8.filter { $0 == 47 }.count) }
                 let deepest = depths.map(\.1).max()
                 parents = depths.filter { $0.1 == deepest }.map(\.0)
             }
@@ -197,15 +221,19 @@ struct EventJournal {
             for path in parents {
                 let siblings = groups[path]!
                 for event in siblings { eventsByPath.removeValue(forKey: event.path) }
-                let leafFlags = UInt32(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemIsSymlink)
                 let onlyLeaves = siblings.allSatisfy { $0.flags & (mustScan | UInt32(kFSEventStreamEventFlagItemIsDir)) == 0 && $0.flags & leafFlags != 0 }
+                if path == rootPath, !onlyLeaves { promotedRootToDeepScan = true }
                 promoted.append(FileSystemEvent(path: path, flags: onlyLeaves ? 0 : mustScan, eventID: siblings.map(\.eventID).max()!, firstEventID: siblings.map(\.firstEventID).min()!))
                 projected -= siblings.count - 1
                 if projected <= target { break }
             }
             for event in promoted {
                 let existing = eventsByPath[event.path]
-                eventsByPath[event.path] = FileSystemEvent(path: event.path, flags: event.flags | ((existing?.flags ?? 0) & mustScan),
+                // The promoted entry covers a directory listing. A stale file
+                // kind at the same path must not make a later pass treat it as
+                // a leaf, but the original structural flags still matter.
+                let existingFlags = (existing?.flags ?? 0) & ~leafFlags
+                eventsByPath[event.path] = FileSystemEvent(path: event.path, flags: event.flags | existingFlags,
                     eventID: max(existing?.eventID ?? 0, event.eventID),
                     firstEventID: min(existing?.firstEventID ?? event.firstEventID, event.firstEventID))
             }
@@ -226,6 +254,9 @@ struct EventJournal {
         latestEventID = 0
         filteredThrough = 0
         didPrune = false
+        peakPathCount = 0
+        receivedRootScanHint = false
+        promotedRootToDeepScan = false
         slicingRemovals = false
         earlierSliceFailed = false
     }

@@ -2536,7 +2536,7 @@ public final class IndexController: @unchecked Sendable {
         deepWorkReadyAt = .distantPast
         deepWorkStartScheduled = false
         deepWorkInProgress = true
-        deepWorkJournal = EventJournal(rootPath: path)
+        deepWorkJournal = EventJournal.deepReplay(at: path)
         status.isCaughtUp = false
         status.eventQueueCaughtUp = false
         let generation = workGeneration
@@ -2669,14 +2669,24 @@ public final class IndexController: @unchecked Sendable {
             deepWorkQueue.removeFirst()
         }
         let tracked = minuteWork?.complete(path) == true
-        let journal = deepWorkJournal?.drain().events ?? []
+        var journal = deepWorkJournal
         deepWorkJournal = nil
+        let replayPeakPaths = journal?.peakPathCount ?? 0
+        let compactedReplay = journal?.didPrune == true
+        let receivedRootScanHint = journal?.receivedRootScanHint == true
+        let promotedRootToDeepScan = journal?.promotedRootToDeepScan == true
+        let buffered = journal?.drain().events ?? []
         replaceIssues(under: path, with: unreadable)
         store.finishActivityBatch(ownsBatch)
-        let relevantEvents = journal.filter { PathRules.contains($0.path, under: path) }
+        let relevantEvents = buffered.filter { PathRules.contains($0.path, under: path) }
         let replayStarted = ProcessInfo.processInfo.systemUptime
         if !relevantEvents.isEmpty {
-            processLocked(relevantEvents, allowDeferral: false, allowFullRebuild: false, fromTrackedScan: tracked)
+            // The replay owns cursor advancement. Its metadata failures and
+            // follow-up work must still hold the fence after the scan installs.
+            processLocked(relevantEvents, filteredThrough: latestReceivedEventID, allowDeferral: false,
+                          allowFullRebuild: false, fromTrackedScan: tracked)
+        } else if !processingScheduled {
+            finishEventCursorLocked(through: latestReceivedEventID)
         }
         let replayedAt = ProcessInfo.processInfo.systemUptime
         // The journal only covers callbacks already delivered. Ask the stream
@@ -2706,14 +2716,13 @@ public final class IndexController: @unchecked Sendable {
                 "preserveUnreadableMilliseconds": String((applyStarted - preserveStarted) * 1000),
                 "applySubtreeMilliseconds": String((appliedAt - applyStarted) * 1000),
                 "replayMilliseconds": String((replayedAt - replayStarted) * 1000),
-                "replayedEvents": String(relevantEvents.count)
+                "replayedEvents": String(relevantEvents.count),
+                "replayPeakPaths": String(replayPeakPaths),
+                "compactedReplay": String(compactedReplay),
+                "receivedRootScanHint": String(receivedRootScanHint),
+                "promotedRootToDeepScan": String(promotedRootToDeepScan)
             ]
             diagnostics?.record(event)
-        }
-        if !awaitingHistory, deepWorkQueue.isEmpty, pendingEvents.isEmpty, deferredEvents.isEmpty, !processingScheduled, latestReceivedEventID > 0 {
-            store.setLastEventID(latestReceivedEventID)
-            status.eventQueueCaughtUp = !awaitingHistory
-            status.isCaughtUp = status.eventQueueCaughtUp && !status.hasIncompleteSubtrees
         }
         scheduleSaveLocked()
         scheduleDeepWork()

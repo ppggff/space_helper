@@ -1972,3 +1972,141 @@ extension RecoveryTransactionTests {
         XCTAssertEqual(report.net, -103 * 8192)
     }
 }
+
+extension RecoveryTransactionTests {
+    func testDeepReplayRetainsWideBurstWithoutRescanningCompletedRoot() throws {
+        let root = temporaryDirectory.path
+        let scope = temporaryDirectory.appendingPathComponent("wide")
+        let marker = scope.appendingPathComponent("directory-marker")
+        try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true)
+        let removed = scope.appendingPathComponent("removed")
+        let original = scope.appendingPathComponent("original")
+        let renamed = scope.appendingPathComponent("renamed")
+        try Data(repeating: 1, count: 16_384).write(to: removed)
+        try Data(repeating: 2, count: 8_192).write(to: original)
+        let independent = DirectoryScanner()
+        let store = IndexStore(rootPath: root, records: try independent.scan(root: root).records)
+        let before = try XCTUnwrap(store.totals(at: scope.path)).allocatedSize
+        let enumerated = DispatchSemaphore(value: 0)
+        let install = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var scans = 0
+        var scanner = DirectoryScanner()
+        scanner.scanFinishedObserver = {
+            let first = lock.withLock {
+                scans += 1
+                return scans == 1
+            }
+            if first {
+                enumerated.signal()
+                _ = install.wait(timeout: .now() + 20)
+            }
+        }
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: scanner, factory: factory, store: store)
+        let activity = SpaceActivity(root: root)
+        controller.observeActivity(activity)
+        try controller.start()
+        defer {
+            install.signal()
+            controller.stop()
+        }
+        let watcher = try XCTUnwrap(factory.watchers.last)
+        let mustScan = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
+        watcher.emit([FileSystemEvent(path: scope.path, flags: mustScan, eventID: 2)])
+        XCTAssertEqual(enumerated.wait(timeout: .now() + 5), .success)
+
+        let file = UInt32(kFSEventStreamEventFlagItemIsFile)
+        let created = file | UInt32(kFSEventStreamEventFlagItemCreated)
+        let deleted = file | UInt32(kFSEventStreamEventFlagItemRemoved)
+        let moved = file | UInt32(kFSEventStreamEventFlagItemRenamed)
+        try FileManager.default.removeItem(at: removed)
+        try FileManager.default.moveItem(at: original, to: renamed)
+        var burst = [
+            FileSystemEvent(path: removed.path, flags: deleted, eventID: 3),
+            FileSystemEvent(path: original.path, flags: moved, eventID: 4),
+            FileSystemEvent(path: renamed.path, flags: moved, eventID: 5),
+            FileSystemEvent(path: marker.path,
+                            flags: UInt32(kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemInodeMetaMod),
+                            eventID: 6)
+        ]
+        for i in 0..<4_200 {
+            let child = scope.appendingPathComponent("burst-\(i)")
+            // Most entries stand for temporary files removed by callback time.
+            // Keep some real inserts, including a sentinel at the last cursor.
+            let exists = i < 32 || i == 4_199
+            if exists { try Data([3]).write(to: child) }
+            burst.append(FileSystemEvent(path: child.path, flags: exists ? created : deleted, eventID: UInt64(7 + i)))
+        }
+        let cursor = try XCTUnwrap(burst.last).eventID
+        let lastPath = try XCTUnwrap(burst.last).path
+        watcher.emit(burst)
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: lastPath) != nil } })
+        XCTAssertLessThan(controller.currentStatus().processedEventID, cursor)
+        XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
+        install.signal()
+        XCTAssertTrue(waitUntil {
+            let status = controller.currentStatus()
+            return status.eventQueueCaughtUp && status.processedEventID == cursor
+        })
+        let expected = IndexStore(rootPath: root, records: try independent.scan(root: root).records)
+        controller.withStore {
+            XCTAssertTrue($0.hasSameContent(as: expected))
+            XCTAssertEqual($0.totals(at: scope.path), expected.totals(at: scope.path))
+            XCTAssertEqual(activity.report(directory: scope.path, interval: nil).net,
+                           expected.totals(at: scope.path)!.allocatedSize - before)
+        }
+        XCTAssertEqual(lock.withLock { scans }, 1, "Replaying exact events must not repeat the completed deep scan")
+    }
+
+    func testDeepReplayHonorsRootScanHintForUnreportedDescendant() throws {
+        let scope = temporaryDirectory.appendingPathComponent("wide")
+        let nested = scope.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let silentFile = nested.appendingPathComponent("unreported")
+        let sentinel = scope.appendingPathComponent("reported")
+        let enumerated = DispatchSemaphore(value: 0)
+        let install = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var scans = 0
+        var scanner = DirectoryScanner()
+        scanner.scanFinishedObserver = {
+            let first = lock.withLock {
+                scans += 1
+                return scans == 1
+            }
+            if first {
+                enumerated.signal()
+                _ = install.wait(timeout: .now() + 10)
+            }
+        }
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: scanner, factory: factory)
+        try controller.start()
+        defer {
+            install.signal()
+            controller.stop()
+        }
+        let watcher = try XCTUnwrap(factory.watchers.last)
+        let mustScan = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
+        watcher.emit([FileSystemEvent(path: scope.path, flags: mustScan, eventID: 2)])
+        XCTAssertEqual(enumerated.wait(timeout: .now() + 5), .success)
+        try Data([1]).write(to: silentFile)
+        try Data([2]).write(to: sentinel)
+        watcher.emit([
+            FileSystemEvent(path: scope.path, flags: mustScan, eventID: 3),
+            FileSystemEvent(path: sentinel.path,
+                            flags: UInt32(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemCreated),
+                            eventID: 4)
+        ])
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: sentinel.path) != nil } })
+        XCTAssertLessThan(controller.currentStatus().processedEventID, 4)
+        install.signal()
+        XCTAssertTrue(waitUntil {
+            let status = controller.currentStatus()
+            return status.eventQueueCaughtUp && status.processedEventID == 4
+        })
+        XCTAssertNotNil(controller.withStore { $0.record(at: silentFile.path) })
+        XCTAssertEqual(lock.withLock { scans }, 2)
+    }
+}

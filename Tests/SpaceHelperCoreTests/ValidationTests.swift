@@ -735,6 +735,82 @@ final class ValidationTests: XCTestCase {
         XCTAssertEqual(journal.latestEventID, 3)
     }
 
+    func testDeepReplayCompactsDescendantsBeforeItsRoot() throws {
+        let root = "/wide"
+        let edits = root + "/edits"
+        let dir = UInt32(kFSEventStreamEventFlagItemIsDir)
+        let events = (0..<4).map {
+            FileSystemEvent(path: root + "/dir\($0)", flags: dir, eventID: UInt64($0 + 1))
+        } + (0..<3).map {
+            FileSystemEvent(path: edits + "/dir\($0)", flags: dir, eventID: UInt64($0 + 5))
+        }
+        var journal = EventJournal(rootPath: root, limit: 5, prefersDescendantScopes: true)
+        XCTAssertTrue(journal.append(contentsOf: events))
+        let compacted = try XCTUnwrap(journal.events.first { $0.path == edits })
+        XCTAssertEqual(compacted.flags, UInt32(kFSEventStreamEventFlagMustScanSubDirs))
+        XCTAssertEqual(compacted.firstEventID, 5)
+        XCTAssertEqual(journal.events.count, 5)
+        XCTAssertFalse(journal.promotedRootToDeepScan)
+        XCTAssertFalse(journal.receivedRootScanHint)
+    }
+
+    func testDeepReplayFallsBackToRootWhenDirectScopesExceedItsLimit() throws {
+        let root = "/wide"
+        let dir = UInt32(kFSEventStreamEventFlagItemIsDir)
+        var journal = EventJournal(rootPath: root, limit: 3, prefersDescendantScopes: true)
+        XCTAssertTrue(journal.append(contentsOf: (1...4).map {
+            FileSystemEvent(path: root + "/dir\($0)", flags: dir, eventID: UInt64($0))
+        }))
+        XCTAssertTrue(journal.promotedRootToDeepScan)
+        XCTAssertFalse(journal.receivedRootScanHint)
+        XCTAssertEqual(journal.peakPathCount, 4)
+        let replay = journal.drain()
+        XCTAssertEqual(replay.events.map(\.path), [root])
+        let compacted = try XCTUnwrap(replay.events.first)
+        XCTAssertEqual(compacted.flags, UInt32(kFSEventStreamEventFlagMustScanSubDirs))
+        XCTAssertEqual(compacted.firstEventID, 1)
+        XCTAssertEqual(compacted.eventID, 4)
+    }
+
+    func testEventJournalCompactionKeepsStructuralFlagsOnExistingParent() throws {
+        let root = "/wide"
+        let directory = root + "/moved"
+        let renamed = UInt32(kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemRenamed)
+        let file = UInt32(kFSEventStreamEventFlagItemIsFile)
+        var journal = EventJournal(rootPath: root, limit: 2)
+        XCTAssertTrue(journal.append(contentsOf: [
+            FileSystemEvent(path: directory, flags: renamed, eventID: 1),
+            FileSystemEvent(path: directory + "/a", flags: file, eventID: 2),
+            FileSystemEvent(path: directory + "/b", flags: file, eventID: 3)
+        ]))
+        let replay = try XCTUnwrap(journal.events.first)
+        XCTAssertEqual(replay.path, directory)
+        XCTAssertEqual(replay.flags, renamed)
+        XCTAssertEqual(replay.firstEventID, 1)
+        XCTAssertEqual(replay.eventID, 3)
+    }
+
+    func testCompactedListingDoesNotInheritOldLeafKind() throws {
+        let file = UInt32(kFSEventStreamEventFlagItemIsFile)
+        let rename = UInt32(kFSEventStreamEventFlagItemRenamed)
+        var journal = EventJournal(rootPath: "/", limit: 4)
+        XCTAssertTrue(journal.append(contentsOf: [
+            FileSystemEvent(path: "/scope/replaced", flags: file | rename, eventID: 1),
+            FileSystemEvent(path: "/scope/replaced/a", flags: file, eventID: 2),
+            FileSystemEvent(path: "/scope/replaced/b", flags: file, eventID: 3),
+            FileSystemEvent(path: "/scope/sibling", flags: file, eventID: 4),
+            FileSystemEvent(path: "/other/a", flags: file, eventID: 5)
+        ]))
+        XCTAssertEqual(journal.events.first { $0.path == "/scope/replaced" }?.flags, rename)
+        XCTAssertTrue(journal.append(contentsOf: [
+            FileSystemEvent(path: "/scope/another", flags: file, eventID: 6),
+            FileSystemEvent(path: "/other2/a", flags: file, eventID: 7)
+        ]))
+        let replay = try XCTUnwrap(journal.events.first { $0.path == "/scope" })
+        XCTAssertEqual(replay.flags, UInt32(kFSEventStreamEventFlagMustScanSubDirs))
+        XCTAssertEqual(replay.firstEventID, 1)
+    }
+
     func testEventJournalExcessiveScopesFallBackToRootDeepScan() {
         var journal = EventJournal(rootPath: "/")
         journal.append(contentsOf: (1...5_000).map {
