@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import SpaceHelperCore
 import SwiftUI
 
 struct DirectoryNavigationButtons: View {
@@ -71,6 +72,45 @@ struct DirectorySwipeGesture {
     var direction: Direction? {
         abs(displacement) >= 28 ? Direction(displacement: displacement) : nil
     }
+}
+
+struct TimelineDirectoryNavigation {
+    var path: String
+    var history: DirectoryNavigationHistory
+
+    mutating func open(_ destination: String, under root: String) {
+        guard destination != path, PathRules.contains(destination, under: root) else { return }
+        history.recordVisit(from: path)
+        visit(destination)
+    }
+
+    mutating func follow(_ direction: DirectorySwipeGesture.Direction) {
+        guard let destination = history.step(direction, from: path) else { return }
+        visit(destination)
+    }
+
+    mutating func swipe(_ direction: DirectorySwipeGesture.Direction, under root: String, usingHistory: Bool) {
+        if usingHistory {
+            follow(direction)
+        } else if let destination = history.swipeDestination(direction, root: root, current: path, usingHistory: false) {
+            open(destination, under: root)
+        }
+    }
+
+    private mutating func visit(_ destination: String) {
+        path = destination
+        history.trail.visit(destination)
+    }
+}
+
+struct HistoricalDirectoryActions {
+    let path: String
+    let trail: DirectoryTrail
+    let canGoBack: Bool
+    let canGoForward: Bool
+    let open: (String) -> Void
+    let follow: (DirectorySwipeGesture.Direction) -> Void
+    let swipe: (DirectorySwipeGesture.Direction, Bool) -> Void
 }
 
 enum DirectorySwipeUpdate {
@@ -311,6 +351,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
     var storageScope: Binding<DashboardStorageScope>? = nil
     var allowsSwipe = true
     var usesVisitHistory = false
+    var historicalNavigation: HistoricalDirectoryActions?
     @ViewBuilder var trailing: Trailing
     @ViewBuilder var content: Content
     @ViewBuilder var preview: (DirectoryPresentation?) -> Preview
@@ -372,6 +413,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
             if let gestureSource, gestureSource != model.currentDirectoryPath { reset() }
         }
         .onChange(of: ObjectIdentifier(model)) { reset() }
+        .onChange(of: historicalNavigation?.path) { reset() }
         .onChange(of: model.query.isEmpty) { reset() }
         .onChange(of: reduceMotion) { reset() }
         .onChange(of: allowsSwipe) { reset() }
@@ -389,9 +431,10 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
         switch update {
         case .began:
             finishSlide()
-            gestureSource = allowsSwipe && model.query.isEmpty ? model.currentDirectoryPath : nil
+            gestureSource = allowsSwipe && model.query.isEmpty ? historicalNavigation?.path ?? model.currentDirectoryPath : nil
         case let .moved(distance):
-            guard let source = gestureSource, source == model.currentDirectoryPath, !reduceMotion else { return }
+            guard historicalNavigation == nil, let source = gestureSource,
+                  source == model.currentDirectoryPath, !reduceMotion else { return }
             let direction = DirectorySwipeGesture.Direction(displacement: distance)
             if distance == 0 || slide?.direction != direction {
                 guard distance != 0, let destination = model.directorySwipeDestination(direction, usingHistory: usesVisitHistory) else {
@@ -408,6 +451,12 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
             let offset = min(pageTravel, max(-pageTravel, distance))
             if translation.distance != offset { translation.distance = offset }
         case let .ended(direction):
+            if let historicalNavigation {
+                let canNavigate = gestureSource == historicalNavigation.path
+                reset()
+                if canNavigate, let direction { historicalNavigation.swipe(direction, usesVisitHistory) }
+                return
+            }
             guard let source = gestureSource, source == model.currentDirectoryPath else { return }
             guard let direction, let destination = model.directorySwipeDestination(direction, usingHistory: usesVisitHistory) else {
                 settle(at: 0, pageTravel: pageTravel)
@@ -522,6 +571,38 @@ extension SelfTest {
             rapidUpdates.send(.began)
             rapidHost.layoutSubtreeIfNeeded()
             guard model.currentDirectoryPath == expected else { throw Failure("Rapid swipe did not follow click history") }
+        }
+        let ancestor = "/fixture/one/two"
+        for usesHistory in [false, true] {
+            var directory = TimelineDirectoryNavigation(path: deep, history: model.directoryNavigationHistory)
+            for (direction, expected) in [(DirectorySwipeGesture.Direction.back, usesHistory ? model.rootPath : ancestor),
+                                          (.forward, deep)] {
+                let historicalUpdates = PassthroughSubject<DirectorySwipeUpdate, Never>()
+                let navigation = HistoricalDirectoryActions(path: directory.path, trail: directory.history.trail,
+                                                            canGoBack: !directory.history.back.isEmpty,
+                                                            canGoForward: !directory.history.forward.isEmpty,
+                                                            open: { _ in }, follow: { _ in }) { direction, useHistory in
+                    directory.swipe(direction, under: "/fixture", usingHistory: useHistory)
+                }
+                var historicalPreviews = 0
+                let historical = DashboardSwipePanel(model: model, swipeUpdates: historicalUpdates.eraseToAnyPublisher(),
+                                                     title: "Historical", usesVisitHistory: usesHistory,
+                                                     historicalNavigation: navigation, trailing: { EmptyView() },
+                                                     content: { Text("Current") }) { _ in
+                    let _ = historicalPreviews += 1
+                    Text("Preview")
+                }
+                let host = NSHostingView(rootView: historical.frame(width: 500, height: 300))
+                host.frame = rapidHost.frame
+                host.layoutSubtreeIfNeeded()
+                historicalUpdates.send(.began)
+                historicalUpdates.send(.moved(80 * direction.sign))
+                historicalUpdates.send(.ended(direction))
+                host.layoutSubtreeIfNeeded()
+                guard directory.path == expected, model.currentDirectoryPath == deep, historicalPreviews == 0 else {
+                    throw Failure("Historical swiping did not use the active directory trail")
+                }
+            }
         }
         print("SWIPE_RENDERING PASS (120 updates, \(previews) preview builds including release)")
     }

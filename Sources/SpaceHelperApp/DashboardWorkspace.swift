@@ -515,7 +515,7 @@ struct DirectoryBreadcrumb: View {
     let rootName: String
     let path: String
     let trail: DirectoryTrail
-    let model: IndexViewModel
+    let model: IndexViewModel?
     var canBrowse = true
     var compact = false
     let open: (String) -> Void
@@ -536,7 +536,7 @@ struct DirectoryBreadcrumb: View {
                 .fixedSize()
                 .disabled(!canBrowse)
                 .accessibilityLabel(language.text("当前路径"))
-                .pathContextMenu(path, detail: .folder(model))
+                .pathContextMenu(path, detail: model.map { .folder($0) })
             }
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
@@ -546,7 +546,7 @@ struct DirectoryBreadcrumb: View {
                             crumb(item)
                                 .contentShape(Rectangle())
                                 .help(item)
-                                .pathContextMenu(item, detail: .folder(model))
+                                .pathContextMenu(item, detail: model.map { .folder($0) })
                                 .id(item)
                         }
                     }

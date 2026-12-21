@@ -103,6 +103,34 @@ struct DirectoryNavigationHistory: Codable, Equatable {
         return paths
     }
 
+    mutating func recordVisit(from current: String) {
+        back.append(current)
+        if back.count > Self.limit { back.removeFirst() }
+        forward.removeAll()
+    }
+
+    mutating func step(_ direction: DirectorySwipeGesture.Direction, from current: String) -> String? {
+        switch direction {
+        case .back:
+            guard let destination = back.popLast() else { return nil }
+            forward.append(current)
+            return destination
+        case .forward:
+            guard let destination = forward.popLast() else { return nil }
+            back.append(current)
+            return destination
+        }
+    }
+
+    func swipeDestination(_ direction: DirectorySwipeGesture.Direction, root: String, current: String,
+                          usingHistory: Bool) -> String? {
+        if usingHistory { return direction == .back ? back.last : forward.last }
+        let path = trail.paths(from: root, through: current)
+        guard let index = path.firstIndex(of: current) else { return nil }
+        let adjacent = index + (direction == .back ? -1 : 1)
+        return path.indices.contains(adjacent) ? path[adjacent] : nil
+    }
+
     mutating func retain(_ validPaths: Set<String>, current: String) {
         back = Self.validStack(back, in: validPaths, current: current)
         forward = Self.validStack(forward, in: validPaths, current: current)
@@ -231,6 +259,7 @@ final class IndexViewModel {
     private(set) var hasFullChangeHistory = false
     private var directoryHistory = DirectoryNavigationHistory()
     var directoryTrail: DirectoryTrail { directoryHistory.trail }
+    var directoryNavigationHistory: DirectoryNavigationHistory { directoryHistory }
     var previousDirectoryPath: String? { directoryHistory.back.last }
     var nextDirectoryPath: String? { directoryHistory.forward.last }
     var canGoBack: Bool { previousDirectoryPath != nil }
@@ -238,12 +267,8 @@ final class IndexViewModel {
 
     func directorySwipeDestination(_ direction: DirectorySwipeGesture.Direction, usingHistory: Bool = false) -> String? {
         guard query.isEmpty else { return nil }
-        if usingHistory { return direction == .back ? previousDirectoryPath : nextDirectoryPath }
-        // Visit history can revisit the root after a leaf. Swipes follow the displayed breadcrumb.
-        let path = directoryTrail.paths(from: rootPath, through: currentDirectoryPath)
-        guard let current = path.firstIndex(of: currentDirectoryPath) else { return nil }
-        let adjacent = current + (direction == .back ? -1 : 1)
-        return path.indices.contains(adjacent) ? path[adjacent] : nil
+        return directoryHistory.swipeDestination(direction, root: rootPath, current: currentDirectoryPath,
+                                                 usingHistory: usingHistory)
     }
 
     private(set) var currentDirectoryPath = NSHomeDirectory() {
@@ -1302,11 +1327,7 @@ final class IndexViewModel {
             return
         }
         var history = directoryHistory
-        if currentDirectoryPath != path {
-            history.back.append(currentDirectoryPath)
-            if history.back.count > DirectoryNavigationHistory.limit { history.back.removeFirst() }
-            history.forward.removeAll()
-        }
+        if currentDirectoryPath != path { history.recordVisit(from: currentDirectoryPath) }
         visitDirectory(path, locating: item, prepared: prepared, history: history, interval: interval, onArrival: onArrival)
     }
 
@@ -1317,17 +1338,7 @@ final class IndexViewModel {
     // the destination as a new visit instead would discard the forward stack.
     func followHistory(_ direction: DirectorySwipeGesture.Direction) {
         var history = directoryHistory
-        let destination: String
-        switch direction {
-        case .back:
-            guard let path = history.back.popLast() else { return }
-            destination = path
-            history.forward.append(currentDirectoryPath)
-        case .forward:
-            guard let path = history.forward.popLast() else { return }
-            destination = path
-            history.back.append(currentDirectoryPath)
-        }
+        guard let destination = history.step(direction, from: currentDirectoryPath) else { return }
         visitDirectory(destination, history: history, historyDirection: direction)
     }
 

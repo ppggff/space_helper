@@ -249,7 +249,7 @@ private struct SpaceBarLabel: View, Equatable {
 
     var body: some View {
         HStack(spacing: zoom.points(Self.spacing)) {
-            Text(historical?.detailsMissing == true ? name + " · " + language.text("明细缺失") : name)
+            Text(name)
                 .lineLimit(1).truncationMode(.middle)
                 .frame(width: width(Self.nameColumn), alignment: .leading)
             GeometryReader { geometry in
@@ -257,6 +257,12 @@ private struct SpaceBarLabel: View, Equatable {
                 Capsule().fill(color).frame(width: geometry.size.width * min(1, share))
             }
             .frame(height: zoom.points(7))
+            if historical?.detailsMissing == true {
+                Image(systemName: "info.circle")
+                    .foregroundStyle(.secondary)
+                    .help(language.text("明细缺失"))
+                    .accessibilityLabel(language.text("明细缺失"))
+            }
             Text(historical.map { row in
                 row.estimatedBytes.map { language.text("约 \(language.bytes($0))") } ?? language.text("无法估算")
             } ?? language.bytes(bytes)).monospacedDigit()
@@ -295,7 +301,7 @@ struct SpaceMapView: View {
     @Binding var minimumMB: Int
     var timelineSelection: TimelineSelection?
     var timelinePage: HistoricalDirectoryPage?
-    var timelineDirectory: Binding<TimelineDirectoryNavigation> = .constant(.init())
+    var historicalNavigation: HistoricalDirectoryActions?
     var timelineDiskReport: VolumeCapacityReport?
     private var minimumAllocated: Int64 { Int64(minimumMB) * 1_000_000 }
     private var footerHeight: CGFloat { zoom.points(22) }
@@ -338,13 +344,14 @@ struct SpaceMapView: View {
 
     var body: some View {
         DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates, title: language.text("空间分布"),
-                            storageScope: scope, allowsSwipe: !showsDisk && !historical, trailing: {
+                            storageScope: scope, allowsSwipe: !showsDisk, historicalNavigation: historicalNavigation,
+                            trailing: {
             if !showsDisk {
-                if historical {
-                    DirectoryNavigationButtons(canGoBack: !timelineDirectory.wrappedValue.back.isEmpty,
-                                               canGoForward: !timelineDirectory.wrappedValue.forward.isEmpty,
-                        goBack: { timelineDirectory.wrappedValue.goBack(root: model.currentDirectoryPath) },
-                        goForward: { timelineDirectory.wrappedValue.goForward(root: model.currentDirectoryPath) })
+                if let historicalNavigation {
+                    DirectoryNavigationButtons(canGoBack: historicalNavigation.canGoBack,
+                                               canGoForward: historicalNavigation.canGoForward,
+                        goBack: { historicalNavigation.follow(.back) },
+                        goForward: { historicalNavigation.follow(.forward) })
                 } else {
                     DirectoryNavigationButtons(model: model)
                 }
@@ -562,10 +569,7 @@ struct SpaceMapView: View {
         barRows(items, total: total, isPreview: isPreview) { $0 }
     }
 
-    private func openHistory(_ path: String) {
-        guard (timelineDirectory.wrappedValue.path ?? model.currentDirectoryPath) == timelinePage?.directory.path else { return }
-        timelineDirectory.wrappedValue.open(path, root: model.currentDirectoryPath)
-    }
+    private func openHistory(_ path: String) { historicalNavigation?.open(path) }
 
     private func barRows<Row: Identifiable>(_ rows: [Row], total: Int64, isPreview: Bool,
                                             itemForRow: @escaping (Row) -> MapItem) -> some View {
@@ -597,6 +601,7 @@ struct SpaceMapView: View {
                             .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == item.id))
                             .onHover { trackHover(item.id, hovering: $0) }
                             .pathContextMenu(for: item.result?.metadata, model: model)
+                            .help(item.historical?.detailsMissing == true ? item.name + "\n" + language.text("明细缺失") : item.name)
                             .accessibilityIdentifier("space-map-bar")
                         }
                     }
@@ -646,7 +651,8 @@ struct SpaceMapView: View {
         let allocated = item.historical == nil ? language.bytes(item.allocated) : language.text("约 \(language.bytes(item.allocated))")
         let share = !historical || timelinePage?.directory.estimatedBytes != nil
             ? UIFormat.percent(Double(item.allocated) / Double(total)) : nil
-        let values = [allocated] + (share.map { [$0] } ?? []) + (delta == 0 ? [] : [language.signedBytes(delta)])
+        let details = item.historical?.detailsMissing == true ? [language.text("明细缺失")] : []
+        let values = [allocated] + (share.map { [$0] } ?? []) + (delta == 0 ? [] : [language.signedBytes(delta)]) + details
         let selected = !isPreview && model.locatedPath == item.id
         return Button {
             guard startsBrowseClick() else { return }
@@ -679,10 +685,17 @@ struct SpaceMapView: View {
                     .padding(zoom.points(5))
                 }
             }
+            .overlay(alignment: .topTrailing) {
+                if !details.isEmpty && size.width >= zoom.points(42) && size.height >= zoom.points(28) {
+                    Image(systemName: "info.circle").font(zoom.caption2).foregroundStyle(.secondary)
+                        .padding(zoom.points(4)).accessibilityHidden(true)
+                }
+            }
             .clipped()
             .contentShape(Rectangle())
         }
         .buttonStyle(BrowseButtonStyle(selected: selected))
+        .help(details.isEmpty ? item.name : item.name + "\n" + language.text("明细缺失"))
         .onHover { if !isPreview { trackHover(item.id, hovering: $0) } }
         .accessibilityLabel(item.name)
         .accessibilityValue(values.joined(separator: "，"))
@@ -989,9 +1002,8 @@ struct DirectoryTableView: View {
     var rapidChangeSort: Binding<RapidChangeSort> = .constant(RapidChangeSort())
     var analysisSort: Binding<RapidChangeSort> = .constant(RapidChangeSort())
     var selection: TimelineSelection?
-    var timelineDirectory: Binding<TimelineDirectoryNavigation> = .constant(.init())
+    var historicalNavigation: HistoricalDirectoryActions?
     var timelinePage: HistoricalDirectoryPage?
-    var historicalPath: String?
     var historicalMode: Binding<DirectoryTableMode?> = .constant(nil)
     var timelineFailed = false
     var timelineDiskReport: VolumeCapacityReport?
@@ -1002,19 +1014,9 @@ struct DirectoryTableView: View {
     @State private var rapidScroll = RapidScrollState()
     @State private var pendingScroll: RapidFileVisit?
 
-    private var path: String { historicalPath ?? model.currentDirectoryPath }
+    private var path: String { historicalNavigation?.path ?? model.currentDirectoryPath }
     private var historyCoverage: TimelineCoverage? { timelinePage?.change?.coverage }
-    private func openHistory(_ path: String) {
-        guard (timelineDirectory.wrappedValue.path ?? model.currentDirectoryPath) == self.path else { return }
-        timelineDirectory.wrappedValue.open(path, root: model.currentDirectoryPath)
-    }
-
-    private var historyButtons: some View {
-        DirectoryNavigationButtons(canGoBack: !timelineDirectory.wrappedValue.back.isEmpty,
-                                   canGoForward: !timelineDirectory.wrappedValue.forward.isEmpty,
-            goBack: { timelineDirectory.wrappedValue.goBack(root: model.currentDirectoryPath) },
-            goForward: { timelineDirectory.wrappedValue.goForward(root: model.currentDirectoryPath) })
-    }
+    private func openHistory(_ path: String) { historicalNavigation?.open(path) }
 
     // Keep the global dashboard preference intact during the temporary visit.
     private var displayedMode: Binding<DirectoryTableMode> {
@@ -1097,17 +1099,15 @@ struct DirectoryTableView: View {
                                 title: isSearching ? language.text("搜索结果")
                                     : language.text(showsDisk ? "容量变化" : "当前目录与变化"),
                                 storageScope: storageScope,
-                                allowsSwipe: selection == nil && !showsDisk && !isSearching,
-                                usesVisitHistory: showsRapid || showsAnalysis, trailing: {
+                                allowsSwipe: !showsDisk && !isSearching, usesVisitHistory: showsRapid || showsAnalysis,
+                                historicalNavigation: historicalNavigation, trailing: {
                 if storageScope?.wrappedValue == .directory || selection != nil {
-                    if selection != nil {
-                        if !showsDisk {
-                            if path != model.currentDirectoryPath {
-                                Text(PathRules.name(of: path)).font(zoom.caption2).foregroundStyle(.secondary).help(path)
-                            }
-                            historyButtons
-                        }
-                    } else {
+                    if !showsDisk, let historicalNavigation {
+                        DirectoryNavigationButtons(canGoBack: historicalNavigation.canGoBack,
+                                                   canGoForward: historicalNavigation.canGoForward,
+                            goBack: { historicalNavigation.follow(.back) },
+                            goForward: { historicalNavigation.follow(.forward) })
+                    } else if selection == nil {
                         if model.openingDirectory != nil {
                             ProgressView().controlSize(.small).help(language.text("正在打开目录…"))
                         } else if model.directoryOpenFailed {

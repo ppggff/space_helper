@@ -48,7 +48,7 @@ struct ContentView: View {
     @State private var issueDetail: ScanIssueCategory?
     @State private var probeLocation: MonitorLocation?
     @State private var timelineSelection: TimelineSelection?
-    @State private var timelineDirectory = TimelineDirectoryNavigation()
+    @State private var timelineDirectory: TimelineDirectoryNavigation?
     @State private var timelineMode: DirectoryTableMode?
     @State private var analysisSettings = AnalysisOptions()
     @State private var timelineResult: TimelinePresentation?
@@ -67,9 +67,39 @@ struct ContentView: View {
         let analysis: HistoricalAnalysisPresentation?
     }
 
+    private var historicalDirectory: TimelineDirectoryNavigation {
+        timelineDirectory ?? TimelineDirectoryNavigation(path: model.currentDirectoryPath, history: model.directoryNavigationHistory)
+    }
+
+    private var historicalNavigation: HistoricalDirectoryActions? {
+        guard timelineSelection != nil else { return nil }
+        let directory = historicalDirectory
+        let path = timelinePresentation?.request.directory ?? model.currentDirectoryPath
+        let ready = directory.path == path
+        return HistoricalDirectoryActions(path: path, trail: directory.history.trail,
+                                          canGoBack: ready && !directory.history.back.isEmpty,
+                                          canGoForward: ready && !directory.history.forward.isEmpty,
+            open: { destination in
+                navigateHistory(from: path) { $0.open(destination, under: model.rootPath) }
+            }, follow: { direction in
+                navigateHistory(from: path) { $0.follow(direction) }
+            }, swipe: { direction, usingHistory in
+                navigateHistory(from: path) { $0.swipe(direction, under: model.rootPath, usingHistory: usingHistory) }
+            })
+    }
+
+    private func navigateHistory(from presentedPath: String, update: (inout TimelineDirectoryNavigation) -> Void) {
+        guard timelineSelection != nil else { return }
+        var directory = historicalDirectory
+        guard directory.path == presentedPath else { return }
+        let previous = directory.path
+        update(&directory)
+        if directory.path != previous { timelineDirectory = directory }
+    }
+
     private var timelineRequest: TimelineRequest? {
         timelineSelection.map {
-            TimelineRequest(selection: $0, directory: timelineDirectory.path ?? model.currentDirectoryPath, identity: model.trendIdentity)
+            TimelineRequest(selection: $0, directory: historicalDirectory.path, identity: model.trendIdentity)
         }
     }
 
@@ -86,9 +116,13 @@ struct ContentView: View {
                     .foregroundStyle(.orange)
             }
             if !catalog.selectedLocation.isDisk {
+                let navigation = historicalNavigation
                 DirectoryBreadcrumb(root: model.rootPath, rootName: catalog.selectedLocation.displayName(in: language),
-                                    path: model.currentDirectoryPath, trail: model.directoryTrail,
-                                    model: model, compact: true, open: { model.openDirectory($0) })
+                                    path: navigation?.path ?? model.currentDirectoryPath,
+                                    trail: navigation?.trail ?? model.directoryTrail,
+                                    model: navigation == nil ? model : nil, compact: true,
+                                    open: navigation?.open ?? { model.openDirectory($0) })
+                    .accessibilityIdentifier("directory-breadcrumb")
             }
 
             if !model.canBrowseIndex || model.query.isEmpty {
@@ -125,7 +159,7 @@ struct ContentView: View {
         .onChange(of: model.trendIdentity) { timelineSelection = nil }
         .onChange(of: timelineSelection) {
             if timelineSelection == nil {
-                timelineDirectory = TimelineDirectoryNavigation()
+                timelineDirectory = nil
                 timelineMode = nil
             }
         }
@@ -224,6 +258,7 @@ struct ContentView: View {
         let isDisk = catalog.selectedLocation.isDisk
         let timeline = timelinePresentation
         let selection = timeline?.request.selection
+        let navigation = historicalNavigation
         return DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
             let scope = isDisk ? nil : Binding(
                 get: { catalog.dashboardView[pane] },
@@ -238,8 +273,7 @@ struct ContentView: View {
                                    rapidChangeDepth: $catalog.dashboardView.rapidChangeDepth,
                                    rapidChangeSort: $catalog.dashboardView.rapidChangeSort,
                                    analysisSort: $catalog.dashboardView.analysisSort, selection: selection,
-                                   timelineDirectory: $timelineDirectory, timelinePage: timeline?.page,
-                                   historicalPath: timeline?.request.directory,
+                                   historicalNavigation: navigation, timelinePage: timeline?.page,
                                    historicalMode: $timelineMode,
                                    timelineFailed: timeline != nil && timeline?.page == nil,
                                    timelineDiskReport: timeline?.diskReport, analysisSettings: $analysisSettings,
@@ -247,7 +281,7 @@ struct ContentView: View {
             case .map: SpaceMapView(model: model, volumeHistory: catalog.selectedVolumeHistory,
                                     style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
                                     minimumMB: $catalog.spaceMapMinimumMB, timelineSelection: selection, timelinePage: timeline?.page,
-                                    timelineDirectory: $timelineDirectory, timelineDiskReport: timeline?.diskReport)
+                                    historicalNavigation: navigation, timelineDiskReport: timeline?.diskReport)
             case .changes:
                 ChangeView(model: model, volumeHistory: catalog.selectedVolumeHistory, scope: scope,
                            preferences: $catalog.dashboardView, timelineSelection: $timelineSelection,
@@ -255,10 +289,7 @@ struct ContentView: View {
                            historicalDirectory: timeline?.request.directory == model.currentDirectoryPath ? nil : timeline?.request.directory,
                            historicalTrend: timeline?.trend,
                            showHistoricalAnalysis: { timelineMode = .analysis },
-                           openHistorical: { path in
-                               guard let timeline, (timelineDirectory.path ?? model.currentDirectoryPath) == timeline.request.directory else { return }
-                               timelineDirectory.open(path, root: model.currentDirectoryPath)
-                           },
+                           openHistorical: { navigation?.open($0) },
                            timelineDiskReport: timeline?.diskReport)
             }
         }

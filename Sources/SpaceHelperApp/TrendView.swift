@@ -6,32 +6,6 @@ enum TimelineSelection: Hashable {
     case point(Date)
 }
 
-struct TimelineDirectoryNavigation {
-    private(set) var path: String?
-    private(set) var back: [String] = []
-    private(set) var forward: [String] = []
-
-    mutating func open(_ next: String, root: String) {
-        let previous = path ?? root
-        guard next != previous else { return }
-        back.append(previous)
-        forward.removeAll()
-        path = next
-    }
-
-    mutating func goBack(root: String) {
-        guard let previous = back.popLast() else { return }
-        forward.append(path ?? root)
-        path = previous
-    }
-
-    mutating func goForward(root: String) {
-        guard let next = forward.popLast() else { return }
-        back.append(path ?? root)
-        path = next
-    }
-}
-
 struct TrendView<Summary: View>: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
