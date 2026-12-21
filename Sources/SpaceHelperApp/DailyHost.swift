@@ -196,6 +196,7 @@ final class DailyHost {
         if request.op == .probe {
             response.supportsDirectoryQueries = true
             response.supportsQueryCancellation = true
+            response.supportsTimelineSnapshots = true
         }
         if request.op == .probe || request.op == .synchronize { return response }
         guard access else { throw DailyFailure(message: "后台进程的磁盘访问验证失败，请在设置中重新验证。") }
@@ -241,13 +242,18 @@ final class DailyHost {
                 guard (1...50_000).contains(options.limit), options.toggled.count <= 50_000 else {
                     throw ServiceFailure.invalid
                 }
+                guard request.from == nil, request.through == nil else { throw ServiceFailure.invalid }
                 response.analysis = try await model.analysisPage(directory: path, interval: request.interval,
-                    threshold: minimum, options: options, samples: restrictedEnabled ? restricted.samples : nil)
+                    threshold: minimum, options: options, samples: restrictedEnabled ? restricted.samples : nil,
+                    snapshotID: request.analysisSnapshot)
                 return response
             }
             response.rapid = try await model.rapidPage(directory: path, interval: request.interval,
                                                        threshold: minimum, direction: direction, depth: request.rapidDepth ?? .smart,
                                                        samples: restrictedEnabled ? restricted.samples : nil)
+        case .historicalDirectory:
+            guard let at = request.from, request.through.map({ at < $0 }) ?? true else { throw ServiceFailure.invalid }
+            response.historicalDirectory = try await model.historicalDirectory(directory: path, at: at, through: request.through)
         case .page, .chart, .activity:
             return try await model.readForClient(request, directory: path, response: response,
                                                  samples: restrictedEnabled ? restricted.samples : nil,

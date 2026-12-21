@@ -131,6 +131,7 @@ struct RapidChangeList<Content: View>: View {
     let direction: RapidChangeDirection
     let depth: RapidDepth
     @Binding var sort: RapidChangeSort
+    var historical = false
     @ViewBuilder let content: (RapidChangePage?) -> Content
 
     private func amount(_ value: Int64) -> String {
@@ -158,24 +159,26 @@ struct RapidChangeList<Content: View>: View {
     var body: some View {
         let ordering = rawPage.map { Ordering(page: $0, sort: sort) }
         Group {
-            if let page {
+            if historical || page != nil {
                 VStack(alignment: .leading, spacing: zoom.points(3)) {
-                    content(page)
-                    let up = page.growth
-                    let down = page.shrinkage
-                    let listed = up + down
-                    let totals = language.text("已列增长 \(amount(up)) · 缩小 \(amount(down))")
-                    let balance = language.text("已列净额 \(amount(listed)) · 未列净额 \(amount(page.net - listed))")
-                    ViewThatFits(in: .horizontal) {
-                        Text(totals + " · " + balance).fixedSize()
-                        VStack(alignment: .leading, spacing: zoom.points(1)) {
-                            Text(totals)
-                            Text(balance)
+                    content(historical ? nil : page)
+                    if !historical, let page {
+                        let up = page.growth
+                        let down = page.shrinkage
+                        let listed = up + down
+                        let totals = language.text("已列增长 \(amount(up)) · 缩小 \(amount(down))")
+                        let balance = language.text("已列净额 \(amount(listed)) · 未列净额 \(amount(page.net - listed))")
+                        ViewThatFits(in: .horizontal) {
+                            Text(totals + " · " + balance).fixedSize()
+                            VStack(alignment: .leading, spacing: zoom.points(1)) {
+                                Text(totals)
+                                Text(balance)
+                            }
+                            .lineLimit(1).minimumScaleFactor(0.8)
                         }
-                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .font(zoom.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                        .help(language.text("未列净额包括未通过筛选的变化和无法单独定位的记录。"))
                     }
-                    .font(zoom.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                    .help(language.text("未列净额包括未通过筛选的变化和无法单独定位的记录。"))
                 }
             } else if failed {
                 Text(language.text("暂时无法读取快速变化")).font(zoom.caption).foregroundStyle(.secondary)
@@ -197,8 +200,8 @@ struct RapidChangeList<Content: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in exposed = false }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in updateExposure() }
         .onChange(of: model.windowVisible) { updateExposure() }
-        .task(id: model.windowVisible && exposed) {
-            guard model.windowVisible, exposed else { return }
+        .task(id: model.windowVisible && exposed && !historical) {
+            guard model.windowVisible, exposed, !historical else { return }
             failed = false
             // The view identity includes path, interval and filters. Query those
             // immediately, then allow a quiet period even after a slow read.
@@ -229,6 +232,7 @@ struct RapidChangeFilters: View {
     let model: IndexViewModel
     @Binding var threshold: RapidChangeThreshold
     @Binding var direction: RapidChangeDirection
+    var partialHistory: Bool?
 
     var body: some View {
         HStack(spacing: zoom.points(6)) {
@@ -267,7 +271,7 @@ struct RapidChangeFilters: View {
             }
             .layoutPriority(1)
             Spacer(minLength: 0)
-            if model.pastCoverageIncomplete || !model.uncoveredPaths.isEmpty || model.activityGap || model.activityLimited {
+            if partialHistory ?? (model.pastCoverageIncomplete || !model.uncoveredPaths.isEmpty || model.activityGap || model.activityLimited) {
                 ViewThatFits(in: .horizontal) {
                     Text(language.text("部分记录")).fixedSize()
                     Image(systemName: "info.circle").help(language.text("部分记录"))

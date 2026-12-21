@@ -1,5 +1,35 @@
 import SwiftUI
 
+struct TrendChartControlLabel: View {
+    @Environment(\.interfaceScale) private var zoom
+    let symbol: String
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: zoom.points(10), weight: .medium))
+            .foregroundStyle(.secondary)
+            .offset(x: zoom.points(1))
+            .frame(width: zoom.points(24), height: zoom.points(TrendTimeAxis.rowHeight), alignment: .trailing)
+            .contentShape(Rectangle())
+    }
+}
+
+struct TrendChartControlStyle: ViewModifier {
+    @Environment(\.interfaceScale) private var zoom
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovering = false
+    var active = false
+
+    func body(content: Content) -> some View {
+        content
+            .buttonStyle(.plain)
+            .controlSize(zoom.smallControl)
+            .fixedSize()
+            .opacity(hovering || active || contrast == .increased ? 1 : 0.5)
+            .onHover { hovering = $0 }
+    }
+}
+
 enum TrendAxisRange {
     case folder, disk
 
@@ -21,13 +51,10 @@ enum TrendAxisRange {
 }
 
 struct TrendAxisMenu: View {
-    @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    @Environment(\.colorSchemeContrast) private var contrast
     let kind: TrendAxisRange
     @Binding var initialMB: Int
     @State private var editing = false
-    @State private var hovering = false
 
     private var title: String {
         language.text(kind == .folder ? "目录纵轴初始范围" : "磁盘纵轴初始跨度")
@@ -52,20 +79,11 @@ struct TrendAxisMenu: View {
                 editing = true
             }
         } label: {
-            Image(systemName: "slider.horizontal.3")
-                .font(.system(size: zoom.points(10), weight: .medium))
-                .foregroundStyle(.secondary)
-                .offset(x: zoom.points(1))
-                .frame(width: zoom.points(24), height: zoom.points(TrendTimeAxis.rowHeight), alignment: .trailing)
-                .contentShape(Rectangle())
+            TrendChartControlLabel(symbol: "slider.horizontal.3")
         }
         .menuStyle(.button)
-        .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .controlSize(zoom.smallControl)
-        .fixedSize()
-        .opacity(hovering || editing || contrast == .increased ? 1 : 0.5)
-        .onHover { hovering = $0 }
+        .modifier(TrendChartControlStyle(active: editing))
         .accessibilityIdentifier("trend-axis-range")
         .accessibilityLabel(title)
         .accessibilityValue(kind.label(initialMB, language: language))

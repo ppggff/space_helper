@@ -374,6 +374,16 @@ final class IndexViewModel {
     private var lastAutomaticLocalCalibration = Date.distantPast
     private var activity: SpaceActivity?
     private var analysisCache = AnalysisCache()
+    @ObservationIgnored private var historicalAnalyses: [UUID: HistoricalAnalysisEntry] = [:]
+    @ObservationIgnored private var historicalAnalysisOrder: [UUID] = []
+
+    private struct HistoricalAnalysisEntry: Sendable {
+        let directory: String
+        let generation: UInt64
+        let historyGeneration: UInt64
+        let snapshot: HistoricalAnalysisSnapshot
+        let sizes: [String: Int64]
+    }
     private var changeMetricsTask: Task<Void, Never>?
     private(set) var lastReportDate: Date?
     private(set) var activitySources: [String: Int64] = [:]
@@ -1753,12 +1763,12 @@ final class IndexViewModel {
         activity?.trendHistoryStart(now: stoppedAt ?? now) ?? remoteEarliest
     }
 
-    func chartHistory(now: Date) async -> ActivityTrendHistory? {
+    func chartHistory(now: Date, directory path: String? = nil) async -> ActivityTrendHistory? {
+        let directory = path ?? currentDirectoryPath
         if let id = connectedID {
-            return try? await DailyConnection.send(.init(op: .chart, id: id, directory: currentDirectoryPath)).chart
+            return try? await DailyConnection.send(.init(op: .chart, id: id, directory: directory)).chart
         }
         guard let activity else { return nil }
-        let directory = currentDirectoryPath
         let referenceDate = stoppedAt ?? now
         let job = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled else { return nil as ActivityTrendHistory? }
@@ -1889,6 +1899,8 @@ final class IndexViewModel {
         let current = historyURL ?? snapshotURLOverride.map(ChangeHistoryStore.activityURL(for:))
         let legacy = legacyHistoryURL ?? snapshotURLOverride.map(ChangeHistoryStore.legacyURL(for:))
         analysisCache = AnalysisCache()
+        historicalAnalyses.removeAll()
+        historicalAnalysisOrder.removeAll()
         let now = Date()
         // Fence outstanding saves first. No I/O or index-queue wait on the
         // main actor, and any newly captured archive follows the deletion.
@@ -3953,12 +3965,27 @@ extension IndexViewModel {
     }
 
     func analysisPage(directory: String, interval: TimeInterval?, threshold: RapidChangeThreshold,
-                      options: AnalysisOptions, samples: [RestrictedRoot: TreeSize]? = nil) async throws -> DirectoryAnalysis {
+                      options: AnalysisOptions, samples: [RestrictedRoot: TreeSize]? = nil,
+                      snapshotID: UUID? = nil) async throws -> DirectoryAnalysis {
         if let id = connectedID {
             let reply = try await DailyConnection.send(.init(op: .rapid, id: id, directory: directory, interval: interval,
+                analysisSnapshot: snapshotID,
                 rapidMinimumMB: threshold.rawValue, rapidDirection: .all, analysisOptions: options))
-            guard reply.root == rootPath, let page = reply.analysis else { throw ServiceFailure.busy }
+            guard reply.root == rootPath, let page = reply.analysis,
+                  snapshotID == nil || page.timeline != nil else { throw ServiceFailure.busy }
             return page
+        }
+        if let snapshotID {
+            guard let entry = historicalAnalyses[snapshotID], entry.directory == directory,
+                  entry.generation == generation, entry.historyGeneration == historyGeneration else { throw ServiceFailure.busy }
+            let work = Task.detached(priority: .userInitiated) {
+                var page = try entry.snapshot.analysis(minimum: threshold.bytes, options: options)
+                for index in page.rows.indices where page.rows[index].kind == .folder {
+                    page.rows[index].allocated = entry.sizes[page.rows[index].path]
+                }
+                return page
+            }
+            return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
         }
         guard let controller, let activity else { throw ServiceFailure.busy }
         let now = stoppedAt ?? Date()
@@ -3984,6 +4011,57 @@ extension IndexViewModel {
             return result
         }
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+    }
+
+    func historicalDirectory(directory: String, at: Date, through: Date? = nil) async throws -> HistoricalDirectoryPage {
+        if let id = connectedID {
+            let reply = try await DailyConnection.send(.init(op: .historicalDirectory, id: id, directory: directory,
+                                                             from: at, through: through))
+            guard reply.root == rootPath, let page = reply.historicalDirectory else { throw ServiceFailure.busy }
+            guard page.analysisID != nil else { throw ServiceFailure.incompatible }
+            return page
+        }
+        guard let controller, let activity, !controller.hasInitialPreview else { throw ServiceFailure.busy }
+        let stoppedAt = self.stoppedAt
+        let generation = self.generation
+        let historyGeneration = self.historyGeneration
+        let work = Task.detached(priority: .userInitiated) {
+            let (read, sizes, issues) = controller.withPresentationStore { store in
+                (activity.timelineRead(now: stoppedAt ?? Date()),
+                 store.historicalDirectorySizes(at: directory), Set(store.uncoveredPaths(under: directory)))
+            }
+            try Task.checkCancellation()
+            let history: TimelineHistory
+            let changes: TimelineHistory
+            if let through {
+                changes = read.history(from: at, through: through)
+                let rollback = read.history(from: changes.end ?? .distantFuture, through: nil)
+                history = rollback.start == changes.end ? rollback : read.history(from: .distantFuture, through: nil)
+            } else {
+                history = read.history(from: at, through: nil)
+                let start = history.start ?? .distantFuture
+                changes = read.history(from: start, through: start + Double(history.pointResolution ?? 1))
+            }
+            var page = try history.distribution(directory: directory, sizes: sizes, indexIssues: issues)
+            let snapshot = try changes.analysisSnapshot(directory: directory)
+            page.change = snapshot.summary
+            return (page, snapshot)
+        }
+        var (page, snapshot) = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        try Task.checkCancellation()
+        guard generation == self.generation, historyGeneration == self.historyGeneration else { throw ServiceFailure.busy }
+        let id = UUID()
+        let sizes = Dictionary(uniqueKeysWithValues: page.children.compactMap { row in
+            row.estimatedBytes.map { (row.path, $0) }
+        })
+        historicalAnalyses[id] = HistoricalAnalysisEntry(directory: directory, generation: generation,
+                                                       historyGeneration: historyGeneration, snapshot: snapshot, sizes: sizes)
+        historicalAnalysisOrder.append(id)
+        if historicalAnalysisOrder.count > 4 {
+            historicalAnalyses.removeValue(forKey: historicalAnalysisOrder.removeFirst())
+        }
+        page.analysisID = id
+        return page
     }
 
     // Only the visible Rapid Changes panel asks for this result. The regular

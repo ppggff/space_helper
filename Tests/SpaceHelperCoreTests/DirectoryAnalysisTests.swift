@@ -161,6 +161,172 @@ final class DirectoryAnalysisTests: XCTestCase {
         }
     }
 
+    func testTimelineRangeUsesCompleteBucketsAndExpandsRetainedFiles() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        history.record(["/r/Folder/excluded": 80], source: .live, now: start + 59)
+        history.record(["/r/Folder/a": 30], source: .live, now: start + 65)
+        history.record(["/r/Folder/a": -5, "/r/Folder/b": -10], source: .live, now: start + 120)
+        history.record(["/r/Folder/excluded": -80], source: .live, now: start + 181)
+
+        var options = AnalysisOptions()
+        options.expansion = .top
+        let cache = AnalysisCache()
+        func page(_ range: ClosedRange<Date>) throws -> DirectoryAnalysis {
+            try history.analysis(directory: "/r", interval: nil, now: start + 280, minimum: 0,
+                                 options: options, cache: cache, reuse: true, range: range)
+        }
+        let range = (start + 58)...(start + 185)
+        let closed = try page(range)
+        let folder = try XCTUnwrap(closed.rows.first)
+        XCTAssertEqual(folder.path, "/r/Folder")
+        XCTAssertEqual(folder.expanded, false)
+        XCTAssertEqual(closed.timeline?.from, start + 60)
+        XCTAssertEqual(closed.timeline?.through, start + 180)
+        XCTAssertEqual(closed.net, 15)
+
+        options.toggled = [folder.id]
+        let expanded = try page(range)
+        XCTAssertEqual(expanded.rows.filter { $0.kind == .file }.map(\.delta), [25, -10])
+        try verify(expanded, expected: 15)
+        XCTAssertEqual(try page((start + 180)...(start + 240)).net, -80)
+    }
+
+    func testShortTimelineSelectionAndHistoricalPointUseSecondsWithoutIncludingTheRightEdge() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        for (second, size) in [(4, 5), (5, 20), (9, -3), (10, 40), (45, 10)] {
+            history.record(["/r/a/file": Int64(size)], source: .live, now: start + Double(second))
+        }
+        let page = try history.analysis(directory: "/r", interval: nil, now: start + 45, minimum: 0,
+                                        options: .init(), range: (start + 5)...(start + 10))
+        XCTAssertEqual(page.net, 17)
+        XCTAssertEqual(page.timeline?.from, start + 5)
+        XCTAssertEqual(page.timeline?.through, start + 10)
+
+        let point = history.timelineHistory(from: start + 10.8, through: nil, now: start + 45)
+        let sizes: [String: Int64] = ["/r": 172, "/r/a": 172]
+        let result = try point.distribution(directory: "/r", sizes: sizes, indexIssues: [])
+        XCTAssertEqual(result.at, start + 10)
+        XCTAssertEqual(point.pointResolution, 1)
+        XCTAssertEqual(result.directory.estimatedBytes, 122)
+        XCTAssertEqual(result.children.first?.estimatedBytes, 122)
+        let selected = try history.timelineHistory(from: start + 10, through: start + 11, now: start + 45)
+            .changes(in: "/r")
+        XCTAssertEqual(selected.net, 40)
+        XCTAssertEqual(selected.children["/r/a"], 40)
+        XCTAssertEqual(try point.distribution(directory: "/r", sizes: sizes, indexIssues: ["/r/a"])
+            .children.first?.estimatedBytes, nil)
+    }
+
+    func testArchivedTimelineRoundsOldPointsAndRejectsMissingCoverage() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        history.record(["/r/a/first": 8], source: .live, now: start + 300)
+        history.record(["/r/a/second": 12], source: .live, now: start + 3700)
+        let now = start + 2 * 86400
+        let archive = history.archive(scope: [], eventID: 0, records: 0, allocated: 0, now: now)
+        let saved = try JSONDecoder().decode(ActivityArchive.self, from: JSONEncoder().encode(archive))
+        let restored = SpaceActivity(root: "/r", now: now)
+        XCTAssertEqual(restored.restore(saved, scope: [], eventID: 0, records: 0, allocated: 0), .exact)
+
+        let range = try restored.analysis(directory: "/r", interval: nil, now: now, minimum: 0,
+            options: .init(), range: (start + 2)...(start + 7201))
+        XCTAssertEqual(range.timeline?.from, start + 3600)
+        XCTAssertEqual(range.timeline?.through, start + 7200)
+        XCTAssertEqual(range.net, 12)
+        let sizes: [String: Int64] = ["/r": 100, "/r/a": 100]
+        let point = restored.timelineHistory(from: start + 3690, through: nil, now: now)
+        XCTAssertEqual(try point.distribution(directory: "/r", sizes: sizes, indexIssues: []).directory.estimatedBytes, 88)
+
+        restored.markHistoryUnavailable(since: start + 4000)
+        let interrupted = restored.timelineHistory(from: start + 3690, through: nil, now: now)
+        XCTAssertNil(try interrupted.distribution(directory: "/r", sizes: sizes, indexIssues: []).directory.estimatedBytes)
+
+        var pruned = saved
+        pruned.hours.removeValue(forKey: Int(start.timeIntervalSince1970) / 3600)
+        let wider = SpaceActivity(root: "/r", now: now)
+        wider.restore(pruned, scope: [], eventID: 0, records: 0, allocated: 0)
+        XCTAssertNil(wider.timelineHistory(from: start + 100, through: nil, now: now).start)
+    }
+
+    func testFoldedAndLegacyHistoryMarksMissingDetailsWithoutInventingFilesOrSizes() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        history.record(["/r/a/hidden": 20, "/r/b/retained": 10], source: .live, now: start + 10)
+        history.record(["/r/a": -20], source: .live, limited: true, now: start + 15, owners: ["/r/a"])
+        history.setIssues(["/r/b/private"], now: start + 15)
+        let range = try history.analysis(directory: "/r", interval: nil, now: start + 35, minimum: 0,
+            options: .init(), range: start...(start + 30))
+        XCTAssertEqual(range.timeline?.incomplete, true)
+        XCTAssertEqual(range.rows.filter { $0.kind == .file }.map(\.path), ["/r/b/retained"])
+        let summary = try history.timelineHistory(from: start, through: start + 30, now: start + 35).changes(in: "/r")
+        XCTAssertEqual(summary.net, range.net)
+        XCTAssertTrue(summary.coverage.incomplete)
+        XCTAssertEqual(summary.children["/r/b"], 10)
+        XCTAssertEqual(summary.children["/r/a"], 0)
+        XCTAssertTrue(summary.unknownChildren.contains("/r/a"))
+        XCTAssertTrue(summary.unknownChildren.contains("/r/b"))
+        XCTAssertTrue(range.rows.contains { $0.kind == .unknown && $0.path == "/r/a" && $0.delta == 0 })
+        let foldedPoint = history.timelineHistory(from: start, through: nil, now: start + 35)
+        let foldedResult = try foldedPoint.distribution(directory: "/r", sizes: ["/r": 50, "/r/a": 25, "/r/b": 25],
+                                                        indexIssues: [])
+        let foldedFolder = try XCTUnwrap(foldedResult.children.first { $0.path == "/r/a" })
+        XCTAssertEqual(foldedFolder.estimatedBytes, 25)
+        XCTAssertTrue(foldedFolder.detailsMissing)
+
+        let legacy = SpaceActivity(root: "/r", now: start + 7200)
+        legacy.importLegacy(path: "/r/a", delta: 42, date: start)
+        let point = legacy.timelineHistory(from: start + 10, through: nil, now: start + 7200)
+        let result = try point.distribution(directory: "/r", sizes: ["/r": 100, "/r/a": 100], indexIssues: [])
+        XCTAssertNotNil(result.at)
+        XCTAssertNil(result.directory.estimatedBytes)
+        XCTAssertTrue(result.children.allSatisfy(\.detailsMissing))
+        let migrated = try legacy.analysis(directory: "/r", interval: nil, now: start + 7200, minimum: 0,
+            options: .init(), range: start...(start + 3600))
+        XCTAssertFalse(migrated.rows.contains { $0.kind == .file })
+        XCTAssertEqual(migrated.timeline?.limited, true)
+    }
+
+    func testLegacyHourCannotBeReadAsEmptyMinutesEvenAfterModernPostings() throws {
+        let hour = Date(timeIntervalSince1970: 1_800_000_000)
+        let start = hour + 3_620
+        let history = SpaceActivity(root: "/r", now: start)
+        history.importLegacy(path: "/r", delta: 40, date: hour + 3_540)
+        history.importLegacy(path: "/r/a", delta: 40, date: hour + 3_540)
+        history.record(["/r/a/retained": 9], source: .live, now: hour + 3_550)
+        let now = start + 30
+
+        let slice = history.timelineHistory(from: hour + 3_540, through: hour + 3_600, now: now)
+        XCTAssertNil(slice.start)
+        XCTAssertTrue(try slice.changes(in: "/r").coverage.incomplete)
+
+        let point = history.timelineHistory(from: hour + 3_540, through: nil, now: now)
+        let size = try point.distribution(directory: "/r", sizes: ["/r": 100, "/r/a": 100], indexIssues: [])
+        XCTAssertNil(size.directory.estimatedBytes)
+        XCTAssertTrue(size.directory.detailsMissing)
+
+        let mixedRange = history.timelineHistory(from: hour + 3_540, through: start + 15, now: now)
+        XCTAssertTrue(try mixedRange.changes(in: "/r").coverage.incomplete)
+    }
+
+    func testHistoricalSnapshotKeepsObservedSiblingAndPinnedNet() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        history.record(["/r/folded": 20], source: .live, limited: true, now: start + 5, owners: ["/r/folded"])
+        history.record(["/r/known/file": -7], source: .live, now: start + 8)
+        let read = history.timelineRead(now: start + 30)
+        history.record(["/r/known/file": 12], source: .live, now: start + 10)
+        let snapshot = try read.history(from: start, through: start + 15).analysisSnapshot(directory: "/r")
+        let summary = snapshot.summary
+        let tree = try snapshot.analysis(minimum: 0, options: .init())
+        XCTAssertEqual(tree.net, 13)
+        XCTAssertEqual(summary.net, tree.net)
+        XCTAssertEqual(summary.children, ["/r/folded": 20, "/r/known": -7])
+        XCTAssertEqual(summary.unknownChildren, ["/r/folded"])
+        XCTAssertTrue(tree.rows.contains { $0.path == "/r/known/file" && $0.delta == -7 })
+    }
+
     func testExactAnalysisCacheUpdatesWhenBucketExpiresWithoutNewWrites() throws {
         let history = SpaceActivity(root: "/r", now: now)
         history.record(["/r/a/first": 40], source: .live, now: now)

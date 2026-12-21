@@ -19,9 +19,19 @@ struct ActivityPathRow: View {
     var selected = false
     var usesFileList = false
     var changeWidth: CGFloat = 90
+    var isHistoricalDirectory: Bool?
 
     var body: some View {
-        activityRow.pathContextMenu(path, detail: spaceDetail, canReveal: canReveal)
+        if let isHistoricalDirectory {
+            if isHistoricalDirectory {
+                Button { if startsBrowseClick() { openDirectory(path) } } label: { row(icon: "chevron.right") }
+                    .buttonStyle(BrowseButtonStyle())
+            } else {
+                row()
+            }
+        } else {
+            activityRow.pathContextMenu(path, detail: spaceDetail, canReveal: canReveal)
+        }
     }
 
     private var spaceDetail: PathSpaceDetail? {

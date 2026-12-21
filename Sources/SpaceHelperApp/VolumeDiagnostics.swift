@@ -101,6 +101,14 @@ final class VolumeDiagnostics: @unchecked Sendable {
         }
     }
 
+    func historicalReport(from: Date, through: Date?) async -> VolumeCapacityReport? {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(returning: history?.historicalReport(from: from, through: through))
+            }
+        }
+    }
+
     func clear() throws {
         try queue.sync {
             recordingGeneration &+= 1

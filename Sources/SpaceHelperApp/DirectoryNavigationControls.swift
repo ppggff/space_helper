@@ -5,12 +5,27 @@ import SwiftUI
 struct DirectoryNavigationButtons: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    let model: IndexViewModel
+    let canGoBack: Bool
+    let canGoForward: Bool
+    let goBack: () -> Void
+    let goForward: () -> Void
+
+    init(model: IndexViewModel) {
+        self.init(canGoBack: model.canGoBack, canGoForward: model.canGoForward, goBack: model.goBack,
+                  goForward: model.goForward)
+    }
+
+    init(canGoBack: Bool, canGoForward: Bool, goBack: @escaping () -> Void, goForward: @escaping () -> Void) {
+        self.canGoBack = canGoBack
+        self.canGoForward = canGoForward
+        self.goBack = goBack
+        self.goForward = goForward
+    }
 
     var body: some View {
         HStack(spacing: zoom.points(2)) {
-            button("后退", icon: "chevron.left", enabled: model.canGoBack, action: model.goBack)
-            button("前进", icon: "chevron.right", enabled: model.canGoForward, action: model.goForward)
+            button("后退", icon: "chevron.left", enabled: canGoBack, action: goBack)
+            button("前进", icon: "chevron.right", enabled: canGoForward, action: goForward)
         }
         .controlSize(zoom.miniControl)
         .fixedSize()

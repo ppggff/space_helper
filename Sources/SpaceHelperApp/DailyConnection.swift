@@ -12,9 +12,9 @@ import SpaceHelperProtocol
 
 struct DailyRequest: Codable, Sendable {
     enum Operation: String, Codable {
-        case probe, synchronize, page, directoryCount, chart, activity, rapid, paths, coverage, calibrate, clear, probes, drain, capacity, clearDiagnostics
+        case probe, synchronize, page, directoryCount, chart, activity, rapid, historicalDirectory, paths, coverage, calibrate, clear, probes, drain, capacity, clearDiagnostics
 
-        var supportsCancellation: Bool { self == .page || self == .rapid || self == .activity }
+        var supportsCancellation: Bool { self == .page || self == .rapid || self == .activity || self == .historicalDirectory }
     }
     var version = 1
     var op: Operation
@@ -33,6 +33,8 @@ struct DailyRequest: Codable, Sendable {
     var knownSupplements: [RestrictedRoot: TreeSize]?
     var from: Date?
     var through: Date?
+    var historicalCapacityReport: Bool?
+    var analysisSnapshot: UUID?
     var rapidMinimumMB: Int?
     var rapidDirection: RapidChangeDirection?
     var rapidDepth: RapidDepth?
@@ -48,6 +50,7 @@ struct DailyResponse: Codable, Sendable {
     var error: String?
     var granted = false
     var supportsDirectoryQueries: Bool?
+    var supportsTimelineSnapshots: Bool?
     var supportsQueryCancellation: Bool?
     var session: UUID?
     var root: String?
@@ -64,6 +67,7 @@ struct DailyResponse: Codable, Sendable {
     var changedPaths: Set<String>?
     var rapid: RapidChangePage?
     var analysis: DirectoryAnalysis?
+    var historicalDirectory: HistoricalDirectoryPage?
     var uncovered: [String] = []
     var history: ActivityReport?
     var earliest: Date?
@@ -77,6 +81,7 @@ struct DailyResponse: Codable, Sendable {
     var primaryCapacity: DailyCapacity?
     var otherCapacity: [UUID: DailyCapacity]?
     var volumeTrend: VolumeCapacityTrend?
+    var volumeReport: VolumeCapacityReport?
     var supplements: [RestrictedRoot: TreeSize]?
     var restrictedCandidates: Set<RestrictedRoot>?
     var restrictedFailures: [RestrictedRoot: RestrictedFailure]?
@@ -302,16 +307,15 @@ enum DailyConnection {
                 return
             }
             var result = try await probeWithRetry()
-            // Old V1 agents understand probe and drain, but cannot decode
-            // directoryCount or rapid. Never attach the new UI to one.
-            if result.granted, result.supportsDirectoryQueries != true {
+            // Drain agents that cannot serve the dashboard query protocol.
+            if result.granted, result.supportsDirectoryQueries != true || result.supportsTimelineSnapshots != true {
                 guard job.status == .enabled else { throw ServiceFailure.disconnected }
                 try await stopAgent(directory: AppEntry.settingsURL.deletingLastPathComponent())
                 guard job.status == .notRegistered || job.status == .notFound else { throw ServiceFailure.incompatible }
                 try job.register()
                 guard job.status == .enabled else { throw ServiceFailure.disconnected }
                 result = try await probeWithRetry()
-                guard result.supportsDirectoryQueries == true else { throw ServiceFailure.incompatible }
+                guard result.supportsDirectoryQueries == true, result.supportsTimelineSnapshots == true else { throw ServiceFailure.incompatible }
             }
             guard result.granted else {
                 launchNote = "后台进程未通过磁盘访问检查，已保留原监控方式。"

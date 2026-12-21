@@ -7,14 +7,18 @@ struct DiskAvailabilityMetric: View {
     let interval: ChangeInterval
     let availableCapacity: Int64
     let totalCapacity: Int64
+    var historical = false
+    var historicalReport: VolumeCapacityReport?
 
     var body: some View {
-        let report = history.reports[interval]
-        let available = report?.latest.available ?? availableCapacity
-        let capacity = report?.latest.capacity ?? totalCapacity
+        let report = historical ? historicalReport : history.reports[interval]
+        let available = report?.latest.available ?? (historical ? 0 : availableCapacity)
+        let capacity = report?.latest.capacity ?? (historical ? 0 : totalCapacity)
         let used = max(0, capacity - available)
         let percent = capacity > 0 ? UIFormat.percent(Double(used) / Double(capacity)) : nil
-        let period = language.text(interval.label)
+        let period = historical ? report.map {
+            $0.latest.date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: language.locale))
+        } ?? "" : language.text(interval.label)
         let delta = report?.availableChange
         let amount = delta.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) }
         let coverage = delta == nil ? language.text("历史不足")
@@ -45,15 +49,19 @@ struct DiskMetrics: View {
     let availableCapacity: Int64
     let totalCapacity: Int64
     let mounted: Bool
+    var historical = false
+    var historicalReport: VolumeCapacityReport?
 
     var body: some View {
-        let report = history.reports[interval]
-        let available = report?.latest.available ?? availableCapacity
-        let capacity = report?.latest.capacity ?? totalCapacity
+        let report = historical ? historicalReport : history.reports[interval]
+        let available = report?.latest.available ?? (historical ? 0 : availableCapacity)
+        let capacity = report?.latest.capacity ?? (historical ? 0 : totalCapacity)
         let used = max(0, capacity - available)
-        let valid = mounted && capacity > 0
+        let valid = (historical || mounted) && capacity > 0
         let percent = valid ? UIFormat.percent(Double(used) / Double(capacity)) : nil
-        let period = language.text(interval.label)
+        let period = historical ? report.map {
+            $0.latest.date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: language.locale))
+        } : language.text(interval.label)
         let delta = report?.occupiedChange
         let amount = delta.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) }
         let coverage = delta == nil ? language.text("历史不足")
@@ -61,8 +69,8 @@ struct DiskMetrics: View {
         HStack(spacing: zoom.points(7)) {
             MetricView(title: language.text("磁盘已用"), value: valid ? language.bytes(used) : "—",
                        detail: percent.map { language.text("已用 \($0)") } ?? "")
-            MetricView(title: language.text("磁盘可用"), value: valid ? language.bytes(available) : "—",
-                       detail: mounted ? "" : language.text("磁盘未挂载"))
+            MetricView(title: language.text("磁盘可用"), value: valid || historical && report != nil ? language.bytes(available) : "—",
+                       detail: historical || mounted ? "" : language.text("磁盘未挂载"))
             MetricView(title: language.text("磁盘总容量"), value: valid ? language.bytes(capacity) : "—", detail: "")
             MetricView(title: language.text("已用空间变化"), value: amount ?? "—",
                        detail: [period, coverage].compactMap { $0 }.joined(separator: " · "),
@@ -246,9 +254,11 @@ struct VolumeUsageSection: View {
     let history: VolumeHistoryModel
     let plotHeight: CGFloat
     let initialMB: Binding<Int>?
+    var clearInspection: (() -> Void)?
 
     var body: some View {
-        VolumeUsagePlot(report: report, history: history, plotHeight: plotHeight, initialMB: initialMB) {
+        VolumeUsagePlot(report: report, history: history, plotHeight: plotHeight, initialMB: initialMB,
+                        clearInspection: clearInspection) {
             summary
         }
         .id(ObjectIdentifier(history))
@@ -330,6 +340,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
     let history: VolumeHistoryModel
     let plotHeight: CGFloat
     let initialMB: Binding<Int>?
+    var clearInspection: (() -> Void)?
     @ViewBuilder var summary: () -> Summary
     @State private var viewport = TrendViewport()
     @State private var historicalTrend: VolumeCapacityTrend?
@@ -353,7 +364,7 @@ private struct VolumeUsagePlot<Summary: View>: View {
         let scale = VolumeUsageScale(minimum: minimum, maximum: maximum)
         TrendChartFrame(viewport: $viewport, live: live, earliest: earliest, height: plotHeight,
                         values: Double(minimum)...Double(maximum), kind: .disk,
-                        initialMB: initialMB, summary: summary) { axis in
+                        initialMB: initialMB, clearInspection: clearInspection, summary: summary) { axis in
             chart(displayed, isLoading: loading, scale: scale, axis: axis)
         }
         .task(id: request) {

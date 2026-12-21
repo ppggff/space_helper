@@ -67,7 +67,11 @@ final class DailyVolumes {
 
     func read(_ request: DailyRequest) async throws -> DailyResponse {
         var result = DailyResponse()
-        if let start = request.from, let end = request.through {
+        if request.historicalCapacityReport == true {
+            guard let from = request.from, request.through.map({ $0 >= from && $0.timeIntervalSince(from) <= 93 * 86400 }) ?? true
+            else { throw POSIXError(.EINVAL) }
+            result.volumeReport = await sources[request.id ?? startup]?.sampler.historicalReport(from: from, through: request.through)
+        } else if let start = request.from, let end = request.through {
             guard start <= end, end.timeIntervalSince(start) <= 93 * 86400 else { throw POSIXError(.EINVAL) }
             result.volumeTrend = await sources[request.id ?? startup]?.sampler.trend(in: start...end)
         } else {

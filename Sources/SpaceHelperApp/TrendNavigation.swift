@@ -47,15 +47,40 @@ struct TrendNavigation: View {
     @Binding var viewport: TrendViewport
     let live: ClosedRange<Date>
     let earliest: Date
+    var rangeMode: Binding<Bool>?
+    var hasSelectedRange = false
+    var clearInspection: (() -> Void)?
 
     var body: some View {
         HStack(spacing: zoom.points(5)) {
+            if let rangeMode {
+                let title = language.text("框选时段")
+                let selecting = rangeMode.wrappedValue
+                iconButton("arrow.left.and.right") { rangeMode.wrappedValue.toggle() }
+                    .background {
+                        if selecting || hasSelectedRange {
+                            RoundedRectangle(cornerRadius: zoom.points(3))
+                                .fill(.primary.opacity(selecting ? 0.12 : 0.06))
+                        }
+                    }
+                    .accessibilityAddTraits(selecting || hasSelectedRange ? .isSelected : [])
+                    .accessibilityIdentifier("timeline-select-range")
+                    .accessibilityLabel(title)
+                    .accessibilityValue(language.text(selecting ? "正在框选" : hasSelectedRange ? "已选中时段" : "已关闭"))
+                    .help(language.text(selecting ? "沿时间轴向左或向右拖动，再点一次取消框选。"
+                        : hasSelectedRange ? "重新框选时段" : "开启后沿时间轴拖动选择时段。关闭后点按趋势图查看当时的目录占用。"))
+            }
             zoomButton("缩短时间范围", icon: "plus", factor: 2)
             zoomButton("扩大时间范围", icon: "minus", factor: 0.5)
-            if viewport.historical != nil {
-                Button(language.text("回到实时")) { viewport.reset() }
-                    .buttonStyle(PanelLinkStyle())
-                    .accessibilityIdentifier("trend-back-to-live")
+            if viewport.historical != nil || clearInspection != nil {
+                TrendBackToLiveButton {
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        viewport.reset()
+                        clearInspection?()
+                    }
+                }
             }
         }
         .font(zoom.caption2)
@@ -66,15 +91,30 @@ struct TrendNavigation: View {
         let label = language.text(title)
         var next = viewport
         next.zoom(by: factor, anchor: 0.5, live: live, earliest: earliest)
-        return Button {
+        return iconButton(icon) {
             viewport.zoom(by: factor, anchor: 0.5, live: live, earliest: earliest)
-        } label: {
-            Image(systemName: icon).frame(width: zoom.points(16), height: zoom.points(14)).contentShape(Rectangle())
         }
-        .buttonStyle(.borderless)
         .disabled(next.historical == viewport.historical)
         .help(label)
         .accessibilityLabel(label)
+    }
+
+    private func iconButton(_ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).frame(width: zoom.points(16), height: zoom.points(14)).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+    }
+}
+
+struct TrendBackToLiveButton: View {
+    @Environment(\.interfaceLanguage) private var language
+    let action: () -> Void
+
+    var body: some View {
+        Button(language.text("回到实时"), action: action)
+            .buttonStyle(PanelLinkStyle())
+            .accessibilityIdentifier("trend-back-to-live")
     }
 }
 
@@ -87,6 +127,10 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
     let values: ClosedRange<Double>
     let kind: TrendAxisRange
     let initialMB: Binding<Int>?
+    var allowsDragPan = true
+    var rangeMode: Binding<Bool>? = nil
+    var hasSelectedRange = false
+    var clearInspection: (() -> Void)?
     @State private var liveAxis: TrendAxis?
     @ViewBuilder var summary: () -> Summary
     @ViewBuilder var plot: (TrendAxis?) -> Plot
@@ -102,17 +146,19 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
             HStack(alignment: .top, spacing: zoom.points(6)) {
                 summary()
                     .frame(maxWidth: .infinity, alignment: .leading)
-                TrendNavigation(viewport: $viewport, live: live, earliest: earliest)
+                TrendNavigation(viewport: $viewport, live: live, earliest: earliest,
+                                rangeMode: rangeMode, hasSelectedRange: hasSelectedRange, clearInspection: clearInspection)
             }
             HStack(spacing: 0) {
                 if let initialMB {
                     TrendAxisMenu(kind: kind, initialMB: initialMB)
-                        .frame(width: zoom.points(TrendAxis.gutterWidth), alignment: .trailing)
-                        .frame(maxHeight: .infinity, alignment: .bottom)
-                        .padding(.trailing, zoom.points(TrendAxis.labelGap))
+                    .frame(width: zoom.points(TrendAxis.gutterWidth), alignment: .trailing)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                    .padding(.trailing, zoom.points(TrendAxis.labelGap))
                 }
                 plot(axis)
-                    .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest))
+                    .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest,
+                                                    allowsDragPan: allowsDragPan))
             }
             .frame(height: height)
         }
@@ -234,6 +280,7 @@ struct TrendChartInteraction: ViewModifier {
     @Binding var viewport: TrendViewport
     let live: ClosedRange<Date>
     let earliest: Date
+    var allowsDragPan = true
     @State private var previousMagnification: CGFloat = 1
     @State private var previousTranslation: CGFloat = 0
 
@@ -258,7 +305,7 @@ struct TrendChartInteraction: ViewModifier {
                         previousTranslation = value.translation.width
                         viewport.pan(delta / plotWidth, live: live, earliest: earliest)
                     }
-                    .onEnded { _ in previousTranslation = 0 })
+                    .onEnded { _ in previousTranslation = 0 }, including: allowsDragPan ? .all : .subviews)
                 .background(TrendChartGestureRegion { delta in
                     viewport.pan(delta / plotWidth, live: live, earliest: earliest)
                 })

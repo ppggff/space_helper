@@ -18,6 +18,7 @@ struct ActivityBoundaries: Codable, Sendable {
     private var cache = SplitCache()
     private var pending: [Int: ActivityBucket] = [:]
     private var unavailableHours: Set<Int>?
+    var invalidatedHours: Set<Int> { unavailableHours ?? [] }
     private var firstCompleteHour = Int.min
     private enum CodingKeys: CodingKey { case closed, unavailableHours }
 

@@ -47,6 +47,37 @@ struct ContentView: View {
     @State private var pendingSettings: MonitoringSettingsTarget?
     @State private var issueDetail: ScanIssueCategory?
     @State private var probeLocation: MonitorLocation?
+    @State private var timelineSelection: TimelineSelection?
+    @State private var timelineDirectory = TimelineDirectoryNavigation()
+    @State private var timelineMode: DirectoryTableMode?
+    @State private var analysisSettings = AnalysisOptions()
+    @State private var timelineResult: TimelinePresentation?
+
+    private struct TimelineRequest: Equatable {
+        let selection: TimelineSelection
+        let directory: String
+        let identity: [String]
+    }
+
+    private struct TimelinePresentation {
+        let request: TimelineRequest
+        let page: HistoricalDirectoryPage?
+        let diskReport: VolumeCapacityReport?
+        let trend: ActivityTrendHistory?
+        let analysis: HistoricalAnalysisPresentation?
+    }
+
+    private var timelineRequest: TimelineRequest? {
+        timelineSelection.map {
+            TimelineRequest(selection: $0, directory: timelineDirectory.path ?? model.currentDirectoryPath, identity: model.trendIdentity)
+        }
+    }
+
+    private var timelinePresentation: TimelinePresentation? {
+        guard let timelineResult, timelineSelection != nil,
+              timelineResult.request.identity == model.trendIdentity else { return nil }
+        return timelineResult
+    }
 
     var body: some View {
         VStack(spacing: zoom.points(8)) {
@@ -64,9 +95,12 @@ struct ContentView: View {
                 if catalog.selectedLocation.isDisk {
                     DiskMetrics(history: catalog.selectedVolumeHistory, interval: model.changeInterval,
                                 availableCapacity: model.availableCapacity, totalCapacity: model.totalCapacity,
-                                mounted: catalog.selectedLocation.isMounted)
+                                mounted: catalog.selectedLocation.isMounted,
+                                historical: timelinePresentation != nil, historicalReport: timelinePresentation?.diskReport)
                 } else {
-                    DirectoryMetrics(model: model, history: catalog.selectedVolumeHistory)
+                    DirectoryMetrics(model: model, history: catalog.selectedVolumeHistory,
+                                     selection: timelinePresentation?.request.selection, timelinePage: timelinePresentation?.page,
+                                     timelineDiskReport: timelinePresentation?.diskReport)
                 }
                 dashboard
             } else {
@@ -84,7 +118,31 @@ struct ContentView: View {
                 return await Self.confirmOpen(path, count: count, language: catalog.interfaceLanguage)
             }
         }
-        .onChange(of: model.query) { model.refresh() }
+        .onChange(of: model.query) {
+            timelineSelection = nil
+            model.refresh()
+        }
+        .onChange(of: model.trendIdentity) { timelineSelection = nil }
+        .onChange(of: timelineSelection) {
+            if timelineSelection == nil {
+                timelineDirectory = TimelineDirectoryNavigation()
+                timelineMode = nil
+            }
+        }
+        .task(id: timelineRequest) {
+            guard let request = timelineRequest else { timelineResult = nil; return }
+            async let trend = loadTimelineTrend(request)
+            let page = catalog.selectedLocation.isDisk ? nil : await loadTimelinePage(request)
+            async let diskReport = loadTimelineDiskReport(request, page: page)
+            async let analysis = loadTimelineAnalysis(request, page: page)
+            let result = await TimelinePresentation(request: request, page: page, diskReport: diskReport, trend: trend,
+                                                    analysis: analysis)
+            if !Task.isCancelled, timelineRequest == request {
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { timelineResult = result }
+            }
+        }
         .onChange(of: model.fuzzySearch) { if !model.query.isEmpty { model.refresh() } }
         .onChange(of: model.searchScope) { if !model.query.isEmpty { model.refresh() } }
         .sheet(item: $issueDetail, onDismiss: {
@@ -102,6 +160,47 @@ struct ContentView: View {
                 AllocationProbeList(location: location, model: model, probes: catalog.allocationProbes).scaleAppSheet()
             }
         }
+    }
+
+    private func loadTimelinePage(_ request: TimelineRequest) async -> HistoricalDirectoryPage? {
+        switch request.selection {
+        case .point(let at):
+            return try? await model.historicalDirectory(directory: request.directory, at: at)
+        case .range(let range):
+            return try? await model.historicalDirectory(directory: request.directory, at: range.lowerBound,
+                                                        through: range.upperBound)
+        }
+    }
+
+    private func loadTimelineAnalysis(_ request: TimelineRequest, page: HistoricalDirectoryPage?) async -> HistoricalAnalysisPresentation? {
+        guard let id = page?.analysisID else { return nil }
+        let filters = DirectoryAnalysisFilters(settings: analysisSettings, threshold: catalog.rapidChangeThreshold,
+                                               direction: catalog.dashboardView.rapidChangeDirection)
+        guard let value = try? await model.analysisPage(directory: request.directory, interval: model.changeInterval.seconds,
+            threshold: filters.threshold, options: filters.options(historical: true), snapshotID: id) else { return nil }
+        return HistoricalAnalysisPresentation(filters: filters, value: value)
+    }
+
+    private func loadTimelineDiskReport(_ request: TimelineRequest, page: HistoricalDirectoryPage?) async -> VolumeCapacityReport? {
+        let history = catalog.selectedVolumeHistory
+        switch request.selection {
+        case .point(let at):
+            guard let endpoint = catalog.selectedLocation.isDisk ? at : page?.at else { return nil }
+            return await history.historicalReport(from: endpoint, through: nil)
+        case .range(let range):
+            let coverage = page?.change?.coverage
+            guard let start = catalog.selectedLocation.isDisk ? range.lowerBound : coverage?.from,
+                  let end = catalog.selectedLocation.isDisk ? range.upperBound : coverage?.through,
+                  start < end else { return nil }
+            return await history.historicalReport(from: start, through: end)
+        }
+    }
+
+    private func loadTimelineTrend(_ request: TimelineRequest) async -> ActivityTrendHistory? {
+        guard request.directory != model.currentDirectoryPath else { return nil }
+        if let timelineResult, timelineResult.request.directory == request.directory,
+           timelineResult.request.identity == request.identity, let trend = timelineResult.trend { return trend }
+        return await model.chartHistory(now: model.changeReferenceDate ?? Date(), directory: request.directory)
     }
 
     private static func confirmOpen(_ path: String, count: Int, language: InterfaceLanguage) async -> Bool {
@@ -123,6 +222,8 @@ struct ContentView: View {
 
     private var dashboard: some View {
         let isDisk = catalog.selectedLocation.isDisk
+        let timeline = timelinePresentation
+        let selection = timeline?.request.selection
         return DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
             let scope = isDisk ? nil : Binding(
                 get: { catalog.dashboardView[pane] },
@@ -136,13 +237,29 @@ struct ContentView: View {
                                    rapidChangeDirection: $catalog.dashboardView.rapidChangeDirection,
                                    rapidChangeDepth: $catalog.dashboardView.rapidChangeDepth,
                                    rapidChangeSort: $catalog.dashboardView.rapidChangeSort,
-                                   analysisSort: $catalog.dashboardView.analysisSort)
+                                   analysisSort: $catalog.dashboardView.analysisSort, selection: selection,
+                                   timelineDirectory: $timelineDirectory, timelinePage: timeline?.page,
+                                   historicalPath: timeline?.request.directory,
+                                   historicalMode: $timelineMode,
+                                   timelineFailed: timeline != nil && timeline?.page == nil,
+                                   timelineDiskReport: timeline?.diskReport, analysisSettings: $analysisSettings,
+                                   historicalAnalysis: timeline?.analysis)
             case .map: SpaceMapView(model: model, volumeHistory: catalog.selectedVolumeHistory,
                                     style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
-                                    minimumMB: $catalog.spaceMapMinimumMB)
+                                    minimumMB: $catalog.spaceMapMinimumMB, timelineSelection: selection, timelinePage: timeline?.page,
+                                    timelineDirectory: $timelineDirectory, timelineDiskReport: timeline?.diskReport)
             case .changes:
                 ChangeView(model: model, volumeHistory: catalog.selectedVolumeHistory, scope: scope,
-                           preferences: $catalog.dashboardView)
+                           preferences: $catalog.dashboardView, timelineSelection: $timelineSelection,
+                           presentedSelection: selection, timelinePage: timeline?.page,
+                           historicalDirectory: timeline?.request.directory == model.currentDirectoryPath ? nil : timeline?.request.directory,
+                           historicalTrend: timeline?.trend,
+                           showHistoricalAnalysis: { timelineMode = .analysis },
+                           openHistorical: { path in
+                               guard let timeline, (timelineDirectory.path ?? model.currentDirectoryPath) == timeline.request.directory else { return }
+                               timelineDirectory.open(path, root: model.currentDirectoryPath)
+                           },
+                           timelineDiskReport: timeline?.diskReport)
             }
         }
     }
@@ -255,6 +372,9 @@ private struct DirectoryMetrics: View {
     @Environment(\.interfaceLanguage) private var language
     let model: IndexViewModel
     let history: VolumeHistoryModel
+    var selection: TimelineSelection?
+    var timelinePage: HistoricalDirectoryPage?
+    var timelineDiskReport: VolumeCapacityReport?
 
     var body: some View {
         let totals = model.currentDirectoryTotals
@@ -264,8 +384,20 @@ private struct DirectoryMetrics: View {
         let partial = model.restrictedSizes.contains {
             $0.value.partialGeneration != nil && PathRules.contains($0.key.path, under: model.currentDirectoryPath)
         }
+        let change = timelinePage?.change
+        let historicalNet = change?.coverage.from == nil ? nil : change?.net
+        let historicalRate: Double? = if let change, let from = change.coverage.from, let through = change.coverage.through,
+                                          !change.coverage.incomplete, through > from {
+            Double(change.net) / through.timeIntervalSince(from)
+        } else { nil }
+        let selected = selection != nil
         return HStack(spacing: zoom.points(7)) {
-            MetricView(
+            if selected {
+                MetricView(title: language.text("目录占用"), value: timelinePage?.directory.estimatedBytes.map {
+                    language.text("约 \(language.bytes($0))")
+                } ?? "—", detail: language.text(timelinePage?.directory.detailsMissing == true ? "明细缺失" : "历史估算"))
+            } else {
+                MetricView(
                 title: language.text(supplemented ? "仅普通索引去重" : "当前目录占用"),
                 value: totals.map { language.bytes($0.uniqueAllocatedSize) } ?? "—",
                 detail: totals.map {
@@ -274,20 +406,24 @@ private struct DirectoryMetrics: View {
                         : language.text("去重估算 · 按路径 \(language.bytes($0.allocatedSize))")
                 } ?? language.text("正在读取索引")
             )
-            .help(totals.map { language.text("逻辑大小 \(language.bytes($0.logicalSize))") } ?? language.text("正在读取索引"))
+                .help(totals.map { language.text("逻辑大小 \(language.bytes($0.logicalSize))") } ?? language.text("正在读取索引"))
+            }
             DiskAvailabilityMetric(history: history, interval: model.changeInterval,
-                                   availableCapacity: model.availableCapacity, totalCapacity: model.totalCapacity)
+                                   availableCapacity: model.availableCapacity, totalCapacity: model.totalCapacity,
+                                   historical: selected, historicalReport: timelineDiskReport)
             MetricView(
-                title: language.text("当前目录净变化"),
-                value: model.recordsCount > 0 && model.intervalAvailable ? language.signedBytes(model.intervalChangeBytes) : "—",
-                detail: language.text(model.changeInterval.label),
-                tint: MetricView.changeTint(model.intervalChangeBytes)
+                title: language.text(selected ? "目录净变化" : "当前目录净变化"),
+                value: selected ? historicalNet.map(language.signedBytes) ?? "—"
+                    : model.recordsCount > 0 && model.intervalAvailable ? language.signedBytes(model.intervalChangeBytes) : "—",
+                detail: selected ? language.text(change?.coverage.incomplete == true ? "部分记录" : "所选时段") : language.text(model.changeInterval.label),
+                tint: MetricView.changeTint(selected ? historicalNet ?? 0 : model.intervalChangeBytes)
             )
             MetricView(
-                title: language.text("当前目录净速率"),
-                value: model.recordsCount > 0 && model.shortHistoryAvailable ? language.rate(model.directoryRatePerSecond) : "—",
-                detail: language.text(model.stoppedAt == nil ? "最近 60 秒 · 实时变化" : "停止时的读数"),
-                tint: MetricView.changeTint(Int64(model.directoryRatePerSecond.rounded()))
+                title: language.text(selected ? "目录净速率" : "当前目录净速率"),
+                value: selected ? historicalRate.map(language.rate) ?? "—"
+                    : model.recordsCount > 0 && model.shortHistoryAvailable ? language.rate(model.directoryRatePerSecond) : "—",
+                detail: language.text(selected ? "所选时段平均值" : model.stoppedAt == nil ? "最近 60 秒 · 实时变化" : "停止时的读数"),
+                tint: MetricView.changeTint(selected ? historicalNet ?? 0 : Int64(model.directoryRatePerSecond.rounded()))
             )
         }
     }

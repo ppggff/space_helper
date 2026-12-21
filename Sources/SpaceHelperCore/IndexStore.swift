@@ -1721,6 +1721,22 @@ public final class IndexStore {
         directoryContents(at: path, isCancelled: { false }) ?? []
     }
 
+    package func historicalDirectorySizes(at path: String) -> [String: Int64] {
+        guard let parent = id(for: path),
+              value(.kinds, parent, as: UInt8.self) == ItemKind.directory.rawValue else { return [:] }
+        var sizes = [path: totals(of: parent).allocatedSize]
+        var next = firstChild(of: parent)
+        while next >= 0 {
+            if Task.isCancelled { return [:] }
+            let child = UInt32(next)
+            next = nextSiblings[Int(next)]
+            if isLive(child), value(.kinds, child, as: UInt8.self) == ItemKind.directory.rawValue {
+                sizes[PathRules.join(path, name(of: child))] = totals(of: child).allocatedSize
+            }
+        }
+        return sizes
+    }
+
     // Never let a partial listing become a tracked page.
     package func directoryContents(at path: String, isCancelled: () -> Bool) -> [SearchResult]? {
         guard !isCancelled() else { return nil }

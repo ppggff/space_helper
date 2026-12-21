@@ -197,16 +197,17 @@ private struct MapItem: Identifiable {
     let result: SearchResult?
     let allocated: Int64
     let colorIndex: Int
+    var historical: HistoricalDirectoryPage.Row?
 }
 
 // Previews never scroll or receive input. Build only the rows that can
 // intersect the panel instead of installing another interactive scroll view.
-private struct SwipePreviewRows<Row: View>: View {
+private struct SwipePreviewRows<Item: Identifiable, Row: View>: View {
     @Environment(\.interfaceScale) private var zoom
-    let rows: [SearchResult]
+    let rows: [Item]
     let minimumHeight: CGFloat
     let spacing: CGFloat
-    @ViewBuilder let row: (SearchResult) -> Row
+    @ViewBuilder let row: (Item) -> Row
 
     var body: some View {
         GeometryReader { geometry in
@@ -234,10 +235,12 @@ private struct SpaceBarLabel: View, Equatable {
     let share: Double
     let color: Color
     let widths: FileColumnWidths
+    var historical: HistoricalDirectoryPage.Row?
+    var shareAvailable = true
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.name == rhs.name && lhs.bytes == rhs.bytes && lhs.share == rhs.share && lhs.color == rhs.color
-            && lhs.widths == rhs.widths
+            && lhs.widths == rhs.widths && lhs.historical == rhs.historical && lhs.shareAvailable == rhs.shareAvailable
     }
 
     private func width(_ column: FileColumn) -> CGFloat {
@@ -246,17 +249,21 @@ private struct SpaceBarLabel: View, Equatable {
 
     var body: some View {
         HStack(spacing: zoom.points(Self.spacing)) {
-            Text(name).lineLimit(1).truncationMode(.middle)
+            Text(historical?.detailsMissing == true ? name + " · " + language.text("明细缺失") : name)
+                .lineLimit(1).truncationMode(.middle)
                 .frame(width: width(Self.nameColumn), alignment: .leading)
             GeometryReader { geometry in
                 Capsule().fill(.quaternary.opacity(0.3))
                 Capsule().fill(color).frame(width: geometry.size.width * min(1, share))
             }
             .frame(height: zoom.points(7))
-            Text(language.bytes(bytes)).monospacedDigit()
+            Text(historical.map { row in
+                row.estimatedBytes.map { language.text("约 \(language.bytes($0))") } ?? language.text("无法估算")
+            } ?? language.bytes(bytes)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.8)
                 .frame(width: width(Self.allocatedColumn), alignment: .trailing)
-            Text(UIFormat.percent(share)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+            Text(!shareAvailable || historical != nil && historical?.estimatedBytes == nil ? "—" : UIFormat.percent(share))
+                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
                 .frame(width: width(Self.shareColumn), alignment: .trailing)
         }
         .font(zoom.caption2)
@@ -268,10 +275,12 @@ private struct SpaceBarLabel: View, Equatable {
 private struct DiskReportContent<Content: View>: View {
     @ObservedObject var history: VolumeHistoryModel
     let interval: ChangeInterval
+    var historical = false
+    var historicalReport: VolumeCapacityReport?
     @ViewBuilder var content: (VolumeCapacityReport?) -> Content
 
     var body: some View {
-        content(history.reports[interval])
+        content(historical ? historicalReport : history.reports[interval])
     }
 }
 
@@ -284,15 +293,28 @@ struct SpaceMapView: View {
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     let scope: Binding<DashboardStorageScope>?
     @Binding var minimumMB: Int
+    var timelineSelection: TimelineSelection?
+    var timelinePage: HistoricalDirectoryPage?
+    var timelineDirectory: Binding<TimelineDirectoryNavigation> = .constant(.init())
+    var timelineDiskReport: VolumeCapacityReport?
     private var minimumAllocated: Int64 { Int64(minimumMB) * 1_000_000 }
     private var footerHeight: CGFloat { zoom.points(22) }
     @State private var otherProjectsPath: String?
     @State private var showsProjectSheet = false
     @State private var showsAllDetailItems = false
+    @State private var historicalProjectsOverride: Bool?
     @State private var hoveredItemID: String?
     private var summary: SpaceMapSummary { model.mapSummary(minimumAllocated: minimumAllocated) }
 
     private var showsDisk: Bool { scope?.wrappedValue != .directory }
+    private var historical: Bool { timelineSelection != nil && !showsDisk }
+    private var showsHistoricalProjects: Bool { historicalProjectsOverride ?? (otherProjectsPath == model.currentDirectoryPath) }
+    private var historicalItems: [MapItem] {
+        (timelinePage?.children ?? []).enumerated().map { index, row in
+            MapItem(id: row.path, name: PathRules.name(of: row.path), result: nil,
+                    allocated: row.estimatedBytes ?? 0, colorIndex: index, historical: row)
+        }
+    }
 
     private func items(from summary: SpaceMapSummary) -> [MapItem] {
         var result = summary.leading.enumerated().map { index, result in
@@ -316,9 +338,16 @@ struct SpaceMapView: View {
 
     var body: some View {
         DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates, title: language.text("空间分布"),
-                            storageScope: scope, allowsSwipe: !showsDisk, trailing: {
+                            storageScope: scope, allowsSwipe: !showsDisk && !historical, trailing: {
             if !showsDisk {
-                DirectoryNavigationButtons(model: model)
+                if historical {
+                    DirectoryNavigationButtons(canGoBack: !timelineDirectory.wrappedValue.back.isEmpty,
+                                               canGoForward: !timelineDirectory.wrappedValue.forward.isEmpty,
+                        goBack: { timelineDirectory.wrappedValue.goBack(root: model.currentDirectoryPath) },
+                        goForward: { timelineDirectory.wrappedValue.goForward(root: model.currentDirectoryPath) })
+                } else {
+                    DirectoryNavigationButtons(model: model)
+                }
                 Picker(language.text("空间分布显示方式"), selection: $style) {
                     Text(language.text("横条")).tag(SpaceMapStyle.bars)
                     Text(language.text("矩形树图")).tag(SpaceMapStyle.treemap)
@@ -333,13 +362,17 @@ struct SpaceMapView: View {
         }) {
             Group {
                 if showsDisk {
-                    DiskReportContent(history: volumeHistory, interval: model.changeInterval) { volume in
+                    DiskReportContent(history: volumeHistory, interval: model.changeInterval,
+                                      historical: timelineSelection != nil, historicalReport: timelineDiskReport) { volume in
                         if let volume {
                             DiskSpaceDistribution(report: volume)
                         } else {
-                            Text(language.text("磁盘容量历史积累中")).font(zoom.caption2).foregroundStyle(.secondary)
+                            Text(language.text(timelineSelection == nil ? "磁盘容量历史积累中" : "此区间无历史读数"))
+                                .font(zoom.caption2).foregroundStyle(.secondary)
                         }
                     }
+                } else if historical {
+                    historicalMap
                 } else if otherProjectsPath == model.currentDirectoryPath {
                     detailsView(isSheet: false)
                 } else if model.hasDirectoryContents {
@@ -373,6 +406,46 @@ struct SpaceMapView: View {
         .onChange(of: ObjectIdentifier(model)) { resetProjectDetails() }
         .onChange(of: style) { resetProjectDetails() }
         .onChange(of: showsDisk) { resetProjectDetails() }
+        .onChange(of: historical) { hoveredItemID = nil; historicalProjectsOverride = nil }
+    }
+
+    private var historicalMap: some View {
+        let all = historicalItems
+        let items = all.filter { $0.historical?.estimatedBytes == nil || $0.allocated >= minimumAllocated }
+        let measured = all.reduce(Int64(0)) { $0 + $1.allocated }
+        let root = timelinePage?.directory.estimatedBytes
+        let total = max(1, root ?? measured, measured)
+        return VStack(alignment: .leading, spacing: zoom.points(7)) {
+            Group {
+                if style == .treemap && !showsHistoricalProjects && (root ?? measured) > 0 {
+                    let leading = Array(items.filter { $0.allocated > 0 }.prefix(7))
+                    let shown = leading.reduce(Int64(0)) { $0 + $1.allocated }
+                    let other = max(measured, root ?? 0) - shown
+                    let visible = other > 0 ? leading + [
+                        MapItem(id: "__other__", name: language.text("其他"), result: nil, allocated: other, colorIndex: leading.count)
+                    ] : leading
+                    treemap(visible, total: total, changes: timelinePage?.change?.children ?? [:], isPreview: false)
+                } else if (showsHistoricalProjects ? all : items).isEmpty {
+                    Text(language.text("没有可显示的子目录")).font(zoom.caption).foregroundStyle(.secondary)
+                } else {
+                    barItems(showsHistoricalProjects ? all : items, total: total, isPreview: false)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            HStack(spacing: zoom.points(8)) {
+                Button(language.text(showsHistoricalProjects ? "返回图表" : "查看全部项目")) {
+                    historicalProjectsOverride = !showsHistoricalProjects
+                }
+                .buttonStyle(PanelLinkStyle())
+                Spacer(minLength: 0)
+                if timelinePage?.directory.detailsMissing != false || measured > (root ?? 0) || all.contains(where: { $0.historical?.detailsMissing == true }) {
+                    Text(language.text("明细缺失")).font(zoom.caption2).foregroundStyle(.secondary)
+                        .help(language.text("历史目录和文件清单可能缺失。"))
+                }
+                MinimumSizePicker(purpose: .spaceMap, minimumMB: $minimumMB)
+            }
+            .frame(height: footerHeight)
+        }
     }
 
     private func resetProjectDetails() {
@@ -474,29 +547,51 @@ struct SpaceMapView: View {
 
     private func bars(_ summary: SpaceMapSummary, total: Int64, isPreview: Bool) -> some View {
         let leadingColors = Dictionary(uniqueKeysWithValues: summary.leading.enumerated().map { ($0.element.id, $0.offset) })
+        return barRows(summary.visible, total: total, isPreview: isPreview) { row in
+            MapItem(id: row.id, name: row.metadata.name, result: row,
+                    allocated: row.displayAllocatedSize, colorIndex: leadingColors[row.id] ?? colors.count - 1)
+        }
+    }
+
+    private func barItems(_ items: [MapItem], total: Int64, isPreview: Bool) -> some View {
+        barRows(items, total: total, isPreview: isPreview) { $0 }
+    }
+
+    private func openHistory(_ path: String) {
+        guard (timelineDirectory.wrappedValue.path ?? model.currentDirectoryPath) == timelinePage?.directory.path else { return }
+        timelineDirectory.wrappedValue.open(path, root: model.currentDirectoryPath)
+    }
+
+    private func barRows<Row: Identifiable>(_ rows: [Row], total: Int64, isPreview: Bool,
+                                            itemForRow: @escaping (Row) -> MapItem) -> some View {
         let palette = colors
         let columns = [SpaceBarLabel.nameColumn, SpaceBarLabel.allocatedColumn, SpaceBarLabel.shareColumn]
         return FileColumnSizing("space-map-bars", columns: columns, reserved: 3 * SpaceBarLabel.spacing) { layout in
-            let label = { (result: SearchResult) in
-                SpaceBarLabel(name: result.metadata.name, bytes: result.displayAllocatedSize,
-                              share: Double(result.displayAllocatedSize) / Double(total),
-                              color: palette[leadingColors[result.id] ?? palette.count - 1],
-                              widths: layout.widths).equatable()
+            let label = { (item: MapItem) in
+                SpaceBarLabel(name: item.name, bytes: item.allocated, share: Double(item.allocated) / Double(total),
+                              color: palette[item.colorIndex % palette.count],
+                              widths: layout.widths, historical: item.historical,
+                              shareAvailable: !historical || timelinePage?.directory.estimatedBytes != nil).equatable()
             }
             if isPreview {
-                SwipePreviewRows(rows: summary.visible, minimumHeight: 14, spacing: 4, row: label)
+                SwipePreviewRows(rows: rows, minimumHeight: 14, spacing: 4) { label(itemForRow($0)) }
             } else {
                 ScrollView {
                     LazyVStack(spacing: zoom.points(4)) {
-                        ForEach(summary.visible) { result in
+                        ForEach(rows) { row in
+                            let item = itemForRow(row)
                             Button {
-                                if startsBrowseClick() { model.select(result.metadata) }
+                                guard startsBrowseClick() else { return }
+                                if let result = item.result { model.select(result.metadata) }
+                                else if item.historical != nil {
+                                    openHistory(item.id)
+                                }
                             } label: {
-                                label(result)
+                                label(item)
                             }
-                            .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == result.id))
-                            .onHover { trackHover(result.id, hovering: $0) }
-                            .pathContextMenu(for: result.metadata, model: model)
+                            .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == item.id))
+                            .onHover { trackHover(item.id, hovering: $0) }
+                            .pathContextMenu(for: item.result?.metadata, model: model)
                             .accessibilityIdentifier("space-map-bar")
                         }
                     }
@@ -543,12 +638,16 @@ struct SpaceMapView: View {
     private func tile(_ item: MapItem, size: CGSize, total: Int64, delta: Int64, isPreview: Bool) -> some View {
         let tint: Color = delta > 0 ? .orange : .green
         let shape = RoundedRectangle(cornerRadius: 3)
-        let allocated = language.bytes(item.allocated)
-        let values = [allocated, UIFormat.percent(Double(item.allocated) / Double(total))] + (delta == 0 ? [] : [language.signedBytes(delta)])
+        let allocated = item.historical == nil ? language.bytes(item.allocated) : language.text("约 \(language.bytes(item.allocated))")
+        let share = !historical || timelinePage?.directory.estimatedBytes != nil
+            ? UIFormat.percent(Double(item.allocated) / Double(total)) : nil
+        let values = [allocated] + (share.map { [$0] } ?? []) + (delta == 0 ? [] : [language.signedBytes(delta)])
         let selected = !isPreview && model.locatedPath == item.id
         return Button {
             guard startsBrowseClick() else { return }
             if let result = item.result { model.select(result.metadata) }
+            else if item.historical != nil { openHistory(item.id) }
+            else if historical { historicalProjectsOverride = true }
             else {
                 hoveredItemID = nil
                 showsAllDetailItems = false
@@ -626,6 +725,14 @@ struct ChangeView: View {
     let volumeHistory: VolumeHistoryModel
     let scope: Binding<DashboardStorageScope>?
     @Binding var preferences: DashboardViewPreferences
+    @Binding var timelineSelection: TimelineSelection?
+    var presentedSelection: TimelineSelection?
+    var timelinePage: HistoricalDirectoryPage?
+    var historicalDirectory: String?
+    var historicalTrend: ActivityTrendHistory?
+    var showHistoricalAnalysis: () -> Void = {}
+    var openHistorical: (String) -> Void = { _ in }
+    var timelineDiskReport: VolumeCapacityReport?
     @State private var showsHistory = false
     @State private var statuses: [String: ActivityPathStatus] = [:]
 
@@ -654,13 +761,14 @@ struct ChangeView: View {
     }
 
     var body: some View {
-        let changes = showsDisk ? [] : Self.highlights(model.directoryChanges)
-        panel(changes: changes)
-        .task(id: showsDisk ? [:] : Dictionary(uniqueKeysWithValues: changes)) {
-            guard !showsDisk else { return }
-            let resolved = await model.activityPaths(changes.map(\.path), includeHistory: false)
-            if !Task.isCancelled { statuses = resolved }
-        }
+        let changes = showsDisk ? [] : Self.highlights(presentedSelection == nil ? model.directoryChanges : timelinePage?.change?.children ?? [:])
+        let livePaths = showsDisk || presentedSelection != nil ? [] : changes.map(\.path)
+        return panel(changes: changes)
+            .task(id: livePaths) {
+                guard !livePaths.isEmpty else { return }
+                let resolved = await model.activityPaths(livePaths, includeHistory: false)
+                if !Task.isCancelled { statuses = resolved }
+            }
     }
 
     private func panel(changes: [(path: String, delta: Int64)]) -> some View {
@@ -676,23 +784,33 @@ struct ChangeView: View {
                     let height = min(zoom.points(300), max(zoom.points(108), geometry.size.height * 0.58))
                     ScrollView {
                         if showsDisk {
-                            DiskReportContent(history: volumeHistory, interval: model.changeInterval) { volume in
+                            DiskReportContent(history: volumeHistory, interval: model.changeInterval,
+                                historical: presentedSelection != nil, historicalReport: timelineDiskReport) { volume in
                                 if let volume {
                                     chartAndChanges {
                                         VolumeUsageSection(report: volume, history: volumeHistory, plotHeight: height,
-                                                           initialMB: preferences.stableTrendAxis ? $preferences.diskRangeMB : nil)
+                                                           initialMB: preferences.stableTrendAxis ? $preferences.diskRangeMB : nil,
+                                                           clearInspection: timelineSelection == nil ? nil : { timelineSelection = nil })
                                             .id(model.changeInterval)
                                     } changes: {
                                         VolumeChangeHighlight(report: volume)
                                     }
                                 } else {
-                                    Text(language.text("磁盘容量历史积累中")).font(zoom.caption2).foregroundStyle(.secondary)
+                                    if timelineSelection != nil {
+                                        TrendBackToLiveButton { timelineSelection = nil }
+                                            .font(zoom.caption2)
+                                            .frame(maxWidth: .infinity, alignment: .trailing)
+                                    }
+                                    Text(language.text(presentedSelection == nil ? "磁盘容量历史积累中" : "此区间无历史读数"))
+                                        .font(zoom.caption2).foregroundStyle(.secondary)
                                 }
                             }
                         } else {
                             chartAndChanges {
                                 TrendView(model: model, plotHeight: height,
-                                          initialMB: preferences.stableTrendAxis ? $preferences.folderRangeMB : nil) { fileSummary }
+                                          initialMB: preferences.stableTrendAxis ? $preferences.folderRangeMB : nil,
+                                          inspection: $timelineSelection, presentedInspection: presentedSelection,
+                                          historicalDirectory: historicalDirectory, historicalTrend: historicalTrend) { fileSummary }
                                     .id(model.trendIdentity)
                             } changes: {
                                 fileChanges(changes)
@@ -719,7 +837,47 @@ struct ChangeView: View {
         }
     }
 
-    private var fileSummary: some View {
+    @ViewBuilder private var fileSummary: some View {
+        if let selected = presentedSelection {
+            let change = timelinePage?.change
+            let net = change?.coverage.from == nil ? nil : change?.net
+            let size = timelinePage?.directory.estimatedBytes.map { language.text("约 \(language.bytes($0))") }
+                ?? language.text("无法估算")
+            let date = timelinePage?.at.map { language.text("估算时间 \(timelineDate($0))") }
+            let detail = [date, size].compactMap { $0 }.joined(separator: " · ")
+            let notes = timelineNotes(selection: selected, detail: detail)
+            TrendChartSummary(detail: detail, help: notes, expandedDetail: notes == detail ? nil : notes) {
+                HStack(spacing: zoom.points(5)) {
+                    Text(language.text("目录净变化")).font(zoom.caption2).foregroundStyle(.secondary)
+                    Text(net.map(language.signedBytes) ?? "—")
+                        .font(zoom.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(MetricView.changeTint(net ?? 0))
+                }
+                .lineLimit(1)
+            }
+        } else {
+            liveFileSummary
+        }
+    }
+
+    private func timelineDate(_ date: Date) -> String {
+        date.formatted(Date.FormatStyle(date: .abbreviated, time: .standard, locale: language.locale))
+    }
+
+    private func timelineNotes(selection: TimelineSelection, detail: String) -> String {
+        let coverage = timelinePage?.change?.coverage
+        var notes = [detail]
+        if case .range(let range) = selection {
+            let start = timelineDate(coverage?.from ?? range.lowerBound)
+            let end = timelineDate(coverage?.through ?? range.upperBound)
+            notes.append(language.text(coverage?.from == nil ? "选择时间 \(start) 至 \(end)" : "按保留记录统计 \(start) 至 \(end)"))
+        }
+        if coverage?.incomplete == true { notes.append(language.text("统计时段含监控中断或覆盖缺失，变化可能不完整。")) }
+        if coverage?.limited == true { notes.append(language.text("部分变化仅保留汇总，文件明细可能缺失。")) }
+        return notes.joined(separator: "\n")
+    }
+
+    private var liveFileSummary: some View {
         let probed = model.activitySources[ActivitySource.allocationProbe.rawValue] ?? 0
         let restricted = model.activitySources[ActivitySource.restricted.rawValue] ?? 0
         let reconciled = model.activityCorrection - probed
@@ -767,18 +925,27 @@ struct ChangeView: View {
         HStack {
             Text(language.text("增长与缩小")).font(zoom.caption2).foregroundStyle(.secondary)
             Spacer()
-            Button(language.text("查看全部变化")) { showsHistory = true }
+            Button(language.text("查看全部变化")) {
+                if presentedSelection != nil { showHistoricalAnalysis() } else { showsHistory = true }
+            }
                 .buttonStyle(PanelLinkStyle())
         }
-        if !model.intervalAvailable {
+        if presentedSelection == nil ? !model.intervalAvailable : timelinePage?.change?.coverage.from == nil {
             Text(language.text("此区间无历史读数")).font(zoom.caption2).foregroundStyle(.secondary)
         } else if changes.isEmpty {
             Text(language.text("此区间暂无空间变化")).font(zoom.caption2).foregroundStyle(.secondary)
         } else {
             ForEach(changes, id: \.path) { path, delta in
                 ActivityPathRow(path: path, delta: delta, status: statuses[path], model: model,
-                                openDirectory: { model.openDirectory($0) }, locate: model.locate,
-                                selected: model.locatedPath == path)
+                                openDirectory: { path in
+                                    if presentedSelection != nil { openHistorical(path) } else { model.openDirectory(path) }
+                                }, locate: { metadata in
+                                    if presentedSelection == nil { model.locate(metadata) }
+                                },
+                                selected: presentedSelection == nil && model.locatedPath == path,
+                                isHistoricalDirectory: presentedSelection.map { _ in
+                                    timelinePage?.change?.directories?.contains(path) == true
+                                })
             }
         }
     }
@@ -808,14 +975,42 @@ struct DirectoryTableView: View {
     var rapidChangeDepth: Binding<RapidDepth> = .constant(.smart)
     var rapidChangeSort: Binding<RapidChangeSort> = .constant(RapidChangeSort())
     var analysisSort: Binding<RapidChangeSort> = .constant(RapidChangeSort())
+    var selection: TimelineSelection?
+    var timelineDirectory: Binding<TimelineDirectoryNavigation> = .constant(.init())
+    var timelinePage: HistoricalDirectoryPage?
+    var historicalPath: String?
+    var historicalMode: Binding<DirectoryTableMode?> = .constant(nil)
+    var timelineFailed = false
+    var timelineDiskReport: VolumeCapacityReport?
+
+    var analysisSettings: Binding<AnalysisOptions> = .constant(AnalysisOptions())
+    var historicalAnalysis: HistoricalAnalysisPresentation?
 
     @State private var rapidScroll = RapidScrollState()
     @State private var pendingScroll: RapidFileVisit?
 
+    private var path: String { historicalPath ?? model.currentDirectoryPath }
+    private var historyCoverage: TimelineCoverage? { timelinePage?.change?.coverage }
+    private func openHistory(_ path: String) {
+        guard (timelineDirectory.wrappedValue.path ?? model.currentDirectoryPath) == self.path else { return }
+        timelineDirectory.wrappedValue.open(path, root: model.currentDirectoryPath)
+    }
+
+    private var historyButtons: some View {
+        DirectoryNavigationButtons(canGoBack: !timelineDirectory.wrappedValue.back.isEmpty,
+                                   canGoForward: !timelineDirectory.wrappedValue.forward.isEmpty,
+            goBack: { timelineDirectory.wrappedValue.goBack(root: model.currentDirectoryPath) },
+            goForward: { timelineDirectory.wrappedValue.goForward(root: model.currentDirectoryPath) })
+    }
+
     // Keep the global dashboard preference intact during the temporary visit.
     private var displayedMode: Binding<DirectoryTableMode> {
-        Binding(get: { model.rapidFileVisit == nil ? directoryMode.wrappedValue : .contents },
+        Binding(get: {
+                    if selection != nil, let mode = historicalMode.wrappedValue { return mode }
+                    return model.rapidFileVisit == nil ? directoryMode.wrappedValue : .contents
+                },
                 set: { value in
+                    if selection != nil { historicalMode.wrappedValue = value; return }
                     model.endRapidFileVisit()
                     pendingScroll = nil
                     directoryMode.wrappedValue = value
@@ -861,7 +1056,7 @@ struct DirectoryTableView: View {
         .accessibilityIdentifier("return-to-rapid-changes")
     }
 
-    private func sortButton(_ field: DirectorySort, showsRapid: Bool) -> some View {
+    private func sortButton(_ field: DirectorySort, showsRapid: Bool, historical: Bool = false) -> some View {
         let active = showsRapid ? rapidChangeSort.wrappedValue.field : model.tableSortField
         let ascending = showsRapid ? rapidChangeSort.wrappedValue.ascending : model.tableAscending
         let arrow = active == field ? (ascending ? " ↑" : " ↓") : ""
@@ -873,6 +1068,7 @@ struct DirectoryTableView: View {
             }
         }
         .buttonStyle(BrowseButtonStyle())
+        .disabled(historical && field != .name && field != .allocated && field != .change)
         .help(language.text("按\(language.text(field.label))排序"))
     }
 
@@ -881,23 +1077,34 @@ struct DirectoryTableView: View {
             let compact = geometry.size.width < zoom.points(480)
             let isSearching = storageScope == nil && !model.query.isEmpty
             let showsDisk = !isSearching && storageScope?.wrappedValue != .directory
-            let showsAnalysis = storageScope?.wrappedValue == .directory && displayedMode.wrappedValue == .analysis
-            let showsRapid = storageScope?.wrappedValue == .directory && displayedMode.wrappedValue == .rapidChanges
+            let showsAnalysis = !showsDisk && !isSearching && displayedMode.wrappedValue == .analysis
+            let showsRapid = !showsDisk && !isSearching && displayedMode.wrappedValue == .rapidChanges
             let total = max(1, isSearching ? model.totals.allocatedSize : model.currentDirectoryTotals?.allocatedSize ?? 0)
             DashboardSwipePanel(model: model, swipeUpdates: swipeUpdates,
                                 title: isSearching ? language.text("搜索结果")
                                     : language.text(showsDisk ? "容量变化" : "当前目录与变化"),
                                 storageScope: storageScope,
-                                allowsSwipe: !showsDisk && !isSearching, usesVisitHistory: showsRapid || showsAnalysis, trailing: {
-                if storageScope?.wrappedValue == .directory {
-                    if model.openingDirectory != nil {
-                        ProgressView().controlSize(.small).help(language.text("正在打开目录…"))
-                    } else if model.directoryOpenFailed {
-                        Text(language.text("暂时无法打开目录")).font(zoom.caption2).foregroundStyle(.secondary)
+                                allowsSwipe: selection == nil && !showsDisk && !isSearching,
+                                usesVisitHistory: showsRapid || showsAnalysis, trailing: {
+                if storageScope?.wrappedValue == .directory || selection != nil {
+                    if selection != nil {
+                        if !showsDisk {
+                            if path != model.currentDirectoryPath {
+                                Text(PathRules.name(of: path)).font(zoom.caption2).foregroundStyle(.secondary).help(path)
+                            }
+                            historyButtons
+                        }
+                    } else {
+                        if model.openingDirectory != nil {
+                            ProgressView().controlSize(.small).help(language.text("正在打开目录…"))
+                        } else if model.directoryOpenFailed {
+                            Text(language.text("暂时无法打开目录")).font(zoom.caption2).foregroundStyle(.secondary)
+                        }
+                        if model.rapidFileVisit != nil { returnButton }
+                        DirectoryNavigationButtons(model: model)
                     }
-                    if model.rapidFileVisit != nil { returnButton }
-                    DirectoryNavigationButtons(model: model)
-                    Picker(language.text("目录面板模式"), selection: displayedMode) {
+                    if !showsDisk {
+                        Picker(language.text("目录面板模式"), selection: displayedMode) {
                         Text(language.text("目录列表")).tag(DirectoryTableMode.contents)
                         Text(language.text("快速变化")).tag(DirectoryTableMode.rapidChanges)
                         Text(language.text("树形变化")).tag(DirectoryTableMode.analysis)
@@ -906,7 +1113,8 @@ struct DirectoryTableView: View {
                     .labelsHidden()
                     .controlSize(zoom.smallControl)
                     .fixedSize()
-                    .accessibilityIdentifier("directory-table-mode")
+                        .accessibilityIdentifier("directory-table-mode")
+                    }
                 }
                 if isSearching {
                     Text(model.searchScope.summary(count: model.results.count, loading: model.isLoading, language: language))
@@ -915,23 +1123,28 @@ struct DirectoryTableView: View {
                 }
             }) {
                 if showsDisk {
-                    DiskReportContent(history: volumeHistory, interval: model.changeInterval) { volume in
+                    DiskReportContent(history: volumeHistory, interval: model.changeInterval,
+                                      historical: selection != nil, historicalReport: timelineDiskReport) { volume in
                         if let volume {
                             VolumeChangeTable(report: volume)
                         } else {
-                            Text(language.text("磁盘容量历史积累中")).font(zoom.caption).foregroundStyle(.secondary)
+                            Text(language.text(selection == nil ? "磁盘容量历史积累中" : "此区间无历史读数"))
+                                .font(zoom.caption).foregroundStyle(.secondary)
                         }
                     }
-                } else if isSearching || model.hasDirectoryContents && model.currentDirectoryTotals != nil {
+                } else if selection != nil || isSearching || model.hasDirectoryContents && model.currentDirectoryTotals != nil {
                     if showsAnalysis {
                         VStack(spacing: zoom.points(4)) {
                             DirectoryAnalysisView(model: model, threshold: rapidChangeThreshold.wrappedValue,
                                                   direction: rapidChangeDirection.wrappedValue, sort: analysisSort,
-                                                  total: total, scroll: rapidScroll, pending: $pendingScroll,
-                                                  showFiles: showFiles)
-                                .id(model.trendIdentity + [String(rapidChangeThreshold.wrappedValue.rawValue),
-                                                           rapidChangeDirection.wrappedValue.rawValue])
-                            RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection)
+                                                  total: selection == nil ? total : timelinePage?.directory.estimatedBytes.map { max(1, $0) },
+                                                  scroll: rapidScroll, pending: $pendingScroll,
+                                                  showFiles: showFiles, historicalID: timelinePage?.analysisID,
+                                                  historicalAnalysis: historicalAnalysis, historicalPath: selection == nil ? nil : path,
+                                                  openHistorical: selection == nil ? nil : openHistory, settings: analysisSettings)
+                                .id(ObjectIdentifier(model))
+                            RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection,
+                                               partialHistory: selection.map { _ in historyCoverage.map { $0.incomplete || $0.limited } ?? false })
                         }
                     } else if showsRapid {
                         VStack(spacing: zoom.points(4)) {
@@ -939,19 +1152,22 @@ struct DirectoryTableView: View {
                             let direction = rapidChangeDirection.wrappedValue
                             let depth = rapidChangeDepth.wrappedValue
                             RapidChangeList(model: model, threshold: threshold, direction: direction, depth: depth,
-                                            sort: rapidChangeSort) { page in
+                                            sort: rapidChangeSort, historical: selection != nil) { page in
                                 fileTable(page?.rows ?? [], changes: page?.changes ?? [:], compact: compact, isSearching: false,
-                                          showsRapid: true, total: total, isPreview: false, other: page?.other ?? [],
-                                          loadingRapid: page == nil)
+                                          showsRapid: true, total: selection == nil ? total : max(1, timelinePage?.directory.estimatedBytes ?? 1),
+                                          isPreview: false, other: page?.other ?? [], loadingRapid: selection == nil && page == nil,
+                                          historical: selection != nil)
                             }
                             .id(model.trendIdentity + [String(threshold.rawValue), direction.rawValue, String(depth.rawValue)])
-                            RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection)
+                            RapidChangeFilters(model: model, threshold: rapidChangeThreshold, direction: rapidChangeDirection,
+                                               partialHistory: selection.map { _ in historyCoverage.map { $0.incomplete || $0.limited } ?? false })
                         }
                     } else {
-                        fileTable(model.tableResults, changes: isSearching ? [:] : model.directoryChanges,
+                        fileTable(selection == nil ? model.tableResults : [], changes: isSearching ? [:] : model.directoryChanges,
                                   compact: compact, isSearching: isSearching, showsRapid: false,
-                                  total: total, isPreview: false)
-                            .id(model.currentDirectoryPath)
+                                  total: selection == nil ? total : max(1, timelinePage?.directory.estimatedBytes ?? 1),
+                                  isPreview: false, historical: selection != nil)
+                            .id(path)
                     }
                 } else {
                     DirectoryMonitoringPlaceholder(isMonitoring: model.isMonitoring,
@@ -976,35 +1192,59 @@ struct DirectoryTableView: View {
 
     private func fileTable(_ results: [SearchResult], changes: [String: Int64], compact: Bool, isSearching: Bool,
                            showsRapid: Bool, total: Int64, isPreview: Bool, other: Set<String> = [],
-                           loadingRapid: Bool = false) -> some View {
+                           loadingRapid: Bool = false, historical: Bool = false) -> some View {
         let table = isSearching ? "file-search" : showsRapid ? "rapid-changes" : "file-contents"
         let columns = [DirectoryFileColumns.allocated]
             + (compact ? [] : [DirectoryFileColumns.share, DirectoryFileColumns.logical, DirectoryFileColumns.files])
             + [isSearching ? DirectoryFileColumns.location : DirectoryFileColumns.change]
         let rowIDs = showsRapid && !loadingRapid ? results.map(\.id) : []
+        let report = timelinePage?.change
+        let sort = showsRapid ? rapidChangeSort.wrappedValue : RapidChangeSort(field: model.tableSortField, ascending: model.tableAscending)
+        let snapshotRows = timelinePage?.children ?? []
+        var historicalRows = snapshotRows
+        if historical && showsRapid, let paths = report?.directories {
+            let present = Set(snapshotRows.map(\.path))
+            historicalRows += paths.subtracting(present).map { .init(path: $0, estimatedBytes: nil, detailsMissing: true) }
+        }
+        let estimates = historicalRows.filter { row in
+            !showsRapid || rapidChangeThreshold.wrappedValue.includes(report?.children[row.path] ?? 0, direction: rapidChangeDirection.wrappedValue)
+        }.sorted {
+            let direction = sort.ascending
+            if sort.field != .name {
+                let a = sort.field == .change ? report?.children[$0.id] : $0.estimatedBytes
+                let b = sort.field == .change ? report?.children[$1.id] : $1.estimatedBytes
+                if a != b {
+                    guard let a else { return false }
+                    guard let b else { return true }
+                    return direction ? a < b : a > b
+                }
+            }
+            let order = $0.path.localizedStandardCompare($1.path)
+            return order == .orderedSame ? $0.path < $1.path : (direction ? order == .orderedAscending : order == .orderedDescending)
+        }
         return FileColumnSizing(table, columns: columns, reserved: CGFloat(columns.count) * FileListLayout.columnSpacing) { layout in
             VStack(spacing: 0) {
                 HStack(spacing: zoom.points(FileListLayout.columnSpacing)) {
-                    sortButton(.name, showsRapid: showsRapid).frame(maxWidth: .infinity, alignment: .leading)
+                    sortButton(.name, showsRapid: showsRapid, historical: historical).frame(maxWidth: .infinity, alignment: .leading)
                     layout.heading(DirectoryFileColumns.allocated, zoom: zoom, resizable: !isPreview) {
-                        sortButton(.allocated, showsRapid: showsRapid)
+                        sortButton(.allocated, showsRapid: showsRapid, historical: historical)
                     }
                     if !compact {
                         layout.heading(DirectoryFileColumns.share, zoom: zoom, resizable: !isPreview) {
                             Text(isSearching ? language.text("占根目录") : language.text("占比"))
                         }
                         layout.heading(DirectoryFileColumns.logical, zoom: zoom, resizable: !isPreview) {
-                            sortButton(.logical, showsRapid: showsRapid)
+                            sortButton(.logical, showsRapid: showsRapid, historical: historical)
                         }
                         layout.heading(DirectoryFileColumns.files, zoom: zoom, resizable: !isPreview) {
-                            sortButton(.files, showsRapid: showsRapid)
+                            sortButton(.files, showsRapid: showsRapid, historical: historical)
                         }
                     }
                     if isSearching {
                         layout.heading(DirectoryFileColumns.location, zoom: zoom, resizable: !isPreview) { Text(language.text("位置")) }
                     } else {
                         layout.heading(DirectoryFileColumns.change, zoom: zoom, resizable: !isPreview) {
-                            sortButton(.change, showsRapid: showsRapid)
+                            sortButton(.change, showsRapid: showsRapid, historical: historical)
                         }
                     }
                 }
@@ -1024,22 +1264,36 @@ struct DirectoryTableView: View {
                         ScrollViewReader { proxy in
                             ScrollView {
                                 LazyVStack(spacing: 0) {
-                                    ForEach(results) { result in
-                                        let remainder = other.contains(result.id)
-                                        DirectoryRowView(
-                                            result: result, model: model, compact: compact,
-                                            share: min(1, Double(result.displayAllocatedSize) / Double(total)),
-                                            delta: changes[result.id] ?? 0,
-                                            isSelected: model.locatedPath == result.id,
-                                            searchLocation: isSearching ? model.relativePath(result.id) : nil,
-                                            searchHighlight: isSearching ? model.searchHighlights[result.id] : nil,
-                                            widths: layout.widths,
-                                            isRemainder: remainder,
-                                            showsRapid: showsRapid, showFiles: showsRapid ? showFiles : nil
-                                        ).equatable()
+                                    if historical {
+                                        ForEach(estimates) { row in
+                                            DirectoryRowView(result: nil, model: model, compact: compact,
+                                                share: min(1, Double(row.estimatedBytes ?? 0) / Double(total)),
+                                                delta: report?.children[row.id] ?? 0, isSelected: false, searchLocation: nil, searchHighlight: nil,
+                                                widths: layout.widths, estimate: row, openHistory: openHistory,
+                                                changeAvailable: report?.children[row.id] != nil ||
+                                                    (report?.coverage.from != nil && report?.unknownChildren.contains(row.id) == false &&
+                                                     report?.coverage.incomplete == false &&
+                                                     report?.coverage.limited == false),
+                                                shareAvailable: timelinePage?.directory.estimatedBytes != nil).equatable()
+                                        }
+                                    } else {
+                                        ForEach(results) { result in
+                                            let remainder = other.contains(result.id)
+                                            DirectoryRowView(
+                                                result: result, model: model, compact: compact,
+                                                share: min(1, Double(result.displayAllocatedSize) / Double(total)),
+                                                delta: changes[result.id] ?? 0,
+                                                isSelected: model.locatedPath == result.id,
+                                                searchLocation: isSearching ? model.relativePath(result.id) : nil,
+                                                searchHighlight: isSearching ? model.searchHighlights[result.id] : nil,
+                                                widths: layout.widths,
+                                                isRemainder: remainder,
+                                                showsRapid: showsRapid, showFiles: showsRapid ? showFiles : nil
+                                            ).equatable()
+                                        }
                                     }
                                 }
-                                .modifier(RapidScrollTracking(enabled: showsRapid && !loadingRapid,
+                                .modifier(RapidScrollTracking(enabled: showsRapid && !loadingRapid && !historical,
                                                               state: rapidScroll, rows: rowIDs, proxy: proxy,
                                                               directory: model.currentDirectoryPath, pending: $pendingScroll))
                             }
@@ -1050,7 +1304,17 @@ struct DirectoryTableView: View {
                     }
                 }
                 .overlay(alignment: .topLeading) {
-                    if loadingRapid {
+                    if historical {
+                        if timelineFailed || timelinePage != nil && estimates.isEmpty {
+                            let message: String.LocalizationValue = timelineFailed ? "暂时无法读取历史目录占用"
+                                : timelinePage?.at == nil ? "所选时间缺少可用于回推的记录。"
+                                : showsRapid ? "没有达到门槛的目录" : "没有可显示的子目录"
+                            Text(language.text(message)).font(zoom.caption).foregroundStyle(.secondary)
+                                .padding(.top, zoom.points(5))
+                        } else if timelinePage == nil {
+                            ProgressView().controlSize(zoom.smallControl).frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    } else if loadingRapid {
                         ProgressView().controlSize(zoom.smallControl).frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if results.isEmpty && (isPreview || !isSearching || !model.isLoading) {
                         Text(language.text(showsRapid ? "没有达到门槛的目录" : isSearching ? "没有匹配的文件" : "当前目录为空"))
@@ -1061,7 +1325,7 @@ struct DirectoryTableView: View {
             }
         }
         .frame(minHeight: zoom.points(104))
-        .id(table)
+        .id([table, historical ? timelinePage?.analysisID?.uuidString ?? "historical" : "live"])
     }
 
 }
@@ -1135,7 +1399,7 @@ private enum DirectoryFileColumns {
 private struct DirectoryRowView: View, Equatable {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    let result: SearchResult
+    let result: SearchResult?
     let model: IndexViewModel
     let compact: Bool
     let share: Double
@@ -1148,6 +1412,10 @@ private struct DirectoryRowView: View, Equatable {
     var showsRapid = false
     var showFiles: ((String) -> Void)? = nil
     var isPreview = false
+    var estimate: HistoricalDirectoryPage.Row?
+    var openHistory: ((String) -> Void)?
+    var changeAvailable = false
+    var shareAvailable = true
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
@@ -1158,24 +1426,27 @@ private struct DirectoryRowView: View, Equatable {
             && lhs.searchLocation == rhs.searchLocation && lhs.searchHighlight == rhs.searchHighlight
             && lhs.widths == rhs.widths
             && lhs.isRemainder == rhs.isRemainder
-            && lhs.showsRapid == rhs.showsRapid
+            && lhs.showsRapid == rhs.showsRapid && lhs.estimate == rhs.estimate && lhs.changeAvailable == rhs.changeAvailable
+            && lhs.shareAvailable == rhs.shareAvailable
     }
 
-    private func dedupTooltip(allocated: String) -> String {
+    private func dedupTooltip(_ result: SearchResult, allocated: String) -> String {
         let unique = language.bytes(result.displayUniqueAllocatedSize)
         let freeable = language.bytes(result.displayFreeableSize)
         return result.metadata.path + "\n" + language.text("按路径 \(allocated) · 去重后 \(unique) · 预计可释放 \(freeable)")
     }
 
     @ViewBuilder private var rowName: some View {
-        if showsRapid {
+        if let estimate {
+            Text(PathRules.name(of: estimate.path)).lineLimit(1).truncationMode(.middle)
+        } else if let result, showsRapid {
             let base = model.currentDirectoryPath == "/" ? "/" : model.currentDirectoryPath + "/"
             let path = result.id.hasPrefix(base) ? String(result.id.dropFirst(base.count)) : result.id
             Text(verbatim: result.id == model.currentDirectoryPath ? language.text("当前目录 · 直属变化文件") : path)
                 .lineLimit(1).truncationMode(.middle)
-        } else if searchLocation == nil {
+        } else if let result, searchLocation == nil {
             Text(result.metadata.name).lineLimit(1).truncationMode(.middle)
-        } else {
+        } else if let result {
             let hit = searchHighlight
             VStack(alignment: .leading, spacing: zoom.points(1)) {
                 highlighted(result.metadata.name, segments: hit?.nameSegments ?? [])
@@ -1217,7 +1488,11 @@ private struct DirectoryRowView: View, Equatable {
     }
 
     private func rowHelp(allocated: String, needsReview: Bool) -> String {
-        var lines = [isRemainder ? result.id : dedupTooltip(allocated: allocated)]
+        guard let result else {
+            guard let estimate else { return "" }
+            return estimate.path + "\n" + (estimate.detailsMissing ? language.text("明细缺失") + " · " : "") + allocated
+        }
+        var lines = [isRemainder ? result.id : dedupTooltip(result, allocated: allocated)]
         if needsReview {
             lines.append(language.text("增长超过当前占用。请核对所选时段的记录是否完整，或等待索引更新。"))
         }
@@ -1237,17 +1512,24 @@ private struct DirectoryRowView: View, Equatable {
     }
 
     var body: some View {
-        let missing = isRemainder && result.totals == nil
-        let needsReview = showsRapid && result.rapidGrowthNeedsReview(delta)
-        let allocated = missing ? "—" : language.bytes(result.displayAllocatedSize)
+        let missing = isRemainder && result?.totals == nil
+        let needsReview = showsRapid && result?.rapidGrowthNeedsReview(delta) == true
+        let bytes = result?.displayAllocatedSize ?? estimate?.estimatedBytes ?? 0
+        let allocated = estimate.map { row in
+            row.estimatedBytes.map { language.text("约 \(language.bytes($0))") } ?? language.text("无法估算")
+        } ?? (missing ? "—" : language.bytes(bytes))
+        let folder = estimate != nil || result?.metadata.kind == .directory
         let row = VStack(spacing: zoom.points(2)) {
             HStack(spacing: zoom.points(FileListLayout.columnSpacing)) {
                 HStack(spacing: zoom.points(FileListLayout.columnSpacing)) {
-                    Image(systemName: result.metadata.kind == .directory ? "folder.fill" : "doc")
-                        .foregroundStyle(result.metadata.kind == .directory ? .yellow : .secondary)
+                    Image(systemName: folder ? "folder.fill" : "doc")
+                        .foregroundStyle(folder ? .yellow : .secondary)
                         .frame(width: zoom.points(14))
                     rowName.frame(maxWidth: .infinity, alignment: .leading)
-                    if isRemainder && result.id != model.currentDirectoryPath {
+                    if estimate?.detailsMissing == true {
+                        Text(language.text("明细缺失")).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if isRemainder && result?.id != model.currentDirectoryPath {
                         Text(language.text("剩余部分")).foregroundStyle(.secondary).lineLimit(1)
                     }
                     if needsReview {
@@ -1258,11 +1540,14 @@ private struct DirectoryRowView: View, Equatable {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(allocated).frame(width: columnWidth(DirectoryFileColumns.allocated), alignment: .trailing)
                 if !compact {
-                    Text(missing ? "—" : UIFormat.percent(share)).frame(width: columnWidth(DirectoryFileColumns.share), alignment: .trailing)
-                    Text(missing ? "—" : language.bytes(result.displayLogicalSize)).frame(width: columnWidth(DirectoryFileColumns.logical), alignment: .trailing)
-                    Text(missing ? "—" : result.displayFileCount.formatted()).frame(width: columnWidth(DirectoryFileColumns.files), alignment: .trailing)
+                    Text(missing || !shareAvailable || estimate?.estimatedBytes == nil && estimate != nil ? "—" : UIFormat.percent(share))
+                        .frame(width: columnWidth(DirectoryFileColumns.share), alignment: .trailing)
+                    Text(missing || result == nil ? "—" : language.bytes(result?.displayLogicalSize ?? 0))
+                        .frame(width: columnWidth(DirectoryFileColumns.logical), alignment: .trailing)
+                    Text(missing || result == nil ? "—" : (result?.displayFileCount ?? 0).formatted())
+                        .frame(width: columnWidth(DirectoryFileColumns.files), alignment: .trailing)
                 }
-                if let searchLocation {
+                if let searchLocation, let result {
                     Button {
                         model.open(result)
                     } label: {
@@ -1276,7 +1561,7 @@ private struct DirectoryRowView: View, Equatable {
                     .accessibilityIdentifier("search-result-locate")
                     .help(language.text("定位 \(searchLocation)"))
                 } else {
-                    Text(language.signedBytes(delta))
+                    Text(estimate == nil || changeAvailable ? language.signedBytes(delta) : "—")
                         .foregroundStyle(MetricView.changeTint(delta))
                         .frame(width: columnWidth(DirectoryFileColumns.change), alignment: .trailing)
                 }
@@ -1292,7 +1577,7 @@ private struct DirectoryRowView: View, Equatable {
                     if delta != 0 && !missing && !needsReview {
                         RoundedRectangle(cornerRadius: 2)
                             .fill(delta > 0 ? .orange : .green)
-                            .frame(width: geometry.size.width * min(0.2, abs(Double(delta)) / Double(max(1, result.displayAllocatedSize))))
+                            .frame(width: geometry.size.width * min(0.2, abs(Double(delta)) / Double(max(1, bytes))))
                             .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                 }
@@ -1303,19 +1588,34 @@ private struct DirectoryRowView: View, Equatable {
         if isPreview {
             row
         } else {
-            row
+            let interactive = row
                 .background(Color.accentColor.opacity(isSelected ? 0.19 : hovering ? 0.10 : 0))
                 .contentShape(Rectangle())
                 .onHover { hovering = $0 }
-                .help(rowHelp(allocated: allocated, needsReview: needsReview))
                 .onTapGesture { if startsBrowseClick() { activateRow() } }
-                .accessibilityAction { activateRow() }
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
-                .pathContextMenu(for: result.metadata, model: model, showFiles: showFiles)
+            if let result {
+                interactive
+                    .help(rowHelp(allocated: allocated, needsReview: needsReview))
+                    .accessibilityAction { activateRow() }
+                    .pathContextMenu(for: result.metadata, model: model, showFiles: showFiles)
+            } else if let estimate {
+                let name = PathRules.name(of: estimate.path)
+                let values = estimate.detailsMissing ? [name, allocated, language.text("明细缺失")] : [name, allocated]
+                interactive
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(values.joined(separator: " · ")))
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { activateRow() }
+                    .accessibilityIdentifier(estimate.path)
+                    .help(rowHelp(allocated: allocated, needsReview: needsReview))
+            }
         }
     }
 
     private func activateRow() {
+        if let estimate { openHistory?(estimate.path); return }
+        guard let result else { return }
         let option = (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.option)
         if let showFiles, option || result.id == model.currentDirectoryPath {
             showFiles(result.id)

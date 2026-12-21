@@ -1,21 +1,67 @@
 import SwiftUI
 import SpaceHelperCore
 
+struct DirectoryAnalysisFilters: Equatable {
+    let settings: AnalysisOptions
+    let threshold: RapidChangeThreshold
+    let direction: RapidChangeDirection
+
+    func options(historical: Bool) -> AnalysisOptions {
+        var options = settings
+        options.reuse = true
+        options.meetsMinimumOnly = !historical || threshold.bytes > 0
+        switch direction {
+        case .all: options.direction = .all
+        case .growth: options.direction = .growth
+        case .shrinkage: options.direction = .shrinkage
+        }
+        return options
+    }
+}
+
+struct HistoricalAnalysisPresentation {
+    let filters: DirectoryAnalysisFilters
+    let value: DirectoryAnalysis
+}
+
 struct DirectoryAnalysisView: View {
     let model: IndexViewModel
     let threshold: RapidChangeThreshold
     let direction: RapidChangeDirection
     @Binding var sort: RapidChangeSort
-    let total: Int64
+    let total: Int64?
     let scroll: RapidScrollState
     @Binding var pending: RapidFileVisit?
     let showFiles: (String) -> Void
-    @State private var settings = AnalysisOptions()
-    @State private var page: DirectoryAnalysis?
+    var historicalID: UUID?
+    var historicalAnalysis: HistoricalAnalysisPresentation?
+    var historicalPath: String?
+    var openHistorical: ((String) -> Void)?
+    @Binding var settings: AnalysisOptions
+    @State private var page: LoadedPage?
+    @State private var livePage: LoadedPage?
     @State private var failed = false
     @State private var exposed = false
     @Environment(\.interfaceLanguage) private var language
     @Environment(\.interfaceScale) private var zoom
+
+    private struct Source: Equatable {
+        let path: String
+        let interval: TimeInterval?
+        let snapshotID: UUID?
+        let historical: Bool
+    }
+
+    private struct LoadedPage {
+        let query: Query
+        let value: DirectoryAnalysis
+    }
+
+    private struct Query: Equatable {
+        let source: Source
+        let filters: DirectoryAnalysisFilters
+        let identity: [String]
+    }
 
     private func updateExposure() {
         exposed = !NSApp.isHidden && NSApp.windows.contains {
@@ -25,23 +71,45 @@ struct DirectoryAnalysisView: View {
     }
 
     var body: some View {
-        Group {
-            if let page {
-                AnalysisTable(page: page, direction: direction, sort: $sort, total: total,
-                              directory: model.currentDirectoryPath, scroll: scroll, pending: $pending,
+        let source = Source(path: historicalPath ?? model.currentDirectoryPath, interval: model.changeInterval.seconds,
+                            snapshotID: historicalID, historical: historicalPath != nil)
+        let filters = DirectoryAnalysisFilters(settings: settings, threshold: threshold, direction: direction)
+        let query = Query(source: source, filters: filters, identity: model.trendIdentity)
+        let initial = historicalAnalysis.map {
+            LoadedPage(query: Query(source: source, filters: $0.filters, identity: query.identity), value: $0.value)
+        }
+        let matching = [source.historical ? page : livePage, initial].compactMap { $0 }.first {
+            $0.query.source == source && $0.query.identity == query.identity
+        }
+        let retained = page.flatMap {
+            $0.query.identity == query.identity && $0.query.source.historical == source.historical ? $0 : nil
+        }
+        let displayed = matching ?? retained
+        return Group {
+            if source.historical && source.snapshotID == nil {
+                Text(language.text("所选时段没有可用于统计的完整记录。")).font(zoom.caption).foregroundStyle(.secondary)
+            } else if let displayed {
+                let page = displayed.value
+                let applied = displayed.query.filters
+                AnalysisTable(page: page, direction: applied.direction, sort: $sort, total: total,
+                              directory: displayed.query.source.path, scroll: scroll, pending: $pending,
                               showFiles: showFiles, toggle: { id in
                     if !settings.toggled.insert(id).inserted { settings.toggled.remove(id) }
                     settings.pinnedDepth = settings.toggled.isEmpty ? nil : page.initialDepth
-                }, open: { model.openDirectory($0) }, more: {
+                }, open: { path in
+                    if let openHistorical { openHistorical(path) } else { model.openDirectory(path) }
+                }, more: {
                     settings.limit = min(50_000, settings.limit + 600)
-                }, atLimit: settings.limit >= 50_000, expansion: settings.expansion, changeExpansion: { choice in
+                }, atLimit: applied.settings.limit >= 50_000, expansion: applied.settings.expansion, changeExpansion: { choice in
                     settings.expansion = choice
                     settings.toggled.removeAll()
                     settings.pinnedDepth = nil
                     settings.limit = 600
-                })
+                }, historical: displayed.query.source.historical)
+                    .allowsHitTesting(displayed.query.source == source && applied == filters)
             } else if failed {
-                Text(language.text("暂时无法读取快速变化")).font(zoom.caption).foregroundStyle(.secondary)
+                Text(language.text(source.historical ? "暂时无法读取所选时段" : "暂时无法读取快速变化"))
+                    .font(zoom.caption).foregroundStyle(.secondary)
             } else {
                 ProgressView().controlSize(.small)
             }
@@ -54,34 +122,38 @@ struct DirectoryAnalysisView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in exposed = false }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in updateExposure() }
         .onChange(of: model.windowVisible) { updateExposure() }
-        .task(id: model.windowVisible && exposed ? settings : nil) {
-            guard model.windowVisible, exposed else { return }
-            var query = settings
-            query.reuse = true
-            query.meetsMinimumOnly = true
-            switch direction {
-            case .all: query.direction = .all
-            case .growth: query.direction = .growth
-            case .shrinkage: query.direction = .shrinkage
+        .task(id: model.windowVisible && exposed ? query : nil) {
+            guard model.windowVisible, exposed, !source.historical || source.snapshotID != nil else { return }
+            if source.historical, initial?.query == query {
+                page = initial
+                failed = false
+                return
             }
-            let path = model.currentDirectoryPath
-            let interval = model.changeInterval.seconds
+            var options = filters.options(historical: source.historical)
             while !Task.isCancelled {
                 do {
-                    let value = try await model.analysisPage(directory: path, interval: interval,
-                                                             threshold: threshold, options: query)
+                    let value = try await model.analysisPage(directory: source.path, interval: source.interval,
+                                                             threshold: threshold, options: options, snapshotID: source.snapshotID)
                     guard !Task.isCancelled else { return }
-                    if page != value { page = value }
+                    if page?.query != query || page?.value != value {
+                        var transaction = Transaction(animation: nil)
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            let loaded = LoadedPage(query: query, value: value)
+                            page = loaded
+                            if !source.historical { livePage = loaded }
+                        }
+                    }
                     failed = false
-                    query.reuse = false
+                    options.reuse = false
                 } catch {
                     guard !Task.isCancelled else { return }
                     failed = true
-                    page = nil
                 }
+                if source.historical { return }
                 // A day of directory history may contain hundreds of thousands
                 // of postings. Do not rebuild it on the rapid list's cadence.
-                let delay = interval.map { $0 <= 60 ? 4 : ($0 <= 3600 ? 12 : 30) } ?? 20
+                let delay = source.interval.map { $0 <= 60 ? 4 : ($0 <= 3600 ? 12 : 30) } ?? 20
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             }
         }
@@ -92,7 +164,7 @@ struct AnalysisTable: View {
     let page: DirectoryAnalysis
     let direction: RapidChangeDirection
     @Binding var sort: RapidChangeSort
-    let total: Int64
+    let total: Int64?
     let directory: String
     let scroll: RapidScrollState
     @Binding var pending: RapidFileVisit?
@@ -103,6 +175,7 @@ struct AnalysisTable: View {
     let atLimit: Bool
     let expansion: AnalysisOptions.Expansion
     let changeExpansion: (AnalysisOptions.Expansion) -> Void
+    var historical = false
     @Environment(\.interfaceLanguage) private var language
     @Environment(\.interfaceScale) private var zoom
     @State private var projection: Projection?
@@ -126,17 +199,18 @@ struct AnalysisTable: View {
     }
 
     private func metric(_ name: String.LocalizationValue, _ value: Int64) -> some View {
-        VStack(alignment: .leading, spacing: zoom.points(2)) {
+        let available = !historical || page.timeline?.from != nil
+        return VStack(alignment: .leading, spacing: zoom.points(2)) {
             Text(language.text(name)).font(zoom.caption2).foregroundStyle(.secondary)
-            Text(amount(value)).font(zoom.caption.monospacedDigit().weight(.semibold))
-                .foregroundStyle(MetricView.changeTint(value))
+            Text(available ? amount(value) : "—").font(zoom.caption.monospacedDigit().weight(.semibold))
+                .foregroundStyle(available ? MetricView.changeTint(value) : .secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private nonisolated static func name(_ row: DirectoryAnalysis.Row, language: InterfaceLanguage) -> String {
         switch row.kind {
-        case .folder:
+        case .folder, .file:
             if row.level >= 6, let parent = PathRules.parentOfNormalizedPath(row.path) {
                 "…/" + PathRules.name(of: parent) + "/" + PathRules.name(of: row.path)
             } else { PathRules.name(of: row.path) }
@@ -158,6 +232,7 @@ struct AnalysisTable: View {
     private func symbol(_ row: DirectoryAnalysis.Row) -> String {
         switch row.kind {
         case .folder: "folder.fill"
+        case .file: "doc"
         case .files: "doc.on.doc"
         case .unknown: "questionmark.circle"
         default: "ellipsis.circle"
@@ -205,14 +280,14 @@ struct AnalysisTable: View {
 
     private func line(_ row: DirectoryAnalysis.Row, layout: FileColumnLayout) -> some View {
         let folder = row.kind == .folder
-        let review = direction == .all && row.allocated.map { row.delta > $0 } == true
-        let canOpen = folder && row.allocated != nil
+        let review = !historical && direction == .all && row.allocated.map { row.delta > $0 } == true
+        let canOpen = folder && (historical || row.allocated != nil)
         let files = row.kind == .files
         return VStack(spacing: zoom.points(2)) {
             HStack(spacing: zoom.points(4)) {
                 HStack(spacing: zoom.points(4)) {
                     Button {
-                        if (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.option) && (canOpen || files) {
+                        if !historical && (NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags).contains(.option) && (canOpen || files) {
                             showFiles(row.path)
                         } else if row.expanded != nil { toggle(row.id) }
                         else if canOpen { open(row.path) }
@@ -241,9 +316,10 @@ struct AnalysisTable: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Text(row.allocated.map { language.bytes($0) } ?? (folder ? "—" : ""))
+                Text(row.allocated.map { historical ? language.text("约 \(language.bytes($0))") : language.bytes($0) } ?? (folder ? "—" : ""))
                     .foregroundStyle(.secondary).frame(width: zoom.points(layout.width(allocatedColumn)), alignment: .trailing)
-                Text(amount(row.delta)).foregroundStyle(MetricView.changeTint(row.delta))
+                Text(historical && row.kind == .unknown && row.delta == 0 ? "—" : amount(row.delta))
+                    .foregroundStyle(MetricView.changeTint(row.delta))
                     .frame(width: zoom.points(layout.width(changeColumn)), alignment: .trailing)
                 Button { open(row.path) } label: {
                     Image(systemName: "arrow.right.circle").frame(width: zoom.points(16))
@@ -255,7 +331,7 @@ struct AnalysisTable: View {
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 2).fill(.quaternary.opacity(0.2))
-                    if let allocated = row.allocated {
+                    if let allocated = row.allocated, let total {
                         RoundedRectangle(cornerRadius: 2).fill(.blue.opacity(0.65))
                             .frame(width: geometry.size.width * min(1, Double(allocated) / Double(total)))
                         if row.delta != 0 && !review {
@@ -270,7 +346,7 @@ struct AnalysisTable: View {
         }
         .padding(.vertical, zoom.points(4))
         .contextMenu {
-            if canOpen || files {
+            if !historical && (canOpen || files) {
                 Button(language.text("查看文件列表")) { showFiles(row.path) }
             }
         }
@@ -291,8 +367,9 @@ struct AnalysisTable: View {
             }
             .padding(.horizontal, zoom.points(6))
             .padding(.vertical, zoom.points(3))
-            .help(language.text("顶部汇总包含低于门槛的变化。列表保留达标项目及用于展开它们的上级目录。"))
-            FileColumnSizing("tree-changes", columns: [allocatedColumn, changeColumn], reserved: 28) { layout in
+            .help(historical ? "" : language.text("顶部汇总包含低于门槛的变化。列表保留达标项目及用于展开它们的上级目录。"))
+            FileColumnSizing("tree-changes", columns: [allocatedColumn, changeColumn],
+                             reserved: 28) { layout in
                 ScrollViewReader { proxy in
                     VStack(spacing: 0) {
                         HStack(spacing: zoom.points(4)) {
@@ -322,7 +399,7 @@ struct AnalysisTable: View {
                                 .accessibilityLabel(language.text("返回顶部"))
                             }
                             heading(.name, language.text("名称")).frame(maxWidth: .infinity, alignment: .leading)
-                            layout.heading(allocatedColumn, zoom: zoom) { heading(.allocated, language.text("当前占用")) }
+                            layout.heading(allocatedColumn, zoom: zoom) { heading(.allocated, language.text(historical ? "目录占用" : "当前占用")) }
                             layout.heading(changeColumn, zoom: zoom) {
                                 heading(.change, language.text(direction == .all ? "净变化" : direction.label))
                             }
@@ -345,7 +422,9 @@ struct AnalysisTable: View {
                         }
                         .overlay {
                             if page.rows.isEmpty {
-                                Text(language.text("没有达到门槛的变化")).foregroundStyle(.secondary)
+                                Text(language.text(!historical ? "没有达到门槛的变化" : page.timeline?.from == nil ?
+                                    "所选时段没有可用于统计的完整记录。" : "所选时段暂无可显示的变化"))
+                                    .foregroundStyle(.secondary)
                             }
                         }
                         .id(expansion)

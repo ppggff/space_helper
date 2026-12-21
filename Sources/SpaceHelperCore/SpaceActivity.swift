@@ -51,6 +51,55 @@ public struct ActivityBucket: Codable, Sendable {
         return owners.contains(path)
     }
 
+    // Migrated samples can carry sparse path totals without the inclusive
+    // ownership markers produced by the current ledger.
+    var hasOpaqueTimelineTotals: Bool {
+        guard limited else { return false }
+        if let cold {
+            let nodes = cold.tree().nodes
+            var hasOwner = false
+            for node in nodes where node.flags & 2 != 0 {
+                hasOwner = true
+                guard node.flags & 4 == 0 else { continue }
+                let childNet = (node.first..<(node.first + node.count)).reduce(Int64(0)) { $0 &+ nodes[$1].bytes }
+                if node.bytes != childNet { return true }
+            }
+            return !hasOwner
+        }
+        if owners.isEmpty { return true }
+        return owners.contains { owner in
+            !folded.contains(owner) && (paths[owner] ?? 0) != children(of: owner).reduce(Int64(0)) {
+                $0 &+ (paths[$1] ?? 0)
+            }
+        }
+    }
+
+    func hasFoldedTimelineAncestor(of path: String, root: String) -> Bool {
+        let tree = cold?.tree()
+        var current = path
+        while current != root, let parent = PathRules.parentOfNormalizedPath(current) {
+            if let tree {
+                if let index = tree.find(parent), tree.nodes[index].flags & 4 != 0 { return true }
+            } else if folded.contains(parent) { return true }
+            current = parent
+        }
+        return false
+    }
+
+    func directTimelineFolds(at path: String) -> [String] {
+        guard limited else { return [] }
+        if let cold {
+            let tree = cold.tree()
+            guard let index = tree.find(path) else { return [] }
+            let node = tree.nodes[index]
+            return (node.first..<(node.first + node.count)).compactMap { child in
+                guard tree.nodes[child].flags & 4 != 0 else { return nil }
+                return tree.spellings[child] ?? PathRules.join(path, tree.nodes[child].name)
+            }
+        }
+        return folded.compactMap { PathRules.parentOfNormalizedPath($0) == path ? $0 : nil }
+    }
+
     init(paths: [String: Int64], owners: Set<String>, folded: Set<String>, sources: [String: [String: Int64]]) {
         self.paths = paths
         self.owners = owners
@@ -1270,6 +1319,131 @@ public final class SpaceActivity: @unchecked Sendable {
 
     public func historicalTrend(directory: String, in range: ClosedRange<Date>, now: Date = Date()) -> ActivityTrend {
         chartHistory(directory: directory, now: now).window(range).trend
+    }
+
+    package func timelineRead(now: Date) -> TimelineRead {
+        let last = Int(now.timeIntervalSince1970)
+        return lock.withLock {
+            TimelineRead(root: root, now: now, hours: hours, minutes: minutes, seconds: seconds,
+                         edges: boundaries.closed, invalidated: boundaries.invalidatedHours,
+                         gaps: visibleGaps(through: now), unavailable: unavailable,
+                         issues: currentIssues, issuesSince: issuesSince, earliest: trendHistoryStart(atHour: last / 3600),
+                         secondStart: hasShortHistory ? max(last - 59, Int(started.timeIntervalSince1970.rounded(.up))) : last + 1)
+        }
+    }
+
+    package func timelineHistory(from: Date, through: Date?, now: Date) -> TimelineHistory {
+        timelineRead(now: now).history(from: from, through: through)
+    }
+
+    package struct TimelineRead: Sendable {
+        let root: String
+        let now: Date
+        let hours: [Int: ActivityBucket]
+        let minutes: [Int: ActivityBucket]
+        let seconds: [Int: ActivityBucket]
+        let edges: [Int: [Int: ActivityBucket]]
+        let invalidated: Set<Int>
+        let gaps: [MonitoringGap]
+        let unavailable: [Int: Set<String>]
+        let issues: Set<String>
+        let issuesSince: Int?
+        let earliest: Date
+        let secondStart: Int
+
+        package func history(from: Date, through: Date?) -> TimelineHistory {
+            let last = Int(now.timeIntervalSince1970)
+            let lastHour = last / 3600
+            let empty = TimelineHistory(from: nil, through: nil, buckets: [], gap: false, unavailable: [], root: root)
+            let recentMinute = last / 60 - 60
+            // Older archives do not record how far pruning previously went.
+            // A longer retention setting cannot bring back discarded hours.
+            let oldestSaved = min((hours.keys.min() ?? lastHour) * 3600, recentMinute * 60)
+            let availableFrom = max(earliest, Date(timeIntervalSince1970: Double(oldestSaved)))
+            let first = Int(availableFrom.timeIntervalSince1970.rounded(.up))
+            let isPoint = through == nil
+            guard from <= now, (through ?? from) >= availableFrom else { return empty }
+
+            var lower = Int(max(from, availableFrom).timeIntervalSince1970.rounded(isPoint ? .down : .up))
+            var pointResolution: Int?
+            func hasCoarseOnlyTotals(_ hour: Int) -> Bool {
+                invalidated.contains(hour) || hours[hour]?.hasOpaqueTimelineTotals == true
+            }
+            // A point is the state immediately before observations in its bucket.
+            // The rollback must include the current partial bucket up to the index read.
+            let upper = through.map { Int(min($0, now).timeIntervalSince1970.rounded(.down)) } ?? (last + 1)
+            if isPoint && (lower < secondStart || hasCoarseOnlyTotals(lower / 3600)) {
+                let hour = lower / 3600
+                let resolution = !hasCoarseOnlyTotals(hour) && (lower / 60 >= recentMinute || edges[hour] != nil) ? 60 : 3600
+                lower = lower / resolution * resolution
+                pointResolution = resolution
+            } else if isPoint {
+                pointResolution = 1
+            }
+            guard lower < upper, lower >= first else { return empty }
+
+            var buckets = [ActivityBucket]()
+            var opaqueBuckets = Set<ObjectIdentifier>()
+            var missingSlice = false
+            var coveredFrom: Int?
+            var coveredThrough: Int?
+            func add(_ start: Int, _ end: Int, _ bucket: ActivityBucket?) {
+                coveredFrom = coveredFrom ?? start
+                coveredThrough = end
+                if let bucket { buckets.append(bucket) }
+            }
+            for hour in (lower / 3600)...((upper - 1) / 3600) {
+                if Task.isCancelled { return empty }
+                let start = hour * 3600, end = start + 3600
+                if start >= lower && (end <= upper || isPoint) {
+                    if let whole = hours[hour], whole.limited, invalidated.contains(hour) || whole.hasOpaqueTimelineTotals {
+                        opaqueBuckets.insert(ObjectIdentifier(whole.version))
+                    }
+                    add(start, min(end, upper), hours[hour])
+                    continue
+                }
+                // Only edge hours need minute or second detail. A known empty
+                // bucket covers time; a missing finer representation does not.
+                if hasCoarseOnlyTotals(hour) {
+                    missingSlice = true
+                    continue
+                }
+                let edge = edges[hour]
+                let sliceStart = max(start, lower), sliceEnd = min(end, upper)
+                for minute in (sliceStart / 60)...((sliceEnd - 1) / 60) {
+                    let begin = minute * 60, finish = begin + 60
+                    let live = minute >= recentMinute
+                    if begin >= sliceStart && (finish <= sliceEnd || isPoint) && (live || edge != nil) {
+                        let bucket = live ? minutes[minute] : edge?[minute]
+                        add(begin, min(finish, sliceEnd), bucket)
+                    } else {
+                        let secondsFrom = max(begin, sliceStart, secondStart)
+                        let secondsThrough = min(finish, sliceEnd)
+                        if secondsFrom < secondsThrough {
+                            for second in secondsFrom..<secondsThrough {
+                                add(second, second + 1, seconds[second])
+                            }
+                        }
+                    }
+                }
+            }
+
+            guard let start = coveredFrom, let end = coveredThrough else {
+                return TimelineHistory(from: nil, through: nil, buckets: [], gap: missingSlice,
+                                       unavailable: [], root: root)
+            }
+            let startDate = Date(timeIntervalSince1970: Double(start))
+            let endDate = isPoint ? now : Date(timeIntervalSince1970: Double(end))
+            let interrupted = gaps.contains { $0.start < endDate && $0.end > startDate }
+            let finalHour = (end - 1) / 3600
+            let activeIssues = issuesSince.map { $0 <= finalHour } == true ? issues : []
+            let coverage = unavailable.reduce(into: activeIssues) { result, entry in
+                if entry.key >= start / 3600 && entry.key <= finalHour { result.formUnion(entry.value) }
+            }
+            return TimelineHistory(from: start, through: isPoint ? last : end, buckets: buckets,
+                                   gap: interrupted || missingSlice, unavailable: coverage, root: root,
+                                   pointResolution: pointResolution, opaqueBuckets: opaqueBuckets)
+        }
     }
 
     // Keep one aggregate plus its closed prefix. Only the newest bucket

@@ -1,34 +1,90 @@
 import SwiftUI
 import SpaceHelperCore
 
+enum TimelineSelection: Hashable {
+    case range(ClosedRange<Date>)
+    case point(Date)
+}
+
+struct TimelineDirectoryNavigation {
+    private(set) var path: String?
+    private(set) var back: [String] = []
+    private(set) var forward: [String] = []
+
+    mutating func open(_ next: String, root: String) {
+        let previous = path ?? root
+        guard next != previous else { return }
+        back.append(previous)
+        forward.removeAll()
+        path = next
+    }
+
+    mutating func goBack(root: String) {
+        guard let previous = back.popLast() else { return }
+        forward.append(path ?? root)
+        path = previous
+    }
+
+    mutating func goForward(root: String) {
+        guard let next = forward.popLast() else { return }
+        back.append(path ?? root)
+        path = next
+    }
+}
+
 struct TrendView<Summary: View>: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let model: IndexViewModel
     let plotHeight: CGFloat
     let initialMB: Binding<Int>?
+    @Binding var inspection: TimelineSelection?
+    var presentedInspection: TimelineSelection?
+    var historicalDirectory: String? = nil
+    var historicalTrend: ActivityTrendHistory?
     @ViewBuilder var summary: () -> Summary
     @State private var viewport = TrendViewport()
     @State private var history: ActivityTrendHistory?
+    @State private var selectingRange = false
+    @State private var brush: Brush?
+    @GestureState private var draggingRange = false
+
+    private struct Brush {
+        let domain: ClosedRange<Date>
+        var range: ClosedRange<Date>
+    }
+
+    private var hasSelectedRange: Bool {
+        if case .range = inspection { return true }
+        return false
+    }
 
     var body: some View {
         let now = model.changeReferenceDate ?? Date()
         let current = model.directoryTrend
         let browsing = viewport.historical != nil
-        let snapshot = browsing ? history : nil
+        let requested = presentedInspection == nil ? nil : historicalDirectory
+        let snapshot = requested != nil ? historicalTrend : browsing ? history : nil
         let earliest = snapshot?.earliest ?? model.trendHistoryStart(now: now) ?? now
         let end = snapshot?.through ?? current?.through ?? now
         let start = current?.from ?? max(earliest, end - (model.changeInterval.seconds ?? 3600))
         let live = min(start, end - 1)...end
         let window = viewport.window(live: live, earliest: earliest)
-        let visible = window.flatMap { snapshot?.window($0) ?? current?.preview(in: $0) }
-        let trend = visible?.trend ?? current
+        let displayWindow = window ?? (requested == nil ? nil : live)
+        let visible = displayWindow.flatMap { range in
+            snapshot?.window(range) ?? (requested == nil ? current?.preview(in: range) : nil)
+        }
+        let trend = requested == nil ? visible?.trend ?? current : visible?.trend
         let range = visible?.scale ?? trend?.points.reduce(0.0...0.0) { range, point in
             let value = Double(point.netBytes)
             return min(range.lowerBound, value)...max(range.upperBound, value)
         }
         TrendChartFrame(viewport: $viewport, live: live, earliest: earliest, height: plotHeight,
-                        values: range ?? 0...0, kind: .folder, initialMB: initialMB, summary: summary) { axis in
+                        values: range ?? 0...0, kind: .folder, initialMB: initialMB,
+                        allowsDragPan: !selectingRange, rangeMode: trend == nil ? nil : $selectingRange,
+                        hasSelectedRange: hasSelectedRange,
+                        clearInspection: (inspection != nil || selectingRange) ? returnToLive : nil,
+                        summary: summary) { axis in
             chart(trend, scale: range, axis: axis)
                 .accessibilityIdentifier("file-activity-trend")
         }
@@ -40,6 +96,12 @@ struct TrendView<Summary: View>: View {
             let result = await model.chartHistory(now: now)
             if !Task.isCancelled { history = result }
         }
+    }
+
+    private func returnToLive() {
+        brush = nil
+        selectingRange = false
+        inspection = nil
     }
 
     @ViewBuilder private func chart(_ trend: ActivityTrend?, scale: ClosedRange<Double>?, axis: TrendAxis?) -> some View {
@@ -79,6 +141,10 @@ struct TrendView<Summary: View>: View {
         func y(_ value: Int64) -> CGFloat {
             vertical + plotHeight * (maximum - Double(value)) / span
         }
+        func date(at position: CGFloat, in domain: ClosedRange<Date>) -> Date {
+            let fraction = min(1, max(0, (position - inset) / max(1, plotWidth)))
+            return domain.lowerBound + Double(fraction) * domain.upperBound.timeIntervalSince(domain.lowerBound)
+        }
         func stepCurve() -> [CGPoint] {
             var previousY = y(0)
             var line = [CGPoint(x: inset, y: previousY)]
@@ -104,7 +170,8 @@ struct TrendView<Summary: View>: View {
             if low == points.count { return points.last }
             return position - x(points[low - 1].date) <= x(points[low].date) - position ? points[low - 1] : points[low]
         }
-        return ZStack(alignment: .topLeading) {
+        let domain = trend.from...trend.through
+        let content = ZStack(alignment: .topLeading) {
             ForEach(trend.gaps.indices, id: \.self) { index in
                 let gap = trend.gaps[index]
                 Rectangle().fill(.secondary.opacity(0.12))
@@ -134,6 +201,23 @@ struct TrendView<Summary: View>: View {
                     .background(.background.opacity(0.9), in: RoundedRectangle(cornerRadius: 3))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }
+            let range = brush?.range ?? {
+                if case .range(let range) = presentedInspection { return range }
+                return nil
+            }()
+            if let range, range.overlaps(domain) {
+                let left = x(range.lowerBound), right = x(range.upperBound)
+                Rectangle().fill(Color.accentColor.opacity(0.22))
+                    .overlay { Rectangle().strokeBorder(Color.accentColor.opacity(0.65)) }
+                    .frame(width: right - left, height: size.height)
+                    .offset(x: left)
+                    .allowsHitTesting(false)
+            } else if case .point(let point) = presentedInspection, domain.contains(point) {
+                Rectangle().fill(Color.accentColor.opacity(0.8))
+                    .frame(width: 1, height: size.height)
+                    .offset(x: x(point))
+                    .allowsHitTesting(false)
+            }
         }
         .modifier(TrendHover(select: select) { selected in
             let marker = CGPoint(x: x(selected.date), y: y(selected.netBytes))
@@ -145,6 +229,29 @@ struct TrendView<Summary: View>: View {
                                 point: marker, curves: [stepCurve()])
             }
         })
+        .contentShape(Rectangle())
+        let drag = DragGesture(minimumDistance: 0)
+            .updating($draggingRange) { _, dragging, _ in dragging = true }
+            .onChanged { value in
+                let domain = brush?.domain ?? (trend.from...trend.through)
+                let first = date(at: value.startLocation.x, in: domain), last = date(at: value.location.x, in: domain)
+                brush = Brush(domain: domain, range: min(first, last)...max(first, last))
+            }
+            .onEnded { value in
+                let domain = brush?.domain ?? (trend.from...trend.through)
+                let first = date(at: value.startLocation.x, in: domain), last = date(at: value.location.x, in: domain)
+                brush = nil
+                guard abs(value.translation.width) >= 5, first != last else { return }
+                inspection = .range(min(first, last)...max(first, last))
+                selectingRange = false
+            }
+        return content
+            .highPriorityGesture(drag, including: selectingRange ? .all : .subviews)
+            .onChange(of: draggingRange) { _, active in if !active { brush = nil } }
+            .simultaneousGesture(SpatialTapGesture().onEnded { value in
+                guard !selectingRange else { return }
+                inspection = .point(date(at: value.location.x, in: domain))
+            }, including: selectingRange ? .subviews : .all)
     }
 
     private static func stepPaths(_ points: [ActivityTrendPoint], from startX: CGFloat, through endX: CGFloat,
