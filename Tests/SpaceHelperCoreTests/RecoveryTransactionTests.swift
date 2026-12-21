@@ -2520,3 +2520,48 @@ extension RecoveryTransactionTests {
         XCTAssertNotNil(controller.withStore { $0.record(at: newFile.path) })
     }
 }
+
+extension RecoveryTransactionTests {
+    // Exercise the OS coverage-loss path without overflowing a machine-wide
+    // journal. Replacing the watched root produces a real WatchRoot event.
+    func testRealWatcherRootReplacementDuringBurst() throws {
+        let base = temporaryDirectory!.resolvingSymlinksInPath()
+        let root = base.appendingPathComponent("live")
+        let next = base.appendingPathComponent("replacement")
+        let manager = FileManager.default
+        for dir in [root, next] { try manager.createDirectory(at: dir, withIntermediateDirectories: false) }
+        let data = Data(repeating: 3, count: 8192)
+        try data.write(to: root.appendingPathComponent("before"))
+        let controller = IndexController(rootPath: root.path, latency: 0.04)
+        controller.recoveryPolicy = .init(burst: 64, quietSeconds: 0.5, firstRetry: 0.2, maximumRetry: 1, maximumWait: 5)
+        let activity = SpaceActivity(root: root.path)
+        controller.observeActivity(activity)
+        try controller.start()
+        defer { controller.stop() }
+        let baseline = controller.withStore { $0.totals(at: root.path)!.allocatedSize }
+        let attempts = controller.currentStatus().recoveryCount
+        for n in 0..<256 {
+            try data.write(to: root.appendingPathComponent("old-\(n)"))
+            try data.write(to: next.appendingPathComponent("new-\(n)"))
+        }
+        try manager.moveItem(at: root, to: base.appendingPathComponent("previous"))
+        try manager.moveItem(at: next, to: root)
+        for n in 0..<128 { try manager.removeItem(at: root.appendingPathComponent("new-\(n)")) }
+        guard waitUntil(condition: {
+            let status = controller.currentStatus()
+            return status.recoveryCount > attempts && status.eventQueueCaughtUp
+        }) else { return XCTFail("WatchRoot did not recover the replaced directory") }
+        let marker = root.appendingPathComponent("after")
+        try data.write(to: marker)
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: marker.path) != nil } &&
+            controller.currentStatus().eventQueueCaughtUp })
+        let fresh = IndexStore(rootPath: root.path, records: try DirectoryScanner().scan(root: root.path).records)
+        let actual = controller.withStore { $0.records }
+        XCTAssertTrue(actual == fresh.records)
+        XCTAssertEqual(controller.withStore { $0.totals }, fresh.totals)
+        XCTAssertEqual(controller.currentStatus().recoveryCount, attempts + 1)
+        let report = activity.report(directory: root.path, interval: nil)
+        XCTAssertTrue(report.gap)
+        XCTAssertEqual(report.net, fresh.totals(at: root.path)!.allocatedSize - baseline)
+    }
+}

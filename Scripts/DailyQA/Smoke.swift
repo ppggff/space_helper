@@ -128,8 +128,13 @@ import SpaceHelperProtocol
         let second = try requireModel(catalog, qaRoot + "/second")
         let id = catalog.enabledFileLocations.first(where: { $0.path == root })!.id
         let expected: Int64 = action == "seed" || action == "attach" ? 2 : 3
-        try await wait("initial contents") {
-            first.isMonitoring && !first.isStarting && first.totals.fileCount == expected && second.totals.fileCount == 1
+        do {
+            try await wait("initial contents") {
+                first.isMonitoring && !first.isStarting && first.totals.fileCount == expected && second.totals.fileCount == 1
+            }
+        } catch {
+            let phase = first.isStarting ? "starting" : first.isMonitoring ? "running" : "idle"
+            throw DailyFailure(message: "Initial contents timeout (\(action), \(phase)): first=\(first.totals.fileCount)/\(expected), second=\(second.totals.fileCount)/1")
         }
         try check(first.results.count == Int(expected) && !first.results.contains { $0.id.hasSuffix("ignored") }, "exclusions")
         if DailyConnection.connected {
@@ -169,7 +174,7 @@ import SpaceHelperProtocol
             try FileManager.default.createDirectory(atPath: leaf, withIntermediateDirectories: true)
             try Data(repeating: 1, count: 32768).write(to: URL(fileURLWithPath: leaf + "/file"))
             try await wait("deep change") { first.totals.fileCount == expected + 1 }
-            let rapid = try await first.rapidPage(directory: root, interval: 60, threshold: RapidChangeThreshold(rawValue: 0)!,
+            let rapid = try await first.queries.rapidPage(directory: root, interval: 60, threshold: RapidChangeThreshold(rawValue: 0)!,
                                                   direction: .growth)
             // The remote fixture also added while-closed.txt directly at the root.
             let expectedRows: Set<String> = action == "verify" ? [root, leaf] : [leaf]
@@ -179,14 +184,14 @@ import SpaceHelperProtocol
             guard let leafRow = rapid.rows.first(where: { $0.id == leaf }) else { throw DailyFailure(message: "missing leaf") }
             first.select(leafRow.metadata)
             try await wait("rapid navigation") { first.currentDirectoryPath == leaf && !first.isLoading }
-            let nested = try await first.rapidPage(directory: first.currentDirectoryPath, interval: 60,
+            let nested = try await first.queries.rapidPage(directory: first.currentDirectoryPath, interval: 60,
                                                    threshold: RapidChangeThreshold(rawValue: 0)!, direction: .growth)
             try check(nested.rows.map(\.id) == [leaf] && nested.changes[leaf] == rapid.changes[leaf], "rapid folder scope")
             try check(first.directorySwipeDestination(.back, usingHistory: true) == root &&
                       first.directorySwipeDestination(.back) == branch, "rapid visit vs breadcrumb")
             first.followHistory(.back)
             try await wait("rapid back") { first.currentDirectoryPath == root && !first.isLoading }
-            let large = try await first.rapidPage(directory: root, interval: 60, threshold: .mb500, direction: .all)
+            let large = try await first.queries.rapidPage(directory: root, interval: 60, threshold: .mb500, direction: .all)
             try check(large.rows.isEmpty, "rapid threshold")
             let previousOrder = first.tableSortField
             let previousInterval = first.changeInterval
@@ -240,7 +245,7 @@ import SpaceHelperProtocol
         if action == "verify" {
             let history = await first.historyForBrowser(directory: root)
             try check((history?.rootSession ?? 0) > 0, "change while detached")
-            try check(await first.chartHistory(now: Date()) != nil, "chart")
+            try check(await first.queries.chartHistory(now: Date(), directory: first.currentDirectoryPath) != nil, "chart")
             try check(await first.indexedDirectoryTotals(at: root + "/folder")?.fileCount == 1, "indexed totals")
             try await verifyLargePage(first, id: id, root: root)
             first.calibrateCurrentDirectory()

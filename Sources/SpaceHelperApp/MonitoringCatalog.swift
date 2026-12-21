@@ -28,6 +28,21 @@ struct MonitorLocation: Codable, Identifiable, Equatable {
     var volumeUUID: String? = nil
     var monitorsFiles: Bool? = nil
 
+    func exclusions(settings settingsURL: URL) -> Set<String> {
+        let dataDirectory = settingsURL.deletingLastPathComponent()
+        var paths = Set(excludedPaths)
+        let root = PathRules.normalize(path)
+        let support = PathRules.normalize(dataDirectory.path)
+        if support != root, PathRules.contains(support, under: root) {
+            paths.insert(support)
+        } else {
+            paths.insert(settingsURL.path)
+            let snapshots = PathRules.normalize(dataDirectory.appendingPathComponent("locations").path)
+            if snapshots != root, PathRules.contains(snapshots, under: root) { paths.insert(snapshots) }
+        }
+        return paths
+    }
+
     var isDisk: Bool { kind != .customDirectory }
     static func stableID(for key: String) -> UUID {
         let hash = Array(SHA256.hash(data: Data(key.utf8)))
@@ -982,22 +997,7 @@ final class MonitoringCatalog: ObservableObject {
     }
 
     private func exclusions(for location: MonitorLocation) -> Set<String> {
-        Self.exclusions(for: location, settings: settingsURL)
-    }
-
-    static func exclusions(for location: MonitorLocation, settings settingsURL: URL) -> Set<String> {
-        let dataDirectory = settingsURL.deletingLastPathComponent()
-        var paths = Set(location.excludedPaths)
-        let root = PathRules.normalize(location.path)
-        let support = PathRules.normalize(dataDirectory.path)
-        if support != root, PathRules.contains(support, under: root) {
-            paths.insert(support)
-        } else {
-            paths.insert(settingsURL.path)
-            let snapshots = PathRules.normalize(dataDirectory.appendingPathComponent("locations").path)
-            if snapshots != root, PathRules.contains(snapshots, under: root) { paths.insert(snapshots) }
-        }
-        return paths
+        location.exclusions(settings: settingsURL)
     }
 
     private func installModel(for location: MonitorLocation) {

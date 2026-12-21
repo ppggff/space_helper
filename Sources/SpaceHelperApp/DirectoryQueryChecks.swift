@@ -3,14 +3,14 @@ import SpaceHelperCore
 import SpaceHelperProtocol
 
 extension SelfTest {
-    static func verifyDirectoryQueries() async throws {
-        func item(_ path: String, _ id: UInt64, _ size: UInt64? = nil) -> FileMetadata {
-            FileMetadata(path: path, identity: .init(deviceID: 1, fileID: id), physicalDeviceID: 1,
-                         kind: size == nil ? .directory : .file, logicalSize: size ?? 0, allocatedSize: size ?? 0,
-                         dataAllocatedSize: size ?? 0, linkCount: 1, cloneID: nil, cloneReferenceCount: 0, flags: 0,
-                         extendedFlags: 0, modificationSeconds: 0, modificationNanoseconds: 0)
-        }
-        let start = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) - 4)
+    private static func item(_ path: String, _ id: UInt64, _ size: UInt64? = nil) -> FileMetadata {
+        FileMetadata(path: path, identity: .init(deviceID: 1, fileID: id), physicalDeviceID: 1,
+                     kind: size == nil ? .directory : .file, logicalSize: size ?? 0, allocatedSize: size ?? 0,
+                     dataAllocatedSize: size ?? 0, linkCount: 1, cloneID: nil, cloneReferenceCount: 0, flags: 0,
+                     extendedFlags: 0, modificationSeconds: 0, modificationNanoseconds: 0)
+    }
+
+    static func directoryFixture(start: Date, end: Date) throws -> (DirectoryQueries, IndexStore) {
         let store = IndexStore(rootPath: "/r", records: [item("/r", 1), item("/r/a", 2), item("/r/a/b", 3),
                                                         item("/r/c", 4), item("/r/a/b/file", 5, 500)])
         let activity = SpaceActivity(root: "/r", now: start)
@@ -19,10 +19,17 @@ extension SelfTest {
         guard store.apply(item("/r/a/b/file", 5, 100)), store.apply(item("/r/c/file", 6, 200)) else {
             throw Failure("Failed to prepare query sample")
         }
-        let end = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) + 1)
         let cache = DirectoryQueryCache()
         let queries = DirectoryQueries(rootPath: "/r", connectedID: nil, controller: controller, activity: activity,
                                        stoppedAt: end + 1, configuredExcludedPaths: [], cache: cache)
+        return (queries, store)
+    }
+
+    static func verifyDirectoryQueries() async throws {
+        let start = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) - 4)
+        let end = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) + 1)
+        let (queries, store) = try directoryFixture(start: start, end: end)
+        let cache = queries.cache
         let page = try await queries.historicalDirectory(directory: "/r", at: start, through: end)
         guard let id = page.analysisID, let minimum = RapidChangeThreshold(rawValue: 0) else {
             throw Failure("No historical snapshot")

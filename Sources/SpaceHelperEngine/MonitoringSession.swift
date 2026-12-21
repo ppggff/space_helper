@@ -208,6 +208,11 @@ package final class MonitoringSession: @unchecked Sendable {
         }
     }
 
+    package func clearHistory(now: Date = Date()) {
+        writer.clear(files.history, starting: now, legacy: files.legacy)
+        activity.clear(now: now)
+    }
+
     package func historyCheckpoint() -> HistoryCheckpoint {
         HistoryCheckpoint(session: self, generation: writer.currentGeneration)
     }

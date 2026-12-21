@@ -120,3 +120,14 @@ extension CapacityReconciliation {
         print("CAPACITY_RECONCILIATION PASS (minute boundary, VM, sources, threshold and interruption)")
     }
 }
+
+extension CapacityMinute {
+    func event(activity: SpaceActivity, progress: [String: String]) -> DiagnosticsEvent {
+        var event = self.event(activity: activity, caughtUp: progress["boundaryStatus"] == "complete")
+        if let count = Int(progress["coverageDenials"] ?? ""), count > 0, event.details["incompleteCoverage"] != nil {
+            event.details["incompleteCoverage"] = "true"
+        }
+        event.details.merge(progress) { _, new in new }
+        return event
+    }
+}

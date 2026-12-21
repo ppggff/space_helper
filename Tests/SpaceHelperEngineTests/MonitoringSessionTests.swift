@@ -75,8 +75,7 @@ final class MonitoringSessionTests: XCTestCase {
             let queued = session.historyCheckpoint()
             session.activity.setRetention(days: 2)
             let now = Date()
-            writer.clear(files.history, starting: now)
-            session.activity.clear(now: now)
+            session.clearHistory(now: now)
             try queued.save(periodic: true)
             XCTAssertNil(ChangeHistoryStore.load(from: files.history))
             try session.close()
@@ -185,6 +184,39 @@ extension MonitoringSessionTests {
                 XCTAssertFalse(owner.controller.currentStatus().isWatching)
                 XCTAssertThrowsError(try owner.start())
             }
+        }
+    }
+}
+
+extension MonitoringSessionTests {
+    func testAutomaticCalibrationWaitsForReplayAndKeepsPartialRetry() throws {
+        try fixture { root, files in
+            let session = make(root, files)
+            try session.start()
+            defer { try? session.close() }
+            var status = session.controller.currentStatus()
+            let now = Date()
+            var journal = CalibrationJournal()
+            status.isWaitingForStartupHistory = true
+            XCTAssertFalse(status.readyForAutomaticCalibration)
+            XCTAssertFalse(journal.restoreBaseline(status: status, allocated: 8192, interval: 86_400, now: now))
+            status.isWaitingForStartupHistory = false
+            status.isRebuilding = true
+            XCTAssertFalse(status.readyForAutomaticCalibration)
+            status.isRebuilding = false
+            status.hasIncompleteSubtrees = true
+            XCTAssertTrue(journal.restoreBaseline(status: status, allocated: nil, interval: 86_400, now: now))
+            XCTAssertNil(journal.lastFullCalibrationDate)
+            XCTAssertEqual(journal.nextFullCalibrationDate, now + 86_400)
+            status.hasIncompleteSubtrees = false
+            XCTAssertFalse(journal.restoreBaseline(status: status, allocated: 8192, interval: 86_400, now: now + 60))
+            XCTAssertFalse(journal.fullDue(at: now + 60, interval: 86_400))
+            let result = CalibrationResult.run(controller: session.controller, scope: .full, root: root, delay: 0)
+            XCTAssertTrue(result.installed)
+            XCTAssertTrue(journal.apply(result, scope: .full, baseDays: 1))
+            XCTAssertNotNil(journal.lastFullCalibrationDate)
+            XCTAssertFalse(journal.shouldCheckLocal(at: now + 899, lastCheck: now))
+            XCTAssertTrue(journal.shouldCheckLocal(at: now + 900, lastCheck: now))
         }
     }
 }

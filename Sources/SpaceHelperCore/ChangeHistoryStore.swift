@@ -235,7 +235,7 @@ package enum ChangeHistoryStore {
             }
         }
 
-        package func clear(_ url: URL, starting: Date) {
+        package func clear(_ url: URL, starting: Date, legacy: URL? = nil) {
             epochLock.withLock {
                 historyStarted = starting
                 generation &+= 1
@@ -246,6 +246,7 @@ package enum ChangeHistoryStore {
                 tail.removeAll()
                 route = nil
                 remove(url)
+                if let legacy { remove(legacy) }
             }
         }
 

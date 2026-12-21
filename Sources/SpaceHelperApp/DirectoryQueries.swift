@@ -13,6 +13,11 @@ typealias HistoricalRapidRows = [String: HistoricalAnalysisSnapshot.RapidRow]
         let snapshot: HistoricalAnalysisSnapshot
         let sizes: [String: Int64]
     }
+    struct TrackedDirectory {
+        let id = UUID()
+        let token: IndexStore.DirectoryPageToken
+    }
+    var servedDirectory: TrackedDirectory?
     let analysis = AnalysisCache()
     private var entries = [(UUID, Entry)]()
 
@@ -214,5 +219,149 @@ struct DirectoryRows {
         }
         guard let rows = store.directoryContents(at: directory, isCancelled: { Task.isCancelled }) else { return nil }
         return Self(results: rows)
+    }
+}
+
+extension DirectoryQueries {
+    func coverageIssues() async -> [ScanIssue] {
+        if let id = connectedID { return (try? await DailyConnection.send(.init(op: .coverage, id: id)).issues) ?? [] }
+        guard let controller else { return [] }
+        return await Task.detached(priority: .utility) { controller.coverageIssues() }.value
+    }
+
+    func directEntryCount(at path: String) async throws -> Int {
+        if let id = connectedID {
+            let reply = try await DailyConnection.send(.init(op: .directoryCount, id: id, directory: path))
+            guard reply.root == rootPath, let count = reply.directEntryCount else { throw ServiceFailure.busy }
+            return count
+        }
+        guard let controller else { throw ServiceFailure.busy }
+        return await Task.detached(priority: .userInitiated) {
+            controller.withPresentationStore { $0.directEntryCount(at: path) }
+        }.value
+    }
+
+    func activityPaths(_ paths: [String], includeHistory: Bool, interval: TimeInterval?) async -> [String: ActivityPathStatus] {
+        if let id = connectedID {
+            return (try? await DailyConnection.send(.init(op: .paths, id: id, interval: interval,
+                                                         paths: paths, includeHistory: includeHistory)).pathStates) ?? [:]
+        }
+        guard let controller, !paths.isEmpty else { return [:] }
+        let activity = self.activity
+        let job = Task.detached(priority: .userInitiated) { () -> [String: ActivityPathStatus] in
+            var statuses = controller.withPresentationStore { store in
+                var indexed: [String: ActivityPathStatus] = [:]
+                for path in paths {
+                    if let record = store.record(at: path) { indexed[path] = .indexed(record) }
+                }
+                return indexed
+            }
+            for path in paths where statuses[path] == nil {
+                if Task.isCancelled { return [:] }
+                var information = stat()
+                let missing = lstat(path, &information) != 0 && (errno == ENOENT || errno == ENOTDIR)
+                let hasChildren = includeHistory && activity?.report(directory: path, interval: interval, includeTrend: false).children.isEmpty == false
+                statuses[path] = missing ? .missing(hasChildren: hasChildren) : .unindexed(hasChildren: hasChildren)
+            }
+            return statuses
+        }
+        return await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+    }
+
+    func readForClient(_ request: DailyRequest, directory: String, response: DailyResponse,
+                       nextFullCalibrationDate: Date? = nil, lastLocalCalibrationDate: Date? = nil,
+                       diagnostics: DiagnosticsRecorder? = nil,
+                       samples: [RestrictedRoot: TreeSize]? = nil, failures: [RestrictedRoot: RestrictedFailure] = [:]) async throws -> DailyResponse {
+        guard let controller, let activity else { throw DailyFailure(message: "索引暂不可用") }
+        var output = response
+        output.nextCalibration = nextFullCalibrationDate
+        output.lastLocalCalibration = lastLocalCalibrationDate
+        let root = rootPath
+        let exclusions = configuredExcludedPaths
+        let prior = cache.servedDirectory
+        let recorder = diagnostics
+        let work = Task.detached(priority: .userInitiated) { [output] in
+            try Task.checkCancellation()
+            var value = output
+            var next: DirectoryQueryCache.TrackedDirectory?
+            let clock = ProcessInfo.processInfo
+            let started = clock.systemUptime
+            var historyMilliseconds = 0.0
+            var storeWaitMilliseconds = 0.0
+            var storeStarted: TimeInterval?
+            defer {
+                let finished = clock.systemUptime
+                let elapsed = (finished - started) * 1000
+                if elapsed >= 250, let recorder {
+                    var event = DiagnosticsEvent(category: "daily_read")
+                    event.durationMilliseconds = elapsed
+                    event.queueWaitMilliseconds = storeWaitMilliseconds
+                    event.records = value.rows?.count
+                    event.details = ["operation": request.op.rawValue, "historyMilliseconds": String(historyMilliseconds),
+                                     "storeMilliseconds": String(storeStarted.map { (finished - $0) * 1000 } ?? 0),
+                                     "cancelled": String(Task.isCancelled)]
+                    if let id = request.queryID { event.details["queryID"] = id.uuidString }
+                    recorder.record(event, preserve: true)
+                }
+            }
+            if request.op == .chart {
+                value.chart = activity.chartHistory(directory: directory)
+                historyMilliseconds = (clock.systemUptime - started) * 1000
+                return (value, next)
+            }
+            if request.op == .activity || request.omitPageHistory != true {
+                value.history = activity.report(directory: directory, interval: request.interval, summaryOnly: !request.visible)
+                historyMilliseconds = (clock.systemUptime - started) * 1000
+            }
+            if request.op == .activity { return (value, next) }
+            try Task.checkCancellation()
+            value.earliest = activity.trendHistoryStart()
+            value.status = controller.currentStatus()
+            let waitingForStore = clock.systemUptime
+            controller.withPresentationStore { store in
+                let entered = clock.systemUptime
+                storeStarted = entered
+                storeWaitMilliseconds = (entered - waitingForStore) * 1000
+                guard !Task.isCancelled else { return }
+                let candidates = samples == nil ? [] : Overlay.candidates(in: store, excluding: exclusions)
+                let overlay = samples.map { Overlay(store: store, samples: $0, candidates: candidates) }
+                if let overlay {
+                    value.restrictedCandidates = candidates
+                    value.restrictedFailures = failures.filter { candidates.contains($0.key) }
+                    value.supplements = overlay.values
+                }
+                func totals(_ path: String) -> DirectoryTotals? {
+                    guard let base = store.totals(at: path) else { return nil }
+                    return overlay?.adjusted(base, at: path, store: store) ?? base
+                }
+                value.rootTotals = totals(root) ?? .zero
+                value.directoryTotals = totals(directory)
+                value.records = store.recordCount
+                value.revision = store.revision
+                guard request.visible else { return }
+                value.uncovered = store.uncoveredPaths(under: directory)
+                let sameSource = request.knownSession == value.session &&
+                    (request.knownSupplements ?? [:]) == (value.supplements ?? [:])
+                if request.knownRevision == store.revision && sameSource { return }
+                let search = request.search.isEmpty ? nil : FileSearchQuery(request.search, fuzzy: request.fuzzy)
+                let track = search == nil && request.acceptsDirectoryBatchV1 == true
+                let token = track && sameSource && request.directoryToken == prior?.id ? prior?.token : nil
+                guard let page = DirectoryRows.read(in: store, directory: directory, since: token, search: search,
+                                                    scope: request.scoped ? directory : nil),
+                      page.changedPaths?.isEmpty != true else { return }
+                value.rows = page.results
+                value.changedPaths = page.changedPaths
+                if track, page.changedPaths != nil || page.results.count >= DailyDirectoryBatch.minimumCount {
+                    next = DirectoryQueryCache.TrackedDirectory(token: store.trackDirectoryPage(at: directory))
+                    value.directoryToken = next?.id
+                }
+                if let overlay, let rows = value.rows { value.rows = overlay.rows(rows, store: store) }
+            }
+            return (value, next)
+        }
+        let (response, next) = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        try Task.checkCancellation()
+        if let next { cache.servedDirectory = next }
+        return response
     }
 }

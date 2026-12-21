@@ -12,7 +12,7 @@ final class DailyHost {
         let root: String
         let exclusions: Set<String>
         let latency: TimeInterval
-        let model: IndexViewModel
+        let model: DailyMonitor
         let recorder: DiagnosticsRecorder
         var session = UUID()
         var retryAt = Date.distantPast
@@ -107,11 +107,10 @@ final class DailyHost {
             ?? FileEventLatency.standard.seconds
         for (id, current) in entries {
             if let spec = active.first(where: { $0.id == id }), current.root == spec.path,
-               current.latency == latency, current.exclusions == MonitoringCatalog.exclusions(for: spec, settings: settingsURL) {
+               current.latency == latency, current.exclusions == spec.exclusions(settings: settingsURL) {
                 continue
             }
-            let finish = current.model.terminationWork()
-            try await finish()
+            try await current.model.close()
             entries[id] = nil
         }
         guard requested, let options else { probes.stop(); return }
@@ -126,6 +125,7 @@ final class DailyHost {
                 current.recorder.setEnabled(options.diagnosticsEnabled ?? false)
                 if current.model.isMonitoring && !current.model.isStarting {
                     current.delay = 2
+                    current.model.maintain(now: now)
                 } else if current.model.canStartMonitoring, slots > 0, force || now >= current.retryAt {
                     current.start(at: now)
                     slots -= 1
@@ -134,17 +134,15 @@ final class DailyHost {
                 continue
             }
             guard slots > 0 else { continue }
-            let exclusions = MonitoringCatalog.exclusions(for: spec, settings: settingsURL)
+            let exclusions = spec.exclusions(settings: settingsURL)
             let url = base.appendingPathComponent("locations/\(id.uuidString).shidx")
             let recorder = DiagnosticsRecorder(rotatingAt: base.appendingPathComponent("Diagnostics/monitor-\(id.uuidString).jsonl"),
                                                limitBytes: 8 * 1024 * 1024, enabled: options.diagnosticsEnabled ?? false,
                                                minimumHistory: 3600, preserveIncidents: true)
-            let model = IndexViewModel(snapshotURL: url, calibrationInterval: max(1440, options.calibrationMinutes) * 60,
+            let model = DailyMonitor(root: spec.path, snapshotURL: url, calibrationInterval: max(1440, options.calibrationMinutes) * 60,
                                        historyRetentionDays: options.historyRetentionDays,
                                        lowIOCalibration: options.lowIOCalibration ?? true,
                                        fseventsLatency: latency, excludedPaths: exclusions, diagnosticRecorder: recorder)
-            model.rootPath = spec.path
-            model.setWindowVisible(false)
             var location = Location(root: spec.path, exclusions: exclusions, latency: latency, model: model, recorder: recorder)
             location.start(at: now)
             entries[id] = location
@@ -228,12 +226,12 @@ final class DailyHost {
                   !$0.utf8.contains(0) && PathRules.contains($0, under: location.root) }),
               request.search.utf8.count <= 16384 else { throw ServiceFailure.invalid }
         switch request.op {
-        case .directoryCount: response.directEntryCount = try await model.directEntryCount(at: path)
-        case .coverage: response.issues = await model.coverageIssues()
+        case .directoryCount: response.directEntryCount = try await model.queries.directEntryCount(at: path)
+        case .coverage: response.issues = await model.queries.coverageIssues()
         case .calibrate: model.calibrateFromClient(at: request.directory)
         case .clear: model.clearChangeHistory()
-        case .paths: response.pathStates = await model.activityPaths(request.paths, includeHistory: request.includeHistory,
-                                                                    requestedInterval: request.interval)
+        case .paths: response.pathStates = await model.queries.activityPaths(request.paths, includeHistory: request.includeHistory,
+                                                                    interval: request.interval)
         case .rapid:
             guard request.paths.isEmpty,
                   let minimum = request.rapidMinimumMB.flatMap(RapidChangeThreshold.init(rawValue:)),

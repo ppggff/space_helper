@@ -25,18 +25,37 @@ extension SelfTest {
         guard !cancelled.canStartMonitoring, cancelled.monitoringStatus?.isWatching != true,
               !manager.fileExists(atPath: files.snapshot.path) else { throw Failure("Cancelled open published an index") }
 
-        let headless = owner(visible: false)
+        func service() -> DailyMonitor {
+            DailyMonitor(root: root.path, snapshotURL: files.snapshot, calibrationInterval: 86_400,
+                         historyRetentionDays: 7, lowIOCalibration: true, fseventsLatency: 0.05,
+                         excludedPaths: [], diagnosticRecorder: DiagnosticsRecorder(
+                            rotatingAt: base.appendingPathComponent("monitor.jsonl"), limitBytes: 8192, enabled: false))
+        }
+        let aborted = service()
+        aborted.startMonitoring()
+        try await aborted.close()
+        guard !aborted.isMonitoring, !manager.fileExists(atPath: files.snapshot.path) else {
+            throw Failure("Service registered a cancelled open")
+        }
+        let headless = service()
         headless.startMonitoring()
-        await headless.waitForContent()
-        guard headless.canStopMonitoring, headless.monitoringStatus?.isWatching == true else {
+        for _ in 0..<500 where headless.isStarting { try await Task.sleep(for: .milliseconds(10)) }
+        guard let controller = headless.allocationProbeController, controller.currentStatus().isWatching,
+              try await headless.queries.directEntryCount(at: root.path) == 1 else {
             throw Failure("Headless monitoring did not start")
         }
+        let page = try await headless.readForClient(.init(op: .page), directory: root.path,
+                                                    response: .init(), samples: nil, failures: [:])
+        guard page.records == 2, page.rows?.first?.metadata.name == "file" else {
+            throw Failure("Headless directory read lost the indexed file")
+        }
         headless.updateSettings(calibrationMinutes: 1440, historyRetentionDays: 3, lowIOCalibration: true)
+        let old = headless.queries.cache
         headless.clearChangeHistory()
-        let finish = headless.terminationWork()
-        try await finish()
-        try await finish()
-        guard headless.monitoringStatus?.isWatching == false, !headless.canStartMonitoring,
+        guard headless.queries.cache !== old else { throw Failure("Clear reused a stale page token") }
+        try await headless.close()
+        try await headless.close()
+        guard !controller.currentStatus().isWatching, !headless.canStartMonitoring,
               ChangeHistoryStore.load(from: files.history)?.activity != nil else { throw Failure("Writer failed to drain") }
 
         let visible = owner(visible: true)

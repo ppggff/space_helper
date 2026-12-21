@@ -51,7 +51,7 @@ extension SelfTest {
     // Exercise SwiftUI recognizers in an isolated window without sending
     // input to the foreground application or moving the system pointer.
     static func verifyChartGestures() async throws {
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let start = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) - 50)
         let domain = start...(start + 100)
         let scale = TrendTimeScale(domain, width: 408, inset: 4)
         let trend = VolumeCapacityTrend(range: domain, segments: [[.init(date: start + 50, occupiedBytes: 100)]],
@@ -131,6 +131,23 @@ extension SelfTest {
         guard state.selection == .point(start + 50), state.source == .disk else {
             throw Failure("Volume chart lost a click in the scroll container")
         }
+        let (queries, _) = try directoryFixture(start: start, end: start + 100)
+        guard let minimum = RapidChangeThreshold(rawValue: 0) else { throw Failure("Missing change threshold") }
+        let filters = DirectoryAnalysisFilters(settings: .init(), threshold: minimum, direction: .all)
+        let query = TimelineQuery(queries: queries, readVolume: { from, through in
+            let sample = VolumeCapacitySample(date: through ?? from, available: 50, used: [:], capacity: 150)
+            return VolumeCapacityReport(from: from, latest: sample, latestOccupiedBytes: 100,
+                                        occupiedChange: nil, availableChange: nil, usedChanges: [:],
+                                        segments: [], complete: true)
+        }, diskOnly: false, interval: nil, liveDirectory: "/r", now: start + 100, filters: filters, previous: nil)
+        func request() throws -> TimelineRequest {
+            guard let selection = state.selection else { throw Failure("Gesture lost its selection") }
+            return TimelineRequest(selection: selection, directory: "/r", identity: ["gesture"], source: state.source)
+        }
+        let point = await query.load(try request())
+        guard point.diskReport?.latest.date == start + 50, point.page?.at == start + 50 else {
+            throw Failure("Disk click failed to update the directory page and volume report")
+        }
         let model = IndexViewModel(snapshotURL: fixture.appendingPathComponent("index.shidx"))
         state.selectingRange = true
         try await mount(TrendView(model: model, plotHeight: 110, initialMB: nil, inspection: binding,
@@ -142,6 +159,27 @@ extension SelfTest {
         guard state.selection == .range((start + 25)...(start + 75)), state.source == .directory else {
             throw Failure("Folder chart lost the disk viewport or failed to select a range")
         }
+        let brush = try request()
+        let selected = await query.load(brush)
+        // The frozen read is at +101. Second detail begins at +42.
+        // Preserve the requested brush but present the same available
+        // interval in every panel, including the disk report.
+        guard !point.matches(brush), selected.matches(brush),
+              selected.effectiveSelection == .range((start + 42)...(start + 75)),
+              selected.diskReport?.from == start + 42, selected.diskReport?.latest.date == start + 75,
+              selected.page?.change?.net == -200, selected.analysis?.value.net == -200,
+              case .directory(300) = selected.occupancy,
+              let page = selected.page, let id = page.analysisID else {
+            throw Failure("Native brush did not replace the disk point across linked panels")
+        }
+        let table = HistoricalTableQuery(snapshot: id, directory: "/r", interval: nil, rapid: true,
+                                         threshold: minimum, direction: .all, depth: .deepest, sort: .init())
+        let rows = try await table.load(page: page, queries: queries)
+        state.reset()
+        guard rows.map(\.delta) == [-400, 200], !selected.matches(nil), state.selection == nil else {
+            throw Failure("Rapid table used a different interval or the selection survived reset")
+        }
+        print("TREND_NATIVE_LINKAGE PASS (disk click, folder brush, volume, occupancy, directory, tree, rapid rows, reset)")
         print("TREND_GESTURES PASS (native click, reversed brush, pan, disk and folder plots in scroll views)")
     }
 }
