@@ -257,12 +257,6 @@ private struct SpaceBarLabel: View, Equatable {
                 Capsule().fill(color).frame(width: geometry.size.width * min(1, share))
             }
             .frame(height: zoom.points(7))
-            if historical?.detailsMissing == true {
-                Image(systemName: "info.circle")
-                    .foregroundStyle(.secondary)
-                    .help(language.text("明细缺失"))
-                    .accessibilityLabel(language.text("明细缺失"))
-            }
             Text(historical.map { row in
                 row.estimatedBytes.map { language.text("约 \(language.bytes($0))") } ?? language.text("无法估算")
             } ?? language.bytes(bytes)).monospacedDigit()
@@ -602,6 +596,7 @@ struct SpaceMapView: View {
                             .onHover { trackHover(item.id, hovering: $0) }
                             .pathContextMenu(for: item.result?.metadata, model: model)
                             .help(item.historical?.detailsMissing == true ? item.name + "\n" + language.text("明细缺失") : item.name)
+                            .accessibilityHint(item.historical?.detailsMissing == true ? language.text("明细缺失") : "")
                             .accessibilityIdentifier("space-map-bar")
                         }
                     }
@@ -685,12 +680,6 @@ struct SpaceMapView: View {
                     .padding(zoom.points(5))
                 }
             }
-            .overlay(alignment: .topTrailing) {
-                if !details.isEmpty && size.width >= zoom.points(42) && size.height >= zoom.points(28) {
-                    Image(systemName: "info.circle").font(zoom.caption2).foregroundStyle(.secondary)
-                        .padding(zoom.points(4)).accessibilityHidden(true)
-                }
-            }
             .clipped()
             .contentShape(Rectangle())
         }
@@ -746,6 +735,7 @@ struct ChangeView: View {
     @Binding var timelineSelection: TimelineSelection?
     var presentedSelection: TimelineSelection?
     var timelinePage: HistoricalDirectoryPage?
+    var historicalOccupancy: HistoricalOccupancy = .unavailable
     var historicalDirectory: String?
     var historicalTrend: ActivityTrendHistory?
     var showHistoricalAnalysis: () -> Void = {}
@@ -859,8 +849,11 @@ struct ChangeView: View {
         if let selected = presentedSelection {
             let change = timelinePage?.change
             let net = change?.coverage.from == nil ? nil : change?.net
-            let size = timelinePage?.directory.estimatedBytes.map { language.text("约 \(language.bytes($0))") }
-                ?? language.text("无法估算")
+            let size: String = switch historicalOccupancy {
+            case .directory(let bytes): language.text("约 \(language.bytes(bytes))")
+            case .children(let bytes, _, _): language.text("子目录小计约 \(language.bytes(bytes))")
+            case .unavailable: language.text("无法估算")
+            }
             let date = timelinePage?.at.map { language.text("估算时间 \(timelineDate($0))") }
             let coverage: String? = if timelinePage?.estimateInterrupted == true {
                 language.text("回推时段有记录缺口")

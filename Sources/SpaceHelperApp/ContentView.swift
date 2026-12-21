@@ -62,6 +62,7 @@ struct ContentView: View {
     private struct TimelinePresentation {
         let request: TimelineRequest
         let page: HistoricalDirectoryPage?
+        let occupancy: HistoricalOccupancy
         let diskReport: VolumeCapacityReport?
         let trend: ActivityTrendHistory?
         let analysis: HistoricalAnalysisPresentation?
@@ -134,6 +135,7 @@ struct ContentView: View {
                 } else {
                     DirectoryMetrics(model: model, history: catalog.selectedVolumeHistory,
                                      selection: timelinePresentation?.request.selection, timelinePage: timelinePresentation?.page,
+                                     historicalOccupancy: timelinePresentation?.occupancy ?? .unavailable,
                                      timelineDiskReport: timelinePresentation?.diskReport)
                 }
                 dashboard
@@ -169,8 +171,9 @@ struct ContentView: View {
             let page = catalog.selectedLocation.isDisk ? nil : await loadTimelinePage(request)
             async let diskReport = loadTimelineDiskReport(request, page: page)
             async let analysis = loadTimelineAnalysis(request, page: page)
-            let result = await TimelinePresentation(request: request, page: page, diskReport: diskReport, trend: trend,
-                                                    analysis: analysis)
+            let occupancy = HistoricalOccupancy(page)
+            let result = await TimelinePresentation(request: request, page: page, occupancy: occupancy,
+                                                    diskReport: diskReport, trend: trend, analysis: analysis)
             if !Task.isCancelled, timelineRequest == request {
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
@@ -286,6 +289,7 @@ struct ContentView: View {
                 ChangeView(model: model, volumeHistory: catalog.selectedVolumeHistory, scope: scope,
                            preferences: $catalog.dashboardView, timelineSelection: $timelineSelection,
                            presentedSelection: selection, timelinePage: timeline?.page,
+                           historicalOccupancy: timeline?.occupancy ?? .unavailable,
                            historicalDirectory: timeline?.request.directory == model.currentDirectoryPath ? nil : timeline?.request.directory,
                            historicalTrend: timeline?.trend,
                            showHistoricalAnalysis: { timelineMode = .analysis },
@@ -398,6 +402,30 @@ private struct FolderFooter: View {
     }
 }
 
+enum HistoricalOccupancy {
+    case directory(Int64)
+    case children(bytes: Int64, count: Int, total: Int)
+    case unavailable
+
+    init(_ page: HistoricalDirectoryPage?) {
+        guard let page, page.estimateInterrupted != true else { self = .unavailable; return }
+        if let bytes = page.directory.estimatedBytes {
+            self = .directory(bytes)
+            return
+        }
+        var subtotal: Int64 = 0
+        var count = 0
+        for row in page.children {
+            guard let bytes = row.estimatedBytes else { continue }
+            let (sum, overflow) = subtotal.addingReportingOverflow(bytes)
+            guard !overflow else { self = .unavailable; return }
+            subtotal = sum
+            count += 1
+        }
+        self = count == 0 ? .unavailable : .children(bytes: subtotal, count: count, total: page.children.count)
+    }
+}
+
 private struct DirectoryMetrics: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
@@ -405,6 +433,7 @@ private struct DirectoryMetrics: View {
     let history: VolumeHistoryModel
     var selection: TimelineSelection?
     var timelinePage: HistoricalDirectoryPage?
+    var historicalOccupancy: HistoricalOccupancy = .unavailable
     var timelineDiskReport: VolumeCapacityReport?
 
     var body: some View {
@@ -431,9 +460,16 @@ private struct DirectoryMetrics: View {
                 } else {
                     timelinePage?.directory.detailsMissing == true ? "明细缺失" : "历史估算"
                 }
-                MetricView(title: language.text("目录占用"), value: timelinePage?.directory.estimatedBytes.map {
-                    language.text("约 \(language.bytes($0))")
-                } ?? "—", detail: language.text(accuracy))
+                switch historicalOccupancy {
+                case .directory(let bytes):
+                    MetricView(title: language.text("目录占用"), value: language.text("约 \(language.bytes(bytes))"),
+                               detail: language.text(accuracy))
+                case let .children(bytes, count, total):
+                    MetricView(title: language.text("可估算子目录小计"), value: language.text("约 \(language.bytes(bytes))"),
+                               detail: language.text("\(count)/\(total) 个子目录可估算"))
+                case .unavailable:
+                    MetricView(title: language.text("目录占用"), value: "—", detail: language.text(accuracy))
+                }
             } else {
                 MetricView(
                 title: language.text(supplemented ? "仅普通索引去重" : "当前目录占用"),
