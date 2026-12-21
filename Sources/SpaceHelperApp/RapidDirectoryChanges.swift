@@ -103,8 +103,7 @@ struct RapidChangePage: Codable, Sendable, Equatable {
         let comparator = sort.field.comparator(ascending: sort.ascending)
         let sorted = rows.sorted { lhs, rhs in
             if sort.field == .change {
-                let a = (changes[lhs.id] ?? 0).magnitude, b = (changes[rhs.id] ?? 0).magnitude
-                if a != b { return sort.ascending ? a < b : a > b }
+                return sort.changePrecedes(changes[lhs.id] ?? 0, changes[rhs.id] ?? 0, lhs.id, rhs.id)
             } else if sort.field == .name {
                 // The visible column is the relative path, with a common base.
                 let order = lhs.id.localizedStandardCompare(rhs.id)
@@ -209,7 +208,7 @@ struct RapidChangeList<Content: View>: View {
             let interval = model.changeInterval.seconds
             while !Task.isCancelled && model.windowVisible && exposed {
                 do {
-                    let result = try await model.rapidPage(directory: directory, interval: interval,
+                    let result = try await model.queries.rapidPage(directory: directory, interval: interval,
                                                            threshold: threshold, direction: direction, depth: depth)
                     guard !Task.isCancelled else { return }
                     if rawPage != result { rawPage = result }

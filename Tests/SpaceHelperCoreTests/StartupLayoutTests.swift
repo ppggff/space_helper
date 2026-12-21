@@ -42,3 +42,15 @@ extension StartupLayoutTests {
         }
     }
 }
+
+extension StartupLayoutTests {
+    func testDeviceEventFastPathMatchesFullFirmlinkResolution() {
+        for mapping in StartupLayout.links.keys {
+            let base = String(mapping.dropFirst(StartupLayout.data.count))
+            for suffix in ["", "/中文/🇺🇳/cafe\u{301}", "Other", "/a/b/c/d/e/f/g/test"] {
+                let path = base + suffix
+                XCTAssertEqual(StartupLayout.deviceEvent(path), StartupLayout.logical(StartupLayout.data + path))
+            }
+        }
+    }
+}

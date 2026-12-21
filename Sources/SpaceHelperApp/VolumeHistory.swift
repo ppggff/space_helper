@@ -250,7 +250,7 @@ final class VolumeHistory {
     }
     // Only the most recent hour needs individual observations. The persisted
     // minute summaries and the sampler's wake-up schedule stay unchanged.
-    private var recent: [Int: [VolumeChartPoint]] = [:]
+    private var recent: [Int: [VolumeCapacitySample]] = [:]
     private var pending: Set<Int> = []
     private var lastPruneDay: Int?
     private var firstSessionSample: VolumeCapacitySample?
@@ -290,9 +290,7 @@ final class VolumeHistory {
         if firstSessionSample == nil { firstSessionSample = sample }
         let key = minuteKey(sample.date)
         if recent[key] == nil { recent = recent.filter { $0.key >= key - 62 } }
-        if let point = VolumeCapacityPoint(sample).chartPoint(fallbackCapacity: latestCapacity?.bytes) {
-            recent[key, default: []].append(point)
-        }
+        recent[key, default: []].append(sample)
         merge(VolumeMinute(sample))
         pending.insert(key)
         flush(through: key - 1)
@@ -409,22 +407,34 @@ final class VolumeHistory {
         return chartTrend(in: range, context: context, history: history)
     }
 
+    // Disk extrema retained on disk have aggregate capacity only. Do not
+    // attach the first or last sample's per-volume breakdown to an extremum.
+    private func observations(_ minute: VolumeMinute) -> [VolumeCapacitySample] {
+        var samples = [minute.first, minute.last]
+        samples.append(contentsOf: recent[minuteKey(minute.first.date)] ?? [])
+        for point in [minute.peak, minute.trough] where !samples.contains(where: { $0.date == point.date }) {
+            samples.append(VolumeCapacitySample(date: point.date, available: point.available,
+                                                used: [:], capacity: point.capacity ?? minute.capacity))
+        }
+        return samples
+    }
+
     func historicalReport(from: Date, through: Date?) -> VolumeCapacityReport? {
         let end = through ?? from
+        guard from <= end else { return nil }
         let tolerance = VolumeCapacityTrend.maximumSampleGap
         let lastMinute = minuteKey(end)
         let latest = (minuteKey(end - tolerance)...lastMinute).reversed().lazy
             .compactMap { self.minutes[$0] }
             .compactMap { minute in
-                [minute.last, minute.first].first {
+                self.observations(minute).filter {
                     $0.date <= end && end.timeIntervalSince($0.date) <= tolerance &&
                         (through == nil || $0.date >= from)
-                }
+                }.max { $0.date < $1.date }
             }.first
         guard let latest else { return nil }
         let start = through == nil ? latest.date : from
-        let firstMinute = minuteKey(start)
-        let series = (firstMinute...lastMinute).compactMap { minutes[$0] }
+        let series = (minuteKey(start)...lastMinute).compactMap { minutes[$0] }
         return report(from: start, latest: latest, history: series, sessionBaseline: nil, historicalEnd: end)
     }
 
@@ -462,7 +472,9 @@ final class VolumeHistory {
         let first = current.map { $0.first.date >= from ? $0.first : $0.last }
         let baseline: VolumeCapacitySample?
         if historicalEnd != nil {
-            baseline = first.flatMap { $0.date <= latest.date ? $0 : nil }
+            baseline = current.flatMap { minute in
+                observations(minute).filter { $0.date >= from && $0.date <= latest.date }.min { $0.date < $1.date }
+            }
         } else {
             baseline = sessionBaseline ?? before.flatMap { from.timeIntervalSince($0.date) <= 90 ? $0 : nil } ?? first
         }
@@ -521,9 +533,12 @@ final class VolumeHistory {
                 collect()
                 group = key / stride
             }
-            let raw = stride == 1 && useLatestCapacity ? recent[key] : nil
+            let raw = stride == 1 ? recent[key] : nil
             if let raw, raw.first?.date == minute.first.date, raw.last?.date == minute.last.date {
-                points = raw.filter { context.contains($0.date) }
+                points = raw.compactMap { sample in
+                    guard context.contains(sample.date) else { return nil }
+                    return VolumeCapacityPoint(sample).chartPoint(fallbackCapacity: useLatestCapacity ? latestCapacity?.bytes : nil)
+                }
             } else {
                 minute.points(in: context, fallbackCapacity: latestCapacity?.bytes, useMinuteCapacity: useLatestCapacity, into: &points)
             }
@@ -614,6 +629,13 @@ extension VolumeHistory {
               reports[.session]?.occupiedChange == nil else {
             throw SelfTest.Failure("Volume capacity history lost its migration, outage, peak usage or session baseline")
         }
+        let retainedPeak = restored.historicalReport(from: start + 8, through: nil)
+        let peakOnly = restored.historicalReport(from: start + 4, through: start + 15)
+        guard retainedPeak?.latest.date == start + 8, retainedPeak?.latestOccupiedBytes == 2_300,
+              retainedPeak?.latest.used.isEmpty == true, peakOnly?.latestOccupiedBytes == 2_300,
+              peakOnly?.occupiedChange == nil, peakOnly?.usedChanges.isEmpty == true else {
+            throw SelfTest.Failure("A retained extremum borrowed the wrong total or volume breakdown")
+        }
         let older = restored.trend(in: (start - 120)...(start + 10))
         let narrow = restored.trend(in: (start + 5)...(start + 15))
         let empty = restored.trend(in: (start - 90)...(start - 60))
@@ -687,6 +709,14 @@ extension VolumeHistory {
         let dense = VolumeHistory(directory: fixture.appendingPathComponent("dense"), retentionDays: 7, now: start)
         for offset in stride(from: 0, through: 60, by: 10) {
             dense.record(sample(Double(offset), available: Int64(900 + offset), used: 1000))
+        }
+        let middle = dense.historicalReport(from: start + 20, through: nil)
+        let partial = dense.historicalReport(from: start + 9, through: start + 31)
+        guard middle?.latest.date == start + 20, middle?.latestOccupiedBytes == 1_580,
+              middle?.latest.used[VolumeCapacitySample.dataMount] == 1000,
+              partial?.latest.date == start + 30, partial?.occupiedChange == -20,
+              partial?.segments.first?.map(\.date) == [start + 10, start + 20, start + 30] else {
+            throw SelfTest.Failure("A selected disk point or sub-minute range dropped recent observations")
         }
         let raw = dense.trend(in: start...(start + 60))
         guard raw.segments.first?.count == 7, raw == dense.reports(at: sample(60, available: 960, used: 1000))[.minute].map({

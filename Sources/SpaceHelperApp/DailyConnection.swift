@@ -51,6 +51,10 @@ struct DailyResponse: Codable, Sendable {
     var granted = false
     var supportsDirectoryQueries: Bool?
     var supportsTimelineSnapshots: Bool?
+    var supportsHistoricalRapid: Bool?
+    var supportsDashboard: Bool {
+        supportsDirectoryQueries == true && supportsTimelineSnapshots == true && supportsHistoricalRapid == true
+    }
     var supportsQueryCancellation: Bool?
     var session: UUID?
     var root: String?
@@ -66,6 +70,7 @@ struct DailyResponse: Codable, Sendable {
     var directoryToken: UUID?
     var changedPaths: Set<String>?
     var rapid: RapidChangePage?
+    var historicalRapid: HistoricalRapidRows?
     var analysis: DirectoryAnalysis?
     var historicalDirectory: HistoricalDirectoryPage?
     var uncovered: [String] = []
@@ -308,14 +313,14 @@ enum DailyConnection {
             }
             var result = try await probeWithRetry()
             // Drain agents that cannot serve the dashboard query protocol.
-            if result.granted, result.supportsDirectoryQueries != true || result.supportsTimelineSnapshots != true {
+            if result.granted, !result.supportsDashboard {
                 guard job.status == .enabled else { throw ServiceFailure.disconnected }
                 try await stopAgent(directory: AppEntry.settingsURL.deletingLastPathComponent())
                 guard job.status == .notRegistered || job.status == .notFound else { throw ServiceFailure.incompatible }
                 try job.register()
                 guard job.status == .enabled else { throw ServiceFailure.disconnected }
                 result = try await probeWithRetry()
-                guard result.supportsDirectoryQueries == true, result.supportsTimelineSnapshots == true else { throw ServiceFailure.incompatible }
+                guard result.supportsDashboard else { throw ServiceFailure.incompatible }
             }
             guard result.granted else {
                 launchNote = "后台进程未通过磁盘访问检查，已保留原监控方式。"

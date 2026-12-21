@@ -37,10 +37,24 @@ package enum StartupLayout {
         return path
     }
 
+    // Most startup-volume bursts are under identity firmlinks such as
+    // /private and /Users. Avoid rebuilding every ancestor on the stream
+    // callback queue. Never bypass a more specific mapping.
+    private static let identityRoots: Set<Substring> = {
+        var roots = Set<Substring>()
+        for (physical, visible) in links where physical == data + visible {
+            let component = visible.dropFirst()
+            guard !component.contains("/"), !links.keys.contains(where: { $0.hasPrefix(physical + "/") }) else { continue }
+            roots.insert(component)
+        }
+        return roots
+    }()
+
     // The stream is relative to the writable startup device. Shared ancestors
     // such as /usr do not imply that every descendant has a visible firmlink.
     static func deviceEvent(_ path: String) -> String {
         guard path != "/", !links.isEmpty, !PathRules.contains(path, under: data) else { return path }
+        if path.first == "/", identityRoots.contains(path.dropFirst().prefix(while: { $0 != "/" })) { return path }
         return logical(data + path)
     }
 }

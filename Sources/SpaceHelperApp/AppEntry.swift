@@ -61,6 +61,12 @@ enum AppEntry {
             case .inconclusive: label = "inconclusive"
             }
             print("DISK_ACCESS \(label)")
+        } else if CommandLine.arguments.contains("--check-chart-interaction") {
+            await runDiagnostic {
+                _ = NSApplication.shared
+                try SelfTest.verifyTrendInspection()
+                try await SelfTest.verifyChartGestures()
+            }
         } else if CommandLine.arguments.contains("--check-settings-layout") {
             await runDiagnostic {
                 try InterfaceScale.checkZoom()

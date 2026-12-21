@@ -32,29 +32,6 @@ private enum CalibrationScope: Sendable {
     case full
 }
 
-private typealias ActivityScope = (journal: [String], fileSystemVolumeUUID: String?)
-
-private struct HistoryCheckpoint: Sendable {
-    let controller: IndexController
-    let activity: SpaceActivity
-    let scope: ActivityScope
-    let url: URL
-
-    let writer: ChangeHistoryStore.Writer
-    let writerGeneration: UInt64
-
-    func save(stoppedAt: Date? = nil, periodic: Bool = false) throws {
-        guard writer.currentGeneration == writerGeneration else { return }
-        let archive = controller.withStore { store in
-            activity.archive(scope: scope.journal, fileSystemVolumeUUID: scope.fileSystemVolumeUUID,
-                             eventID: store.lastEventID, records: store.recordCount,
-                             allocated: store.totals(at: store.rootPath)?.allocatedSize ?? 0,
-                             now: stoppedAt ?? Date(), stopped: stoppedAt != nil)
-        }
-        try writer.save(archive, to: url, periodic: periodic, expectedGeneration: writerGeneration)
-    }
-}
-
 enum DirectorySort: String, Codable, Sendable {
     case name = "名称", allocated = "已分配", logical = "逻辑", files = "文件数", change = "变化"
 
@@ -315,14 +292,17 @@ final class IndexViewModel {
     private(set) var recordsCount = 0 { didSet { catalogUpdates.send(()) } }
     private(set) var totals = DirectoryTotals.zero { didSet { catalogUpdates.send(()) } }
     private(set) var statusMessage: String.LocalizationValue = "未启动"
-    private(set) var isMonitoring = false { didSet { catalogUpdates.send(()) } }
+    private var phase = MonitoringPhase.idle {
+        didSet { if oldValue != phase { catalogUpdates.send(()) } }
+    }
+    var isMonitoring: Bool { phase.isMonitoring }
     var stoppedAt: Date? { isMonitoring ? nil : viewPreferences.stoppedAt }
     var canBrowseIndex: Bool { isMonitoring || controller != nil && recordsCount > 0 }
     var changeReferenceDate: Date? { stoppedAt }
-    private(set) var isStarting = false { didSet { catalogUpdates.send(()) } }
-    var canStartMonitoring: Bool { !isMonitoring && !isStarting && !isStopping }
-    var canStopMonitoring: Bool { isMonitoring && !isStarting && !isStopping }
-    private(set) var isStopping = false { didSet { catalogUpdates.send(()) } }
+    var isStarting: Bool { phase == .starting }
+    var isStopping: Bool { phase == .stopping }
+    var canStartMonitoring: Bool { phase == .idle }
+    var canStopMonitoring: Bool { phase == .running }
     private(set) var isLoading = false
     private(set) var isCalibrating = false
     private(set) var lastCalibrationDate: Date?
@@ -370,12 +350,15 @@ final class IndexViewModel {
     private var refreshTimer: Timer?
     private var pollingGeneration: UInt64?
     private var startupTask: Task<Void, Never>?
+    // AppKit's termination modal loop need not service MainActor work.
+    // Only join detached IO, never the task publishing its result to the UI.
+    @ObservationIgnored private var drainStartup: (@Sendable () async -> Void)?
     private var isPresentingPreviousIndex = false
     private var replacementStatusMessage: String.LocalizationValue?
     private var contentTask: Task<Void, Never>?
     private var stoppingTask: Task<MonitoringStatus?, Never>?
     private var savedResultsTask: Task<Void, Never>?
-    private var generation: UInt64 = 0
+    private var generation: UInt64 = 0 { didSet { queryCache = DirectoryQueryCache() } }
     private var queryGeneration: UInt64 = 0
     private var displayedPage: IndexStore.DirectoryPageToken?
     private var displayedRowOrder: DirectoryRowOrder?
@@ -394,21 +377,17 @@ final class IndexViewModel {
     private var lowIOCalibration = true
     private var historyURL: URL?
     private var legacyHistoryURL: URL?
-    private var calibrationJournalURL: URL?
     private var calibrationJournal = CalibrationJournal()
     private var lastAutomaticLocalCalibration = Date.distantPast
     private var activity: SpaceActivity?
-    private var analysisCache = AnalysisCache()
-    @ObservationIgnored private var historicalAnalyses: [UUID: HistoricalAnalysisEntry] = [:]
-    @ObservationIgnored private var historicalAnalysisOrder: [UUID] = []
+    @ObservationIgnored private var queryCache = DirectoryQueryCache()
 
-    private struct HistoricalAnalysisEntry: Sendable {
-        let directory: String
-        let generation: UInt64
-        let historyGeneration: UInt64
-        let snapshot: HistoricalAnalysisSnapshot
-        let sizes: [String: Int64]
+    var queries: DirectoryQueries {
+        DirectoryQueries(rootPath: rootPath, connectedID: connectedID, controller: controller,
+                         activity: activity, stoppedAt: stoppedAt, configuredExcludedPaths: configuredExcludedPaths,
+                         cache: queryCache)
     }
+
     private var changeMetricsTask: Task<Void, Never>?
     private(set) var lastReportDate: Date?
     private(set) var activitySources: [String: Int64] = [:]
@@ -419,7 +398,7 @@ final class IndexViewModel {
     private(set) var activityResolution = 1
     private(set) var uncoveredPaths: [String] = []
 
-    private var activityScope: ActivityScope = ([], nil)
+    @ObservationIgnored private var monitoringSession: MonitoringSession?
     // Archive, write and delete in submission order for this location. The
     // queue may wait for the index, so callers from the window only enqueue.
     private let historyQueue = DispatchQueue(label: "com.spacehelper.location-history", qos: .utility)
@@ -459,6 +438,7 @@ final class IndexViewModel {
     var errorMessage: String? { errorText.map(InterfaceLanguage.simplifiedChinese.text) }
 
     static func monitoringStatusMessage(for status: MonitoringStatus) -> String.LocalizationValue {
+        if status.recoveryRetryDelay != nil { return "等待文件事件平稳后恢复" }
         if status.isRebuilding { return "正在重新扫描" }
         if status.isWaitingForStartupHistory { return "正在核对启动历史" }
         guard status.eventQueueCaughtUp else {
@@ -518,7 +498,7 @@ final class IndexViewModel {
         let retention = TimeInterval(max(1, historyRetentionDays) * 86400)
         guard retention != historyRetentionInterval else { return }
         historyRetentionInterval = retention
-        historyWriter = ChangeHistoryStore.Writer()
+        // The index checkpoint and periodic history must share their clear fence.
         activity?.setRetention(days: historyRetentionDays)
         updateChangeMetrics()
     }
@@ -556,7 +536,7 @@ final class IndexViewModel {
         savedResultsTask?.cancel()
         savedResultsTask = nil
         controller = nil
-        isStarting = true
+        phase = .starting
         statusMessage = "正在初始化索引"
         cachedMonitoringStatus = nil
         lastStatusPoll = .distantPast
@@ -569,36 +549,21 @@ final class IndexViewModel {
         let generation = generation
         let normalized = PathRules.normalize(rootPath)
         let snapshotURL = snapshotURLOverride ?? Self.snapshotURL(for: normalized)
-        let legacyHistory = ChangeHistoryStore.legacyURL(for: snapshotURL)
-        let history = ChangeHistoryStore.activityURL(for: snapshotURL)
-        let journal = snapshotURL.deletingPathExtension().appendingPathExtension("calibration.json")
+        let files = MonitoringFiles(snapshot: snapshotURL)
         let retention = historyRetentionInterval
         let recorder = diagnosticRecorder
-        let diagnosticDirectory = recorder?.url.deletingLastPathComponent()
-        var exclusions = configuredExcludedPaths.union([snapshotURL, SnapshotStore.deltaURL(for: snapshotURL), history, ChangeHistoryStore.recentURL(for: history), ChangeHistoryStore.segmentURL(for: history), ChangeHistoryStore.recoveryURL(for: history), legacyHistory, journal].map(\.path))
-        if let diagnosticDirectory, PathRules.contains(diagnosticDirectory.path, under: normalized),
-           !configuredExcludedPaths.contains(where: { PathRules.contains(diagnosticDirectory.path, under: $0) }) {
-            if diagnosticDirectory.path == normalized {
-                exclusions.formUnion([recorder?.url.path, recorder?.previousURL.path].compactMap { $0 })
-            } else {
-                exclusions.insert(diagnosticDirectory.path)
-            }
-        }
-        let scannerExclusions = exclusions
+        let scannerExclusions = files.exclusions(root: normalized, configured: configuredExcludedPaths, recorder: recorder)
         let requestedDirectory = restoringDirectory ? viewPreferences.directoryPath : nil
         let requestedHistory = restoringDirectory ? viewPreferences.directoryHistory : nil
         lastRecordedCatchUp = nil
-        historyURL = history
-        legacyHistoryURL = legacyHistory
+        historyURL = files.history
+        legacyHistoryURL = files.legacy
         let startingHistoryGeneration = historyGeneration
         historyIsDirty = false
         historyWriter = ChangeHistoryStore.Writer()
         observedHistoryRevision = 0
-        calibrationJournalURL = nil
-        let activity = SpaceActivity(root: normalized)
-        self.activity = activity
+        monitoringSession = nil
         shortHistoryAvailable = true
-        activity.setRetention(days: Int(retention / 86400))
         rootPath = normalized
         let withinRoot: (String) -> Bool = { path in
             path.hasPrefix("/") && path == PathRules.normalize(path) &&
@@ -629,7 +594,6 @@ final class IndexViewModel {
         lastRevision = nil
         lastCalibrationDate = nil
         isCalibrating = false
-        isMonitoring = true
         isLoading = true
         errorText = nil
         if backgroundID != nil {
@@ -641,7 +605,9 @@ final class IndexViewModel {
             refresh()
             return
         }
-        // Start validating the checkpoint while SwiftUI builds the first window.
+        let activity = SpaceActivity(root: normalized)
+        self.activity = activity
+        activity.setRetention(days: Int(retention / 86400))
         let selfExclusions = configuredExcludedPaths
         let latency = fseventsLatency
         let historyPollMaximumDelay = historyPollMaximumDelay
@@ -649,96 +615,45 @@ final class IndexViewModel {
         let historyQueue = historyQueue
         let writer = historyWriter
         let load = Task.detached(priority: windowVisible ? .userInitiated : .utility) {
-            let snapshots = SnapshotStore()
-            let saved = try? snapshots.load(from: snapshotURL, expectedRoot: normalized,
-                                            diagnostics: recorder?.isEnabled == true ? recorder : nil)
-            var savedExclusions = reuseSnapshotExclusions ? (saved?.excludedPaths ?? []) : []
-            // Never re-normalize physical exclusions into their visible firmlinks.
-            if normalized == "/" {
-                savedExclusions.remove(StartupLayout.data)
-                savedExclusions.subtract(StartupLayout.duplicateRoots)
+            historyQueue.sync {
+                let session = MonitoringSession(root: normalized, files: files, activity: activity, writer: writer,
+                    exclusions: scannerExclusions, scopeExclusions: selfExclusions,
+                    reuseSnapshotExclusions: reuseSnapshotExclusions, latency: latency,
+                    historyPollMaximumDelay: historyPollMaximumDelay, recorder: recorder)
+                return (session, session.loadCalibration())
             }
-            let controller = IndexController(rootPath: normalized, store: saved.map { snapshots.store(from: $0) },
-                                             savedFSEventsUUID: saved?.fsEventsUUID,
-                                             excludedPaths: scannerExclusions.union(savedExclusions),
-                                             latency: latency, diagnostics: recorder, historyPollMaximumDelay: historyPollMaximumDelay)
-            let eventLogUUID = FSEventsWatcher.volumeUUID(for: normalized)
-            let scope: ActivityScope = (
-                [eventLogUUID ?? "unknown"] + selfExclusions.union(savedExclusions).sorted(),
-                try? URL(fileURLWithPath: normalized).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
-            )
-            let opened = historyQueue.sync { writer.prepare(history) }
-            let oldHistory = opened.history ?? (opened.issue == nil ? ChangeHistoryStore.load(from: legacyHistory) : nil)
-            if let old = oldHistory {
-                if let archive = old.activity {
-                    let restoration = controller.withStore { store in
-                        activity.restore(archive, scope: scope.journal, fileSystemVolumeUUID: scope.fileSystemVolumeUUID,
-                                         eventID: store.lastEventID, records: store.recordCount,
-                                         allocated: store.totals(at: normalized)?.allocatedSize ?? 0, indexSavedAt: saved?.savedAt,
-                                         checkpointID: saved?.checkpointID)
-                    }
-                    var event = DiagnosticsEvent(category: "activity_restore")
-                    event.details["mode"] = restoration.rawValue
-                    recorder?.record(event)
-                } else { ChangeHistoryStore.migrate(old, into: activity, root: normalized) }
-            }
-            if let issue = opened.issue {
-                activity.markHistoryUnavailable(since: opened.history?.activity?.lastSavedDate)
-                var event = DiagnosticsEvent(category: "activity_history_recovery")
-                event.details = ["reason": issue.rawValue, "writes": "separate"]
-                recorder?.record(event)
-            }
-            controller.observeActivity(activity, indexSavedAt: saved?.savedAt, checkpointID: saved?.checkpointID,
-                baseCheckpointID: saved?.baseCheckpointID,
-                persistence: ChangeHistoryStore.IndexHistory(url: history, writer: writer,
-                                                            scope: scope.journal, volume: scope.fileSystemVolumeUUID))
-            return (controller, CalibrationStore.load(from: journal, expectedVolumeUUID: eventLogUUID), scope, recorder)
         }
+        drainStartup = { _ = await load.value }
         startupTask = Task {
-            let (controller, savedJournal, scope, recorder) = await load.value
+            let (session, savedJournal) = await load.value
             guard self.generation == generation, !Task.isCancelled else { return }
+            self.monitoringSession = session
+            let controller = session.controller
             self.controller = controller
-            calibrationJournalURL = journal
             calibrationJournal = savedJournal
             lastLocalCalibrationDate = savedJournal.localRecords.values.map(\.date).max()
             nextFullCalibrationDate = savedJournal.nextFullCalibrationDate
-            activityScope = scope
             if historyGeneration != startingHistoryGeneration { activity.clear() }
             activity.setRetention(days: Int(historyRetentionInterval / 86400))
-            let result = await Task.detached(priority: windowVisible ? .userInitiated : .utility) {
+            let activation = Task.detached(priority: windowVisible ? .userInitiated : .utility) {
                 () -> (status: MonitoringStatus, calibrationBaseline: Int64?, directory: String?, history: DirectoryNavigationHistory?) in
-                let started = ProcessInfo.processInfo.systemUptime
-                do {
-                    defer {
-                        if let recorder {
-                            var event = DiagnosticsEvent(category: "monitor_start")
-                            event.durationMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
-                            recorder.record(event)
-                        }
+                try session.start(onInitialProgress: {
+                    Task { @MainActor in
+                        guard self.generation == generation, self.controller === controller,
+                              self.startupTask != nil else { return }
+                        self.isPresentingPreviousIndex = true
+                        self.statusMessage = "首次扫描中 · 显示已读取部分"
+                        if self.windowVisible && self.contentTask == nil { self.refreshContent(userInitiated: false) }
                     }
-                    try controller.start(onInitialProgress: {
-                        Task { @MainActor in
-                            guard self.generation == generation, self.controller === controller,
-                                  self.startupTask != nil else { return }
-                            self.isPresentingPreviousIndex = true
-                            self.statusMessage = "首次扫描中 · 显示已读取部分"
-                            if self.windowVisible && self.contentTask == nil { self.refreshContent(userInitiated: false) }
-                        }
-                    }) {
-                        Task { @MainActor in
-                            guard self.generation == generation, self.controller === controller,
-                                  self.startupTask != nil else { return }
-                            self.isPresentingPreviousIndex = true
-                            self.statusMessage = "正在重新扫描 · 显示上次索引"
-                            self.refresh()
-                        }
+                }) {
+                    Task { @MainActor in
+                        guard self.generation == generation, self.controller === controller,
+                              self.startupTask != nil else { return }
+                        self.isPresentingPreviousIndex = true
+                        self.statusMessage = "正在重新扫描 · 显示上次索引"
+                        self.refresh()
                     }
-                } catch {
-                    controller.stop()
-                    throw error
                 }
-                // Offline replay can hold the index queue well past watcher registration.
-                controller.configurePersistence(at: snapshotURL, options: PersistenceOptions(initialSaveDelay: 1))
                 let status = controller.currentStatus()
                 let calibrationBaseline = savedJournal.restorableFullDate(from: status, at: Date()) != nil
                     ? controller.withStore { $0.totals(at: normalized)?.allocatedSize ?? 0 }
@@ -760,12 +675,13 @@ final class IndexViewModel {
                 var history = requestedHistory
                 history?.retain(valid, current: directory ?? normalized)
                 return (status, calibrationBaseline, directory, history)
-            }.result
-            guard self.generation == generation, !Task.isCancelled else {
-                await Task.detached(priority: .utility) { controller.stop() }.value
-                return
             }
+            drainStartup = { _ = await activation.result }
+            let result = await activation.result
+            // Cancellation transfers ownership to stopMonitoring or terminationWork.
+            guard self.generation == generation, !Task.isCancelled else { return }
             startupTask = nil
+            drainStartup = nil
             switch result {
             case .success(let startup):
                 // Navigation can already be available while the initial scan is running.
@@ -794,72 +710,65 @@ final class IndexViewModel {
         }
     }
 
-    func prepareForTermination() {
+    // Drop all callbacks before handing the writer to the shutdown queue.
+    // A read-only client has no session and never writes the agent's files.
+    private func beginShutdown(_ next: MonitoringPhase) {
+        phase = next
         generation &+= 1
         startupTask?.cancel()
-        contentTask?.cancel()
+        drainStartup = nil
+        savedResultsTask?.cancel()
+        invalidateContentRequest()
         refreshTimer?.invalidate()
-        let history = isMonitoring && startupTask == nil ? historyCheckpoint(controller: controller) : nil
-        historyQueue.sync { try? history?.save() }
-        persistCalibrationJournal(sync: true)
-        controller?.stop()
-        diagnosticRecorder?.flush()
+        refreshTimer = nil
+        isPresentingPreviousIndex = false
+        replacementStatusMessage = nil
+        isLoading = false
+        isCalibrating = false
     }
 
-    func terminationWork() -> @Sendable () async throws -> Void {
-        generation &+= 1
-        startupTask?.cancel()
-        savedResultsTask?.cancel()
-        contentTask?.cancel()
-        refreshTimer?.invalidate()
-
-        let stopping = stoppingTask
-        let controller = controller
-        let history = isMonitoring && startupTask == nil ? historyCheckpoint(controller: controller) : nil
-        let historyQueue = historyQueue
-        let journalURL = calibrationJournalURL
+    private func shutdownWork(keepingIndex: Bool, stoppedAt: Date?) -> @Sendable () throws -> Void {
+        let session = monitoringSession
         let journal = calibrationJournal
         let recorder = diagnosticRecorder
         return {
+            defer { recorder?.flush() }
+            try session?.close(keepingIndex: keepingIndex, stoppedAt: stoppedAt, calibration: journal)
+        }
+    }
+
+    func prepareForTermination() {
+        beginShutdown(.terminating)
+        let finish = shutdownWork(keepingIndex: false, stoppedAt: nil)
+        try? historyQueue.sync(execute: finish)
+    }
+
+    func terminationWork() -> @Sendable () async throws -> Void {
+        let starting = drainStartup
+        let stopping = stoppingTask
+        beginShutdown(.terminating)
+        let finish = shutdownWork(keepingIndex: false, stoppedAt: nil)
+        let queue = historyQueue
+        return {
             _ = await stopping?.value
-            try controller?.stopForTermination()
-            try historyQueue.sync { try history?.save() }
-            if let journalURL { try CalibrationStore.saveSync(journal, to: journalURL) }
-            recorder?.flush()
+            // Cancel the controller before waiting for an initial scan. The
+            // next writer must also wait for a pending snapshot open to exit.
+            let result = Result { try queue.sync(execute: finish) }
+            await starting?()
+            try result.get()
         }
     }
 
     func stopMonitoring(keepingResults: Bool = false, at stopDate: Date = Date()) {
-        guard !isStopping, isMonitoring || isStarting || !keepingResults && controller != nil else { return }
-        if connectedID != nil {
-            stopRemote(keepingResults: keepingResults, at: stopDate)
-            return
-        }
-        isStopping = true
-        isStarting = false
-        statusMessage = "正在停止并保存"
-        let startup = startupTask
-        startupTask?.cancel()
+        guard phase != .terminating, !isStopping, isMonitoring || !keepingResults && controller != nil else { return }
+        let remote = connectedID != nil
+        let starting = drainStartup
+        beginShutdown(.stopping)
         startupTask = nil
-        isPresentingPreviousIndex = false
-        replacementStatusMessage = nil
-        let history = historyCheckpoint(controller: controller)
-        let historyQueue = historyQueue
-        let journalURL = calibrationJournalURL
-        let journal = calibrationJournal
-        if history != nil { lastHistorySave = Date() }
-        if persistsPreferences {
-            UserDefaults.standard.set(false, forKey: "restoreMonitoring")
-        }
-        generation &+= 1
-        queryGeneration &+= 1
-        let generation = generation
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        contentTask?.cancel()
-        contentTask = nil
-        isMonitoring = false
-        isLoading = false
+        statusMessage = "正在停止并保存"
+        let token = generation
+        let controller = controller
+        if persistsPreferences { UserDefaults.standard.set(false, forKey: "restoreMonitoring") }
         if keepingResults {
             viewPreferences.stoppedAt = stopDate
         } else {
@@ -871,27 +780,50 @@ final class IndexViewModel {
             activity = nil
             directoryCache.removeAll()
             resetChangeTracking()
+            self.controller = nil
         }
-        displayedPage = nil
-        displayedRowOrder = nil
-        requiredBrowseRevision = 0
         lastRevision = nil
-        isCalibrating = false
-        let controller = controller
-        if !keepingResults { self.controller = nil }
-        historyQueue.async {
-            controller?.stop()
-            try? history?.save(stoppedAt: keepingResults ? stopDate : nil)
-            if let journalURL { try? CalibrationStore.saveSync(journal, to: journalURL) }
-        }
-        let stopping = Task.detached(priority: .utility) {
-            historyQueue.sync {}
-            await startup?.value
-            return controller?.currentStatus()
+        let stopping: Task<MonitoringStatus?, Never>
+        if remote {
+            restrictedSizes = [:]
+            restrictedCandidatesForDisplay = []
+            restrictedFailures = [:]
+            stopping = Task.detached(priority: .utility) {
+                do {
+                    _ = try await DailyConnection.send(.init(op: .synchronize))
+                    return nil
+                } catch {
+                    var status = MonitoringStatus()
+                    status.lastError = error.localizedDescription
+                    return status
+                }
+            }
+        } else {
+            let finish = shutdownWork(keepingIndex: keepingResults, stoppedAt: keepingResults ? stopDate : nil)
+            let queue = historyQueue
+            stopping = Task.detached(priority: .utility) {
+                let result = Result { try queue.sync(execute: finish) }
+                await starting?()
+                var status = controller?.currentStatus()
+                if case .failure(let error) = result {
+                    var failure = status ?? MonitoringStatus()
+                    failure.lastError = error.localizedDescription
+                    status = failure
+                }
+                return status
+            }
         }
         stoppingTask = stopping
         Task {
-            self.finishStop(generation: generation, status: await stopping.value, keepingResults: keepingResults)
+            let status = await stopping.value
+            guard self.generation == token else { return }
+            if remote {
+                remoteHistory = nil
+                remoteSession = nil
+                remoteEarliest = nil
+            }
+            monitoringSession = nil
+            finishStop(generation: token, status: status, keepingResults: keepingResults && (!remote || status == nil))
         }
     }
 
@@ -906,40 +838,23 @@ final class IndexViewModel {
         let scopeExclusions = configuredExcludedPaths
         let retentionDays = Int(historyRetentionInterval / 86_400)
         let historyQueue = historyQueue
-        let activityURL = ChangeHistoryStore.activityURL(for: snapshotURL)
-        let oldHistoryURL = ChangeHistoryStore.legacyURL(for: snapshotURL)
+        let files = MonitoringFiles(snapshot: snapshotURL)
         isLoading = true
         let recorder = diagnostics
         let read = Task.detached(priority: .userInitiated) {
-            let snapshots = SnapshotStore()
-            guard let saved = try? snapshots.load(from: snapshotURL, expectedRoot: root, diagnostics: recorder),
-                  !Task.isCancelled else {
+            guard let saved = try? historyQueue.sync(execute: {
+                try files.readStopped(root: root, stoppedAt: snapshotDate, retentionDays: retentionDays,
+                                      scopeExclusions: scopeExclusions, diagnostics: recorder)
+            }), !Task.isCancelled else {
                 return nil as (IndexController, SpaceActivity, Date?, String, DirectoryNavigationHistory)?
             }
-            let store = snapshots.store(from: saved)
-            let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: saved.fsEventsUUID)
-            let date = snapshotDate ?? (try? snapshotURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-            let activity = SpaceActivity(root: root, now: date ?? Date(), stopped: true)
-            activity.setRetention(days: retentionDays)
-            let fileSystemVolume = try? URL(fileURLWithPath: root).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
-            let history = historyQueue.sync {
-                ChangeHistoryStore.load(from: activityURL) ?? ChangeHistoryStore.load(from: oldHistoryURL)
+            return saved.controller.withStore { store in
+                let directory = requestedDirectory.flatMap { store.record(at: $0)?.kind == .directory ? $0 : nil } ?? root
+                var navigation = requestedHistory ?? DirectoryNavigationHistory()
+                let validPaths = Set(navigation.paths.filter { store.record(at: $0)?.kind == .directory })
+                navigation.retain(validPaths, current: directory)
+                return (saved.controller, saved.activity, saved.date, directory, navigation)
             }
-            if let history {
-                if let archive = history.activity {
-                    activity.restore(archive, scope: [saved.fsEventsUUID ?? "unknown"] + scopeExclusions.sorted(),
-                                     fileSystemVolumeUUID: fileSystemVolume, eventID: store.lastEventID,
-                                     records: store.recordCount, allocated: store.totals(at: root)?.allocatedSize ?? 0,
-                                     stopped: true, indexSavedAt: saved.savedAt, checkpointID: saved.checkpointID)
-                } else {
-                    ChangeHistoryStore.migrate(history, into: activity, root: root)
-                }
-            }
-            let directory = requestedDirectory.flatMap { store.record(at: $0)?.kind == .directory ? $0 : nil } ?? root
-            var navigation = requestedHistory ?? DirectoryNavigationHistory()
-            let validPaths = Set(navigation.paths.filter { store.record(at: $0)?.kind == .directory })
-            navigation.retain(validPaths, current: directory)
-            return (controller, activity, date, directory, navigation)
         }
         savedResultsTask = Task { [weak self] in
             let result = await read.value
@@ -1055,31 +970,26 @@ final class IndexViewModel {
                 return controller.withPresentationStore { store -> ContentSnapshot? in
                     let readStarted = ProcessInfo.processInfo.systemUptime
                     guard !Task.isCancelled else { return nil }
-                    var results: [SearchResult] = []
-                    var scanned: Bool?
-                    var changes: Set<String>?
-                    if let fileQuery {
-                        guard let search = store.activeFileSearch(fileQuery, inDirectory: searchDirectory,
-                                                                 isCancelled: { Task.isCancelled }) else { return nil }
-                        results = search.results
-                        scanned = search.scannedIndex
-                        if let recorder {
-                            var event = DiagnosticsEvent(category: "name_search")
-                            event.revision = store.revision
-                            event.durationMilliseconds = (ProcessInfo.processInfo.systemUptime - readStarted) * 1000
-                            event.queueWaitMilliseconds = (readStarted - queuedAt) * 1000
-                            event.records = store.recordCount
-                            event.details = ["strategy": search.strategy, "fullIndex": String(search.scannedIndex),
-                                             "returnedRows": String(results.count),
-                                             "queryUTF8Bytes": String(query.utf8.count), "fuzzy": String(fuzzy)]
-                            recorder.record(event)
-                        }
-                    } else if let token, let delta = store.directoryRowChanges(at: directory, since: token) {
-                        results = delta.rows
-                        changes = delta.paths
-                    } else if sampleDirectory {
-                        guard let rows = store.directoryContents(at: directory, isCancelled: { Task.isCancelled }) else { return nil }
-                        results = rows
+                    let page: DirectoryRows
+                    if window {
+                        guard let read = DirectoryRows.read(in: store, directory: directory, since: token,
+                                                            search: fileQuery, scope: searchDirectory) else { return nil }
+                        page = read
+                    } else {
+                        page = DirectoryRows(results: [])
+                    }
+                    let results = page.results
+                    let changes = page.changedPaths
+                    if let recorder, let strategy = page.strategy, let scanned = page.scannedIndex {
+                        var event = DiagnosticsEvent(category: "name_search")
+                        event.revision = store.revision
+                        event.durationMilliseconds = (ProcessInfo.processInfo.systemUptime - readStarted) * 1000
+                        event.queueWaitMilliseconds = (readStarted - queuedAt) * 1000
+                        event.records = store.recordCount
+                        event.details = ["strategy": strategy, "fullIndex": String(scanned),
+                                         "returnedRows": String(results.count),
+                                         "queryUTF8Bytes": String(query.utf8.count), "fuzzy": String(fuzzy)]
+                        recorder.record(event)
                     }
                     if !window, let recorder {
                         var event = DiagnosticsEvent(category: "background_summary")
@@ -1098,7 +1008,7 @@ final class IndexViewModel {
                         results: results, changedPaths: changes,
                         directoryPage: trackRows && (changes != nil || DirectoryRowOrder.eligibleCounts.contains(results.count))
                             ? store.trackDirectoryPage(at: directory) : nil,
-                        scannedSearchIndex: scanned,
+                        scannedSearchIndex: page.scannedIndex,
                         queueWaitMilliseconds: (readStarted - queuedAt) * 1000,
                         readDurationMilliseconds: (ProcessInfo.processInfo.systemUptime - readStarted) * 1000
                     )
@@ -1628,7 +1538,7 @@ final class IndexViewModel {
             }
             lastLocalCalibrationDate = calibrationJournal.localRecords.values.map(\.date).max()
             nextFullCalibrationDate = calibrationJournal.nextFullCalibrationDate
-            persistCalibrationJournal(sync: false)
+            monitoringSession?.saveCalibration(calibrationJournal)
         } else if case .full = scope {
             if installed {
                 calibrationJournal.recordPartial(date: Date(), baseDays: calibrationBaseDays)
@@ -1636,7 +1546,7 @@ final class IndexViewModel {
                 calibrationJournal.nextFullCalibrationDate = Date().addingTimeInterval(3600)
             }
             nextFullCalibrationDate = calibrationJournal.nextFullCalibrationDate
-            persistCalibrationJournal(sync: false)
+            monitoringSession?.saveCalibration(calibrationJournal)
         }
         statusMessage = !installed ? "校准失败" : calibration == nil ? "校准未覆盖全部路径" : "校准完成"
         errorText = error.map(InterfaceLanguage.message(for:)) ?? Self.monitoringErrorText(for: status)
@@ -1648,12 +1558,12 @@ final class IndexViewModel {
         calibrationJournal.recordFull(previousAllocated: allocated, currentAllocated: allocated,
                                       baseDays: calibrationBaseDays, date: date)
         nextFullCalibrationDate = calibrationJournal.nextFullCalibrationDate
-        persistCalibrationJournal(sync: false)
+        monitoringSession?.saveCalibration(calibrationJournal)
     }
 
     private func finishStart(status: MonitoringStatus, calibrationBaseline: Int64?) {
         cachedMonitoringStatus = (status, ProcessInfo.processInfo.systemUptime)
-        isStarting = false
+        phase = .running
         viewPreferences.stoppedAt = nil
         publishCoverageStatus(status)
         let message = Self.monitoringStatusMessage(for: status)
@@ -1667,7 +1577,7 @@ final class IndexViewModel {
             // Avoid immediately repeating a partial initial scan on every launch.
             calibrationJournal.nextFullCalibrationDate = Date().addingTimeInterval(calibrationInterval)
             nextFullCalibrationDate = calibrationJournal.nextFullCalibrationDate
-            persistCalibrationJournal(sync: false)
+            monitoringSession?.saveCalibration(calibrationJournal)
         }
         if persistsPreferences {
             UserDefaults.standard.set(true, forKey: "restoreMonitoring")
@@ -1679,9 +1589,9 @@ final class IndexViewModel {
     private func failStart(controller: IndexController, generation: UInt64, error: Error) {
         guard self.generation == generation, self.controller === controller else { return }
         isPresentingPreviousIndex = false
-        isMonitoring = false
-        isStarting = false
+        phase = .idle
         isLoading = false
+        monitoringSession = nil
         self.controller = nil
         statusMessage = "启动失败"
         errorText = InterfaceLanguage.message(for: error)
@@ -1692,7 +1602,7 @@ final class IndexViewModel {
         guard self.generation == generation else { return }
         cachedMonitoringStatus = status.map { ($0, ProcessInfo.processInfo.systemUptime) }
         stoppingTask = nil
-        isStopping = false
+        phase = .idle
         statusMessage = "已停止"
         lastCalibrationDate = status?.lastCalibrationDate
         errorText = status.flatMap(Self.monitoringErrorText)
@@ -1772,20 +1682,6 @@ final class IndexViewModel {
 
     func trendHistoryStart(now: Date) -> Date? {
         activity?.trendHistoryStart(now: stoppedAt ?? now) ?? remoteEarliest
-    }
-
-    func chartHistory(now: Date, directory path: String? = nil) async -> ActivityTrendHistory? {
-        let directory = path ?? currentDirectoryPath
-        if let id = connectedID {
-            return try? await DailyConnection.send(.init(op: .chart, id: id, directory: directory)).chart
-        }
-        guard let activity else { return nil }
-        let referenceDate = stoppedAt ?? now
-        let job = Task.detached(priority: .userInitiated) {
-            guard !Task.isCancelled else { return nil as ActivityTrendHistory? }
-            return activity.chartHistory(directory: directory, now: referenceDate)
-        }
-        return await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
     }
 
     func indexedDirectoryTotals(at path: String) async -> DirectoryTotals? {
@@ -1909,9 +1805,7 @@ final class IndexViewModel {
         historyGeneration &+= 1
         let current = historyURL ?? snapshotURLOverride.map(ChangeHistoryStore.activityURL(for:))
         let legacy = legacyHistoryURL ?? snapshotURLOverride.map(ChangeHistoryStore.legacyURL(for:))
-        analysisCache = AnalysisCache()
-        historicalAnalyses.removeAll()
-        historicalAnalysisOrder.removeAll()
+        queryCache = DirectoryQueryCache()
         let now = Date()
         // Fence outstanding saves first. No I/O or index-queue wait on the
         // main actor, and any newly captured archive follows the deletion.
@@ -1925,25 +1819,10 @@ final class IndexViewModel {
         updateChangeMetrics()
     }
 
-    private func persistCalibrationJournal(sync: Bool) {
-        guard let calibrationJournalURL else { return }
-        if sync {
-            try? CalibrationStore.saveSync(calibrationJournal, to: calibrationJournalURL)
-        } else {
-            CalibrationStore.saveAsync(calibrationJournal, to: calibrationJournalURL)
-        }
-    }
-
-    private func historyCheckpoint(controller: IndexController?) -> HistoryCheckpoint? {
-        guard let controller, let activity, let historyURL else { return nil }
-        return HistoryCheckpoint(controller: controller, activity: activity, scope: activityScope, url: historyURL,
-                                 writer: historyWriter, writerGeneration: historyWriter.currentGeneration)
-    }
-
     private func persistChangeHistory() {
         guard startupTask == nil, historyIsDirty, !historySaveInProgress,
               Date().timeIntervalSince(lastHistorySave) >= 60,
-              let history = historyCheckpoint(controller: controller) else { return }
+              let history = monitoringSession?.historyCheckpoint() else { return }
         historyIsDirty = false
         historySaveInProgress = true
         lastHistorySave = Date()
@@ -2562,6 +2441,7 @@ enum SelfTest {
 
     static func run() async throws {
         try verifyDaemonRegistration()
+        try await verifyMonitorHandoff()
         try await verifyMonitoringLocations()
         try verifyByteLabels()
         try verifyDirectoryBatch()
@@ -2576,6 +2456,8 @@ enum SelfTest {
         try FileColumnWidths.verify()
         try verifyDetailTables()
         try verifyRapidMinimum()
+        try await verifyDirectoryQueries()
+        try verifyTrendInspection()
         var swipe = DirectorySwipeGesture()
         swipe.add(horizontal: 2, vertical: 5, naturalScrolling: true)
         swipe.add(horizontal: 13, vertical: 3, naturalScrolling: true)
@@ -3811,15 +3693,6 @@ enum SelfTest {
 // MARK: - Signed daily monitor client and read-only service queries
 
 extension IndexViewModel {
-    func finishBackgroundWriter() async throws {
-        // The cancelled start may still be installing its controller. Its last
-        // stop must finish before another controller can open this location.
-        let starting = startupTask
-        let finish = terminationWork()
-        await starting?.value
-        try await finish()
-    }
-
     func calibrateFromClient(at path: String?) {
         if let path { calibrate(scope: .directory(path)) } else { calibrate() }
     }
@@ -3943,27 +3816,17 @@ extension IndexViewModel {
                 let sameSource = request.knownSession == value.session &&
                     (request.knownSupplements ?? [:]) == (value.supplements ?? [:])
                 if request.knownRevision == store.revision && sameSource { return }
-                if request.search.isEmpty {
-                    // A token belongs to one exact page. The store invalidates it
-                    // on a rebase, an ancestor move or a large burst of changes.
-                    let track = request.acceptsDirectoryBatchV1 == true
-                    if track, sameSource, let prior, request.directoryToken == prior.id,
-                       let delta = store.directoryRowChanges(at: directory, since: prior.token) {
-                        guard !delta.paths.isEmpty else { return }
-                        value.changedPaths = delta.paths
-                        value.rows = delta.rows
-                    } else {
-                        guard let rows = store.directoryContents(at: directory, isCancelled: { Task.isCancelled }) else { return }
-                        value.rows = rows
-                    }
-                    if track, value.changedPaths != nil || (value.rows?.count ?? 0) >= DailyDirectoryBatch.minimumCount {
-                        next = TrackedDirectory(token: store.trackDirectoryPage(at: directory))
-                        value.directoryToken = next?.id
-                    }
-                } else {
-                    let query = FileSearchQuery(request.search, fuzzy: request.fuzzy)
-                    value.rows = store.activeFileSearch(query, inDirectory: request.scoped ? directory : nil,
-                                                        isCancelled: { Task.isCancelled })?.results ?? []
+                let search = request.search.isEmpty ? nil : FileSearchQuery(request.search, fuzzy: request.fuzzy)
+                let track = search == nil && request.acceptsDirectoryBatchV1 == true
+                let token = track && sameSource && request.directoryToken == prior?.id ? prior?.token : nil
+                guard let page = DirectoryRows.read(in: store, directory: directory, since: token, search: search,
+                                                    scope: request.scoped ? directory : nil),
+                      page.changedPaths?.isEmpty != true else { return }
+                value.rows = page.results
+                value.changedPaths = page.changedPaths
+                if track, page.changedPaths != nil || page.results.count >= DailyDirectoryBatch.minimumCount {
+                    next = TrackedDirectory(token: store.trackDirectoryPage(at: directory))
+                    value.directoryToken = next?.id
                 }
                 if let overlay, let rows = value.rows { value.rows = overlay.rows(rows, store: store) }
             }
@@ -3973,139 +3836,6 @@ extension IndexViewModel {
         try Task.checkCancellation()
         if let next { servedDirectory = next }
         return response
-    }
-
-    func analysisPage(directory: String, interval: TimeInterval?, threshold: RapidChangeThreshold,
-                      options: AnalysisOptions, samples: [RestrictedRoot: TreeSize]? = nil,
-                      snapshotID: UUID? = nil) async throws -> DirectoryAnalysis {
-        if let id = connectedID {
-            let reply = try await DailyConnection.send(.init(op: .rapid, id: id, directory: directory, interval: interval,
-                analysisSnapshot: snapshotID,
-                rapidMinimumMB: threshold.rawValue, rapidDirection: .all, analysisOptions: options))
-            guard reply.root == rootPath, let page = reply.analysis,
-                  snapshotID == nil || page.timeline != nil else { throw ServiceFailure.busy }
-            return page
-        }
-        if let snapshotID {
-            guard let entry = historicalAnalyses[snapshotID], entry.directory == directory,
-                  entry.generation == generation, entry.historyGeneration == historyGeneration else { throw ServiceFailure.busy }
-            let work = Task.detached(priority: .userInitiated) {
-                var page = try entry.snapshot.analysis(minimum: threshold.bytes, options: options)
-                for index in page.rows.indices where page.rows[index].kind == .folder {
-                    page.rows[index].allocated = entry.sizes[page.rows[index].path]
-                }
-                return page
-            }
-            return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
-        }
-        guard let controller, let activity else { throw ServiceFailure.busy }
-        let now = stoppedAt ?? Date()
-        let exclusions = configuredExcludedPaths
-        let cache = analysisCache
-        let work = Task.detached(priority: .userInitiated) {
-            let blocked = controller.withPresentationStore { $0.analysisBlockedPaths() }
-            var result = try activity.analysis(directory: directory, interval: interval, now: now,
-                minimum: threshold.bytes, options: options, blocked: blocked, cache: cache, reuse: options.reuse)
-            try Task.checkCancellation()
-            let paths = Set(result.rows.compactMap { $0.kind == .folder ? $0.path : nil })
-            let sizes = controller.withPresentationStore { store -> [String: Int64] in
-                guard blocked == store.analysisBlockedPaths() else { return [:] }
-                var rows = store.activityDirectoryRows(paths)
-                if let samples, !samples.isEmpty, !rows.isEmpty {
-                    rows = Overlay(store: store, samples: samples, excluding: exclusions).rows(rows, store: store)
-                }
-                return Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.displayAllocatedSize) })
-            }
-            for i in result.rows.indices where result.rows[i].kind == .folder {
-                result.rows[i].allocated = sizes[result.rows[i].path]
-            }
-            return result
-        }
-        return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
-    }
-
-    func historicalDirectory(directory: String, at: Date, through: Date? = nil) async throws -> HistoricalDirectoryPage {
-        if let id = connectedID {
-            let reply = try await DailyConnection.send(.init(op: .historicalDirectory, id: id, directory: directory,
-                                                             from: at, through: through))
-            guard reply.root == rootPath, let page = reply.historicalDirectory else { throw ServiceFailure.busy }
-            guard page.analysisID != nil else { throw ServiceFailure.incompatible }
-            return page
-        }
-        guard let controller, let activity, !controller.hasInitialPreview else { throw ServiceFailure.busy }
-        let stoppedAt = self.stoppedAt
-        let generation = self.generation
-        let historyGeneration = self.historyGeneration
-        let work = Task.detached(priority: .userInitiated) {
-            let (read, sizes, issues) = controller.withPresentationStore { store in
-                (activity.timelineRead(now: stoppedAt ?? Date()),
-                 store.historicalDirectorySizes(at: directory), Set(store.uncoveredPaths(under: directory)))
-            }
-            try Task.checkCancellation()
-            let history: TimelineHistory
-            let changes: TimelineHistory
-            if let through {
-                changes = read.history(from: at, through: through)
-                let rollback = read.history(from: changes.end ?? .distantFuture, through: nil)
-                history = rollback.start == changes.end ? rollback : read.history(from: .distantFuture, through: nil)
-            } else {
-                history = read.history(from: at, through: nil)
-                let start = history.start ?? .distantFuture
-                changes = read.history(from: start, through: start + Double(history.pointResolution ?? 1))
-            }
-            var page = try history.distribution(directory: directory, sizes: sizes, indexIssues: issues)
-            let snapshot = try changes.analysisSnapshot(directory: directory)
-            page.change = snapshot.summary
-            return (page, snapshot)
-        }
-        var (page, snapshot) = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
-        try Task.checkCancellation()
-        guard generation == self.generation, historyGeneration == self.historyGeneration else { throw ServiceFailure.busy }
-        let id = UUID()
-        let sizes = Dictionary(uniqueKeysWithValues: page.children.compactMap { row in
-            row.estimatedBytes.map { (row.path, $0) }
-        })
-        historicalAnalyses[id] = HistoricalAnalysisEntry(directory: directory, generation: generation,
-                                                       historyGeneration: historyGeneration, snapshot: snapshot, sizes: sizes)
-        historicalAnalysisOrder.append(id)
-        if historicalAnalysisOrder.count > 4 {
-            historicalAnalyses.removeValue(forKey: historicalAnalysisOrder.removeFirst())
-        }
-        page.analysisID = id
-        return page
-    }
-
-    // Only the visible Rapid Changes panel asks for this result. The regular
-    // page, charts and directory summaries remain single-level queries.
-    func rapidPage(directory: String, interval: TimeInterval?, threshold: RapidChangeThreshold,
-                   direction: RapidChangeDirection, depth: RapidDepth = .smart,
-                   samples: [RestrictedRoot: TreeSize]? = nil) async throws -> RapidChangePage {
-        if let id = connectedID {
-            let reply = try await DailyConnection.send(.init(op: .rapid, id: id, directory: directory, interval: interval,
-                                                             rapidMinimumMB: threshold.rawValue, rapidDirection: direction, rapidDepth: depth))
-            guard reply.root == rootPath, let page = reply.rapid else { throw ServiceFailure.busy }
-            return page
-        }
-        guard let controller, let activity else { throw ServiceFailure.busy }
-        let now = stoppedAt ?? Date()
-        let exclusions = configuredExcludedPaths
-        let work = Task.detached(priority: .userInitiated) {
-            let window = activity.directoryWindow(directory: directory, interval: interval, now: now)
-            try Task.checkCancellation()
-            return controller.withPresentationStore { store -> RapidChangePage in
-                let resolved = window.resolvedRows(in: store, minimum: threshold.bytes, smart: depth == .smart,
-                                                   maxDepth: depth.limit) { rows in
-                    guard let samples, !samples.isEmpty, !rows.isEmpty else { return rows }
-                    return Overlay(store: store, samples: samples, excluding: exclusions).rows(rows, store: store)
-                }
-                let entries = resolved.entries.filter { direction.includes($0.value.delta) }
-                let deltas = entries.mapValues(\.delta)
-                let other = Set(entries.compactMap { $0.value.remainder ? $0.key : nil })
-                let rows = resolved.rows.filter { entries[$0.id] != nil }
-                return RapidChangePage(rows: rows, changes: deltas, other: other, net: window.net)
-            }
-        }
-        return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }
 
     func historyForBrowser(directory: String) async -> ActivityReport? {
@@ -4249,7 +3979,7 @@ extension IndexViewModel {
                 remoteSession = page.session
                 remoteEarliest = page.earliest
                 DailyConnection.pid = page.process
-                isStarting = false
+                if isStarting { phase = .running }
                 isCalibrating = status.isRebuilding
                 viewPreferences.stoppedAt = nil
                 cachedMonitoringStatus = (status, ProcessInfo.processInfo.systemUptime)
@@ -4301,47 +4031,11 @@ extension IndexViewModel {
                 contentTask = nil
                 openingDirectory = nil
                 if visit != nil { directoryOpenFailed = true }
-                isStarting = false
+                if isStarting { phase = .running }
                 isLoading = false
                 statusMessage = "正在等待监控状态"
                 errorText = InterfaceLanguage.message(for: error)
             }
-        }
-    }
-
-    private func stopRemote(keepingResults: Bool, at date: Date) {
-        restrictedSizes = [:]
-        restrictedCandidatesForDisplay = []
-        restrictedFailures = [:]
-        generation &+= 1
-        let token = generation
-        isStopping = true
-        isMonitoring = false
-        isStarting = false
-        isLoading = false
-        refreshTimer?.invalidate()
-        refreshTimer = nil
-        invalidateContentRequest()
-        statusMessage = "正在停止并保存"
-        if keepingResults { viewPreferences.stoppedAt = date }
-        let stopping = Task<MonitoringStatus?, Never> {
-            do {
-                _ = try await DailyConnection.send(.init(op: .synchronize))
-                return nil
-            } catch {
-                var status = MonitoringStatus()
-                status.lastError = error.localizedDescription
-                return status
-            }
-        }
-        stoppingTask = stopping
-        Task {
-            let status = await stopping.value
-            guard generation == token else { return }
-            remoteHistory = nil
-            remoteSession = nil
-            remoteEarliest = nil
-            finishStop(generation: token, status: status, keepingResults: keepingResults && status == nil)
         }
     }
 }

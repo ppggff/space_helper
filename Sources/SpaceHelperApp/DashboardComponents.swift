@@ -732,7 +732,8 @@ struct ChangeView: View {
     let volumeHistory: VolumeHistoryModel
     let scope: Binding<DashboardStorageScope>?
     @Binding var preferences: DashboardViewPreferences
-    @Binding var timelineSelection: TimelineSelection?
+    @Binding var inspection: TrendInspection
+    let loadingSelection: Bool
     var presentedSelection: TimelineSelection?
     var timelinePage: HistoricalDirectoryPage?
     var historicalOccupancy: HistoricalOccupancy = .unavailable
@@ -781,6 +782,9 @@ struct ChangeView: View {
 
     private func panel(changes: [(path: String, delta: Int64)]) -> some View {
         PanelView(title: language.text("实时变化"), storageScope: scope, trailing: {
+            if loadingSelection {
+                ProgressView().controlSize(.small).help(language.text("正在载入历史"))
+            }
             if showsDisk || model.canBrowseIndex {
                 IntervalPicker(interval: $model.changeInterval)
             }
@@ -792,24 +796,26 @@ struct ChangeView: View {
                     let height = min(zoom.points(300), max(zoom.points(108), geometry.size.height * 0.58))
                     ScrollView {
                         if showsDisk {
-                            DiskReportContent(history: volumeHistory, interval: model.changeInterval,
-                                historical: presentedSelection != nil, historicalReport: timelineDiskReport) { volume in
-                                if let volume {
+                            DiskReportContent(history: volumeHistory, interval: model.changeInterval) { live in
+                                if let live {
                                     chartAndChanges {
-                                        VolumeUsageSection(report: volume, history: volumeHistory, plotHeight: height,
+                                        VolumeUsageSection(liveReport: live, history: volumeHistory, plotHeight: height,
                                                            initialMB: preferences.stableTrendAxis ? $preferences.diskRangeMB : nil,
-                                                           clearInspection: timelineSelection == nil ? nil : { timelineSelection = nil })
+                                                           inspection: $inspection, presented: presentedSelection,
+                                                           selectedReport: timelineDiskReport)
                                             .id(model.changeInterval)
                                     } changes: {
-                                        VolumeChangeHighlight(report: volume)
+                                        if let report = presentedSelection == nil ? live : timelineDiskReport {
+                                            VolumeChangeHighlight(report: report)
+                                        }
                                     }
                                 } else {
-                                    if timelineSelection != nil {
-                                        TrendBackToLiveButton { timelineSelection = nil }
+                                    if inspection.selection != nil || inspection.viewport.historical != nil {
+                                        TrendBackToLiveButton { inspection.reset() }
                                             .font(zoom.caption2)
                                             .frame(maxWidth: .infinity, alignment: .trailing)
                                     }
-                                    Text(language.text(presentedSelection == nil ? "磁盘容量历史积累中" : "此区间无历史读数"))
+                                    Text(language.text("磁盘容量历史积累中"))
                                         .font(zoom.caption2).foregroundStyle(.secondary)
                                 }
                             }
@@ -817,7 +823,7 @@ struct ChangeView: View {
                             chartAndChanges {
                                 TrendView(model: model, plotHeight: height,
                                           initialMB: preferences.stableTrendAxis ? $preferences.folderRangeMB : nil,
-                                          inspection: $timelineSelection, presentedInspection: presentedSelection,
+                                          inspection: $inspection, presentedInspection: presentedSelection,
                                           historicalDirectory: historicalDirectory, historicalTrend: historicalTrend) { fileSummary }
                                     .id(model.trendIdentity)
                             } changes: {
@@ -1196,6 +1202,8 @@ struct DirectoryTableView: View {
         }
     }
 
+    @State private var tableResult: (query: HistoricalTableQuery, rows: [HistoricalTableQuery.Row]?)?
+
     private func fileTable(_ results: [SearchResult], changes: [String: Int64], compact: Bool, isSearching: Bool,
                            showsRapid: Bool, total: Int64, isPreview: Bool, other: Set<String> = [],
                            loadingRapid: Bool = false, historical: Bool = false) -> some View {
@@ -1204,30 +1212,15 @@ struct DirectoryTableView: View {
             + (compact ? [] : [DirectoryFileColumns.share, DirectoryFileColumns.logical, DirectoryFileColumns.files])
             + [isSearching ? DirectoryFileColumns.location : DirectoryFileColumns.change]
         let rowIDs = showsRapid && !loadingRapid ? results.map(\.id) : []
-        let report = timelinePage?.change
-        let sort = showsRapid ? rapidChangeSort.wrappedValue : RapidChangeSort(field: model.tableSortField, ascending: model.tableAscending)
-        let snapshotRows = timelinePage?.children ?? []
-        var historicalRows = snapshotRows
-        if historical && showsRapid, let paths = report?.directories {
-            let present = Set(snapshotRows.map(\.path))
-            historicalRows += paths.subtracting(present).map { .init(path: $0, estimatedBytes: nil, detailsMissing: true) }
-        }
-        let estimates = historicalRows.filter { row in
-            !showsRapid || rapidChangeThreshold.wrappedValue.includes(report?.children[row.path] ?? 0, direction: rapidChangeDirection.wrappedValue)
-        }.sorted {
-            let direction = sort.ascending
-            if sort.field != .name {
-                let a = sort.field == .change ? report?.children[$0.id] : $0.estimatedBytes
-                let b = sort.field == .change ? report?.children[$1.id] : $1.estimatedBytes
-                if a != b {
-                    guard let a else { return false }
-                    guard let b else { return true }
-                    return direction ? a < b : a > b
-                }
-            }
-            let order = $0.path.localizedStandardCompare($1.path)
-            return order == .orderedSame ? $0.path < $1.path : (direction ? order == .orderedAscending : order == .orderedDescending)
-        }
+        let query = historical ? timelinePage?.analysisID.map {
+            HistoricalTableQuery(snapshot: $0, directory: path, interval: model.changeInterval.seconds,
+                rapid: showsRapid, threshold: rapidChangeThreshold.wrappedValue, direction: rapidChangeDirection.wrappedValue,
+                depth: rapidChangeDepth.wrappedValue, sort: showsRapid ? rapidChangeSort.wrappedValue :
+                    RapidChangeSort(field: model.tableSortField, ascending: model.tableAscending))
+        } : nil
+        let loaded = query != nil && tableResult?.query == query
+        let estimates = loaded ? tableResult?.rows ?? [] : []
+        let readFailed = timelineFailed || (loaded && tableResult?.rows == nil)
         return FileColumnSizing(table, columns: columns, reserved: CGFloat(columns.count) * FileListLayout.columnSpacing) { layout in
             VStack(spacing: 0) {
                 HStack(spacing: zoom.points(FileListLayout.columnSpacing)) {
@@ -1271,15 +1264,17 @@ struct DirectoryTableView: View {
                             ScrollView {
                                 LazyVStack(spacing: 0) {
                                     if historical {
-                                        ForEach(estimates) { row in
+                                        ForEach(estimates) { item in
+                                            let row = item.estimate
                                             DirectoryRowView(result: nil, model: model, compact: compact,
                                                 share: min(1, Double(row.estimatedBytes ?? 0) / Double(total)),
-                                                delta: report?.children[row.id] ?? 0, isSelected: false, searchLocation: nil, searchHighlight: nil,
-                                                widths: layout.widths, estimate: row, openHistory: openHistory,
-                                                changeAvailable: report?.children[row.id] != nil ||
-                                                    (report?.coverage.from != nil && report?.unknownChildren.contains(row.id) == false &&
-                                                     report?.coverage.incomplete == false &&
-                                                     report?.coverage.limited == false),
+                                                delta: item.delta ?? 0, isSelected: false, searchLocation: nil, searchHighlight: nil,
+                                                widths: layout.widths, isRemainder: item.remainder, showsRapid: showsRapid,
+                                                estimate: row, historyRoot: path, openHistory: { destination in
+                                                    if destination == path { historicalMode.wrappedValue = .analysis }
+                                                    else { openHistory(destination) }
+                                                },
+                                                changeAvailable: item.delta != nil,
                                                 shareAvailable: timelinePage?.directory.estimatedBytes != nil).equatable()
                                         }
                                     } else {
@@ -1311,13 +1306,13 @@ struct DirectoryTableView: View {
                 }
                 .overlay(alignment: .topLeading) {
                     if historical {
-                        if timelineFailed || timelinePage != nil && estimates.isEmpty {
-                            let message: String.LocalizationValue = timelineFailed ? "暂时无法读取历史目录占用"
+                        if readFailed || loaded && estimates.isEmpty {
+                            let message: String.LocalizationValue = readFailed ? "暂时无法读取历史目录占用"
                                 : timelinePage?.at == nil ? "所选时间缺少可用于回推的记录。"
                                 : showsRapid ? "没有达到门槛的目录" : "没有可显示的子目录"
                             Text(language.text(message)).font(zoom.caption).foregroundStyle(.secondary)
                                 .padding(.top, zoom.points(5))
-                        } else if timelinePage == nil {
+                        } else if !loaded {
                             ProgressView().controlSize(zoom.smallControl).frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     } else if loadingRapid {
@@ -1331,6 +1326,11 @@ struct DirectoryTableView: View {
             }
         }
         .frame(minHeight: zoom.points(104))
+        .task(id: query) {
+            guard let query, let timelinePage else { return }
+            let rows = try? await query.load(page: timelinePage, queries: model.queries)
+            if !Task.isCancelled { tableResult = (query, rows) }
+        }
         .id([table, historical ? timelinePage?.analysisID?.uuidString ?? "historical" : "live"])
     }
 
@@ -1419,6 +1419,7 @@ private struct DirectoryRowView: View, Equatable {
     var showFiles: ((String) -> Void)? = nil
     var isPreview = false
     var estimate: HistoricalDirectoryPage.Row?
+    var historyRoot: String?
     var openHistory: ((String) -> Void)?
     var changeAvailable = false
     var shareAvailable = true
@@ -1432,7 +1433,7 @@ private struct DirectoryRowView: View, Equatable {
             && lhs.searchLocation == rhs.searchLocation && lhs.searchHighlight == rhs.searchHighlight
             && lhs.widths == rhs.widths
             && lhs.isRemainder == rhs.isRemainder
-            && lhs.showsRapid == rhs.showsRapid && lhs.estimate == rhs.estimate && lhs.changeAvailable == rhs.changeAvailable
+            && lhs.showsRapid == rhs.showsRapid && lhs.historyRoot == rhs.historyRoot && lhs.estimate == rhs.estimate && lhs.changeAvailable == rhs.changeAvailable
             && lhs.shareAvailable == rhs.shareAvailable
     }
 
@@ -1444,7 +1445,11 @@ private struct DirectoryRowView: View, Equatable {
 
     @ViewBuilder private var rowName: some View {
         if let estimate {
-            Text(PathRules.name(of: estimate.path)).lineLimit(1).truncationMode(.middle)
+            let root = historyRoot ?? model.currentDirectoryPath
+            let prefix = root == "/" ? "/" : root + "/"
+            let name = showsRapid && estimate.path.hasPrefix(prefix) ? String(estimate.path.dropFirst(prefix.count)) : PathRules.name(of: estimate.path)
+            Text(verbatim: estimate.path == root ? language.text("当前目录 · 直属变化文件") : name)
+                .lineLimit(1).truncationMode(.middle)
         } else if let result, showsRapid {
             let base = model.currentDirectoryPath == "/" ? "/" : model.currentDirectoryPath + "/"
             let path = result.id.hasPrefix(base) ? String(result.id.dropFirst(base.count)) : result.id
@@ -1518,7 +1523,7 @@ private struct DirectoryRowView: View, Equatable {
     }
 
     var body: some View {
-        let missing = isRemainder && result?.totals == nil
+        let missing = isRemainder && result?.totals == nil && estimate?.estimatedBytes == nil
         let needsReview = showsRapid && result?.rapidGrowthNeedsReview(delta) == true
         let bytes = result?.displayAllocatedSize ?? estimate?.estimatedBytes ?? 0
         let allocated = estimate.map { row in
@@ -1535,7 +1540,7 @@ private struct DirectoryRowView: View, Equatable {
                     if estimate?.detailsMissing == true {
                         Text(language.text("明细缺失")).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    if isRemainder && result?.id != model.currentDirectoryPath {
+                    if isRemainder && (estimate?.path ?? result?.id) != (historyRoot ?? model.currentDirectoryPath) {
                         Text(language.text("剩余部分")).foregroundStyle(.secondary).lineLimit(1)
                     }
                     if needsReview {

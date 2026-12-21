@@ -413,6 +413,9 @@ public struct ActivityTrendPoint: Codable, Equatable, Sendable {
     public let date: Date
     public let deltaBytes: Int64
     public let netBytes: Int64
+    // Drawing deltas span retained points. A tooltip describes one observation.
+    var originalDelta: Int64? = nil
+    package var observationDelta: Int64 { originalDelta ?? deltaBytes }
 }
 
 public struct ActivityTrend: Codable, Equatable, Sendable {
@@ -463,7 +466,7 @@ public struct ActivityTrendHistory: Codable, Sendable {
         let last = insertionIndex(end, afterEqual: true)
         let baseline = first == 0 ? 0 : points[first - 1].netBytes
         let visible = points[first..<last].map {
-            ActivityTrendPoint(date: $0.date, deltaBytes: $0.deltaBytes, netBytes: $0.netBytes - baseline)
+            ActivityTrendPoint(date: $0.date, deltaBytes: $0.deltaBytes, netBytes: $0.netBytes - baseline, originalDelta: $0.originalDelta)
         }
         let interruptions = gaps.compactMap { gap -> Range<Date>? in
             let lower = max(start, gap.lowerBound)
@@ -646,17 +649,8 @@ package struct DirectoryActivityWindow: Sendable {
                           smart: smart, depth: maxDepth, revision: store.revision)
         if let hit = store.activityResults.first(where: { $0.query == query }) { return hit.rows }
         func qualifies(_ n: Int64) -> Bool { n != 0 && n.magnitude >= minimum }
-        struct Branch {
-            var listed: Int64 = 0
-            var count = 0
-            var single: String?
-            var files: Int64 = 0
-            var childNet: Int64 = 0
-            var smallPeers = 0
-            var mixed = false
-        }
         var output = [String: Entry]()
-        var branches = [String: Branch]()
+        var branches = [String: RapidBranch]()
         guard let root = store.activityRoot(at: directory) else { return [:] }
         // The deepest qualifying directory must qualify on its own net.
         // Mark its ancestors even if they net to zero. Outside those chains
@@ -700,19 +694,18 @@ package struct DirectoryActivityWindow: Sendable {
                     if change == 0 && children[child] == nil { continue }
                     guard let next = store.activityChild(child, of: node) else { continue }
                     if next.kind == .directory {
-                        branches[path, default: Branch()].childNet += change
+                        branches[path, default: RapidBranch()].childNet += change
                         stack.append((child, next, depth + 1, false))
                     } else if next.kind == .file, change != 0, !store.accessDenied(at: child) {
                         // Files of either sign belong to the containing directory.
                         // Apply the threshold only after adding their net changes.
-                        branches[path, default: Branch()].files += change
+                        branches[path, default: RapidBranch()].files += change
                         if depth == 0 { directFiles.append(next) }
                     }
                 }
                 continue
             }
-            var branch = branches.removeValue(forKey: path) ?? Branch()
-            let remaining = delta - branch.listed
+            var branch = branches.removeValue(forKey: path) ?? RapidBranch()
             // At the scope root only attribute identifiable direct files.
             // Missing paths and unrelated small branches stay in the unlisted balance.
             if depth == 0 {
@@ -721,29 +714,10 @@ package struct DirectoryActivityWindow: Sendable {
                 }
                 continue
             }
-            // Keep separate qualifying branches and opposite signs. Group a
-            // dispersed set of small siblings when no one branch dominates.
-            if smart, branch.count == 1, let single = branch.single, let row = output[single],
-               branch.smallPeers >= 2, !branch.mixed, branch.files == 0, branch.childNet == delta,
-               qualifies(delta), (row.delta > 0) == (delta > 0),
-               Double(row.delta.magnitude) < 0.7 * Double(delta.magnitude) {
-                output.removeValue(forKey: single)
-                output[path] = Entry(delta: delta)
-                branch.listed = delta
-                branch.single = path
-            } else if qualifies(remaining) {
-                output[path] = Entry(delta: remaining, remainder: branch.count > 0)
-                branch.listed = delta
-                branch.count += 1
-                branch.single = path
-            }
             guard let parent = PathRules.parentOfNormalizedPath(path) else { continue }
-            var up = branches[parent] ?? Branch()
-            up.listed += branch.listed
-            up.count += branch.count
-            if branch.count == 1 { up.single = branch.single }
-            if branch.count == 0 && delta != 0 { up.smallPeers += 1 }
-            if delta != 0 && (delta > 0) != ((totals[parent] ?? 0) > 0) { up.mixed = true }
+            var up = branches[parent] ?? RapidBranch()
+            branch.finish(path: path, delta: delta, parentDelta: totals[parent] ?? 0,
+                          minimum: minimum, smart: smart, output: &output, up: &up)
             branches[parent] = up
         }
         if !Task.isCancelled, output.count <= 4096 {
@@ -1643,8 +1617,11 @@ public final class SpaceActivity: @unchecked Sendable {
         let firstHour = cutoff / 3600
         result.from = Date(timeIntervalSince1970: Double(cutoff))
         result.incompleteCoverage = currentIssues.contains { PathRules.contains($0, under: directory) || PathRules.contains(directory, under: $0) }
+        // A loss within this session remains a timing gap after the net
+        // balance is reconciled. A restart gap ending at startup is outside it.
+        let gapStart = interval == nil ? started : result.from
+        result.gap = gaps.contains { $0.end > gapStart && $0.start <= now }
         if interval != nil {
-            result.gap = gaps.contains { $0.end.timeIntervalSince1970 > Double(cutoff) && $0.start <= now }
             if !result.incompleteCoverage {
                 result.incompleteCoverage = unavailable.contains { key, paths in key >= firstHour && key <= hour &&
                     paths.contains { PathRules.contains($0, under: directory) || PathRules.contains(directory, under: $0) }

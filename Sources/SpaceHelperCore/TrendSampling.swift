@@ -43,7 +43,9 @@ extension ActivityTrend {
         var previous: Int64 = 0
         let reduced = kept.map { point in
             defer { previous = point.netBytes }
-            return ActivityTrendPoint(date: point.date, deltaBytes: point.netBytes - previous, netBytes: point.netBytes)
+            let delta = point.netBytes - previous
+            return ActivityTrendPoint(date: point.date, deltaBytes: delta, netBytes: point.netBytes,
+                                      originalDelta: delta == point.observationDelta ? nil : point.observationDelta)
         }
         return Self(from: from, through: through, resolution: resolution, points: reduced, gaps: gaps)
     }
@@ -126,5 +128,29 @@ struct HourDetail: Codable, Sendable {
             paths[path] = series
             count += series.count
         }
+    }
+}
+
+extension ActivityTrend {
+    package static func empty(in domain: ClosedRange<Date>) -> Self {
+        Self(from: domain.lowerBound, through: domain.upperBound, resolution: 1, points: [], gaps: [])
+    }
+
+    /// Snap only near an observation. Empty time and interruptions remain
+    /// selectable at the pointer time, without jumping across a gap.
+    package func observation(at date: Date, tolerance: TimeInterval) -> ActivityTrendPoint? {
+        guard !points.isEmpty, from <= date, date <= through else { return nil }
+        var low = 0, high = points.count
+        while low < high {
+            let mid = (low + high) / 2
+            if points[mid].date < date { low = mid + 1 } else { high = mid }
+        }
+        let before = points[max(0, low - 1)]
+        let after = points[min(low, points.count - 1)]
+        let best = abs(date.timeIntervalSince(before.date)) <= abs(after.date.timeIntervalSince(date)) ? before : after
+        guard abs(best.date.timeIntervalSince(date)) <= tolerance,
+              !gaps.contains(where: { $0.lowerBound <= max(best.date, date) && $0.upperBound > min(best.date, date) })
+        else { return nil }
+        return best
     }
 }

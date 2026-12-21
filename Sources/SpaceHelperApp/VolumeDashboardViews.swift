@@ -222,7 +222,9 @@ struct VolumeChangeTable: View {
                                 change: volume.change.map(language.signedBytes) ?? "—",
                                 tint: volume.change.map(MetricView.changeTint) ?? .secondary, layout: layout)
                         }
-                        if !report.complete {
+                        if rows.isEmpty {
+                            Text(language.text("此读数仅保留磁盘总量")).foregroundStyle(.secondary)
+                        } else if !report.complete {
                             Text(language.text("卷历史未覆盖完整区间"))
                                 .foregroundStyle(.secondary)
                                 .padding(.top, zoom.points(3))
@@ -250,29 +252,44 @@ struct VolumeChangeTable: View {
 struct VolumeUsageSection: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
-    let report: VolumeCapacityReport
+    let liveReport: VolumeCapacityReport
     let history: VolumeHistoryModel
     let plotHeight: CGFloat
     let initialMB: Binding<Int>?
-    var clearInspection: (() -> Void)?
+    @Binding var inspection: TrendInspection
+    let presented: TimelineSelection?
+    let selectedReport: VolumeCapacityReport?
 
     var body: some View {
-        VolumeUsagePlot(report: report, history: history, plotHeight: plotHeight, initialMB: initialMB,
-                        clearInspection: clearInspection) {
+        VolumeUsagePlot(report: liveReport, history: history, plotHeight: plotHeight, initialMB: initialMB,
+                        inspection: $inspection, presented: presented) {
             summary
         }
         .id(ObjectIdentifier(history))
     }
 
-    private var summary: some View {
+    @ViewBuilder private var summary: some View {
+        if let report = presented == nil ? liveReport : selectedReport {
+            volumeSummary(report)
+        } else {
+            Text(language.text("此区间无历史读数")).font(zoom.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    private func volumeSummary(_ report: VolumeCapacityReport) -> some View {
         let peak = report.segments.joined().lazy.filter { !$0.isInterpolated }
             .max { $0.occupiedBytes < $1.occupiedBytes }
         let change = report.occupiedChange.map { $0 == 0 ? language.bytes(0) : language.signedBytes($0) } ?? "—"
         let highest = peak.map { language.bytes($0.occupiedBytes) } ?? "—"
         let notes = [language.text("已用空间变化") + " " + change, language.text("峰值占用") + " " + highest]
-        let detail = language.text("变化") + " " + change + " · " + language.text("峰值") + " " + highest
+        let detail: String
+        switch presented {
+        case .point: detail = sampleTime(report.latest.date)
+        case .range: detail = sampleTime(report.from) + " – " + sampleTime(report.latest.date) + " · " + change
+        case nil: detail = language.text("变化") + " " + change + " · " + language.text("峰值") + " " + highest
+        }
         return TrendChartSummary(detail: detail,
-                                 help: (notes + (peak.map { [sampleTime($0.date)] } ?? [])).joined(separator: " · ")) {
+                                 help: ([detail] + notes + (peak.map { [sampleTime($0.date)] } ?? [])).joined(separator: " · ")) {
             HStack(spacing: zoom.points(5)) {
                 Text(language.text("已用")).font(zoom.caption2).foregroundStyle(.secondary)
                 Text(report.latestOccupiedBytes.map(language.bytes) ?? "—")
@@ -285,7 +302,7 @@ struct VolumeUsageSection: View {
 
     private func sampleTime(_ date: Date) -> String {
         date.formatted(Date.FormatStyle(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated,
-                                       time: .shortened, locale: language.locale))
+                                       time: .standard, locale: language.locale))
     }
 }
 
@@ -340,9 +357,10 @@ private struct VolumeUsagePlot<Summary: View>: View {
     let history: VolumeHistoryModel
     let plotHeight: CGFloat
     let initialMB: Binding<Int>?
-    var clearInspection: (() -> Void)?
+    @Binding var inspection: TrendInspection
+    let presented: TimelineSelection?
     @ViewBuilder var summary: () -> Summary
-    @State private var viewport = TrendViewport()
+    private var viewport: TrendViewport { inspection.viewport }
     @State private var historicalTrend: VolumeCapacityTrend?
 
     var body: some View {
@@ -350,10 +368,11 @@ private struct VolumeUsagePlot<Summary: View>: View {
         let live = min(report.from, end - 1)...end
         let earliest = history.historyStart ?? live.lowerBound
         let liveTrend = VolumeCapacityTrend(range: live, segments: report.segments, complete: report.complete)
-        let window = viewport.window(live: live, earliest: earliest)
+        let limits = inspection.limits(live: live, earliest: earliest)
+        let window = viewport.window(live: limits, earliest: limits.lowerBound)
         // Start the next read while the current buffer still spans the viewport.
         let request = window.map {
-            VolumeCapacityTrend.bufferedRange(around: $0, within: min(earliest, live.lowerBound)...live.upperBound)
+            VolumeCapacityTrend.bufferedRange(around: $0, within: limits)
         }
         let source = historicalTrend ?? liveTrend
         let displayed = window.map { source.showing($0) } ?? liveTrend
@@ -362,10 +381,10 @@ private struct VolumeUsagePlot<Summary: View>: View {
         let minimum = values.min() ?? 0
         let maximum = values.max() ?? 0
         let scale = VolumeUsageScale(minimum: minimum, maximum: maximum)
-        TrendChartFrame(viewport: $viewport, live: live, earliest: earliest, height: plotHeight,
+        TrendChartFrame(inspection: $inspection, live: live, earliest: earliest, height: plotHeight,
                         values: Double(minimum)...Double(maximum), kind: .disk,
-                        initialMB: initialMB, clearInspection: clearInspection, summary: summary) { axis in
-            chart(displayed, isLoading: loading, scale: scale, axis: axis)
+                        initialMB: initialMB, summary: summary) { axis in
+            chart(displayed, isLoading: loading, scale: scale, axis: axis, limits: limits)
         }
         .task(id: request) {
             guard let request else {
@@ -377,23 +396,18 @@ private struct VolumeUsagePlot<Summary: View>: View {
         }
     }
 
-    private func chart(_ trend: VolumeCapacityTrend, isLoading: Bool, scale: VolumeUsageScale, axis: TrendAxis?) -> some View {
+    private func chart(_ trend: VolumeCapacityTrend, isLoading: Bool, scale: VolumeUsageScale, axis: TrendAxis?, limits: ClosedRange<Date>) -> some View {
         let range = trend.range
         let detail = isLoading ? language.text("正在载入历史")
             : trend.segments.isEmpty ? language.text("此时段无样本")
             : trend.complete ? nil : language.text("部分区间无样本")
-        return VStack(spacing: zoom.points(2)) {
-            GeometryReader { geometry in
-                let step = TrendSampling.interval(span: range.upperBound.timeIntervalSince(range.lowerBound),
-                                                  width: geometry.size.width)
-                let segments = trend.segments.map { segment in
-                    TrendSampling.reduce(segment, seconds: step,
-                                         time: { Int($0.date.timeIntervalSince1970) }, value: { $0.occupiedBytes })
-                }
-                plot(range: range, segments: segments, size: geometry.size, scale: scale, axis: axis)
-                    .background(TrendAxisGrid(axis: axis).equatable())
+        return TrendPlotArea(domain: range, axis: axis, historical: viewport.historical != nil, detail: detail) { size, time in
+            let step = TrendSampling.interval(span: time.duration, width: size.width)
+            let segments = trend.segments.map { segment in
+                TrendSampling.reduce(segment, seconds: step,
+                                     time: { Int($0.date.timeIntervalSince1970) }, value: { $0.occupiedBytes })
             }
-            TrendTimeAxis(start: time(range.lowerBound, in: range), end: time(range.upperBound, in: range), detail: detail)
+            plot(trend, segments: segments, size: size, scale: scale, axis: axis, time: time, limits: limits)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(language.text("磁盘已用空间趋势"))
@@ -406,44 +420,17 @@ private struct VolumeUsagePlot<Summary: View>: View {
                             precise: range.upperBound.timeIntervalSince(range.lowerBound) <= 120, language: language)
     }
 
-    private func x(_ date: Date, in range: ClosedRange<Date>, width: CGFloat) -> CGFloat {
-        let inset = zoom.points(TrendTimeAxis.plotInset)
-        let duration = max(1, range.upperBound.timeIntervalSince(range.lowerBound))
-        let fraction = min(1, max(0, date.timeIntervalSince(range.lowerBound) / duration))
-        return inset + max(0, width - 2 * inset) * fraction
-    }
-
-    private func plot(range: ClosedRange<Date>, segments: [[VolumeChartPoint]], size: CGSize,
-                      scale: VolumeUsageScale, axis: TrendAxis?) -> some View {
-        let inset = zoom.points(TrendTimeAxis.plotInset)
+    private func plot(_ trend: VolumeCapacityTrend, segments: [[VolumeChartPoint]], size: CGSize,
+                      scale: VolumeUsageScale, axis: TrendAxis?, time: TrendTimeScale, limits: ClosedRange<Date>) -> some View {
+        let inset = time.inset
         let vertical = axis == nil ? inset : zoom.points(TrendAxis.verticalInset)
         func position(_ point: VolumeChartPoint) -> CGPoint {
             let fraction = axis.map { ($0.upper - Double(point.occupiedBytes)) / $0.span }
                 ?? scale.position(of: point.occupiedBytes)
-            return CGPoint(x: x(point.date, in: range, width: size.width),
+            return CGPoint(x: time.x(point.date),
                            y: vertical + max(0, size.height - 2 * vertical) * fraction)
         }
         let curves = segments.map { $0.map(position) }
-        func select(_ hover: CGFloat?) -> VolumeChartPoint? {
-            guard let hover, let index = curves.firstIndex(where: { line in
-                guard let first = line.first, let last = line.last else { return false }
-                return hover >= first.x - 3 && hover <= last.x + 3
-            }) else { return nil }
-            let line = curves[index]
-            let segment = segments[index]
-            // Reuse the projected coordinates. Stop after the closest real
-            // sample; clipped endpoints only extend the line, not the data.
-            var best: VolumeChartPoint?
-            var distance = CGFloat.infinity
-            for i in segment.indices where !segment[i].isInterpolated {
-                let next = abs(line[i].x - hover)
-                if next < distance {
-                    best = segment[i]
-                    distance = next
-                } else if line[i].x >= hover { break }
-            }
-            return best
-        }
         return Canvas { context, _ in
             let midline = Path { path in
                 path.move(to: CGPoint(x: inset, y: size.height / 2))
@@ -464,12 +451,13 @@ private struct VolumeUsagePlot<Summary: View>: View {
                 }
             }
         }
-        .modifier(TrendHover(select: select) { selected in
+        .modifier(TrendPlotInteraction(inspection: $inspection, source: .disk, scale: time, limits: limits,
+                                       presented: presented, sample: trend.observation, sampleDate: \.date) { selected in
             let marker = position(selected)
             ZStack(alignment: .topLeading) {
                 Path(ellipseIn: CGRect(x: marker.x - 2.5, y: marker.y - 2.5, width: 5, height: 5))
                     .fill(.blue)
-                TrendPointLabel(text: time(selected.date, in: range) + " · " + language.bytes(selected.occupiedBytes),
+                TrendPointLabel(text: self.time(selected.date, in: trend.range) + " · " + language.bytes(selected.occupiedBytes),
                                 point: marker, curves: curves)
             }
         })

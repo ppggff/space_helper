@@ -1,36 +1,42 @@
 import Foundation
 import SpaceHelperCore
 
-struct LocalCalibrationRecord: Codable, Equatable, Sendable {
-    var fileID: UInt64
-    var path: String
-    var date: Date
-    var deviationBytes: Int64
-    var isRisky: Bool
+package struct LocalCalibrationRecord: Codable, Equatable, Sendable {
+    package var fileID: UInt64
+    package var path: String
+    package var date: Date
+    package var deviationBytes: Int64
+    package var isRisky: Bool
 }
 
-struct CalibrationJournal: Codable, Sendable {
-    var version = 1
-    var volumeUUID: String?
-    var lastFullCalibrationDate: Date?
+package struct CalibrationJournal: Codable, Sendable {
+    package var version = 1
+    package var volumeUUID: String?
+    package var lastFullCalibrationDate: Date?
     // Basis for readable subtrees only. Never promote partial success to a full watermark.
-    var lastPartialCalibrationDate: Date?
-    var nextFullCalibrationDate: Date?
-    var lastFullAllocatedBytes: Int64 = 0
-    var lastFullDeviationBytes: Int64 = 0
-    var localRecords: [String: LocalCalibrationRecord] = [:]
+    package var lastPartialCalibrationDate: Date?
+    package var nextFullCalibrationDate: Date?
+    package var lastFullAllocatedBytes: Int64 = 0
+    package var lastFullDeviationBytes: Int64 = 0
+    package var localRecords: [String: LocalCalibrationRecord] = [:]
 
-    func effectiveDate(for metadata: FileMetadata) -> Date {
+    package init(volumeUUID: String? = nil, lastPartialCalibrationDate: Date? = nil, nextFullCalibrationDate: Date? = nil) {
+        self.volumeUUID = volumeUUID
+        self.lastPartialCalibrationDate = lastPartialCalibrationDate
+        self.nextFullCalibrationDate = nextFullCalibrationDate
+    }
+
+    package func effectiveDate(for metadata: FileMetadata) -> Date {
         let local = localRecords[String(metadata.identity.fileID)].map { $0.date } ?? .distantPast
         return max(lastFullCalibrationDate ?? .distantPast, lastPartialCalibrationDate ?? .distantPast, local)
     }
 
-    mutating func recordPartial(date: Date, baseDays: Int) {
+    package mutating func recordPartial(date: Date, baseDays: Int) {
         lastPartialCalibrationDate = date
         nextFullCalibrationDate = date.addingTimeInterval(Double(min(7, max(1, baseDays))) * 86_400)
     }
 
-    func fullDue(at date: Date, interval: TimeInterval) -> Bool {
+    package func fullDue(at date: Date, interval: TimeInterval) -> Bool {
         guard interval.isFinite else { return false }
         if let nextFullCalibrationDate { return date >= nextFullCalibrationDate }
         return lastFullCalibrationDate.map { date.timeIntervalSince($0) >= interval } ?? true
@@ -38,7 +44,7 @@ struct CalibrationJournal: Codable, Sendable {
 
     // The snapshot and the scheduling journal are independent. History replay may
     // finish after start() returns. Never replace an existing retry or partial scan.
-    func restorableFullDate(from status: MonitoringStatus, at now: Date) -> Date? {
+    package func restorableFullDate(from status: MonitoringStatus, at now: Date) -> Date? {
         guard lastFullCalibrationDate == nil, lastPartialCalibrationDate == nil, nextFullCalibrationDate == nil,
               status.isWatching, status.isCaughtUp, status.eventQueueCaughtUp,
               !status.isWaitingForStartupHistory, !status.isRebuilding, !status.hasIncompleteSubtrees,
@@ -46,11 +52,11 @@ struct CalibrationJournal: Codable, Sendable {
         return date
     }
 
-    func isRisky(_ metadata: FileMetadata) -> Bool {
+    package func isRisky(_ metadata: FileMetadata) -> Bool {
         localRecords[String(metadata.identity.fileID)]?.isRisky ?? false
     }
 
-    mutating func recordLocal(metadata: FileMetadata, previousAllocated: Int64, currentAllocated: Int64, date: Date) {
+    package mutating func recordLocal(metadata: FileMetadata, previousAllocated: Int64, currentAllocated: Int64, date: Date) {
         let deviation = abs(currentAllocated - previousAllocated)
         let threshold = max(1_048_576, Int64(Double(max(1, currentAllocated)) * 0.001))
         let key = String(metadata.identity.fileID)
@@ -72,7 +78,7 @@ struct CalibrationJournal: Codable, Sendable {
         }
     }
 
-    mutating func recordFull(previousAllocated: Int64, currentAllocated: Int64, baseDays: Int, date: Date) {
+    package mutating func recordFull(previousAllocated: Int64, currentAllocated: Int64, baseDays: Int, date: Date) {
         let hadFullCalibration = lastFullCalibrationDate != nil
         let deviation = abs(currentAllocated - previousAllocated)
         let highThreshold = max(67_108_864, Int64(Double(max(1, currentAllocated)) * 0.01))
@@ -93,10 +99,10 @@ struct CalibrationJournal: Codable, Sendable {
     }
 }
 
-enum CalibrationStore {
+package enum CalibrationStore {
     private static let writeQueue = DispatchQueue(label: "com.spacehelper.calibration")
 
-    static func load(from url: URL, expectedVolumeUUID: String?) -> CalibrationJournal {
+    package static func load(from url: URL, expectedVolumeUUID: String?) -> CalibrationJournal {
         guard let data = try? Data(contentsOf: url),
               let journal = try? JSONDecoder().decode(CalibrationJournal.self, from: data),
               journal.version == 1,
@@ -106,13 +112,13 @@ enum CalibrationStore {
         return journal
     }
 
-    static func saveAsync(_ journal: CalibrationJournal, to url: URL) {
+    package static func saveAsync(_ journal: CalibrationJournal, to url: URL) {
         writeQueue.async {
             try? write(journal, to: url)
         }
     }
 
-    static func saveSync(_ journal: CalibrationJournal, to url: URL) throws {
+    package static func saveSync(_ journal: CalibrationJournal, to url: URL) throws {
         try writeQueue.sync {
             try write(journal, to: url)
         }

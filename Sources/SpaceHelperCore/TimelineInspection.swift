@@ -131,10 +131,93 @@ package struct TimelineHistory: Sendable {
                      estimateInterrupted: interrupted ? true : nil)
     }
 
-    private static func uncertainTiming(_ reading: ActivityBucket.Reading, replayBridged: Bool) -> Bool {
+    fileprivate static func uncertainTiming(_ reading: ActivityBucket.Reading, replayBridged: Bool) -> Bool {
         reading.sources.contains { source, bytes in
             guard bytes != 0, !(replayBridged && source == ActivitySource.replay.rawValue) else { return false }
             return ActivityBucket.isCorrection(source) || source == ActivitySource.restricted.rawValue
         }
+    }
+}
+
+extension SpaceActivity.TimelineRead {
+    /// The range ends at the last complete retained bucket. A point is the
+    /// state before its bucket, with changes from that same bucket only.
+    package func directoryQuery(directory: String, at: Date, through: Date?, sizes: [String: Int64],
+                                issues: Set<String>) throws -> HistoricalDirectoryQuery {
+        let rollback: TimelineHistory
+        let changes: TimelineHistory
+        if let through {
+            changes = history(from: at, through: through)
+            let tail = history(from: changes.end ?? .distantFuture, through: nil)
+            rollback = tail.start == changes.end ? tail : history(from: .distantFuture, through: nil)
+        } else {
+            rollback = history(from: at, through: nil)
+            let start = rollback.start ?? .distantFuture
+            changes = history(from: start, through: start + Double(rollback.pointResolution ?? 1))
+        }
+        var page = try rollback.distribution(directory: directory, sizes: sizes, indexIssues: issues)
+        let snapshot = try changes.analysisSnapshot(directory: directory)
+        page.change = snapshot.summary
+        return HistoricalDirectoryQuery(page: page, snapshot: snapshot, rollback: rollback, issues: issues)
+    }
+}
+
+package struct HistoricalDirectoryQuery: Sendable {
+    package let page: HistoricalDirectoryPage
+    package let snapshot: HistoricalAnalysisSnapshot
+    let rollback: TimelineHistory
+    let issues: Set<String>
+
+    /// Only visit branches needed by the frozen outline. Current sizes must
+    /// come from the same index revision as the original directory read.
+    package func estimates(current: [String: Int64]) throws -> [String: Int64] {
+        var result = Dictionary(uniqueKeysWithValues: page.children.compactMap { row in
+            row.estimatedBytes.map { (row.path, $0) }
+        })
+        guard !current.isEmpty, page.at != nil, page.estimateInterrupted != true else { return result }
+        let directory = page.directory.path
+        let unavailable = issues.union(rollback.unavailable)
+        var parents = Set<String>()
+        var values = current
+        for path in current.keys {
+            try Task.checkCancellation()
+            if unavailable.contains(where: { PathRules.contains(path, under: $0) || PathRules.contains($0, under: path) }) {
+                values[path] = nil
+            }
+            var cursor = PathRules.parentOfNormalizedPath(path)
+            while let parent = cursor, parent != directory, parents.insert(parent).inserted {
+                cursor = PathRules.parentOfNormalizedPath(parent)
+            }
+        }
+        var folded = Set<String>()
+        for bucket in rollback.buckets {
+            try Task.checkCancellation()
+            guard !rollback.isOpaque(bucket), !bucket.hasFoldedTimelineAncestor(of: directory, root: rollback.root) else { return result }
+            let bridged = rollback.bridgedReplayBuckets.contains(ObjectIdentifier(bucket.version))
+            var stack = [(directory, bucket.reading(directory))]
+            while let (parent, reading) = stack.popLast() {
+                try Task.checkCancellation()
+                if reading.folded { folded.insert(parent); continue }
+                folded.formUnion(bucket.directTimelineFolds(at: parent))
+                for child in reading.children where parents.contains(child.path) || values[child.path] != nil {
+                    let detail = bucket.reading(child.path)
+                    if parents.contains(child.path) { stack.append((child.path, detail)) }
+                    guard let bytes = values[child.path] else { continue }
+                    let (size, overflow) = bytes.subtractingReportingOverflow(child.amount)
+                    if overflow || (!child.directory && child.amount != 0) ||
+                        TimelineHistory.uncertainTiming(detail, replayBridged: bridged) {
+                        values[child.path] = nil
+                    } else { values[child.path] = size }
+                }
+            }
+        }
+        for (path, bytes) in values where bytes >= 0 {
+            var cursor = PathRules.parentOfNormalizedPath(path)
+            while let parent = cursor, !folded.contains(parent) {
+                if parent == directory { result[path] = bytes; break }
+                cursor = PathRules.parentOfNormalizedPath(parent)
+            }
+        }
+        return result
     }
 }

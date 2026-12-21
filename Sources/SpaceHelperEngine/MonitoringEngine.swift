@@ -8,13 +8,10 @@ import SpaceHelperProtocol
 package final class MonitoringEngine {
     package let root: String
     let session = UUID()
-    let restoredIndex: Bool
-    let controller: IndexController
-    let activity: SpaceActivity
-    private let history: URL
-    private let writer = ChangeHistoryStore.Writer()
-    private let journal: [String]
-    private let volume: String?
+    private let monitoring: MonitoringSession
+    var restoredIndex: Bool { monitoring.restoredIndex }
+    var controller: IndexController { monitoring.controller }
+    var activity: SpaceActivity { monitoring.activity }
     private var nextSave = Date().addingTimeInterval(300)
     private var nextCalibration = Date().addingTimeInterval(3 * 86400)
     private let calibrationLock = NSLock()
@@ -34,37 +31,11 @@ package final class MonitoringEngine {
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); throw ServiceFailure.busy }
         lock = fd
-        history = ChangeHistoryStore.activityURL(for: snapshot)
-        let snapshots = SnapshotStore()
-        let saved = try? snapshots.load(from: snapshot, expectedRoot: root)
-        restoredIndex = saved != nil
         let exclusions: Set<String> = [storage.path]
-        let store = saved.map { snapshots.store(from: $0) } ?? IndexStore(rootPath: root)
-        if let sharedEvents {
-            controller = IndexController(rootPath: root, store: store, excludedPaths: exclusions,
-                                         sharedEvents: sharedEvents)
-        } else {
-            controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: saved?.fsEventsUUID,
-                                         excludedPaths: exclusions)
-        }
-        activity = SpaceActivity(root: root)
-        journal = [FSEventsWatcher.volumeUUID(for: root) ?? "unknown"] + exclusions.sorted()
-        volume = try? URL(fileURLWithPath: root).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
-        let opened = writer.prepare(history)
-        if let archive = opened.history?.activity {
-            activity.restore(archive, scope: journal, fileSystemVolumeUUID: volume,
-                             eventID: store.lastEventID, records: store.recordCount,
-                             allocated: store.totals(at: root)?.allocatedSize ?? 0, indexSavedAt: saved?.savedAt,
-                             checkpointID: saved?.checkpointID)
-        }
-        if opened.issue != nil { activity.markHistoryUnavailable(since: opened.history?.activity?.lastSavedDate) }
-        controller.observeActivity(activity, indexSavedAt: saved?.savedAt, checkpointID: saved?.checkpointID,
-                                   baseCheckpointID: saved?.baseCheckpointID,
-                                   persistence: ChangeHistoryStore.IndexHistory(url: history, writer: writer,
-                                                                                scope: journal, volume: volume))
-        do { try controller.start() }
-        catch { controller.stop(); throw error }
-        controller.configurePersistence(at: snapshot, options: PersistenceOptions(initialSaveDelay: 1))
+        monitoring = MonitoringSession(root: root, files: MonitoringFiles(snapshot: snapshot),
+            activity: SpaceActivity(root: root), writer: ChangeHistoryStore.Writer(),
+            exclusions: exclusions, scopeExclusions: exclusions, migrateLegacy: false, sharedEvents: sharedEvents)
+        try monitoring.start()
         if let last = controller.currentStatus().lastCalibrationDate {
             nextCalibration = last.addingTimeInterval(3 * 86400)
         }
@@ -86,19 +57,13 @@ package final class MonitoringEngine {
     }
 
     package func stop() throws {
-        try controller.stopForTermination()
-        try saveHistory(periodic: false)
+        try monitoring.close(stoppedAt: Date())
     }
 
     private func saveHistory(periodic: Bool) throws {
         let revision = activity.persistenceRevision
         if periodic && revision == savedRevision { return }
-        let archive = controller.withStore { store in
-            activity.archive(scope: journal, fileSystemVolumeUUID: volume, eventID: store.lastEventID,
-                             records: store.recordCount, allocated: store.totals(at: root)?.allocatedSize ?? 0,
-                             stopped: !periodic)
-        }
-        try writer.save(archive, to: history, periodic: periodic)
+        try monitoring.historyCheckpoint().save(stoppedAt: periodic ? nil : Date(), periodic: periodic)
         savedRevision = revision
     }
 

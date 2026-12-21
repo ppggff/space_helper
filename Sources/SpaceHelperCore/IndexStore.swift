@@ -1992,6 +1992,14 @@ public final class IndexStore {
         }
     }
 
+    // An explicit checkpoint or shutdown during an unresolved stream loss
+    // must take the existing zero-cursor startup recovery path on reopen.
+    func invalidateEventCursor() {
+        guard lastEventID != 0 else { return }
+        lastEventID = 0
+        revision &+= 1
+    }
+
     public func setLastEventID(_ eventID: UInt64) {
         lastEventID = max(lastEventID, eventID)
     }

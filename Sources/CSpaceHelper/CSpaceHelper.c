@@ -143,7 +143,9 @@ static void SHFillFromStat(SHEntry *entry, const struct stat *status) {
     entry->deviceID = (int32_t)status->st_dev;
     entry->physicalDeviceID = (uint64_t)(uint32_t)status->st_dev;
     entry->objectType = status->st_mode & S_IFMT;
-    entry->linkCount = (uint32_t)status->st_nlink;
+    // Bulk enumeration only provides ATTR_FILE_LINKCOUNT for files.
+    // Directory st_nlink includes children and is not a hard-link count.
+    entry->linkCount = S_ISDIR(status->st_mode) ? 1 : (uint32_t)status->st_nlink;
     entry->flags = status->st_flags;
     entry->logicalSize = status->st_size > 0 ? (uint64_t)status->st_size : 0;
     entry->allocatedSize = status->st_blocks > 0 ? (uint64_t)status->st_blocks * 512 : 0;

@@ -47,26 +47,14 @@ struct ContentView: View {
     @State private var pendingSettings: MonitoringSettingsTarget?
     @State private var issueDetail: ScanIssueCategory?
     @State private var probeLocation: MonitorLocation?
-    @State private var timelineSelection: TimelineSelection?
+    @State private var inspection = TrendInspection()
+    private var timelineSelection: TimelineSelection? { inspection.selection }
+    private var timelineIdentity: [String] { model.trendIdentity + [catalog.selectedID.uuidString] }
     @State private var timelineDirectory: TimelineDirectoryNavigation?
     @State private var timelineMode: DirectoryTableMode?
+    @State private var timelineTableScope: DashboardStorageScope?
     @State private var analysisSettings = AnalysisOptions()
     @State private var timelineResult: TimelinePresentation?
-
-    private struct TimelineRequest: Equatable {
-        let selection: TimelineSelection
-        let directory: String
-        let identity: [String]
-    }
-
-    private struct TimelinePresentation {
-        let request: TimelineRequest
-        let page: HistoricalDirectoryPage?
-        let occupancy: HistoricalOccupancy
-        let diskReport: VolumeCapacityReport?
-        let trend: ActivityTrendHistory?
-        let analysis: HistoricalAnalysisPresentation?
-    }
 
     private var historicalDirectory: TimelineDirectoryNavigation {
         timelineDirectory ?? TimelineDirectoryNavigation(path: model.currentDirectoryPath, history: model.directoryNavigationHistory)
@@ -100,13 +88,13 @@ struct ContentView: View {
 
     private var timelineRequest: TimelineRequest? {
         timelineSelection.map {
-            TimelineRequest(selection: $0, directory: historicalDirectory.path, identity: model.trendIdentity)
+            TimelineRequest(selection: $0, directory: historicalDirectory.path, identity: timelineIdentity, source: inspection.source)
         }
     }
 
     private var timelinePresentation: TimelinePresentation? {
         guard let timelineResult, timelineSelection != nil,
-              timelineResult.request.identity == model.trendIdentity else { return nil }
+              timelineResult.request.identity == timelineIdentity else { return nil }
         return timelineResult
     }
 
@@ -134,7 +122,7 @@ struct ContentView: View {
                                 historical: timelinePresentation != nil, historicalReport: timelinePresentation?.diskReport)
                 } else {
                     DirectoryMetrics(model: model, history: catalog.selectedVolumeHistory,
-                                     selection: timelinePresentation?.request.selection, timelinePage: timelinePresentation?.page,
+                                     selection: timelinePresentation?.effectiveSelection, timelinePage: timelinePresentation?.page,
                                      historicalOccupancy: timelinePresentation?.occupancy ?? .unavailable,
                                      timelineDiskReport: timelinePresentation?.diskReport)
                 }
@@ -155,26 +143,28 @@ struct ContentView: View {
             }
         }
         .onChange(of: model.query) {
-            timelineSelection = nil
+            inspection.reset()
             model.refresh()
         }
-        .onChange(of: model.trendIdentity) { timelineSelection = nil }
+        .onChange(of: timelineIdentity) { inspection.reset() }
         .onChange(of: timelineSelection) {
             if timelineSelection == nil {
                 timelineDirectory = nil
                 timelineMode = nil
+                timelineTableScope = nil
             }
         }
         .task(id: timelineRequest) {
             guard let request = timelineRequest else { timelineResult = nil; return }
-            async let trend = loadTimelineTrend(request)
-            let page = catalog.selectedLocation.isDisk ? nil : await loadTimelinePage(request)
-            async let diskReport = loadTimelineDiskReport(request, page: page)
-            async let analysis = loadTimelineAnalysis(request, page: page)
-            let occupancy = HistoricalOccupancy(page)
-            let result = await TimelinePresentation(request: request, page: page, occupancy: occupancy,
-                                                    diskReport: diskReport, trend: trend, analysis: analysis)
-            if !Task.isCancelled, timelineRequest == request {
+            let mode = timelineMode ?? (model.rapidFileVisit == nil ? catalog.dashboardView.directoryMode : .contents)
+            let filters = DirectoryAnalysisFilters(settings: analysisSettings, threshold: catalog.rapidChangeThreshold,
+                                                   direction: catalog.dashboardView.rapidChangeDirection)
+            let query = TimelineQuery(queries: model.queries, readVolume: catalog.selectedVolumeHistory.historicalReport,
+                diskOnly: catalog.selectedLocation.isDisk, interval: model.changeInterval.seconds,
+                liveDirectory: model.currentDirectoryPath, now: model.changeReferenceDate ?? Date(),
+                filters: mode == .analysis ? filters : nil, previous: timelineResult)
+            let result = await query.load(request)
+            if result.matches(timelineRequest) {
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { timelineResult = result }
@@ -199,47 +189,6 @@ struct ContentView: View {
         }
     }
 
-    private func loadTimelinePage(_ request: TimelineRequest) async -> HistoricalDirectoryPage? {
-        switch request.selection {
-        case .point(let at):
-            return try? await model.historicalDirectory(directory: request.directory, at: at)
-        case .range(let range):
-            return try? await model.historicalDirectory(directory: request.directory, at: range.lowerBound,
-                                                        through: range.upperBound)
-        }
-    }
-
-    private func loadTimelineAnalysis(_ request: TimelineRequest, page: HistoricalDirectoryPage?) async -> HistoricalAnalysisPresentation? {
-        guard let id = page?.analysisID else { return nil }
-        let filters = DirectoryAnalysisFilters(settings: analysisSettings, threshold: catalog.rapidChangeThreshold,
-                                               direction: catalog.dashboardView.rapidChangeDirection)
-        guard let value = try? await model.analysisPage(directory: request.directory, interval: model.changeInterval.seconds,
-            threshold: filters.threshold, options: filters.options(historical: true), snapshotID: id) else { return nil }
-        return HistoricalAnalysisPresentation(filters: filters, value: value)
-    }
-
-    private func loadTimelineDiskReport(_ request: TimelineRequest, page: HistoricalDirectoryPage?) async -> VolumeCapacityReport? {
-        let history = catalog.selectedVolumeHistory
-        switch request.selection {
-        case .point(let at):
-            guard let endpoint = catalog.selectedLocation.isDisk ? at : page?.at else { return nil }
-            return await history.historicalReport(from: endpoint, through: nil)
-        case .range(let range):
-            let coverage = page?.change?.coverage
-            guard let start = catalog.selectedLocation.isDisk ? range.lowerBound : coverage?.from,
-                  let end = catalog.selectedLocation.isDisk ? range.upperBound : coverage?.through,
-                  start < end else { return nil }
-            return await history.historicalReport(from: start, through: end)
-        }
-    }
-
-    private func loadTimelineTrend(_ request: TimelineRequest) async -> ActivityTrendHistory? {
-        guard request.directory != model.currentDirectoryPath else { return nil }
-        if let timelineResult, timelineResult.request.directory == request.directory,
-           timelineResult.request.identity == request.identity, let trend = timelineResult.trend { return trend }
-        return await model.chartHistory(now: model.changeReferenceDate ?? Date(), directory: request.directory)
-    }
-
     private static func confirmOpen(_ path: String, count: Int, language: InterfaceLanguage) async -> Bool {
         guard var window = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" && $0.isVisible }) else {
             return false
@@ -260,12 +209,18 @@ struct ContentView: View {
     private var dashboard: some View {
         let isDisk = catalog.selectedLocation.isDisk
         let timeline = timelinePresentation
-        let selection = timeline?.request.selection
+        let selection = timeline?.effectiveSelection
         let navigation = historicalNavigation
         return DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
             let scope = isDisk ? nil : Binding(
-                get: { catalog.dashboardView[pane] },
-                set: { catalog.dashboardView[pane] = $0 }
+                get: {
+                    if pane == .directory, selection != nil, let timelineTableScope { return timelineTableScope }
+                    return catalog.dashboardView[pane]
+                },
+                set: {
+                    if pane == .directory, selection != nil { timelineTableScope = $0 }
+                    else { catalog.dashboardView[pane] = $0 }
+                }
             )
             switch pane {
             case .directory:
@@ -287,12 +242,16 @@ struct ContentView: View {
                                     historicalNavigation: navigation, timelineDiskReport: timeline?.diskReport)
             case .changes:
                 ChangeView(model: model, volumeHistory: catalog.selectedVolumeHistory, scope: scope,
-                           preferences: $catalog.dashboardView, timelineSelection: $timelineSelection,
+                           preferences: $catalog.dashboardView, inspection: $inspection,
+                           loadingSelection: timelineRequest != timeline?.request,
                            presentedSelection: selection, timelinePage: timeline?.page,
                            historicalOccupancy: timeline?.occupancy ?? .unavailable,
                            historicalDirectory: timeline?.request.directory == model.currentDirectoryPath ? nil : timeline?.request.directory,
                            historicalTrend: timeline?.trend,
-                           showHistoricalAnalysis: { timelineMode = .analysis },
+                           showHistoricalAnalysis: {
+                               timelineTableScope = .directory
+                               timelineMode = .analysis
+                           },
                            openHistorical: { navigation?.open($0) },
                            timelineDiskReport: timeline?.diskReport)
             }
@@ -399,30 +358,6 @@ private struct FolderFooter: View {
 
     private func footerValue(_ value: String) -> some View {
         Text(value).lineLimit(1).minimumScaleFactor(0.8).help(value)
-    }
-}
-
-enum HistoricalOccupancy {
-    case directory(Int64)
-    case children(bytes: Int64, count: Int, total: Int)
-    case unavailable
-
-    init(_ page: HistoricalDirectoryPage?) {
-        guard let page, page.estimateInterrupted != true else { self = .unavailable; return }
-        if let bytes = page.directory.estimatedBytes {
-            self = .directory(bytes)
-            return
-        }
-        var subtotal: Int64 = 0
-        var count = 0
-        for row in page.children {
-            guard let bytes = row.estimatedBytes else { continue }
-            let (sum, overflow) = subtotal.addingReportingOverflow(bytes)
-            guard !overflow else { self = .unavailable; return }
-            subtotal = sum
-            count += 1
-        }
-        self = count == 0 ? .unavailable : .children(bytes: subtotal, count: count, total: page.children.count)
     }
 }
 

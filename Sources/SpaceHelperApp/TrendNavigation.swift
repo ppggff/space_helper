@@ -6,6 +6,10 @@ struct TrendViewport {
 
     mutating func reset() { historical = nil }
 
+    mutating func pin(_ domain: ClosedRange<Date>) {
+        if domain.lowerBound < domain.upperBound { historical = domain }
+    }
+
     func window(live: ClosedRange<Date>, earliest: Date) -> ClosedRange<Date>? {
         historical.map { Self.clamped(from: $0.lowerBound, span: $0.upperBound.timeIntervalSince($0.lowerBound),
                                       live: live, earliest: earliest) }
@@ -68,7 +72,7 @@ struct TrendNavigation: View {
                     .accessibilityLabel(title)
                     .accessibilityValue(language.text(selecting ? "正在框选" : hasSelectedRange ? "已选中时段" : "已关闭"))
                     .help(language.text(selecting ? "沿时间轴向左或向右拖动，再点一次取消框选。"
-                        : hasSelectedRange ? "重新框选时段" : "开启后沿时间轴拖动选择时段。关闭后点按趋势图查看当时的目录占用。"))
+                        : hasSelectedRange ? "重新框选时段" : "开启后沿时间轴拖动选择时段。关闭后点按查看当时的占用，拖动平移图表。"))
             }
             zoomButton("缩短时间范围", icon: "plus", factor: 2)
             zoomButton("扩大时间范围", icon: "minus", factor: 0.5)
@@ -120,23 +124,22 @@ struct TrendBackToLiveButton: View {
 
 struct TrendChartFrame<Summary: View, Plot: View>: View {
     @Environment(\.interfaceScale) private var zoom
-    @Binding var viewport: TrendViewport
+    @Binding var inspection: TrendInspection
     let live: ClosedRange<Date>
     let earliest: Date
     let height: CGFloat
     let values: ClosedRange<Double>
     let kind: TrendAxisRange
     let initialMB: Binding<Int>?
-    var allowsDragPan = true
-    var rangeMode: Binding<Bool>? = nil
-    var hasSelectedRange = false
-    var clearInspection: (() -> Void)?
+    var canSelect = true
     @State private var liveAxis: TrendAxis?
     @ViewBuilder var summary: () -> Summary
     @ViewBuilder var plot: (TrendAxis?) -> Plot
 
     var body: some View {
-        let browsing = viewport.historical != nil
+        let browsing = inspection.viewport.historical != nil
+        let bounds = inspection.limits(live: live, earliest: earliest)
+        let window = live.lowerBound...bounds.upperBound
         let axisRequest = initialMB.map {
             TrendAxis.Request(values: values, signed: kind == .folder, initialMB: $0.wrappedValue)
         }
@@ -146,8 +149,10 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
             HStack(alignment: .top, spacing: zoom.points(6)) {
                 summary()
                     .frame(maxWidth: .infinity, alignment: .leading)
-                TrendNavigation(viewport: $viewport, live: live, earliest: earliest,
-                                rangeMode: rangeMode, hasSelectedRange: hasSelectedRange, clearInspection: clearInspection)
+                TrendNavigation(viewport: $inspection.viewport, live: window, earliest: bounds.lowerBound,
+                                rangeMode: canSelect ? $inspection.selectingRange : nil,
+                                hasSelectedRange: inspection.hasRange,
+                                clearInspection: inspection.selection != nil || inspection.selectingRange ? { inspection.reset() } : nil)
             }
             HStack(spacing: 0) {
                 if let initialMB {
@@ -157,8 +162,8 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
                     .padding(.trailing, zoom.points(TrendAxis.labelGap))
                 }
                 plot(axis)
-                    .modifier(TrendChartInteraction(viewport: $viewport, live: live, earliest: earliest,
-                                                    allowsDragPan: allowsDragPan))
+                    .modifier(TrendChartInteraction(viewport: $inspection.viewport, live: window, earliest: bounds.lowerBound,
+                                                    enabled: !inspection.selectingRange))
             }
             .frame(height: height)
         }
@@ -280,9 +285,8 @@ struct TrendChartInteraction: ViewModifier {
     @Binding var viewport: TrendViewport
     let live: ClosedRange<Date>
     let earliest: Date
-    var allowsDragPan = true
+    let enabled: Bool
     @State private var previousMagnification: CGFloat = 1
-    @State private var previousTranslation: CGFloat = 0
 
     func body(content: Content) -> some View {
         GeometryReader { geometry in
@@ -293,20 +297,15 @@ struct TrendChartInteraction: ViewModifier {
                 .contentShape(Rectangle())
                 .simultaneousGesture(MagnifyGesture(minimumScaleDelta: 0.002)
                     .onChanged { current in
+                        guard enabled else { return }
                         let anchor = min(1, max(0, (current.startLocation.x - inset) / plotWidth))
                         let factor = current.magnification / previousMagnification
                         previousMagnification = current.magnification
                         viewport.zoom(by: factor, anchor: anchor, live: live, earliest: earliest)
                     }
                     .onEnded { _ in previousMagnification = 1 })
-                .simultaneousGesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
-                    .onChanged { value in
-                        let delta = value.translation.width - previousTranslation
-                        previousTranslation = value.translation.width
-                        viewport.pan(delta / plotWidth, live: live, earliest: earliest)
-                    }
-                    .onEnded { _ in previousTranslation = 0 }, including: allowsDragPan ? .all : .subviews)
                 .background(TrendChartGestureRegion { delta in
+                    guard enabled else { return }
                     viewport.pan(delta / plotWidth, live: live, earliest: earliest)
                 })
         }

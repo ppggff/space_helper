@@ -24,6 +24,7 @@ public struct MonitoringStatus: Codable, Sendable, Equatable {
     public var isSavePending = false
     public var isRebuilding = false
     public var recoveryCount = 0
+    public var recoveryRetryDelay: TimeInterval?
     public var pendingEventCount = 0
     public var recoveryEventCount = 0
     public var deferredEventCount = 0
@@ -211,6 +212,13 @@ public final class IndexController: @unchecked Sendable {
     }
 
     private var recoveryEvents: EventJournal
+    private var recoveryPressure = RecoveryPressure()
+    private var unverifiedLoss = false
+    // Inject a short deterministic policy in transaction tests.
+    var recoveryPolicy: RecoveryPressure.Policy {
+        get { queue.sync { recoveryPressure.policy } }
+        set { queue.sync { recoveryPressure.policy = newValue } }
+    }
     private var recoveryNeedsRestart = false
     private var recoveryRequested = false
     private var recoveryReason = "unspecified"
@@ -612,7 +620,11 @@ public final class IndexController: @unchecked Sendable {
     }
 
     public func stop() {
-        try? stop(installBase: true)
+        try? stopKeepingIndex()
+    }
+
+    package func stopKeepingIndex() throws {
+        try stop(installBase: true)
     }
 
     /// The caller is discarding this controller. Commit a restartable checkpoint
@@ -642,6 +654,8 @@ public final class IndexController: @unchecked Sendable {
             rebuildCancellation?.cancel()
             rebuildCancellation = nil
             activeRecoveryGeneration = nil
+            recoveryPressure = RecoveryPressure()
+            if unverifiedLoss { store.invalidateEventCursor() }
             recoveryEvents.removeAll()
             recoveryNeedsRestart = false
             recoveryRequested = false
@@ -730,7 +744,7 @@ public final class IndexController: @unchecked Sendable {
         let cancellation = ScanCancellation()
         var revisionAtStart: UInt64 = 0
         let didStart = queue.sync { () -> Bool in
-            guard !isTerminating, !rebuildInProgress else { return false }
+            guard !isTerminating, !rebuildInProgress, !unverifiedLoss else { return false }
             revisionAtStart = store.revision
             rebuildCancellation = cancellation
             saveGeneration &+= 1
@@ -751,6 +765,11 @@ public final class IndexController: @unchecked Sendable {
             let installStarted = Date()
             return try queue.sync {
                 guard rebuildCancellation === cancellation else { return false }
+                if unverifiedLoss {
+                    rebuildCancellation = nil
+                    requestRecoveryLocked(reason: "event-uncertainty")
+                    return false
+                }
                 let activityBatch = store.beginActivityBatch(source: .calibration)
                 defer { store.finishActivityBatch(activityBatch) }
                 for issue in issues where issue.code != ENOENT && issue.code != ENOTDIR {
@@ -823,6 +842,11 @@ public final class IndexController: @unchecked Sendable {
         } catch {
             return try queue.sync {
                 guard rebuildCancellation === cancellation else { return false }
+                if unverifiedLoss {
+                    rebuildCancellation = nil
+                    requestRecoveryLocked(reason: "event-uncertainty")
+                    return false
+                }
                 rebuildCancellation = nil
                 throw error
             }
@@ -837,6 +861,13 @@ public final class IndexController: @unchecked Sendable {
                 event.events = incoming.count
                 event.details = ["generation": String(generation)]
                 self.diagnostics?.record(event)
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            self.recoveryPressure.receive(incoming.count, now: now)
+            if self.activeRecoveryGeneration == generation,
+               self.supersedeRecoveryIfNeeded(incoming, now: now, received: received) {
+                if received != nil { self.incomingEventCount += incoming.count }
                 return
             }
             let observedPath = received == nil ? nil : self.browsedDirectory?.path
@@ -883,7 +914,7 @@ public final class IndexController: @unchecked Sendable {
                 }
             }
             if events.contains(where: { $0.uncertaintyFlags != 0 }) {
-                self.startupReplayCanBridge = false
+                self.markStreamLoss()
             }
             guard !events.isEmpty else {
                 self.verifyStartupReplayIfReady()
@@ -898,6 +929,11 @@ public final class IndexController: @unchecked Sendable {
             }
             if self.activeRecoveryGeneration == generation {
                 self.bufferRecoveryEventsLocked(batch.events, filteredThrough: batch.filteredThrough)
+                return
+            }
+            if self.unverifiedLoss && !self.rebuildInProgress {
+                self.requestRecoveryLocked(reason: "event-uncertainty", buffering: batch.events,
+                                           filteredThrough: batch.filteredThrough)
                 return
             }
             self.bufferPendingEventsLocked(batch.events, filteredThrough: batch.filteredThrough)
@@ -981,9 +1017,16 @@ public final class IndexController: @unchecked Sendable {
 
     public func process(_ events: [FileSystemEvent]) {
         queue.sync {
+            let now = ProcessInfo.processInfo.systemUptime
+            recoveryPressure.receive(events.count, now: now)
+            if activeRecoveryGeneration != nil,
+               supersedeRecoveryIfNeeded(events, now: now, received: nil) { return }
             let batch = prepareEvents(events)
             if activeRecoveryGeneration != nil {
                 bufferRecoveryEventsLocked(batch.events, filteredThrough: batch.filteredThrough)
+            } else if unverifiedLoss || events.contains(where: { $0.uncertaintyFlags != 0 }) {
+                markStreamLoss()
+                requestRecoveryLocked(reason: "event-uncertainty", buffering: batch.events, filteredThrough: batch.filteredThrough)
             } else if rebuildInProgress {
                 bufferPendingEventsLocked(batch.events, filteredThrough: batch.filteredThrough)
             } else {
@@ -1133,7 +1176,7 @@ public final class IndexController: @unchecked Sendable {
         let outcome: String
         if !status.isWatching || work.generation != workGeneration || work.stream != streamGeneration {
             outcome = "interrupted"
-        } else if awaitingHistory || historyTailCursor != nil || rebuildInProgress || activeRecoveryGeneration != nil || recoveryRequested {
+        } else if unverifiedLoss || awaitingHistory || historyTailCursor != nil || rebuildInProgress || activeRecoveryGeneration != nil || recoveryRequested {
             outcome = "recovering"
         } else if work.failures > 0 {
             outcome = "failed"
@@ -1169,6 +1212,9 @@ public final class IndexController: @unchecked Sendable {
     private func statusLocked() -> MonitoringStatus {
         updateQueueMetricsLocked()
         var snapshot = status
+        if recoveryPressure.waiting {
+            snapshot.recoveryRetryDelay = recoveryPressure.remaining(at: ProcessInfo.processInfo.systemUptime)
+        }
         snapshot.checkpointEventID = snapshotURL == nil ? nil : lastSavedEventID
         snapshot.startupHistory = startupHistory
         snapshot.historyPollMaximumDelay = historyPollMaximumDelay
@@ -1219,6 +1265,7 @@ public final class IndexController: @unchecked Sendable {
 
     private func flushCheckpointLocked(installBase: Bool = true,
                                        committedBase: (MappedBinaryBase, IndexStore.SaveChanges)? = nil) throws {
+        if unverifiedLoss { store.invalidateEventCursor() }
         guard let snapshotURL, store.revision != lastSavedRevision || store.lastEventID != lastSavedEventID
                 || !FileManager.default.fileExists(atPath: snapshotURL.path) else { return }
         try saveSnapshotLocked(allowDelta: true, installBase: installBase, committedBase: committedBase)
@@ -1227,6 +1274,7 @@ public final class IndexController: @unchecked Sendable {
     private func saveSnapshotLocked(allowDelta: Bool = false, installBase: Bool = true,
                                     committedBase: (MappedBinaryBase, IndexStore.SaveChanges)? = nil) throws {
         guard let snapshotURL else { return }
+        if unverifiedLoss { store.invalidateEventCursor() }
         if installBase { saveGroup.wait() }
         saveInProgress = false
         saveGeneration &+= 1
@@ -1331,7 +1379,7 @@ public final class IndexController: @unchecked Sendable {
     }
 
     private func startDueSaveIfPossible() {
-        guard !isTerminating, pendingSave, let snapshotURL, !saveInProgress, !rebuildInProgress,
+        guard !isTerminating, !unverifiedLoss, pendingSave, let snapshotURL, !saveInProgress, !rebuildInProgress,
               Date() >= nextSaveDate else { return }
         let overlayExceeded = store.overlayMutationCount >= persistenceOptions.overlayLimit
         guard !hasUnsettledEventWork || overlayExceeded else { return }
@@ -1606,6 +1654,79 @@ public final class IndexController: @unchecked Sendable {
         }
     }
 
+    private func markStreamLoss() {
+        if !unverifiedLoss {
+            store.activity?.markHistoryUnavailable(since: Date())
+            unverifiedLoss = true
+            if activeRecoveryGeneration == nil { rebuildCancellation?.cancel() }
+        }
+        status.isCaughtUp = false
+        status.eventQueueCaughtUp = false
+        startupReplayCanBridge = false
+    }
+
+    /// Once the stream loses coverage, no subset of this attempt can be
+    /// installed. A new watcher and a new scan will cover all intervening
+    /// changes, including paths that were never delivered at all.
+    private func supersedeRecoveryIfNeeded(_ events: [FileSystemEvent], now: TimeInterval,
+                                           received: TimeInterval?) -> Bool {
+        let flags = events.reduce(UInt32(0)) { $0 | $1.uncertaintyFlags }
+        guard flags != 0 || recoveryPressure.invalidated || recoveryPressure.waiting else { return false }
+        if flags != 0 && !recoveryPressure.invalidated {
+            markStreamLoss()
+            rebuildCancellation?.cancel()
+            initialPreview = nil
+            if let recorder = diagnostics {
+                var event = DiagnosticsEvent(category: "recovery_stream_loss")
+                event.eventID = events.first { $0.uncertaintyFlags != 0 }?.eventID
+                event.queueWaitMilliseconds = received.map { (now - $0) * 1000 }
+                event.details = ["generation": String(streamGeneration), "uncertaintyFlags": String(flags),
+                                 "bufferedEvents": String(recoveryEvents.count)]
+                recorder.record(event, preserve: true)
+            }
+            recoveryEvents.removeAll()
+        }
+        recoveryPressure.invalidate(flags: flags, count: events.count, now: now)
+        return true
+    }
+
+    /// Keep the recovery group entered, writes fenced and the old stream
+    /// observing pressure until the next attempt. Only one timer is outstanding.
+    private func deferRecoveryLocked(generation: UInt64) {
+        let now = ProcessInfo.processInfo.systemUptime
+        recoveryPressure.deferScan(now: now)
+        let delay = recoveryPressure.remaining(at: now)
+        var event = DiagnosticsEvent(category: "recovery_deferred")
+        event.details = ["generation": String(generation), "delaySeconds": String(delay),
+                         "uncertaintyFlags": String(recoveryPressure.lossFlags)]
+        diagnostics?.record(event)
+        scheduleRecoveryRetry(generation: generation, delay: delay)
+    }
+
+    private func scheduleRecoveryRetry(generation: UInt64, delay: TimeInterval) {
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.activeRecoveryGeneration == generation,
+                  self.streamGeneration == generation, self.recoveryPressure.waiting else { return }
+            let remaining = self.recoveryPressure.remaining(at: ProcessInfo.processInfo.systemUptime)
+            if remaining > 0 {
+                self.scheduleRecoveryRetry(generation: generation, delay: remaining)
+                return
+            }
+            let context = ["uncertaintyFlags": String(self.recoveryPressure.lossFlags),
+                           "supersededEvents": String(self.recoveryPressure.supersededEvents)]
+            do {
+                try self.beginRecoveryLocked(reason: "recovery-buffer-uncertainty", context: context)
+            } catch {
+                self.initialPreview = nil
+                self.progressHandler = nil
+                self.rebuildCancellation = nil
+                self.activeRecoveryGeneration = nil
+                self.recoveryPressure.completed()
+                self.status.lastError = error.localizedDescription
+            }
+        }
+    }
+
     private func bufferRecoveryEventsLocked(_ events: [FileSystemEvent], filteredThrough: UInt64 = 0) {
         if recoveryEvents.append(contentsOf: events, filteredThrough: filteredThrough) {
             recoveryNeedsRestart = recoveryNeedsRestart || recoveryEvents.containsUncertainty
@@ -1653,9 +1774,24 @@ public final class IndexController: @unchecked Sendable {
     }
 
     private func beginRecoveryLocked(reason: String, context: [String: String] = [:]) throws {
-        let scanCursor = eventClock()
-        try startWatcherLocked(sinceWhen: UInt64(kFSEventStreamEventIdSinceNow))
-        recoveryStartCursor = scanCursor
+        let now = ProcessInfo.processInfo.systemUptime
+        let loss = reason == "event-uncertainty"
+        var pressure = loss && watcher != nil && recoveryPressure.busy(at: now)
+        if loss { markStreamLoss() }
+        if !pressure {
+            let scanCursor = eventClock()
+            do {
+                try startWatcherLocked(sinceWhen: UInt64(kFSEventStreamEventIdSinceNow))
+                recoveryStartCursor = scanCursor
+                recoveryPressure.beginScan()
+            } catch {
+                // A failed replacement leaves no callback to wake us. Keep
+                // the retry timer alive even if the volume is now quiet.
+                guard unverifiedLoss else { throw error }
+                status.lastError = error.localizedDescription
+                pressure = true
+            }
+        }
         let generation = streamGeneration
         activeRecoveryGeneration = generation
         let cancellation = ScanCancellation()
@@ -1671,7 +1807,7 @@ public final class IndexController: @unchecked Sendable {
         deferredEvents.removeAll()
         deferredEventDates.removeAll()
         cancelDeferredWork()
-        bufferRecoveryEventsLocked(buffered, filteredThrough: pending.filteredThrough)
+        if !pressure { bufferRecoveryEventsLocked(buffered, filteredThrough: pending.filteredThrough) }
         workGeneration &+= 1
         deepWorkQueue.removeAll()
         deepWorkCancellation?.cancel()
@@ -1687,12 +1823,22 @@ public final class IndexController: @unchecked Sendable {
         saveInProgress = false
         status.isCaughtUp = false
         status.eventQueueCaughtUp = false
+        if pressure {
+            resetHistoryTail()
+            recoveryPressure.invalidate(flags: pending.events.reduce(UInt32(0)) { $0 | $1.uncertaintyFlags },
+                                        count: pending.events.count, now: now)
+            deferRecoveryLocked(generation: generation)
+            return
+        }
         let started = Date()
         let rootPath = store.rootPath
         let controller = UncheckedTransfer(self)
         var event = DiagnosticsEvent(category: "recovery_start")
         event.eventID = store.lastEventID
         event.details = ["generation": String(generation), "reason": reason].merging(context) { _, new in new }
+        if loss {
+            event.details["uncertaintyFlags"] = String(pending.events.reduce(UInt32(0)) { $0 | $1.uncertaintyFlags })
+        }
         diagnostics?.record(event)
         let progressHandler = self.progressHandler
         let preview = store.recordCount == 0 && progressHandler != nil ? InitialPreview(root: rootPath) : nil
@@ -1726,8 +1872,10 @@ public final class IndexController: @unchecked Sendable {
                 } else {
                     (replacement, progress) = try recoveryScanner.buildReplacementIndex(root: rootPath)
                 }
+                guard !cancellation.isCancelled else { throw ScanError.cancelled }
                 let comparison = preview == nil
                     ? controller.compareReplacement(replacement, cancellation: cancellation) : nil
+                guard !cancellation.isCancelled else { throw ScanError.cancelled }
                 let replacementTransfer = UncheckedTransfer(replacement)
                 controller.queue.async {
                     controller.finishRecovery(
@@ -1749,6 +1897,10 @@ public final class IndexController: @unchecked Sendable {
     private func finishRecovery(replacement: IndexStore, comparison: IndexStore.ReplacementComparison?,
                                 progress: ScanProgress, generation: UInt64, started: Date) {
         guard activeRecoveryGeneration == generation, streamGeneration == generation else { return }
+        if recoveryPressure.invalidated {
+            deferRecoveryLocked(generation: generation)
+            return
+        }
         initialPreview = nil
         progressHandler = nil
         let issues = scanner.retainingScanIssues(progress.issues, in: replacement)
@@ -1773,6 +1925,7 @@ public final class IndexController: @unchecked Sendable {
         status.lastError = nil
 
         let buffered = recoveryEvents.drain()
+        let replayLoss = buffered.events.reduce(UInt32(0)) { $0 | $1.uncertaintyFlags }
         status.eventQueueCaughtUp = !awaitingHistory
         processLocked(buffered.events, filteredThrough: buffered.filteredThrough,
                       allowDeferral: false, allowFullRebuild: false, isRecoveryReplay: true)
@@ -1782,6 +1935,8 @@ public final class IndexController: @unchecked Sendable {
         activeRecoveryGeneration = nil
         rebuildCancellation = nil
         if !restart {
+            recoveryPressure.completed()
+            unverifiedLoss = false
             status.eventQueueCaughtUp = status.eventQueueCaughtUp && pendingEvents.isEmpty && deferredEvents.isEmpty && deepWorkQueue.isEmpty && !deepWorkInProgress
             status.isCaughtUp = !status.hasIncompleteSubtrees && status.eventQueueCaughtUp
         }
@@ -1805,7 +1960,8 @@ public final class IndexController: @unchecked Sendable {
         scheduleSaveLocked()
         if restart {
             do {
-                try beginRecoveryLocked(reason: "recovery-buffer-uncertainty")
+                let context = replayLoss == 0 ? [:] : ["uncertaintyFlags": String(replayLoss)]
+                try beginRecoveryLocked(reason: "recovery-buffer-uncertainty", context: context)
             } catch {
                 status.lastError = String(describing: error)
             }
@@ -1817,6 +1973,13 @@ public final class IndexController: @unchecked Sendable {
 
     private func failRecovery(error: Error, generation: UInt64) {
         guard activeRecoveryGeneration == generation, streamGeneration == generation else { return }
+        if recoveryPressure.invalidated || unverifiedLoss {
+            if !recoveryPressure.invalidated { status.lastError = error.localizedDescription }
+            initialPreview = nil
+            recoveryEvents.removeAll()
+            deferRecoveryLocked(generation: generation)
+            return
+        }
         initialPreview = nil
         progressHandler = nil
         activeRecoveryGeneration = nil

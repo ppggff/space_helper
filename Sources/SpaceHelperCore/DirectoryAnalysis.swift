@@ -408,3 +408,77 @@ private struct AnalysisOutline {
         }
     }
 }
+
+extension HistoricalAnalysisSnapshot {
+    package var deepFolders: Set<String> {
+        var paths = Set<String>()
+        var stack = root.children.filter { $0.kind == .folder }
+        while let branch = stack.popLast() {
+            if Task.isCancelled { break }
+            for child in branch.children where child.kind == .folder {
+                paths.insert(child.path)
+                stack.append(child)
+            }
+        }
+        return paths
+    }
+
+    package struct RapidRow: Codable, Sendable, Equatable {
+        package let delta: Int64
+        package let bytes: Int64?
+        package let remainder: Bool
+    }
+
+    package func rapid(minimum: UInt64, smart: Bool, maxDepth: Int?, sizes: [String: Int64]) throws -> [String: RapidRow] {
+        var entries = [String: DirectoryActivityWindow.Entry]()
+        var stack = [(root, 0, false, Int64(0))]
+        var branches = [String: RapidBranch]()
+        while let (node, depth, visited, parentDelta) = stack.popLast() {
+            try Task.checkCancellation()
+            let path = node.path
+            if !visited {
+                stack.append((node, depth, true, parentDelta))
+                guard depth < (maxDepth ?? .max) else { continue }
+                for child in node.children {
+                    switch child.kind {
+                    case .folder:
+                        branches[path, default: RapidBranch()].childNet += child.amount(.all)
+                        stack.append((child, depth + 1, false, node.amount(.all)))
+                    case .file: branches[path, default: RapidBranch()].files += child.amount(.all)
+                    default: break
+                    }
+                }
+                continue
+            }
+            var branch = branches.removeValue(forKey: path) ?? RapidBranch()
+            if depth == 0 {
+                if branch.files != 0, branch.files.magnitude >= minimum {
+                    entries[path] = .init(delta: branch.files, remainder: true)
+                }
+            } else if let parent = PathRules.parentOfNormalizedPath(path) {
+                branch.finish(path: path, delta: node.amount(.all), parentDelta: parentDelta,
+                              minimum: minimum, smart: smart, output: &entries, up: &branches[parent, default: RapidBranch()])
+            }
+        }
+        // Exclude only the nearest separately listed subtrees, including those
+        // hidden later by the direction filter. Never infer a missing size.
+        var remaining = sizes
+        remaining[root.path] = nil
+        for path in entries.keys where path != root.path {
+            try Task.checkCancellation()
+            var cursor = PathRules.parentOfNormalizedPath(path)
+            while let parent = cursor, parent != root.path {
+                if entries[parent] != nil {
+                    if let whole = remaining[parent], let child = sizes[path], child <= whole {
+                        remaining[parent] = whole - child
+                    } else { remaining[parent] = nil }
+                    break
+                }
+                cursor = PathRules.parentOfNormalizedPath(parent)
+            }
+        }
+        return Dictionary(uniqueKeysWithValues: entries.map { path, entry in
+            (path, RapidRow(delta: entry.delta, bytes: remaining[path], remainder: entry.remainder))
+        })
+    }
+}

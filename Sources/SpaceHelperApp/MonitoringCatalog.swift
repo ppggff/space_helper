@@ -5,6 +5,7 @@ import Darwin
 import Foundation
 import ServiceManagement
 import SpaceHelperCore
+import SpaceHelperEngine
 
 enum CatalogSection { case monitoring, settings }
 
@@ -704,7 +705,7 @@ final class MonitoringCatalog: ObservableObject {
 
     private func startQueuedFolders() {
         guard fileMonitoringRequested, diskAccessStatus.isGranted, !isTerminating, !pendingFolderStarts.isEmpty else { return }
-        var slots = 2 - fileLocations.filter { models[$0.id]?.isStarting == true }.count
+        var slots = MonitoringPhase.startupSlots(inUse: fileLocations.filter { models[$0.id]?.isStarting == true }.count)
         for location in enabledFileLocations where pendingFolderStarts.contains(location.id) {
             guard let model = models[location.id] else { continue }
             if model.isMonitoring {

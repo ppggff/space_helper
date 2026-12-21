@@ -110,12 +110,13 @@ final class DailyHost {
                current.latency == latency, current.exclusions == MonitoringCatalog.exclusions(for: spec, settings: settingsURL) {
                 continue
             }
-            try await current.model.finishBackgroundWriter()
+            let finish = current.model.terminationWork()
+            try await finish()
             entries[id] = nil
         }
         guard requested, let options else { probes.stop(); return }
         let base = settingsURL.deletingLastPathComponent()
-        var slots = 2 - entries.values.filter { $0.model.isStarting }.count
+        var slots = MonitoringPhase.startupSlots(inUse: entries.values.filter { $0.model.isStarting }.count)
         for spec in active {
             let id = spec.id
             if var current = entries[id] {
@@ -197,6 +198,7 @@ final class DailyHost {
             response.supportsDirectoryQueries = true
             response.supportsQueryCancellation = true
             response.supportsTimelineSnapshots = true
+            response.supportsHistoricalRapid = true
         }
         if request.op == .probe || request.op == .synchronize { return response }
         guard access else { throw DailyFailure(message: "后台进程的磁盘访问验证失败，请在设置中重新验证。") }
@@ -243,17 +245,22 @@ final class DailyHost {
                     throw ServiceFailure.invalid
                 }
                 guard request.from == nil, request.through == nil else { throw ServiceFailure.invalid }
-                response.analysis = try await model.analysisPage(directory: path, interval: request.interval,
+                response.analysis = try await model.queries.analysisPage(directory: path, interval: request.interval,
                     threshold: minimum, options: options, samples: restrictedEnabled ? restricted.samples : nil,
                     snapshotID: request.analysisSnapshot)
                 return response
             }
-            response.rapid = try await model.rapidPage(directory: path, interval: request.interval,
+            if let snapshot = request.analysisSnapshot {
+                response.historicalRapid = try await model.queries.historicalRapid(directory: path, snapshotID: snapshot,
+                    interval: request.interval, threshold: minimum, direction: direction, depth: request.rapidDepth ?? .smart)
+                return response
+            }
+            response.rapid = try await model.queries.rapidPage(directory: path, interval: request.interval,
                                                        threshold: minimum, direction: direction, depth: request.rapidDepth ?? .smart,
                                                        samples: restrictedEnabled ? restricted.samples : nil)
         case .historicalDirectory:
             guard let at = request.from, request.through.map({ at < $0 }) ?? true else { throw ServiceFailure.invalid }
-            response.historicalDirectory = try await model.historicalDirectory(directory: path, at: at, through: request.through)
+            response.historicalDirectory = try await model.queries.historicalDirectory(directory: path, at: at, through: request.through)
         case .page, .chart, .activity:
             return try await model.readForClient(request, directory: path, response: response,
                                                  samples: restrictedEnabled ? restricted.samples : nil,

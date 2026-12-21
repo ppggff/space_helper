@@ -1,29 +1,6 @@
 import SwiftUI
 import SpaceHelperCore
 
-struct DirectoryAnalysisFilters: Equatable {
-    let settings: AnalysisOptions
-    let threshold: RapidChangeThreshold
-    let direction: RapidChangeDirection
-
-    func options(historical: Bool) -> AnalysisOptions {
-        var options = settings
-        options.reuse = true
-        options.meetsMinimumOnly = !historical || threshold.bytes > 0
-        switch direction {
-        case .all: options.direction = .all
-        case .growth: options.direction = .growth
-        case .shrinkage: options.direction = .shrinkage
-        }
-        return options
-    }
-}
-
-struct HistoricalAnalysisPresentation {
-    let filters: DirectoryAnalysisFilters
-    let value: DirectoryAnalysis
-}
-
 struct DirectoryAnalysisView: View {
     let model: IndexViewModel
     let threshold: RapidChangeThreshold
@@ -40,7 +17,7 @@ struct DirectoryAnalysisView: View {
     @Binding var settings: AnalysisOptions
     @State private var page: LoadedPage?
     @State private var livePage: LoadedPage?
-    @State private var failed = false
+    @State private var failedQuery: Query?
     @State private var exposed = false
     @Environment(\.interfaceLanguage) private var language
     @Environment(\.interfaceScale) private var zoom
@@ -78,17 +55,16 @@ struct DirectoryAnalysisView: View {
         let initial = historicalAnalysis.map {
             LoadedPage(query: Query(source: source, filters: $0.filters, identity: query.identity), value: $0.value)
         }
-        let matching = [source.historical ? page : livePage, initial].compactMap { $0 }.first {
+        let candidates = [source.historical ? page : livePage, initial].compactMap { $0 }
+        // Keep the scroll position during regrouping, never across snapshots.
+        let displayed = candidates.first { $0.query == query } ?? candidates.first {
             $0.query.source == source && $0.query.identity == query.identity
         }
-        let retained = page.flatMap {
-            $0.query.identity == query.identity && $0.query.source.historical == source.historical ? $0 : nil
-        }
-        let displayed = matching ?? retained
+        let failed = failedQuery == query
         return Group {
             if source.historical && source.snapshotID == nil {
                 Text(language.text("所选时段没有可用于统计的完整记录。")).font(zoom.caption).foregroundStyle(.secondary)
-            } else if let displayed {
+            } else if let displayed, !failed {
                 let page = displayed.value
                 let applied = displayed.query.filters
                 AnalysisTable(page: page, direction: applied.direction, sort: $sort, total: total,
@@ -126,13 +102,13 @@ struct DirectoryAnalysisView: View {
             guard model.windowVisible, exposed, !source.historical || source.snapshotID != nil else { return }
             if source.historical, initial?.query == query {
                 page = initial
-                failed = false
+                failedQuery = nil
                 return
             }
             var options = filters.options(historical: source.historical)
             while !Task.isCancelled {
                 do {
-                    let value = try await model.analysisPage(directory: source.path, interval: source.interval,
+                    let value = try await model.queries.analysisPage(directory: source.path, interval: source.interval,
                                                              threshold: threshold, options: options, snapshotID: source.snapshotID)
                     guard !Task.isCancelled else { return }
                     if page?.query != query || page?.value != value {
@@ -144,11 +120,11 @@ struct DirectoryAnalysisView: View {
                             if !source.historical { livePage = loaded }
                         }
                     }
-                    failed = false
+                    failedQuery = nil
                     options.reuse = false
                 } catch {
                     guard !Task.isCancelled else { return }
-                    failed = true
+                    failedQuery = query
                 }
                 if source.historical { return }
                 // A day of directory history may contain hundreds of thousands
@@ -182,14 +158,8 @@ struct AnalysisTable: View {
     private let allocatedColumn = FileColumn("allocated", 72)
     private let changeColumn = FileColumn("change", 78)
 
-    private struct Order: Equatable, Sendable {
-        let rows: [DirectoryAnalysis.Row]
-        let sort: RapidChangeSort
-        let language: InterfaceLanguage
-    }
-
     private struct Projection: Sendable {
-        let order: Order
+        let order: AnalysisTableQuery
         let rows: [DirectoryAnalysis.Row]
         let ids: [String]
     }
@@ -208,19 +178,6 @@ struct AnalysisTable: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private nonisolated static func name(_ row: DirectoryAnalysis.Row, language: InterfaceLanguage) -> String {
-        switch row.kind {
-        case .folder, .file:
-            if row.level >= 6, let parent = PathRules.parentOfNormalizedPath(row.path) {
-                "…/" + PathRules.name(of: parent) + "/" + PathRules.name(of: row.path)
-            } else { PathRules.name(of: row.path) }
-        case .files: language.text(row.delta > 0 ? "直属文件增长" : "直属文件缩小")
-        case .otherGrowth: language.text("其他增长")
-        case .otherShrinkage: language.text("其他缩小")
-        case .unknown: language.text("无法定位")
-        }
-    }
-
     private func label(_ choice: AnalysisOptions.Expansion) -> String {
         switch choice {
         case .automatic: language.text("自动")
@@ -237,40 +194,6 @@ struct AnalysisTable: View {
         case .unknown: "questionmark.circle"
         default: "ellipsis.circle"
         }
-    }
-
-    private nonisolated static func orderedRows(_ order: Order) -> [DirectoryAnalysis.Row] {
-        let sort = order.sort
-        let field = sort.field
-        guard field == .name || field == .allocated || field == .change else { return order.rows }
-        var children: [String: [DirectoryAnalysis.Row]] = [:]
-        var names = [String: String]()
-        var parents = [String]()
-        for row in order.rows {
-            if Task.isCancelled { return [] }
-            if parents.count > row.level { parents.removeLast(parents.count - row.level) }
-            children[parents.last ?? "", default: []].append(row)
-            parents.append(row.id)
-            if field == .name { names[row.id] = name(row, language: order.language) }
-        }
-        func append(_ parent: String, to result: inout [DirectoryAnalysis.Row]) {
-            guard !Task.isCancelled, let children = children[parent] else { return }
-            let siblings = children.sorted {
-                let order: ComparisonResult
-                switch field {
-                case .name: order = (names[$0.id] ?? "").localizedStandardCompare(names[$1.id] ?? "")
-                case .allocated: order = ($0.allocated ?? 0).compareBytes($1.allocated ?? 0)
-                default: order = $0.delta.magnitude.compareBytes($1.delta.magnitude)
-                }
-                if order == .orderedSame { return $0.id < $1.id }
-                return sort.ascending ? order == .orderedAscending : order == .orderedDescending
-            }
-            for row in siblings { result.append(row); append(row.id, to: &result) }
-        }
-        var result = [DirectoryAnalysis.Row]()
-        result.reserveCapacity(order.rows.count)
-        append("", to: &result)
-        return result
     }
 
     private func heading(_ field: DirectorySort, _ title: String) -> some View {
@@ -299,7 +222,7 @@ struct AnalysisTable: View {
                                 .frame(width: zoom.points(11)).opacity(row.expanded == nil ? 0 : 1)
                             Image(systemName: symbol(row)).frame(width: zoom.points(14))
                                 .foregroundStyle(folder ? Color.yellow : Color.secondary)
-                            Text(verbatim: Self.name(row, language: language)).truncationMode(.middle)
+                            Text(verbatim: AnalysisTableQuery.name(row, language: language)).truncationMode(.middle)
                                 .foregroundStyle(folder ? Color.primary : Color.secondary)
                             Spacer(minLength: 0)
                         }
@@ -354,7 +277,7 @@ struct AnalysisTable: View {
     }
 
     var body: some View {
-        let order = Order(rows: page.rows, sort: sort, language: language)
+        let order = AnalysisTableQuery(rows: page.rows, sort: sort, language: language)
         let current = projection?.order == order ? projection : nil
         let visibleRows = current?.rows ?? page.rows
         let ids = current?.ids ?? page.rows.map(\.id)
@@ -436,18 +359,11 @@ struct AnalysisTable: View {
         .lineLimit(1).minimumScaleFactor(0.8)
         .task(id: order) {
             let work = Task.detached(priority: .userInitiated) {
-                let rows = Self.orderedRows(order)
+                let rows = order.orderedRows()
                 return Projection(order: order, rows: rows, ids: rows.map(\.id))
             }
             let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
             if !Task.isCancelled { projection = result }
         }
-    }
-}
-
-private extension BinaryInteger {
-    func compareBytes(_ other: Self) -> ComparisonResult {
-        if self == other { return .orderedSame }
-        return self < other ? .orderedAscending : .orderedDescending
     }
 }

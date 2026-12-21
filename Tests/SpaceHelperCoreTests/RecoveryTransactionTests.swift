@@ -10,6 +10,7 @@ private final class FakeWatcher: FileSystemWatching {
     private let lock = NSLock()
     private var latest = UInt64(0)
     private var running = false
+    var failStart = false
 
     init(sinceWhen: UInt64, history: [FileSystemEvent] = [], handler: @escaping ([FileSystemEvent]) -> Void) {
         self.sinceWhen = sinceWhen
@@ -21,6 +22,7 @@ private final class FakeWatcher: FileSystemWatching {
     func start() -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        guard !failStart else { return false }
         running = true
         if sinceWhen != UInt64(kFSEventStreamEventIdSinceNow) {
             handler(history + [FileSystemEvent(path: "/", flags: UInt32(kFSEventStreamEventFlagHistoryDone), eventID: sinceWhen)])
@@ -55,6 +57,7 @@ private final class FakeWatcher: FileSystemWatching {
 private final class FakeWatcherFactory {
     private let lock = NSLock()
     private var created: [FakeWatcher] = []
+    var failingAttempt: Int?
 
     var watchers: [FakeWatcher] {
         lock.lock()
@@ -65,6 +68,7 @@ private final class FakeWatcherFactory {
     func make(rootPath: String, sinceWhen: UInt64, latency: CFTimeInterval, handler: @escaping ([FileSystemEvent]) -> Void) -> FileSystemWatching {
         let watcher = FakeWatcher(sinceWhen: sinceWhen, handler: handler)
         lock.lock()
+        watcher.failStart = failingAttempt == created.count + 1
         created.append(watcher)
         lock.unlock()
         return watcher
@@ -792,7 +796,9 @@ final class RecoveryTransactionTests: XCTestCase {
                 allowScan.wait()
             }
         }
-        let controller = makeController(scanner: scanner, factory: factory)
+        let log = temporaryDirectory.appendingPathComponent("loss.jsonl")
+        let recorder = try DiagnosticsRecorder(url: log)
+        let controller = makeController(scanner: scanner, factory: factory, diagnostics: recorder)
         try controller.start()
         let group = DispatchGroup()
         group.enter()
@@ -816,10 +822,19 @@ final class RecoveryTransactionTests: XCTestCase {
         allowScan.signal()
         XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
 
-        XCTAssertEqual(controller.currentStatus().recoveryCount, 2)
+        // The superseded attempt may start but must never be installed.
+        XCTAssertEqual(lock.withLock { scanCount }, 2)
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
         XCTAssertEqual(factory.watchers.count, 3)
         XCTAssertFalse(controller.currentStatus().isRebuilding)
         controller.stop()
+        recorder.flush()
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let events = try Data(contentsOf: log).split(separator: 10).map { try decoder.decode(DiagnosticsEvent.self, from: $0) }
+        XCTAssertEqual(events.filter { $0.category == "recovery_stream_loss" }.count, 1)
+        let restart = try XCTUnwrap(events.first { $0.category == "recovery_start" && $0.details["reason"] == "recovery-buffer-uncertainty" })
+        XCTAssertEqual(restart.details["uncertaintyFlags"], String(kFSEventStreamEventFlagUserDropped))
     }
 
     func testLiveBurstKeepsScansLocalAndCursorWaitsForNewDirectory() throws {
@@ -1544,6 +1559,7 @@ final class RecoveryTransactionTests: XCTestCase {
     func testLargeLossNotificationStartsOneRecovery() throws {
         let factory = FakeWatcherFactory()
         let controller = makeController(scanner: DirectoryScanner(), factory: factory)
+        controller.recoveryPolicy = .init(quietSeconds: 0.1, firstRetry: 0.05)
         try controller.start()
         defer { controller.stop() }
         XCTAssertTrue(waitUntil { controller.currentStatus().eventQueueCaughtUp })
@@ -2180,5 +2196,327 @@ extension RecoveryTransactionTests {
         })
         XCTAssertNotNil(controller.withStore { $0.record(at: silentFile.path) })
         XCTAssertEqual(lock.withLock { scans }, 2)
+    }
+}
+
+extension RecoveryTransactionTests {
+    func testRecoveryPressureHasQuietWindowBackoffAndHardDeadline() {
+        var pressure = RecoveryPressure()
+        pressure.receive(1023, now: 0)
+        XCTAssertFalse(pressure.busy(at: 0))
+        pressure.receive(1, now: 0.5)
+        XCTAssertTrue(pressure.busy(at: 0.5))
+        pressure.invalidate(flags: 2, count: 20, now: 1)
+        pressure.deferScan(now: 1)
+        XCTAssertEqual(pressure.remaining(at: 1), 7.5)
+        for second in 2...181 {
+            pressure.receive(3000, now: Double(second))
+            pressure.invalidate(flags: 4, count: 3000, now: Double(second))
+            if second < 181 { XCTAssertGreaterThan(pressure.remaining(at: Double(second)), 0) }
+        }
+        XCTAssertEqual(pressure.remaining(at: 181), 0)
+        XCTAssertEqual(pressure.lossFlags, 6)
+        pressure.beginScan()
+        for (step, expected) in [2, 4, 8, 16, 32, 60, 60].enumerated() {
+            let now = Double(200 + step * 200)
+            pressure.invalidate(flags: 2, count: 1, now: now)
+            pressure.deferScan(now: now)
+            XCTAssertEqual(pressure.remaining(at: now), Double(expected))
+            pressure.beginScan()
+        }
+        pressure.completed()
+        pressure.deferScan(now: 2000)
+        XCTAssertEqual(pressure.remaining(at: 2000), 1)
+    }
+
+    func testStormDiscardsSupersededIndexAndAccountsOnlyFinalDirectoryDeltas() throws {
+        let root = temporaryDirectory!
+        let manager = FileManager.default
+        let old = root.appendingPathComponent("old")
+        let moved = root.appendingPathComponent("moved")
+        let transient = root.appendingPathComponent("transient")
+        try manager.createDirectory(at: old, withIntermediateDirectories: false)
+        try Data(repeating: 1, count: 8192).write(to: old.appendingPathComponent("seed"))
+        let baseline = IndexStore(rootPath: root.path, records: try DirectoryScanner().scan(root: root.path).records)
+        let before = baseline.totals
+        let factory = FakeWatcherFactory()
+        let firstFinished = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var scans = 0
+        var scanner = DirectoryScanner()
+        scanner.scanFinishedObserver = {
+            let n = lock.withLock { scans += 1; return scans }
+            if n == 1 { firstFinished.signal(); _ = release.wait(timeout: .now() + 10) }
+        }
+        let controller = makeController(scanner: scanner, factory: factory, store: baseline)
+        let activity = SpaceActivity(root: root.path)
+        controller.observeActivity(activity)
+        controller.recoveryPolicy = .init(burst: 512, quietSeconds: 0.35, firstRetry: 0.15, maximumRetry: 1, maximumWait: 15)
+        try controller.start()
+        defer { release.signal(); controller.stop() }
+        let drop = FileSystemEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagUserDropped), eventID: 10)
+        try Data(repeating: 2, count: 65_536).write(to: transient)
+        factory.watchers[0].emit([drop])
+        guard firstFinished.wait(timeout: .now() + 5) == .success else { return XCTFail("Missing first scan") }
+        let interrupted = factory.watchers[1]
+        interrupted.emit([drop])
+        XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
+        release.signal()
+        XCTAssertTrue(waitUntil { controller.currentStatus().recoveryRetryDelay != nil })
+        try manager.removeItem(at: transient)
+        try manager.moveItem(at: old, to: moved)
+        try Data(repeating: 3, count: 16384).write(to: moved.appendingPathComponent("new"))
+        let batch = (0..<1024).map {
+            FileSystemEvent(path: root.path + "/bulk-\($0)", flags: UInt32(kFSEventStreamEventFlagItemCreated),
+                            eventID: UInt64($0 + 100))
+        }
+        for turn in 0..<512 {
+            interrupted.emit(batch)
+            if turn % 8 == 0 { interrupted.emit([drop]) }
+        }
+        let waiting = controller.currentStatus()
+        XCTAssertNotNil(waiting.recoveryRetryDelay)
+        XCTAssertTrue(waiting.isRebuilding)
+        XCTAssertFalse(waiting.eventQueueCaughtUp)
+        XCTAssertEqual(waiting.processedEventID, 1)
+        XCTAssertEqual(waiting.recoveryCount, 0)
+        XCTAssertEqual(waiting.recoveryEventCount, 0)
+        XCTAssertEqual(controller.withStore { $0.totals }, before)
+        XCTAssertEqual(activity.report(directory: root.path, interval: nil).net, 0)
+        XCTAssertTrue(activity.report(directory: root.path, interval: nil).gap)
+        XCTAssertTrue(waitUntil { controller.currentStatus().eventQueueCaughtUp })
+        interrupted.emit([FileSystemEvent(path: root.path, flags: drop.flags, eventID: 999_999)])
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
+        XCTAssertEqual(lock.withLock { scans }, 2)
+        XCTAssertEqual(factory.watchers.count, 3)
+        XCTAssertEqual(controller.currentStatus().processedEventID, 1)
+        let fresh = IndexStore(rootPath: root.path, records: try DirectoryScanner().scan(root: root.path).records)
+        XCTAssertEqual(controller.withStore { $0.records }, fresh.records)
+        XCTAssertEqual(controller.withStore { $0.totals }, fresh.totals)
+        let after = fresh.totals
+        for path in Set(before.keys).union(after.keys) {
+            let delta = (after[path]?.allocatedSize ?? 0) - (before[path]?.allocatedSize ?? 0)
+            let report = activity.report(directory: path, interval: nil)
+            XCTAssertEqual(report.net, delta)
+            XCTAssertEqual(report.sources[ActivitySource.recovery.rawValue] ?? 0, delta)
+        }
+        let summary = activity.report(directory: root.path, interval: nil)
+        XCTAssertEqual(summary.children[old.path], -(before[old.path]?.allocatedSize ?? 0))
+        XCTAssertEqual(summary.children[moved.path], after[moved.path]?.allocatedSize)
+        XCTAssertNil(summary.children[transient.path])
+        XCTAssertTrue(summary.gap)
+    }
+
+    func testStormShutdownFencesRetryAndForcesRecoveryWhenReopened() throws {
+        let root = temporaryDirectory!
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: DirectoryScanner(), factory: factory)
+        controller.recoveryPolicy = .init(burst: 8, quietSeconds: 0.25, firstRetry: 0.1, maximumRetry: 1, maximumWait: 2)
+        let url = root.deletingLastPathComponent().appendingPathComponent("storm-\(UUID()).shidx")
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: SnapshotStore.deltaURL(for: url))
+        }
+        try controller.start()
+        try controller.saveSnapshot(to: url)
+        let lost = FileSystemEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagKernelDropped), eventID: 30)
+        factory.watchers[0].emit(Array(repeating: lost, count: 256))
+        XCTAssertTrue(waitUntil { controller.currentStatus().recoveryRetryDelay != nil })
+        XCTAssertEqual(factory.watchers.count, 1)
+        try Data([1, 2, 3]).write(to: root.appendingPathComponent("missing"))
+        try controller.stopForTermination()
+        Thread.sleep(forTimeInterval: 0.35)
+        XCTAssertFalse(controller.currentStatus().isWatching)
+        XCTAssertNil(controller.currentStatus().recoveryRetryDelay)
+        XCTAssertEqual(factory.watchers.count, 1)
+        let saved = try SnapshotStore().load(from: url, expectedRoot: root.path)
+        XCTAssertEqual(saved.lastEventID, 0)
+        let restarted = IndexController(rootPath: root.path, store: SnapshotStore().store(from: saved),
+                                        savedFSEventsUUID: saved.fsEventsUUID)
+        try restarted.start()
+        defer { restarted.stop() }
+        XCTAssertEqual(restarted.currentStatus().recoveryCount, 1)
+        XCTAssertNotNil(restarted.withStore { $0.record(at: root.appendingPathComponent("missing").path) })
+    }
+}
+
+extension RecoveryTransactionTests {
+    func testStormQuietWindowKeepsSingleWatcherAndReplaysChangesAfterScan() throws {
+        let root = temporaryDirectory!
+        let factory = FakeWatcherFactory()
+        let lock = NSLock()
+        var scans = 0
+        let late = root.appendingPathComponent("late")
+        var scanner = DirectoryScanner()
+        scanner.scanFinishedObserver = {
+            let first = lock.withLock { scans += 1; return scans == 1 }
+            guard first else { return }
+            do { try Data(repeating: 8, count: 8192).write(to: late) }
+            catch { XCTFail("Unable to write a late sample: \(error)") }
+            factory.watchers.last?.emit([FileSystemEvent(path: late.path,
+                flags: UInt32(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile), eventID: 100_000)])
+        }
+        let controller = makeController(scanner: scanner, factory: factory)
+        let activity = SpaceActivity(root: root.path)
+        controller.observeActivity(activity)
+        controller.recoveryPolicy = .init(burst: 100, quietSeconds: 0.35, firstRetry: 0.1, maximumRetry: 1, maximumWait: 10)
+        try controller.start()
+        defer { controller.stop() }
+        let initial = controller.withStore { $0.totals(at: root.path)?.allocatedSize ?? 0 }
+        let first = factory.watchers[0]
+        let loss = FileSystemEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagUserDropped), eventID: 2)
+        first.emit(Array(repeating: loss, count: 128))
+        XCTAssertTrue(waitUntil { controller.currentStatus().recoveryRetryDelay != nil })
+        let changes = (0..<4096).map {
+            FileSystemEvent(path: root.path + "/temporary-\($0)", flags: UInt32(kFSEventStreamEventFlagItemRemoved),
+                            eventID: UInt64($0 + 3))
+        }
+        for i in 0..<256 {
+            first.emit(changes)
+            if i % 16 == 0 {
+                first.emit([loss])
+                Thread.sleep(forTimeInterval: 0.03)
+            }
+        }
+        try Data(repeating: 9, count: 4096).write(to: root.appendingPathComponent("unreported"))
+        let status = controller.currentStatus()
+        XCTAssertTrue(status.isRebuilding)
+        XCTAssertFalse(status.eventQueueCaughtUp)
+        XCTAssertEqual(status.processedEventID, 1)
+        XCTAssertEqual(factory.watchers.count, 1)
+        XCTAssertEqual(lock.withLock { scans }, 0)
+        XCTAssertTrue(waitUntil { controller.currentStatus().eventQueueCaughtUp })
+        XCTAssertNil(controller.currentStatus().recoveryRetryDelay)
+        XCTAssertEqual(factory.watchers.count, 2)
+        XCTAssertEqual(lock.withLock { scans }, 1)
+        XCTAssertEqual(controller.currentStatus().processedEventID, 100_000)
+        let fresh = IndexStore(rootPath: root.path, records: try DirectoryScanner().scan(root: root.path).records)
+        XCTAssertEqual(controller.withStore { $0.records }, fresh.records)
+        let net = try XCTUnwrap(fresh.totals(at: root.path)).allocatedSize - initial
+        XCTAssertEqual(activity.report(directory: root.path, interval: nil).net, net)
+    }
+
+    func testRealWatcherAfterLossAndDirectoryChurnMatchesFreshScan() throws {
+        let root = temporaryDirectory!
+        let manager = FileManager.default
+        let paths = (0..<8).map { root.appendingPathComponent("group-\($0)") }
+        for path in paths {
+            try manager.createDirectory(at: path, withIntermediateDirectories: false)
+            try Data(repeating: 1, count: 4096).write(to: path.appendingPathComponent("old"))
+        }
+        let controller = IndexController(rootPath: root.path, latency: 0.04)
+        let activity = SpaceActivity(root: root.path)
+        controller.observeActivity(activity)
+        try controller.start()
+        defer { controller.stop() }
+        let before = controller.withStore { $0.totals }
+        let attempts = controller.currentStatus().recoveryCount
+        for i in 0..<512 {
+            let original = paths[i % paths.count].appendingPathComponent("file-\(i)")
+            try Data(repeating: UInt8(truncatingIfNeeded: i), count: (i % 4 + 1) * 4096).write(to: original)
+            if i % 3 == 0 { try manager.removeItem(at: original) }
+            else if i % 5 == 0 {
+                try manager.moveItem(at: original, to: paths[(i + 1) % paths.count].appendingPathComponent("moved-\(i)"))
+            }
+        }
+        for path in paths { try manager.removeItem(at: path.appendingPathComponent("old")) }
+        // Only the loss marker is injected. All metadata, normal callbacks
+        // and subsequent registration come from the temporary filesystem.
+        controller.process([FileSystemEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagUserDropped),
+                                             eventID: FSEventsWatcher.currentEventID())])
+        let sentinel = paths[0].appendingPathComponent("after-recovery")
+        try Data(repeating: 4, count: 20480).write(to: sentinel)
+        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: sentinel.path) != nil } &&
+            controller.currentStatus().eventQueueCaughtUp })
+        XCTAssertEqual(controller.currentStatus().recoveryCount, attempts + 1)
+        let fresh = IndexStore(rootPath: root.path, records: try DirectoryScanner().scan(root: root.path).records)
+        let after = fresh.totals
+        let actual = controller.withStore { $0.records }
+        let reference = fresh.records
+        if let path = Set(actual.keys).union(reference.keys).first(where: { actual[$0] != reference[$0] }) {
+            XCTAssertEqual(actual[path], reference[path])
+        }
+        XCTAssertEqual(controller.withStore { $0.totals }, after)
+        for path in Set(before.keys).union(after.keys) {
+            let expected = (after[path]?.allocatedSize ?? 0) - (before[path]?.allocatedSize ?? 0)
+            let report = activity.report(directory: path, interval: nil)
+            XCTAssertEqual(report.net, expected)
+            XCTAssertTrue(report.gap)
+        }
+    }
+}
+
+extension RecoveryTransactionTests {
+    func testStormRegistrationFailureRetriesWithoutAnotherEvent() throws {
+        let factory = FakeWatcherFactory()
+        factory.failingAttempt = 2
+        let controller = makeController(scanner: DirectoryScanner(), factory: factory)
+        controller.recoveryPolicy = .init(burst: 4, quietSeconds: 0.1, firstRetry: 0.05)
+        try controller.start()
+        defer { controller.stop() }
+        let file = temporaryDirectory.appendingPathComponent("undelivered")
+        try Data([42]).write(to: file)
+        let loss = FileSystemEvent(path: temporaryDirectory.path, flags: UInt32(kFSEventStreamEventFlagUserDropped), eventID: 2)
+        factory.watchers[0].emit(Array(repeating: loss, count: 5))
+        XCTAssertTrue(waitUntil { factory.watchers.count == 3 && controller.currentStatus().eventQueueCaughtUp })
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
+        XCTAssertNotNil(controller.withStore { $0.record(at: file.path) })
+    }
+
+    func testStormShutdownDuringCalibrationFencesCursor() throws {
+        let root = temporaryDirectory!
+        let factory = FakeWatcherFactory()
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        var scanner = DirectoryScanner()
+        scanner.scanStartedObserver = {
+            started.signal()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+        }
+        let controller = makeController(scanner: scanner, factory: factory)
+        let url = root.deletingLastPathComponent().appendingPathComponent("storm-\(UUID()).shidx")
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: SnapshotStore.deltaURL(for: url))
+        }
+        try controller.start()
+        try controller.saveSnapshot(to: url)
+        let transfer = UncheckedTransfer(controller)
+        DispatchQueue.global().async {
+            XCTAssertEqual(try? transfer.value.rebuild(), false)
+            finished.signal()
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+        factory.watchers[0].emit([FileSystemEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagUserDropped), eventID: 2)])
+        XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
+        try controller.stopForTermination()
+        release.signal()
+        XCTAssertEqual(finished.wait(timeout: .now() + 5), .success)
+        let saved = try SnapshotStore().load(from: url, expectedRoot: root.path)
+        XCTAssertEqual(saved.lastEventID, 0)
+    }
+}
+
+extension RecoveryTransactionTests {
+    func testStormScanFailureRetriesAfterRootReturnsWithoutAnotherHint() throws {
+        let root = temporaryDirectory!
+        let manager = FileManager.default
+        let factory = FakeWatcherFactory()
+        let controller = makeController(scanner: DirectoryScanner(), factory: factory)
+        controller.recoveryPolicy = .init(firstRetry: 0.3)
+        try controller.start()
+        defer { controller.stop() }
+        try manager.removeItem(at: root)
+        factory.watchers[0].emit([FileSystemEvent(path: root.path, flags: UInt32(kFSEventStreamEventFlagRootChanged), eventID: 3)])
+        XCTAssertTrue(waitUntil { controller.currentStatus().recoveryRetryDelay != nil })
+        XCTAssertFalse(controller.currentStatus().eventQueueCaughtUp)
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 0)
+        try manager.createDirectory(at: root, withIntermediateDirectories: false)
+        let newFile = root.appendingPathComponent("new")
+        try Data([42]).write(to: newFile)
+        XCTAssertTrue(waitUntil { controller.currentStatus().eventQueueCaughtUp })
+        XCTAssertEqual(controller.currentStatus().recoveryCount, 1)
+        XCTAssertNotNil(controller.withStore { $0.record(at: newFile.path) })
     }
 }

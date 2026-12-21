@@ -175,6 +175,7 @@
 "按路径 · %lld 个路径未覆盖" = "By path · Uncovered: %lld";
 "按路径汇总" = "Totals by path";
 "正在重新扫描" = "Rescanning";
+"等待文件事件平稳后恢复" = "Waiting for file activity to settle";
 "补扫中 · %lld 个路径未覆盖" = "Catching Up · Uncovered: %lld";
 "正在补齐变化" = "Catching Up";
 "正在核对启动历史" = "Verifying Startup History";
@@ -435,6 +436,7 @@
 "目录历史已记录" = "Recorded in directory history";
 "卷与目录变化差额（估算）" = "Estimated volume–directory change gap";
 "卷和目录的计量口径不同。差额可能包括未覆盖路径、共享块和文件系统开销。" = "Volume and directory figures use different accounting. The gap can include unindexed paths, shared blocks, and file system overhead.";
+"此读数仅保留磁盘总量" = "Only disk totals are available for this sample.";
 "卷历史未覆盖完整区间" = "Volume history covers part of the interval";
 "卷占用与变化" = "Volume usage and changes";
 "磁盘可用空间" = "Disk free space";
@@ -652,7 +654,7 @@
 "沿时间轴向左或向右拖动，再点一次取消框选。" = "Drag left or right along the timeline. Click again to cancel selection mode.";
 "重新框选时段" = "Select a New Range";
 "已关闭" = "Off";
-"开启后沿时间轴拖动选择时段。关闭后点按趋势图查看当时的目录占用。" = "Turn on Select Range and drag along the timeline. Turn it off and click the chart to inspect historical folder usage.";
+"开启后沿时间轴拖动选择时段。关闭后点按查看当时的占用，拖动平移图表。" = "Turn on Select Range and drag along the timeline. Turn it off to inspect usage with a click or drag to pan.";
 "选择时间 %@ 至 %@" = "Selected %@ to %@";
 "按保留记录统计 %@ 至 %@" = "Available records cover %@ to %@";
 "历史估算" = "Historical Estimate";

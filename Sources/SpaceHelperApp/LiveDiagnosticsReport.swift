@@ -42,6 +42,7 @@ enum LiveDiagnosticsReport {
         let pendingEvents: Int
         let deferredEvents: Int
         let recoveryEvents: Int
+        let recoveryRetryDelay: TimeInterval?
         let deepQueue: Int
         let activeDeepMilliseconds: Double
         let activeDeepKnownRecords: Int
@@ -62,6 +63,7 @@ enum LiveDiagnosticsReport {
             pendingEvents = status.pendingEventCount
             deferredEvents = status.deferredEventCount
             recoveryEvents = status.recoveryEventCount
+            recoveryRetryDelay = status.recoveryRetryDelay
             deepQueue = status.queuedDeepScanCount
             activeDeepMilliseconds = status.activeDeepScanElapsedMilliseconds
             activeDeepKnownRecords = status.activeDeepScanKnownRecordCount
@@ -120,6 +122,7 @@ enum LiveDiagnosticsReport {
         if model.isStopping { return "stopping" }
         if !model.isMonitoring { return "stopped" }
         guard let status else { return "starting" }
+        if status.recoveryRetryDelay != nil { return "waitingForRecovery" }
         if status.isRebuilding { return "rebuilding" }
         if status.eventQueueCaughtUp { return "caughtUp" }
         if let history = status.startupHistory, history.verifiedUptime == nil {

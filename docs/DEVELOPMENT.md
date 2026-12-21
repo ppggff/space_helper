@@ -237,6 +237,61 @@ open "build/Space Helper.app"
 
 ## 代码结构
 
+### 目录与时间线查询
+
+- 窗口和后台 Indexer 通过 `DirectoryRows.read` 读取目录增量、完整列表或搜索结果。调用方负责校验当前会话、补充统计和请求生命周期。无效的目录令牌会触发完整读取，取消读取不会发布半页数据。
+- `DirectoryQueries` 负责本地及后台的趋势、历史目录、快速变化和树形变化查询。`TimelineQuery` 在首次挂起前固定监控位置、卷和筛选条件，组合多个面板需要的结果。监控重启和清空历史都会替换快照缓存。新版仪表盘通过 `supportsHistoricalRapid` 检查后台是否支持按快照查询快速变化。
+- 点选查询估算对应时间桶开始时的占用，变化量取该桶。框选统计完整保留的左闭右开区间，占用回推到区间终点。图表标记使用实际可统计的边界。悬停和点击共用相邻观测查找，超过 6 个界面点或跨越中断时不吸附。绘制时合并的变化量与提示中的原观测变化量分别保留。
+- 历史列表和树形变化使用同一个 `analysisID`。直属目录占用与时间线一起读取，深层目录只补读选中记录涉及的目录，分批校验索引修订号。无法确认的值显示为未知。历史可保留已删除目录的变化，实时定位依赖仍存于索引中的目录。
+- `RapidBranch` 共用智能合并、定位深度和剩余变化的计算。先扣除单列子树，再筛选方向。快速变化和树形变化按绝对值排序，普通目录的变化列按带符号数值排序。
+
+用 `swift test -c release --filter DirectoryQueryTests` 核对查询规则，使用 `.build/release/space-helper-app --self-test` 的 `DIRECTORY_QUERIES` 检查本地查询、传输编码、快照隔离和结果排序。
+
+### 图表交互与联动
+
+文件和磁盘趋势共用 `TrendInspection`、`TrendChartFrame`、`TrendPlotArea` 和 `TrendPlotInteraction`。两图独立绘制阶梯线与连续曲线。时间窗口、框选模式和选择由仪表盘持有，点选或框选会固定时间窗口。拖动平移和缩放只改变窗口。切换图表和历史目录保留选择，回到实时、切换监控位置或统计周期时清除选择。框选模式下横向拖动至少 5 点才提交，左右两个方向都可用。
+
+`TimelineRequest` 保存发起选择的图表类型。文件图以可统计的完整时间桶联动磁盘报告，磁盘图保留原始采样时刻，文件统计按自身保留精度查询。磁盘图始终从完整窗口取曲线，摘要、卷列表和容量分布使用选中结果。最近约一小时保留完整采样，长期记录沿用原有分钟格式。仅有磁盘总量的历史峰谷不补造分卷明细。新结果就绪前保留上一份已提交的展示并显示加载状态，取消或过期的请求不能覆盖更新的选择。
+
+```sh
+.build/release/space-helper-app --check-chart-interaction
+.build/release/space-helper-app --self-test
+.build/release/space-helper-app --check-settings-layout
+```
+
+第一项在透明的 AppKit 测试窗口内派发鼠标事件，不移动系统指针。第二项中的 `TREND_LINKAGE` 检查时间边界、指标、目录分布、树形查询、下钻和过期结果。`VOLUME_HISTORY` 检查近期读数、重启恢复的峰值和缺口。第三项覆盖标注、纵轴及界面缩放。真实触控板捏合和自然滚动仍需单独验收。
+
+### 监控会话和写入交接
+
+`SpaceHelperEngine.MonitoringSession` 持有一个可写位置的控制器、活动记录和同一代历史写入器。应用内监控和后台 Indexer 都经由 `IndexViewModel` 驱动会话。后台继续使用该模型处理设置、校准调度和界面查询，连接服务的前台客户端只发请求。独立服务 `MonitoringEngine` 复用会话，继续使用自身的文件锁、存储位置和维护周期。共享事件流订阅仍然从当前时刻开始，需要首次扫描。
+
+1. `MonitoringFiles` 统一快照、增量、活动历史、旧历史和校准文件的命名。只用于扫描的排除项不参与历史范围比对。打开已有数据时核对文件系统卷、事件日志、检查点身份及历史锚点。旧样本按原规则迁移，损坏的清单保留原件并另写恢复记录。
+2. 打开与注册监听分开。取消打开不会启动监听，启动中止时通过控制器终止标记阻止迟到的注册。每个位置只允许启动一次，重新监控会创建新会话。每个宿主最多并行启动两个位置。
+3. 调整保留天数时继续使用原写入器，清空历史使之前排队的保存失效。关闭时拒绝新保存，等待已开始的历史写入，停止事件流并完成索引检查点，最后保存历史和校准记录。重复关闭不会重复保存。后台替换位置前等待旧启动任务退出。
+4. 暂停时保存停止时间及短时历史，`readStopped` 只读加载，不注册事件流。客户端退出时由前台连接策略决定后台是否继续工作。
+
+```sh
+swift test -c release --filter 'MonitoringSessionTests|testRepeatedUncertaintyDuringRecovery'
+SPACE_HELPER_INDEXER_ONLY=1 swift build -c release --product space-helper-indexer
+```
+
+`--self-test` 中的 `MONITOR_HANDOFF` 验证启动取消、后台模式退出、前台接手和暂停期间退出。可用 `SPACE_HELPER_SESSION_COPY` 指向隔离的旧版 `.shidx` 副本，旁边放置同名增量及配套历史清单、尾部和分块目录，运行 `MonitoringSessionTests.testExistingCheckpointIsReadableWithoutSubscribing`。该用例不启动监听。未设置变量时使用旧控制器接口生成临时检查点。
+
+### FSEvents 丢事件恢复
+
+- `event_overflow` 记录应用队列达到容量时的压缩或分批处理。只有系统报告丢事件、事件 ID 回绕或监控根变化等覆盖不确定信号才走这条恢复路径。正常高吞吐不会单独触发全扫。
+- 低负载下首次丢失立即恢复。一秒计数窗口达到 1024 条时，丢失后先保留监听，等待高峰过去 8 秒。扫描中再次丢失会取消扫描和比较，丢弃尚未安装的结果。共用一个重试计时器，按 1 到 60 秒指数退避，单轮最多等 180 秒再尝试。重新注册失败或丢失后的扫描报错也会退避重试。
+- 等待期间只统计后续通知。下一次尝试先获取游标、注册新监听，再扫描并重放新流的缓冲。旧流迟到的通知按代次丢弃。等待超时只允许重试，不能据此确认追平。恢复前停止或主动保存会把快照游标置零，下次启动沿用原有的完整恢复流程。
+- `recovery_stream_loss` 标记扫描期间再次丢失，`recovery_deferred` 记录等待时长和系统标志，`recovery_start` 标记真正开始扫描。只有安装的结果计入恢复次数及目录净变化。历史保留缺口，无法还原期间每笔操作的时间。
+
+以下测试在临时目录运行。真实文件测试使用系统监听并注入丢失标志，批量通知测试使用可控的监听替身。
+
+```sh
+swift test -c release --filter 'testStorm|testRealWatcherAfterLoss|testRecoveryPressure|testRepeatedUncertainty'
+```
+
+### 项目文件
+
 ```text
 Package.swift
 Sources/
@@ -254,6 +309,11 @@ Sources/
     IndexController.swift       # 事件合并、当前状态对账、恢复扫描
     Diagnostics.swift           # 可选的无路径 JSONL 诊断事件
     SnapshotStore.swift         # 二进制压实、原子保存、mapped 加载
+    ChangeHistoryStore.swift    # 历史的原子保存、串行写入和加载
+  SpaceHelperEngine/
+    MonitoringSession.swift     # 可写会话、停止状态读取、写入交接
+    MonitoringEngine.swift      # 独立监控服务的锁、维护和校准
+    CalibrationJournal.swift    # 全局水位线、稀疏局部状态和自适应计划
   space-helper/
     main.swift                  # 验证 CLI
   SpaceHelperApp/
@@ -262,8 +322,6 @@ Sources/
     ContentView.swift           # 紧凑主窗口与窗口尺寸限制
     DashboardComponents.swift   # 指标、树图、趋势和目录变化表
     ChangeTracker.swift         # 有界采样、稀疏子项变化与时间范围计算
-    ChangeHistoryStore.swift    # 独立历史的原子保存、串行写入和加载
-    CalibrationJournal.swift    # 全局水位线、稀疏局部状态和自适应计划
     MonitoringCatalog.swift     # 多位置配置、并行模型、独立数据和设置持久化
     SettingsView.swift          # 位置、跳过规则、通用和性能设置
     StatusItemController.swift  # NSStatusItem 与 NSPopover 控制
