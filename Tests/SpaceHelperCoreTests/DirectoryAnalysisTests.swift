@@ -292,6 +292,46 @@ final class DirectoryAnalysisTests: XCTestCase {
         XCTAssertEqual(migrated.timeline?.limited, true)
     }
 
+    func testVerifiedRestartLetsAnEarlierPointSubtractReplayWithoutGuessingInsideTheGap() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let original = SpaceActivity(root: "/r", now: start)
+        original.record(["/r/changed/before": 10], source: .live, now: start + 5)
+        let checkpoint = original.archive(scope: [], eventID: 1, records: 3, allocated: 210, now: start + 60)
+        let resumed = SpaceActivity(root: "/r", now: start + 120)
+        XCTAssertEqual(resumed.restore(checkpoint, scope: [], eventID: 1, records: 3, allocated: 210), .exact)
+        resumed.record(["/r/changed/offline": 25], source: .replay, now: start + 123)
+        resumed.record(["/r/calibrated/file": 50], source: .calibration, now: start + 124)
+        let sizes: [String: Int64] = ["/r": 285, "/r/changed": 135, "/r/calibrated": 150]
+        func distribution(at date: Date) throws -> HistoricalDirectoryPage {
+            try resumed.timelineHistory(from: date, through: nil, now: start + 128)
+                .distribution(directory: "/r", sizes: sizes, indexIssues: [])
+        }
+        XCTAssertTrue(try distribution(at: start + 30).estimateInterrupted == true)
+        resumed.caughtUp(now: start + 126)
+        XCTAssertTrue(resumed.verifyRestartReplay(now: start + 126))
+
+        let earlier = try distribution(at: start + 30)
+        XCTAssertNil(earlier.estimateInterrupted)
+        XCTAssertEqual(earlier.children.first { $0.path == "/r/changed" }?.estimatedBytes, 100)
+        XCTAssertNil(earlier.children.first { $0.path == "/r/calibrated" }?.estimatedBytes)
+        XCTAssertTrue(try distribution(at: start + 90).estimateInterrupted == true)
+        XCTAssertTrue(try distribution(at: start + 123).estimateInterrupted == true)
+        XCTAssertNil(try distribution(at: start + 127).estimateInterrupted)
+        let persisted = resumed.archive(scope: [], eventID: 2, records: 4, allocated: 285, now: start + 128, stopped: true)
+        let decoded = try JSONDecoder().decode(ActivityArchive.self, from: JSONEncoder().encode(persisted))
+        XCTAssertEqual(decoded.gaps.last?.replayVerifiedAt, start + 126)
+        let reopened = SpaceActivity(root: "/r", now: start + 128, stopped: true)
+        XCTAssertEqual(reopened.restore(decoded, scope: [], eventID: 2, records: 4, allocated: 285, stopped: true), .exact)
+        let reopenedPoint = reopened.timelineHistory(from: start + 30, through: nil, now: start + 128)
+        XCTAssertNil(try reopenedPoint.distribution(directory: "/r", sizes: sizes, indexIssues: []).estimateInterrupted)
+
+        let damaged = SpaceActivity(root: "/r", now: start + 120)
+        damaged.restore(checkpoint, scope: [], eventID: 1, records: 3, allocated: 210)
+        damaged.markHistoryUnavailable(since: start + 60)
+        damaged.caughtUp(now: start + 126)
+        XCTAssertFalse(damaged.verifyRestartReplay(now: start + 126))
+    }
+
     func testSummarizedCoverageKeepsRecordedChangesAndEstimatesForOtherDirectories() throws {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let history = SpaceActivity(root: "/r", now: start)

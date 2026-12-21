@@ -338,6 +338,9 @@ public struct ActivityBucket: Codable, Sendable {
 struct MonitoringGap: Codable, Sendable {
     var start: Date
     var end: Date
+    // Older readers still see the original interruption. Only a verified
+    // replay can join its endpoints for allocation rollback.
+    var replayVerifiedAt: Date?
 }
 
 private struct StoppedActivity: Codable, Sendable {
@@ -775,6 +778,7 @@ public final class SpaceActivity: @unchecked Sendable {
     private var durableBase: UUID?
     private var startupOverlap: [String: Int64] = [:]
     private var uncertainRecoveryStart: Date?
+    private var pendingRestartGap: MonitoringGap?
 
     func markIndexFreeze(savedAt: Date? = nil, fallbackDate: Date? = nil, eventID: UInt64, records: Int,
                          allocated: Int64, checkpointID: UUID? = nil, alternate: (Date, UUID)? = nil) {
@@ -827,6 +831,7 @@ public final class SpaceActivity: @unchecked Sendable {
         lock.withLock {
             let start = since ?? started.addingTimeInterval(-Double(retentionDays * 86400))
             uncertainRecoveryStart = min(start, uncertainRecoveryStart ?? start)
+            pendingRestartGap = nil
             revision &+= 1
         }
     }
@@ -953,6 +958,7 @@ public final class SpaceActivity: @unchecked Sendable {
             minutes = archive.minutes
             archivedStartMinute = minutes[Int(started.timeIntervalSince1970) / 60]
             gaps = archive.gaps
+            pendingRestartGap = nil
             unavailable = archive.unavailable
             if archive.saved < started {
                 gaps.append(MonitoringGap(start: archive.saved, end: started))
@@ -999,6 +1005,10 @@ public final class SpaceActivity: @unchecked Sendable {
                 hasShortHistory = true
             }
             if skipStartupCorrections { return .unverified }
+            if !stopped, records > 0, sameJournalScope, exact || anchor != nil,
+               archive.saved < started {
+                pendingRestartGap = MonitoringGap(start: archive.saved, end: started)
+            }
             if anchor != nil { return .anchored }
             return exact ? .exact : .indexAhead
         }
@@ -1039,12 +1049,28 @@ public final class SpaceActivity: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    func verifyRestartReplay(now: Date = Date()) -> Bool {
+        lock.withLock {
+            guard let pendingRestartGap, uncertainRecoveryStart == nil, !skipStartupCorrections,
+                  startupOverlap.isEmpty, now >= pendingRestartGap.end,
+                  let index = gaps.lastIndex(where: {
+                      $0.start == pendingRestartGap.start && $0.end == pendingRestartGap.end
+                  }) else { return false }
+            gaps[index].replayVerifiedAt = now
+            self.pendingRestartGap = nil
+            revision &+= 1
+            return true
+        }
+    }
+
     public func clear(now: Date = Date()) {
         lock.withLock {
             restrictedBaselines.removeAll()
             startupOverlap.removeAll()
             anchors.removeAll()
             uncertainRecoveryStart = nil
+            pendingRestartGap = nil
             lastSecond = Int.min
             skipStartupCorrections = false
             revision &+= 1
@@ -1384,18 +1410,34 @@ public final class SpaceActivity: @unchecked Sendable {
 
             var buckets = [ActivityBucket]()
             var opaqueBuckets = Set<ObjectIdentifier>()
+            var bridgedReplayBuckets = Set<ObjectIdentifier>()
+            let selectedStart = Date(timeIntervalSince1970: Double(lower))
+            let replayWindows = isPoint ? gaps.compactMap { gap -> Range<TimeInterval>? in
+                guard let verified = gap.replayVerifiedAt, gap.end < verified,
+                      selectedStart <= gap.start, from <= gap.start else { return nil }
+                return gap.end.timeIntervalSince1970..<verified.timeIntervalSince1970
+            } : []
             var missingSlice = false
             var coveredFrom: Int?
             var coveredThrough: Int?
             func add(_ start: Int, _ end: Int, _ bucket: ActivityBucket?) {
                 coveredFrom = coveredFrom ?? start
                 coveredThrough = end
-                if let bucket { buckets.append(bucket) }
+                if let bucket {
+                    buckets.append(bucket)
+                    // Do not bless .replay from a coarse bucket that can also
+                    // contain observations outside the verified startup.
+                    if replayWindows.contains(where: { Double(start) >= $0.lowerBound && Double(end) <= $0.upperBound }) {
+                        bridgedReplayBuckets.insert(ObjectIdentifier(bucket.version))
+                    }
+                }
             }
             for hour in (lower / 3600)...((upper - 1) / 3600) {
                 if Task.isCancelled { return empty }
                 let start = hour * 3600, end = start + 3600
-                if start >= lower && (end <= upper || isPoint) {
+                let containsVerifiedReplay = replayWindows.contains { Double(start) < $0.upperBound && Double(end) > $0.lowerBound }
+                let canSplitHour = !hasCoarseOnlyTotals(hour) && (edges[hour] != nil || start / 60 >= recentMinute)
+                if start >= lower && (end <= upper || isPoint) && !(containsVerifiedReplay && canSplitHour) {
                     if let whole = hours[hour], whole.limited, invalidated.contains(hour) || whole.hasOpaqueTimelineTotals {
                         opaqueBuckets.insert(ObjectIdentifier(whole.version))
                     }
@@ -1413,7 +1455,11 @@ public final class SpaceActivity: @unchecked Sendable {
                 for minute in (sliceStart / 60)...((sliceEnd - 1) / 60) {
                     let begin = minute * 60, finish = begin + 60
                     let live = minute >= recentMinute
-                    if begin >= sliceStart && (finish <= sliceEnd || isPoint) && (live || edge != nil) {
+                    let replayEdge = begin >= secondStart && replayWindows.contains {
+                        Double(begin) < $0.upperBound && Double(finish) > $0.lowerBound
+                            && (Double(begin) < $0.lowerBound || Double(finish) > $0.upperBound)
+                    }
+                    if begin >= sliceStart && (finish <= sliceEnd || isPoint) && (live || edge != nil) && !replayEdge {
                         let bucket = live ? minutes[minute] : edge?[minute]
                         add(begin, min(finish, sliceEnd), bucket)
                     } else {
@@ -1435,6 +1481,14 @@ public final class SpaceActivity: @unchecked Sendable {
             let startDate = Date(timeIntervalSince1970: Double(start))
             let endDate = isPoint ? now : Date(timeIntervalSince1970: Double(end))
             let interrupted = gaps.contains { $0.start < endDate && $0.end > startDate }
+            let rollbackInterrupted = isPoint && gaps.contains { gap in
+                guard let verified = gap.replayVerifiedAt, verified >= gap.end else {
+                    return gap.start < endDate && gap.end > startDate
+                }
+                // A raw click inside the restart can round to a bucket before
+                // the checkpoint. It still cannot identify a point in the gap.
+                return (gap.start < from && from < verified) || (gap.start < startDate && startDate < verified)
+            }
             let finalHour = (end - 1) / 3600
             let activeIssues = issuesSince.map { $0 <= finalHour } == true ? issues : []
             var coverage = activeIssues
@@ -1449,7 +1503,9 @@ public final class SpaceActivity: @unchecked Sendable {
             return TimelineHistory(from: start, through: isPoint ? last : end, buckets: buckets,
                                    gap: interrupted || missingSlice, unavailable: coverage, root: root,
                                    pointResolution: pointResolution, opaqueBuckets: opaqueBuckets,
-                                   coverageSummarized: coverageSummarized)
+                                   coverageSummarized: coverageSummarized,
+                                   rollbackInterrupted: isPoint ? rollbackInterrupted || missingSlice : nil,
+                                   bridgedReplayBuckets: bridgedReplayBuckets)
         }
     }
 

@@ -538,6 +538,19 @@ final class RecoveryTransactionTests: XCTestCase {
             })
         let checkpoint = excluded.appendingPathComponent("index.shidx")
         try controller.saveSnapshot(to: checkpoint)
+        let now = Date()
+        let checkpointDate = now - 80
+        let previousActivity = SpaceActivity(root: root, now: now - 200)
+        let allocated = store.totals(at: root)?.allocatedSize ?? 0
+        let archive = previousActivity.archive(scope: [], eventID: 1, records: store.recordCount,
+                                               allocated: allocated, now: checkpointDate)
+        let activity = SpaceActivity(root: root, now: now)
+        XCTAssertEqual(activity.restore(archive, scope: [], eventID: 1, records: store.recordCount,
+                                        allocated: allocated), .exact)
+        controller.observeActivity(activity)
+        func earlierPointIsBlocked() -> Bool? {
+            activity.timelineHistory(from: checkpointDate - 10, through: nil, now: Date()).rollbackInterrupted
+        }
         try controller.start()
         defer { controller.stop() }
         factory.watchers[0].emit([FileSystemEvent(path: live.path, flags: UInt32(kFSEventStreamEventFlagItemCreated), eventID: 40)])
@@ -555,8 +568,11 @@ final class RecoveryTransactionTests: XCTestCase {
         XCTAssertEqual(waiting.startupHistory?.archivedEventID, 20)
         XCTAssertNil(waiting.startupHistory?.archiveReadyUptime)
         XCTAssertNil(waiting.startupHistory?.verifiedUptime)
+        XCTAssertEqual(earlierPointIsBlocked(), true)
         lock.withLock { archiveCursor = 100 }
-        XCTAssertTrue(waitUntil { controller.withStore { $0.record(at: offline.path) != nil && $0.lastEventID == 45 } })
+        XCTAssertTrue(waitUntil {
+            controller.withStore { $0.record(at: offline.path) != nil && $0.lastEventID == 45 } && earlierPointIsBlocked() == false
+        })
         try controller.flushCheckpoint()
         let caughtUp = controller.currentStatus()
         XCTAssertTrue(caughtUp.eventQueueCaughtUp)

@@ -145,6 +145,7 @@ public final class IndexController: @unchecked Sendable {
     private var activityResumeFence: UInt64 = 0
     private var activityDeepSources: [String: ActivitySource] = [:]
     private var awaitingHistory = false
+    private var startupReplayCanBridge = false
     private let makeWatcher: WatcherFactory
     private var browsedDirectory: BrowsedDirectoryWatcher?
     private var watcher: FileSystemWatching?
@@ -436,6 +437,7 @@ public final class IndexController: @unchecked Sendable {
                 let ownsBatch = store.beginActivityBatch(source: .replay)
                 defer { finishObservedBatch(ownsBatch) }
                 try startWatcherLocked(sinceWhen: store.lastEventID)
+                startupReplayCanBridge = true
                 let unexcluded = store.coverage.excludedPaths.subtracting(scanner.excludedPaths)
                 var retry = store.coverage.retryPaths.filter { path, code in
                     guard !scanner.isExcluded(path) else { return false }
@@ -460,6 +462,7 @@ public final class IndexController: @unchecked Sendable {
                             scheduleDeepWork()
                         }
                     } catch {
+                        if !isCoverageDenial(error, under: store.rootPath) { startupReplayCanBridge = false }
                         recordFailure(error, under: store.rootPath)
                     }
                 }
@@ -879,7 +882,13 @@ public final class IndexController: @unchecked Sendable {
                     return true
                 }
             }
-            guard !events.isEmpty else { return }
+            if events.contains(where: { $0.uncertaintyFlags != 0 }) {
+                self.startupReplayCanBridge = false
+            }
+            guard !events.isEmpty else {
+                self.verifyStartupReplayIfReady()
+                return
+            }
             let batch = self.prepareEvents(events, countForDiagnostics: received != nil)
             if let received, let indexStarted, let observedPath, batch.events.contains(where: { event in
                 event.uncertaintyFlags == 0 && event.flags & Self.historyDoneFlag == 0
@@ -954,6 +963,7 @@ public final class IndexController: @unchecked Sendable {
             return
         }
         let pruned = pendingEvents.didPrune || pendingEvents.slicingRemovals
+        if pruned { startupReplayCanBridge = false }
         let batch = pendingEvents.drainLive()
         beginPendingMinuteSlice()
         processLocked(batch.events, filteredThrough: batch.filteredThrough, earlierSliceFailed: batch.earlierSliceFailed,
@@ -965,6 +975,7 @@ public final class IndexController: @unchecked Sendable {
                 self.processPendingLocked()
             }
         }
+        verifyStartupReplayIfReady()
         scheduleSaveLocked()
     }
 
@@ -1538,6 +1549,7 @@ public final class IndexController: @unchecked Sendable {
         let generation = streamGeneration
         resetHistoryTail()
         startupHistory = nil
+        startupReplayCanBridge = false
         if sinceWhen != UInt64(kFSEventStreamEventIdSinceNow), let archivedEventClock {
             let archived = archivedEventClock()
             let startCursor = max(sinceWhen, archived)
@@ -1938,11 +1950,26 @@ public final class IndexController: @unchecked Sendable {
         if owner, status.eventQueueCaughtUp, !awaitingHistory, !deepWorkInProgress, deepWorkQueue.isEmpty,
            deferredEvents.isEmpty, pendingEvents.isEmpty {
             store.activity?.caughtUp()
+            verifyStartupReplayIfReady()
+        }
+    }
+
+    private func verifyStartupReplayIfReady() {
+        guard startupReplayCanBridge, !awaitingHistory, historyTailCursor == nil,
+              status.eventQueueCaughtUp, !hasUnsettledEventWork,
+              store.lastEventID > 0,
+              store.lastEventID >= (startupHistory?.requiredEventID ?? 0) else { return }
+        startupReplayCanBridge = false
+        if store.activity?.verifyRestartReplay() == true {
+            var event = DiagnosticsEvent(category: "history_replay_bridge")
+            event.eventID = store.lastEventID
+            diagnostics?.record(event)
         }
     }
 
     @discardableResult
     private func finishEventCursorLocked(through received: UInt64, processingFailed: Bool = false) -> Bool {
+        if processingFailed { startupReplayCanBridge = false }
         let hasFollowup = deepWorkInProgress || !deepWorkQueue.isEmpty || !deferredEvents.isEmpty || !pendingEvents.isEmpty
         if received > 0, !awaitingHistory, !processingFailed, !hasFollowup {
             store.setLastEventID(latestReceivedEventID)
@@ -1971,8 +1998,9 @@ public final class IndexController: @unchecked Sendable {
     ) {
         latestReceivedEventID = max(latestReceivedEventID, filteredThrough)
         guard !events.isEmpty else {
-            if filteredThrough > 0, finishEventCursorLocked(through: filteredThrough) {
+            if filteredThrough > 0, finishEventCursorLocked(through: filteredThrough, processingFailed: earlierSliceFailed) {
                 store.activity?.caughtUp()
+                verifyStartupReplayIfReady()
                 scheduleSaveLocked()
             }
             return
@@ -2753,6 +2781,7 @@ public final class IndexController: @unchecked Sendable {
         deepWorkJournal = nil
         let tracked = minuteWork?.complete(path) == true
         if case ScanError.cancelled = error {
+            startupReplayCanBridge = false
             if tracked, let work = minuteWork, !ReconciliationPlanner.covers(path, roots: work.roots) {
                 recordMinuteFailure(error, under: path, stage: "deep_reconcile", source: activityDeepSources[path],
                                     cursor: nil, tracked: true)
@@ -2773,6 +2802,7 @@ public final class IndexController: @unchecked Sendable {
                 let identity = (try? scanner.metadata(at: path))?.identity
                 permissionRetries[path] = PermissionRetry(ready: .now() + permissionRetryDelay, identity: identity)
             } else {
+                startupReplayCanBridge = false
                 status.isCaughtUp = false
                 status.eventQueueCaughtUp = false
                 scheduleSaveLocked()
@@ -2785,6 +2815,7 @@ public final class IndexController: @unchecked Sendable {
             status.eventQueueCaughtUp = !awaitingHistory
             status.isCaughtUp = status.eventQueueCaughtUp && !status.hasIncompleteSubtrees
         }
+        verifyStartupReplayIfReady()
         scheduleSaveLocked()
         scheduleDeepWork()
     }
