@@ -361,7 +361,39 @@ extension DynamicAggregateTests {
         }
     }
 
+    func testRegistrationCheckRepairsMissingFirstHintWithoutPolling() throws {
+        try fixture { base, reader in
+            let dir = base.appendingPathComponent("input")
+            let file = dir.appendingPathComponent("mutable")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            try Data(count: 4096).write(to: file)
+            let root = try key(dir)
+            let owner = DispatchQueue(label: "test.registration")
+            try owner.sync {
+                reader.start(on: owner)
+                defer { reader.stop() }
+                let first = try read(reader, root)
+                try Data(repeating: 3, count: 32768).write(to: file)
+                // The serial owner cannot consume any real callbacks here.
+                XCTAssertEqual(try read(reader, root).bytes, first.bytes)
+                reader.verifyRegistration()
+                XCTAssertEqual(reader.fullMeasurements, 1)
+                checkFullWalk(try read(reader, root), root)
+                checkFullWalk(try read(reader, root), root)
+                XCTAssertEqual(reader.fullMeasurements, 2)
+            }
+        }
+    }
+
     func testRealFileEventUpdatesWithoutWaitingForExpiry() throws {
+        try verifyRealUpdate(immediate: true)
+    }
+
+    func testRealFileEventAfterRegistrationCheck() throws {
+        try verifyRealUpdate(immediate: false)
+    }
+
+    private func verifyRealUpdate(immediate: Bool) throws {
         try fixture { base, reader in
             let dir = base.appendingPathComponent("input")
             let file = dir.appendingPathComponent("mutable")
@@ -370,9 +402,20 @@ extension DynamicAggregateTests {
             let root = try key(dir)
             let owner = DispatchQueue(label: "test.real-event")
             defer { owner.sync { reader.stop() } }
-            let first = try owner.sync {
+            let initial = try owner.sync {
                 reader.start(on: owner)
                 return try read(reader, root)
+            }
+            let first: TreeSize
+            if immediate {
+                first = initial
+            } else {
+                // Exercise steady-state notifications independently of the
+                // one-shot registration check, with the same read deadline.
+                let registered = DispatchSemaphore(value: 0)
+                owner.asyncAfter(deadline: .now() + 1.1) { registered.signal() }
+                XCTAssertEqual(registered.wait(timeout: .now() + 5), .success)
+                first = try owner.sync { try read(reader, root) }
             }
             let handle = try FileHandle(forWritingTo: file)
             try handle.seekToEnd()

@@ -263,17 +263,25 @@ open "build/Space Helper.app"
 
 ### 监控会话和写入交接
 
-`SpaceHelperEngine.MonitoringSession` 持有一个可写位置的控制器、活动记录和同一代历史写入器。应用内监控和后台 Indexer 都经由 `IndexViewModel` 驱动会话。后台继续使用该模型处理设置、校准调度和界面查询，连接服务的前台客户端只发请求。独立服务 `MonitoringEngine` 复用会话，继续使用自身的文件锁、存储位置和维护周期。共享事件流订阅仍然从当前时刻开始，需要首次扫描。
+`SpaceHelperEngine.MonitoringSession` 持有一个可写位置的控制器、活动记录和同一代历史写入器。应用内监控由 `IndexViewModel` 驱动，独立后台由 `DailyHost` 为每个位置持有一个 `DailyMonitor`，直接使用会话，不创建窗口模型。连接后台的客户端只发请求。前后台共用 `DirectoryQueries`、校准决策和执行代码。独立服务 `MonitoringEngine` 复用会话，继续使用自身的文件锁、存储位置和维护周期。共享事件流订阅仍然从当前时刻开始，需要首次扫描。
 
 1. `MonitoringFiles` 统一快照、增量、活动历史、旧历史和校准文件的命名。只用于扫描的排除项不参与历史范围比对。打开已有数据时核对文件系统卷、事件日志、检查点身份及历史锚点。旧样本按原规则迁移，损坏的清单保留原件并另写恢复记录。
 2. 打开与注册监听分开。取消打开不会启动监听，启动中止时通过控制器终止标记阻止迟到的注册。每个位置只允许启动一次，重新监控会创建新会话。每个宿主最多并行启动两个位置。
 3. 调整保留天数时继续使用原写入器，清空历史使之前排队的保存失效。关闭时拒绝新保存，等待已开始的历史写入，停止事件流并完成索引检查点，最后保存历史和校准记录。重复关闭不会重复保存。后台替换位置前等待旧启动任务退出。
-4. 暂停时保存停止时间及短时历史，`readStopped` 只读加载，不注册事件流。客户端退出时由前台连接策略决定后台是否继续工作。
+4. 后台用已有的服务定时器检查活动修订号，按需保存历史，不计算隐藏窗口的列表或趋势。每个监控位置分别维护校准进度、历史缓存和目录页令牌。历史清空使旧令牌失效，旧版历史和当前历史在同一写队列中清理。
+5. 暂停时保存停止时间及短时历史，`readStopped` 只读加载，不注册事件流。客户端退出时由前台连接策略决定后台是否继续工作。
 
 ```sh
 swift test -c release --filter 'MonitoringSessionTests|testRepeatedUncertaintyDuringRecovery'
+.build/release/space-helper-app --self-test
+.build/release/space-helper-app --check-chart-interaction
+python3 -B Scripts/DailyQA/run.py
 SPACE_HELPER_INDEXER_ONLY=1 swift build -c release --product space-helper-indexer
 ```
+
+`Scripts/DailyQA/run.py` 使用临时签名包及独立登录项验证后台接手、客户端重连、目录查询、取消、受限目录样本、清空与退出。成功时自动注销并清理。
+
+`--check-chart-interaction` 在隔离的原生窗口中向磁盘和目录图表发送鼠标事件，核对请求范围、可用历史范围、容量、目录占用、分析树及快速变化表。
 
 `--self-test` 中的 `MONITOR_HANDOFF` 验证启动取消、后台模式退出、前台接手和暂停期间退出。可用 `SPACE_HELPER_SESSION_COPY` 指向隔离的旧版 `.shidx` 副本，旁边放置同名增量及配套历史清单、尾部和分块目录，运行 `MonitoringSessionTests.testExistingCheckpointIsReadableWithoutSubscribing`。该用例不启动监听。未设置变量时使用旧控制器接口生成临时检查点。
 
@@ -284,10 +292,12 @@ SPACE_HELPER_INDEXER_ONLY=1 swift build -c release --product space-helper-indexe
 - 等待期间只统计后续通知。下一次尝试先获取游标、注册新监听，再扫描并重放新流的缓冲。旧流迟到的通知按代次丢弃。等待超时只允许重试，不能据此确认追平。恢复前停止或主动保存会把快照游标置零，下次启动沿用原有的完整恢复流程。
 - `recovery_stream_loss` 标记扫描期间再次丢失，`recovery_deferred` 记录等待时长和系统标志，`recovery_start` 标记真正开始扫描。只有安装的结果计入恢复次数及目录净变化。历史保留缺口，无法还原期间每笔操作的时间。
 
-以下测试在临时目录运行。真实文件测试使用系统监听并注入丢失标志，批量通知测试使用可控的监听替身。
+受限目录服务注册监听一秒后，仅对已经完成测量、有可用索引、至多 128 项且没有待处理通知的小目录标记一次复核。实际读取在下一次请求时发生。停止或换流后旧计时器失效。此检查不会触发启动卷索引重建。
+
+以下测试在临时目录运行。根目录替换测试使用系统 WatchRoot 通知，检验换流后新写入、目录净变化及独立扫描结果。其他测试分别使用真实文件操作加注入的丢失标志，以及可控的批量通知替身。
 
 ```sh
-swift test -c release --filter 'testStorm|testRealWatcherAfterLoss|testRecoveryPressure|testRepeatedUncertainty'
+swift test -c release --filter 'testStorm|testRealWatcherRootReplacement|testRealWatcherAfterLoss|testRecoveryPressure|testRepeatedUncertainty'
 ```
 
 ### 项目文件

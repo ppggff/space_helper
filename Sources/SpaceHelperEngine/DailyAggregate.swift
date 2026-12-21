@@ -60,7 +60,23 @@ package final class DailyAggregate {
         let events = FSEventsWatcher(paths: ["/"], latency: 0.5) { [weak self] batch in
             queue.async { self?.invalidate(batch) }
         }
-        if events.start() { watcher = events }
+        guard events.start() else { return }
+        watcher = events
+        // A modification immediately following registration can coalesce
+        // with a pre-registration creation. Recheck only small, already
+        // measured roots on their next request, once per stream.
+        queue.asyncAfter(deadline: .now() + 1) { [weak self, weak events] in
+            guard let self, let events, self.watcher === events else { return }
+            self.verifyRegistration()
+        }
+    }
+
+    func verifyRegistration() {
+        for root in cache.keys where jobs[root] == nil {
+            guard let sample = cache[root], let index = sample.index,
+                  index.count <= RestrictedChanges.limit, sample.changes.isEmpty else { continue }
+            cache[root]?.changes.requireRebuild()
+        }
     }
 
     package func stop() {
