@@ -72,7 +72,10 @@ enum AppEntry {
                 try SelfTest.verifySwipeRendering()
             }
         } else if CommandLine.arguments.contains("--self-test") {
-            await runDiagnostic { try await SelfTest.run() }
+            await runDiagnostic {
+                try SelfTest.verifyWideAllocationOrder()
+                try await SelfTest.run()
+            }
         } else if let index = CommandLine.arguments.firstIndex(of: "--benchmark-ui"),
                   CommandLine.arguments.indices.contains(index + 1) {
             await runDiagnostic { try await SelfTest.benchmark(root: CommandLine.arguments[index + 1]) }
