@@ -393,9 +393,16 @@ private struct DirectoryMetrics: View {
         let selected = selection != nil
         return HStack(spacing: zoom.points(7)) {
             if selected {
+                let accuracy: String.LocalizationValue = if timelinePage?.estimateInterrupted == true {
+                    "回推时段有记录缺口"
+                } else if timelinePage?.coverageSummarized == true {
+                    "历史覆盖不完整"
+                } else {
+                    timelinePage?.directory.detailsMissing == true ? "明细缺失" : "历史估算"
+                }
                 MetricView(title: language.text("目录占用"), value: timelinePage?.directory.estimatedBytes.map {
                     language.text("约 \(language.bytes($0))")
-                } ?? "—", detail: language.text(timelinePage?.directory.detailsMissing == true ? "明细缺失" : "历史估算"))
+                } ?? "—", detail: language.text(accuracy))
             } else {
                 MetricView(
                 title: language.text(supplemented ? "仅普通索引去重" : "当前目录占用"),

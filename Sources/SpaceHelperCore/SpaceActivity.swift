@@ -1437,12 +1437,19 @@ public final class SpaceActivity: @unchecked Sendable {
             let interrupted = gaps.contains { $0.start < endDate && $0.end > startDate }
             let finalHour = (end - 1) / 3600
             let activeIssues = issuesSince.map { $0 <= finalHour } == true ? issues : []
-            let coverage = unavailable.reduce(into: activeIssues) { result, entry in
-                if entry.key >= start / 3600 && entry.key <= finalHour { result.formUnion(entry.value) }
+            var coverage = activeIssues
+            var coverageSummarized = false
+            for (hour, paths) in unavailable where hour >= start / 3600 && hour <= finalHour {
+                // The persisted root marker also represents hours with too
+                // many issue paths to retain. Only current issues can identify
+                // an actual root-wide denial here.
+                if paths.contains(root) { coverageSummarized = true }
+                coverage.formUnion(paths.lazy.filter { $0 != root })
             }
             return TimelineHistory(from: start, through: isPoint ? last : end, buckets: buckets,
                                    gap: interrupted || missingSlice, unavailable: coverage, root: root,
-                                   pointResolution: pointResolution, opaqueBuckets: opaqueBuckets)
+                                   pointResolution: pointResolution, opaqueBuckets: opaqueBuckets,
+                                   coverageSummarized: coverageSummarized)
         }
     }
 

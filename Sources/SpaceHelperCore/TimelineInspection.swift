@@ -26,6 +26,8 @@ package struct HistoricalDirectoryPage: Codable, Sendable {
     package let children: [Row]
     package var change: TimelineDirectoryChange?
     package var analysisID: UUID?
+    package var coverageSummarized: Bool?
+    package var estimateInterrupted: Bool?
 }
 
 package struct TimelineDirectoryChange: Codable, Sendable {
@@ -45,6 +47,7 @@ package struct TimelineHistory: Sendable {
     let root: String
     package var pointResolution: Int?
     var opaqueBuckets: Set<ObjectIdentifier> = []
+    var coverageSummarized = false
 
     package var start: Date? { from.map { Date(timeIntervalSince1970: Double($0)) } }
     package var end: Date? { through.map { Date(timeIntervalSince1970: Double($0)) } }
@@ -54,7 +57,7 @@ package struct TimelineHistory: Sendable {
     }
 
     func coverage(for path: String) -> TimelineCoverage {
-        TimelineCoverage(from: start, through: end, incomplete: gap || overlapsUnavailable(path),
+        TimelineCoverage(from: start, through: end, incomplete: gap || coverageSummarized || overlapsUnavailable(path),
                          limited: buckets.contains(where: \.limited))
     }
 
@@ -106,18 +109,22 @@ package struct TimelineHistory: Sendable {
             let unknown = from == nil || gap || inaccessible || uncertain || opaque
             let (estimate, overflow) = (sizes[path] ?? 0).subtractingReportingOverflow(delta)
             let valid = !unknown && !overflow && estimate >= 0 && sizes[path] != nil
-            return .init(path: path, estimatedBytes: valid ? estimate : nil, detailsMissing: missing || !valid)
+            return .init(path: path, estimatedBytes: valid ? estimate : nil,
+                         detailsMissing: missing || inaccessible || opaque || (from == nil && !gap))
         }
-        let parent = row(directory, delta: net, missing: hiddenChildren, uncertain: ancestorMissing || uncertainParent)
+        let parent = row(directory, delta: net, missing: hiddenChildren || ancestorMissing,
+                         uncertain: ancestorMissing || uncertainParent)
         let rows = directories.map { path in
-            row(path, delta: children[path] ?? 0, missing: folded.contains(path),
+            row(path, delta: children[path] ?? 0, missing: ancestorMissing || hiddenChildren || folded.contains(path),
                 uncertain: ancestorMissing || hiddenChildren || uncertain.contains(path))
         }.sorted {
             if $0.estimatedBytes != $1.estimatedBytes { return ($0.estimatedBytes ?? -1) > ($1.estimatedBytes ?? -1) }
             let order = $0.path.localizedStandardCompare($1.path)
             return order == .orderedSame ? $0.path < $1.path : order == .orderedAscending
         }
-        return .init(at: start, directory: parent, children: rows)
+        return .init(at: start, directory: parent, children: rows,
+                     coverageSummarized: coverageSummarized ? true : nil,
+                     estimateInterrupted: gap ? true : nil)
     }
 
     private static func uncertainTiming(_ reading: ActivityBucket.Reading) -> Bool {

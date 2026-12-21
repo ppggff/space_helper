@@ -241,7 +241,11 @@ final class DirectoryAnalysisTests: XCTestCase {
 
         restored.markHistoryUnavailable(since: start + 4000)
         let interrupted = restored.timelineHistory(from: start + 3690, through: nil, now: now)
-        XCTAssertNil(try interrupted.distribution(directory: "/r", sizes: sizes, indexIssues: []).directory.estimatedBytes)
+        let interruptedPage = try interrupted.distribution(directory: "/r", sizes: sizes, indexIssues: [])
+        XCTAssertTrue(interruptedPage.estimateInterrupted == true)
+        XCTAssertNil(interruptedPage.directory.estimatedBytes)
+        XCTAssertNil(interruptedPage.children.first?.estimatedBytes)
+        XCTAssertEqual(interruptedPage.children.first?.detailsMissing, false)
 
         var pruned = saved
         pruned.hours.removeValue(forKey: Int(start.timeIntervalSince1970) / 3600)
@@ -286,6 +290,39 @@ final class DirectoryAnalysisTests: XCTestCase {
             options: .init(), range: start...(start + 3600))
         XCTAssertFalse(migrated.rows.contains { $0.kind == .file })
         XCTAssertEqual(migrated.timeline?.limited, true)
+    }
+
+    func testSummarizedCoverageKeepsRecordedChangesAndEstimatesForOtherDirectories() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let history = SpaceActivity(root: "/r", now: start)
+        history.setIssues(Set((0..<129).map { "/r/restricted/\($0)" }), now: start + 5)
+        history.record(["/r/known/file": 20], source: .live, now: start + 15)
+        history.setIssues(["/r/archived/private"], now: start + 40)
+        let saved = history.archive(scope: [], eventID: 0, records: 0, allocated: 0, now: start + 90)
+
+        let restored = SpaceActivity(root: "/r", now: saved.saved)
+        XCTAssertEqual(restored.restore(saved, scope: [], eventID: 0, records: 0, allocated: 0), .exact)
+        restored.setIssues(["/r/restricted/private"], now: start + 90)
+        let point = restored.timelineHistory(from: start + 10, through: nil, now: start + 92)
+        let sizes: [String: Int64] = ["/r": 260, "/r/known": 100, "/r/restricted": 80, "/r/archived": 80]
+        let page = try point.distribution(directory: "/r", sizes: sizes, indexIssues: [])
+        XCTAssertEqual(page.coverageSummarized, true)
+        XCTAssertNil(page.directory.estimatedBytes)
+        let known = try XCTUnwrap(page.children.first { $0.path == "/r/known" })
+        XCTAssertEqual(known.estimatedBytes, 80)
+        XCTAssertFalse(known.detailsMissing)
+        XCTAssertNil(page.children.first { $0.path == "/r/restricted" }?.estimatedBytes)
+        XCTAssertNil(page.children.first { $0.path == "/r/archived" }?.estimatedBytes)
+        let range = restored.timelineHistory(from: start, through: start + 60, now: start + 92)
+        let snapshot = try range.analysisSnapshot(directory: "/r")
+        XCTAssertTrue(snapshot.summary.coverage.incomplete)
+        XCTAssertEqual(snapshot.summary.children["/r/known"], 20)
+        XCTAssertTrue(try snapshot.analysis(minimum: 0, options: .init()).rows.contains { $0.path == "/r/known/file" })
+
+        restored.setIssues(["/r"], now: start + 92)
+        let rootDenied = restored.timelineHistory(from: start + 10, through: nil, now: start + 94)
+        XCTAssertTrue(try rootDenied.distribution(directory: "/r", sizes: sizes, indexIssues: [])
+            .children.allSatisfy { $0.estimatedBytes == nil })
     }
 
     func testLegacyHourCannotBeReadAsEmptyMinutesEvenAfterModernPostings() throws {

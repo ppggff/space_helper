@@ -661,6 +661,9 @@
 "所选时段" = "Selected Range";
 "所选时段平均值" = "Average for the Selected Range";
 "历史目录和文件清单可能缺失。" = "The historical folder and file list may be incomplete.";
+"历史覆盖不完整" = "Incomplete historical coverage";
+"回推时段有记录缺口" = "Gap in historical records";
+"历史只保留了覆盖缺口的汇总，无法确定具体目录。占用按已有记录估算。" = "The historical record summarizes coverage gaps without identifying the folders affected. Sizes are estimated from the available records.";
 "统计时段含监控中断或覆盖缺失，变化可能不完整。" = "Monitoring gaps or incomplete coverage may leave out some changes.";
 "部分变化仅保留汇总，文件明细可能缺失。" = "Some changes were kept as totals and may lack file details.";
 "所选时段没有可用于统计的完整记录。" = "No complete records are available for the selected range.";

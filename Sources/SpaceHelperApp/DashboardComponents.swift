@@ -438,7 +438,12 @@ struct SpaceMapView: View {
                 }
                 .buttonStyle(PanelLinkStyle())
                 Spacer(minLength: 0)
-                if timelinePage?.directory.detailsMissing != false || measured > (root ?? 0) || all.contains(where: { $0.historical?.detailsMissing == true }) {
+                if timelinePage?.estimateInterrupted == true {
+                    Text(language.text("回推时段有记录缺口")).font(zoom.caption2).foregroundStyle(.secondary)
+                } else if timelinePage?.coverageSummarized == true {
+                    Text(language.text("历史覆盖不完整")).font(zoom.caption2).foregroundStyle(.secondary)
+                        .help(language.text("历史只保留了覆盖缺口的汇总，无法确定具体目录。占用按已有记录估算。"))
+                } else if timelinePage?.directory.detailsMissing != false || root.map({ measured > $0 }) == true || all.contains(where: { $0.historical?.detailsMissing == true }) {
                     Text(language.text("明细缺失")).font(zoom.caption2).foregroundStyle(.secondary)
                         .help(language.text("历史目录和文件清单可能缺失。"))
                 }
@@ -844,7 +849,12 @@ struct ChangeView: View {
             let size = timelinePage?.directory.estimatedBytes.map { language.text("约 \(language.bytes($0))") }
                 ?? language.text("无法估算")
             let date = timelinePage?.at.map { language.text("估算时间 \(timelineDate($0))") }
-            let detail = [date, size].compactMap { $0 }.joined(separator: " · ")
+            let coverage: String? = if timelinePage?.estimateInterrupted == true {
+                language.text("回推时段有记录缺口")
+            } else if timelinePage?.coverageSummarized == true {
+                language.text("历史覆盖不完整")
+            } else { nil }
+            let detail = [date, size, coverage].compactMap { $0 }.joined(separator: " · ")
             let notes = timelineNotes(selection: selected, detail: detail)
             TrendChartSummary(detail: detail, help: notes, expandedDetail: notes == detail ? nil : notes) {
                 HStack(spacing: zoom.points(5)) {
@@ -874,6 +884,9 @@ struct ChangeView: View {
         }
         if coverage?.incomplete == true { notes.append(language.text("统计时段含监控中断或覆盖缺失，变化可能不完整。")) }
         if coverage?.limited == true { notes.append(language.text("部分变化仅保留汇总，文件明细可能缺失。")) }
+        if timelinePage?.coverageSummarized == true && timelinePage?.estimateInterrupted != true {
+            notes.append(language.text("历史只保留了覆盖缺口的汇总，无法确定具体目录。占用按已有记录估算。"))
+        }
         return notes.joined(separator: "\n")
     }
 
