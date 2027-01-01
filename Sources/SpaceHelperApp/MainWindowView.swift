@@ -19,7 +19,7 @@ struct MainWindowView: View {
     var body: some View {
         let layout = MonitoringToolbarLayout(
             showsUpdate: updates.availableVersion != nil,
-            showsWarning: catalog.fileMonitoringRequested && catalog.diskAccessStatus.failureMessage != nil
+            showsWarning: catalog.fileMonitoringRequested && catalog.accessWarning != nil
         )
         return ScaledWindowContent(scale: catalog.interfaceScale) {
             if selectedSection == .settings {
@@ -200,19 +200,37 @@ struct TitleBarButton: View {
     let symbol: String
     let title: String
     var help: String? = nil
+    var rise: CGFloat = 0
     let action: () -> Void
+    @Environment(\.isEnabled) private var enabled
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             Label(title, systemImage: symbol)
                 .labelStyle(.iconOnly)
-                .opacity(hovering ? 1 : 0.65)
+                .opacity(!enabled ? 0.25 : hovering ? 1 : 0.65)
+                .offset(y: -rise)
                 .frame(width: 28, height: 28)
         }
         .buttonStyle(BrowseButtonStyle(tint: .primary))
         .onHover { hovering = $0 }
-        .help(help ?? title)
+        .toolbarHelp(help ?? title)
+    }
+}
+
+/// SwiftUI applies the first `help` inside a toolbar item to the whole item,
+/// so buttons that share an item need their own native tooltip.
+private struct ToolbarTooltip: NSViewRepresentable {
+    let text: String
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ view: NSView, context: Context) { view.toolTip = text }
+}
+
+extension View {
+    func toolbarHelp(_ text: String) -> some View {
+        background(ToolbarTooltip(text: text).accessibilityHidden(true)).accessibilityHint(text)
     }
 }
 

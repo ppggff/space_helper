@@ -174,7 +174,7 @@ final class ValidationTests: XCTestCase {
         let snapshots = SnapshotStore()
         try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: nil), to: saved)
 
-        XCTAssertTrue(store.installComparedSubtree(from: replacement, at: scope.path, differences: differences, concurrent: concurrent))
+        XCTAssertTrue(store.installComparedSubtrees(from: replacement, at: [scope.path], differences: differences, concurrent: concurrent))
         XCTAssertNil(store.record(at: ghost.path))
         XCTAssertEqual(store.activeNameSearch(".dat").results, store.search(".dat", limit: 100))
         try assertFreshAndPersisted(IndexController(rootPath: root.path, store: store))
@@ -198,7 +198,7 @@ final class ValidationTests: XCTestCase {
         let replacement = IndexStore(rootPath: folder.path, records: try scanner.scan(root: folder.path).records)
         XCTAssertTrue(baseline.reconcileSubtree(from: replacement, at: folder.path))
         var fallback: IndexStore.SubtreeInstallFallback?
-        XCTAssertTrue(store.installComparedSubtree(from: replacement, at: folder.path, differences: differences, concurrent: concurrent) {
+        XCTAssertTrue(store.installComparedSubtrees(from: replacement, at: [folder.path], differences: differences, concurrent: concurrent) {
             fallback = $0
         })
         XCTAssertEqual(fallback, .concurrentOverflow)
@@ -230,7 +230,7 @@ final class ValidationTests: XCTestCase {
         XCTAssertFalse(differences.isValid)
         XCTAssertLessThan(baseline.recordCount, replacement.recordCount)
         var fallback: IndexStore.SubtreeInstallFallback?
-        XCTAssertTrue(store.installComparedSubtree(from: replacement, at: scope.path, differences: differences, concurrent: concurrent) {
+        XCTAssertTrue(store.installComparedSubtrees(from: replacement, at: [scope.path], differences: differences, concurrent: concurrent) {
             fallback = $0
         })
         XCTAssertEqual(fallback, .differencesOverflow)
@@ -251,7 +251,7 @@ final class ValidationTests: XCTestCase {
         let moved = root.appendingPathComponent("moved")
         try FileManager.default.moveItem(at: parent, to: moved)
         XCTAssertTrue(store.move(from: parent.path, to: moved.path, metadata: try XCTUnwrap(scanner.metadata(at: moved.path))))
-        XCTAssertFalse(store.installComparedSubtree(from: replacement, at: scope.path, differences: differences, concurrent: concurrent))
+        XCTAssertFalse(store.installComparedSubtrees(from: replacement, at: [scope.path], differences: differences, concurrent: concurrent))
         try assertFreshAndPersisted(IndexController(rootPath: root.path, store: store))
     }
 
@@ -594,13 +594,13 @@ final class ValidationTests: XCTestCase {
         try Data("target-change".utf8).write(to: targetFile)
         try Data("other-change".utf8).write(to: otherFile)
 
-        try controller.rebuild(at: target.path)
+        XCTAssertTrue(controller.calibrateFully(at: target.path))
         XCTAssertEqual(controller.withStore { $0.record(at: targetFile.path)?.logicalSize }, 13)
         XCTAssertEqual(controller.withStore { $0.record(at: otherFile.path)?.logicalSize }, 1)
         XCTAssertEqual(controller.withStore { $0.totals(at: target.path)?.logicalSize }, 13)
         XCTAssertEqual(controller.withStore { $0.totals(at: temporaryDirectory.path)?.logicalSize }, 14)
 
-        try controller.rebuild()
+        XCTAssertTrue(controller.calibrateFully())
         let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
         controller.withStore { store in
             XCTAssertEqual(store.records, fresh.records)
@@ -645,6 +645,38 @@ final class ValidationTests: XCTestCase {
         XCTAssertEqual(journal.events[0].eventID, 5_000)
     }
 
+    func testStartupBurstKeepsPathsHistoryAndFilteredCursorUntilDrain() throws {
+        var journal = EventJournal(rootPath: "/", pathsAreScoped: true)
+        let flags = UInt32(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified)
+        let events = (1...4_110).map { FileSystemEvent(path: "/d/f\($0)", flags: flags, eventID: UInt64($0)) }
+        let done = FileSystemEvent(path: "/", flags: UInt32(kFSEventStreamEventFlagHistoryDone), eventID: 4_111)
+        XCTAssertFalse(journal.appendDuringStartup(.init(events: events)))
+        XCTAssertFalse(journal.appendDuringStartup(.init(events: [done, events[0]], filteredThrough: 4_112)))
+        XCTAssertFalse(journal.didPrune)
+        XCTAssertEqual(journal.receivedThrough, 4_112)
+        let batch = journal.drainLive()
+        XCTAssertEqual(batch.filteredThrough, 4_112)
+        XCTAssertEqual(batch.events.count, events.count + 1)
+        XCTAssertEqual(Set(batch.events.map(\.path)), Set((events + [done]).map(\.path)))
+        XCTAssertTrue(journal.isEmpty)
+        XCTAssertNotNil(journal.appendLive(contentsOf: events, filteredThrough: 0))
+    }
+
+    func testStartupPressureKeepsCoveringScanAndEarliestAndLatestEvents() throws {
+        var journal = EventJournal(rootPath: "/", pathsAreScoped: true)
+        let flags = UInt32(kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagItemIsFile)
+        let events = (1...EventJournal.deepReplayLimit + 1).map {
+            FileSystemEvent(path: "/dir/f\($0)", flags: flags, eventID: UInt64($0))
+        }
+        XCTAssertTrue(journal.appendDuringStartup(.init(events: events)))
+        XCTAssertTrue(journal.didPrune)
+        XCTAssertLessThanOrEqual(journal.count, EventJournal.defaultLimit)
+        let scope = try XCTUnwrap(journal.drainLive().events.first)
+        XCTAssertEqual(scope.path, "/dir")
+        XCTAssertEqual(scope.firstEventID, 1)
+        XCTAssertEqual(scope.eventID, UInt64(events.count))
+    }
+
     func testEventJournalTracksAndResetsOldestEventAge() {
         var journal = EventJournal(rootPath: "/")
         XCTAssertEqual(journal.oldestEventAgeMilliseconds, 0)
@@ -660,19 +692,79 @@ final class ValidationTests: XCTestCase {
         var journal = EventJournal(rootPath: "/")
         let flags = UInt32(kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemIsDir)
         let events = (1...5000).map { FileSystemEvent(path: "/gone-\($0)", flags: flags, eventID: UInt64($0)) }
-        let first = try XCTUnwrap(journal.appendLive(contentsOf: events, filteredThrough: 6010, allowRemovalSlices: true))
+        let first = try XCTUnwrap(journal.appendLive(contentsOf: events, filteredThrough: 6010, liveAfter: 0))
         XCTAssertEqual(first.filteredThrough, 0)
         XCTAssertEqual(first.events.count, 512)
         journal.earlierSliceFailed = true
         var paths = Set(first.events.map(\.path))
         while !journal.isEmpty {
-            let next = journal.drainLive()
+            let next = journal.drainLive(liveAfter: 0)
             XCTAssertTrue(next.earlierSliceFailed)
             paths.formUnion(next.events.map(\.path))
             XCTAssertEqual(next.filteredThrough, journal.isEmpty ? 6010 : 0)
         }
         XCTAssertEqual(paths, Set(events.map(\.path)))
         XCTAssertFalse(journal.earlierSliceFailed)
+    }
+
+    func testLiveUpdateSlicesMergeNewValuesAndKeepTheFilteredCursor() throws {
+        let flags = UInt32(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified)
+        let events = (1...1_600).map { FileSystemEvent(path: "/a/\($0)", flags: flags, eventID: UInt64($0)) }
+        var journal = EventJournal(rootPath: "/")
+        XCTAssertNil(journal.appendLive(contentsOf: events, filteredThrough: 2_000, liveAfter: 0))
+        let first = journal.drainLive(liveAfter: 0)
+        XCTAssertTrue(first.isUpdateSlice)
+        XCTAssertEqual(first.events.count, 512)
+        XCTAssertEqual(first.filteredThrough, 0)
+        let later = FileSystemEvent(path: "/a/999", flags: flags, eventID: 2_100)
+        let extra = FileSystemEvent(path: "/b/new", flags: flags, eventID: 2_101)
+        XCTAssertNil(journal.appendLive(contentsOf: [later, extra], filteredThrough: 2_200, liveAfter: 0))
+        journal.earlierSliceFailed = true
+        var result = first.events
+        while !journal.isEmpty {
+            let batch = journal.drainLive(liveAfter: 0)
+            XCTAssertTrue(batch.isUpdateSlice)
+            XCTAssertTrue(batch.earlierSliceFailed)
+            XCTAssertEqual(batch.filteredThrough, journal.isEmpty ? 2_200 : 0)
+            XCTAssertLessThanOrEqual(batch.events.count, 512)
+            XCTAssertEqual(batch.oldestEventDate, first.oldestEventDate)
+            result += batch.events
+        }
+        XCTAssertEqual(result.count, events.count + 1)
+        XCTAssertEqual(Set(result.map(\.path)), Set((events + [extra]).map(\.path)))
+        let merged = try XCTUnwrap(result.first { $0.path == later.path })
+        XCTAssertEqual(merged.firstEventID, 999)
+        XCTAssertEqual(merged.eventID, later.eventID)
+        XCTAssertFalse(journal.slicingLive)
+        XCTAssertFalse(journal.earlierSliceFailed)
+    }
+
+    func testLiveSlicesRespectMixedEventsRecoveryAndHistoryBoundaries() {
+        let file = UInt32(kFSEventStreamEventFlagItemIsFile)
+        let update = file | UInt32(kFSEventStreamEventFlagItemModified)
+        let removal = file | UInt32(kFSEventStreamEventFlagItemRemoved)
+        for flags in [update, removal] {
+            let entries = (1...1_600).map { FileSystemEvent(path: "/f\($0)", flags: flags, eventID: UInt64($0)) }
+            var source = EventJournal(rootPath: "/")
+            source.append(contentsOf: entries)
+            var replay = source, repair = source, inactive = source
+            XCTAssertEqual(replay.drainLive(liveAfter: 1).events.count, entries.count)
+            XCTAssertEqual(repair.drainLive(liveAfter: 0, retryPaths: ["/f800": EACCES]).events.count, entries.count)
+            XCTAssertEqual(inactive.drainLive().events.count, entries.count)
+            for other in [file | UInt32(kFSEventStreamEventFlagItemRenamed), UInt32(kFSEventStreamEventFlagHistoryDone),
+                          UInt32(kFSEventStreamEventFlagUserDropped), UInt32(kFSEventStreamEventFlagMustScanSubDirs),
+                          flags == update ? removal : update] {
+                var journal = source
+                XCTAssertEqual(journal.drainLive(liveAfter: 0).events.count, 512)
+                let boundary = FileSystemEvent(path: "/next", flags: other, eventID: 2_001)
+                XCTAssertNil(journal.appendLive(contentsOf: [boundary], filteredThrough: 2_002, liveAfter: 0))
+                let rest = journal.drainLive(liveAfter: 0)
+                XCTAssertTrue(journal.isEmpty)
+                XCTAssertFalse(rest.isUpdateSlice)
+                XCTAssertEqual(rest.filteredThrough, 2_002)
+                XCTAssertTrue(rest.events.contains { $0.eventID == boundary.eventID })
+            }
+        }
     }
 
     func testLiveBurstDrainsExactPathsAndPreservesFences() throws {

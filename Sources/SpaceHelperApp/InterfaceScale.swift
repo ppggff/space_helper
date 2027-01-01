@@ -64,8 +64,13 @@ extension EnvironmentValues {
 extension View {
     func scaleAppSheet() -> some View { modifier(InterfaceDefaults(isSheet: true)) }
 
+    /// For a popover of a panel, which uses the compact text and controls around it.
+    func scalePanelPopover(_ zoom: InterfaceScale) -> some View {
+        font(zoom.formDetail).controlSize(zoom.smallControl)
+    }
+
     func sheetHeaderControl(_ zoom: InterfaceScale) -> some View {
-        font(zoom.formDetail).controlSize(zoom.smallControl).fixedSize()
+        scalePanelPopover(zoom).fixedSize()
     }
 }
 

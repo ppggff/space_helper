@@ -85,6 +85,7 @@ final class BrowsedDirectoryWatcher {
         diagnosticRecorder?.isEnabled == true ? diagnosticRecorder : nil
     }
     private let source: DispatchSourceFileSystemObject
+    private let readers: DispatchGroup
     private var scheduled = false
     private var previousNameCount = 0
     // The index queue can sample the burst deadline while this watcher's
@@ -93,7 +94,7 @@ final class BrowsedDirectoryWatcher {
     typealias Comparison = (compared: Bool, work: TimeInterval, cpu: TimeInterval)
     private var nextRead = DispatchTime.now()
 
-    init?(path: String, diagnostics: DiagnosticsRecorder?, changed: @escaping (BrowsedDirectoryWatcher, [String: UInt64]) -> Comparison,
+    init?(path: String, diagnostics: DiagnosticsRecorder?, readers: DispatchGroup, changed: @escaping (BrowsedDirectoryWatcher, [String: UInt64]) -> Comparison,
           detached: @escaping (BrowsedDirectoryWatcher) -> Void) {
         let fd = open(path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
@@ -101,6 +102,7 @@ final class BrowsedDirectoryWatcher {
         guard fstat(fd, &info) == 0 else { close(fd); return nil }
         identity = FileIdentity(deviceID: info.st_dev, fileID: info.st_ino)
         diagnosticRecorder = diagnostics
+        self.readers = readers
         self.path = path
         source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
             eventMask: [.write, .rename, .delete, .revoke], queue: queue)
@@ -204,6 +206,9 @@ final class BrowsedDirectoryWatcher {
     }
 
     private func readNames(fd: Int32) -> [String: UInt64]? {
+        readers.enter()
+        defer { readers.leave() }
+        guard !source.isCancelled else { return nil }
         // A fresh open file description starts at offset zero on every read.
         let reader = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard reader >= 0 else { return nil }

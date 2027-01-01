@@ -73,6 +73,17 @@ SHDirectoryReader *SHDirectoryReaderCreate(const char *root);
 // The state must outlive the reader's streaming calls.
 void SHDirectoryReaderSetCancellation(SHDirectoryReader *reader, const SHScanCancellation *state);
 void SHDirectoryReaderDestroy(SHDirectoryReader *reader);
+
+// Single-use. Destroy on any failure. Only lend a fully read group to
+// readers, and keep it and its cancellation state alive through the scan.
+typedef struct SHCalibrationGroup SHCalibrationGroup;
+SHCalibrationGroup *SHCalibrationGroupCreate(const SHScanCancellation *cancel);
+void SHCalibrationGroupDestroy(SHCalibrationGroup *g);
+int SHCalibrationGroupAdd(SHCalibrationGroup *g, const char *path, int32_t device, uint64_t inode);
+int SHCalibrationGroupRead(SHCalibrationGroup *g, size_t workers);
+void SHDirectoryReaderSetGroup(SHDirectoryReader *reader, SHCalibrationGroup *group);
+// Query by insertion order only after the workers have joined.
+int SHCalibrationGroupRelisted(const SHCalibrationGroup *g, size_t index);
 // A worker owns its reader and each batch is borrowed for the callback.
 // A successful listing delivers one final callback. Its batch can be NULL
 // when a previous chunk ended exactly at the last record.
@@ -138,11 +149,14 @@ typedef struct {
 // An absent leaf has inode zero. Missing parents and ambiguous objects are errors.
 int SHReadMeasuredFile(const char *root, uint64_t inode, const char *relative,
                        const uint64_t *ancestors, size_t count, SHFileReading *reading);
-int SHRegisterTrustedTree(const char *path, uint32_t owner, unsigned ownedComponents);
-void SHRequireTrustedDirectories(int32_t device);
-int SHCheckTrustedRoot(const char *path);
+void SHDisablePathReads(void);
 int SHHasNoExtendedACL(int fd);
 int SHReadMetadata(const char *path, SHEntry *entry);
+// Read one regular child relative to the directory being inspected. A missing
+// attribute or a changed identity must not be taken as an unchanged file.
+int SHInspectFile(int directory, const char *name, SHEntry *entry);
+/// Writes the 16 bytes of the UUID of the volume that holds `path`.
+int SHReadVolumeUUID(const char *path, uint8_t *uuid);
 int SHReadPrivateAllocation(const char *path, int32_t expectedDevice, uint64_t expectedInode,
                             uint64_t *allocated, uint64_t *privateBytes, uint32_t *links);
 

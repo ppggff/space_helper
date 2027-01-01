@@ -118,8 +118,8 @@ final class SnapshotSearchNames {
     }
 }
 
-/// Compressed immutable columns. The identity and navigation columns stay
-/// decoded. Other reads retain a bounded cache of blocks per column.
+/// Navigation stays decoded. The packed inode column used to build the identity
+/// table can give way to bounded block reads once monitoring becomes idle.
 final class MappedBinaryBase {
     static let cachedBlocksPerColumn = 4
     static let currentVersion: UInt32 = 6
@@ -153,7 +153,62 @@ final class MappedBinaryBase {
     private let nameOffsets: SnapshotResidentColumn
     private let parents: SnapshotResidentColumn
     private let devices: SnapshotResidentColumn
-    private let inodes: SnapshotResidentColumn
+    // Copies of the store can share this base while the live writer trims it.
+    // Readers pin the value, never a pointer into a released buffer.
+    private let inodeStorage: OSAllocatedUnfairLock<SnapshotResidentColumn?>
+    private var inodes: SnapshotResidentColumn? { inodeStorage.withLock { $0 } }
+
+    // A directory can alternate among more than four identity blocks. Retain
+    // only touched groups in their packed representation, with FIFO eviction.
+    private struct InodePages {
+        static let limit = 8 * 1024 * 1024
+        var bytes = 0
+        var pages = [Int: SnapshotResidentColumn]()
+        var order = [Int]()
+
+        mutating func admit(_ page: SnapshotResidentColumn, at index: Int) {
+            guard pages[index] == nil else { return }
+            while bytes + page.payloadBytes > Self.limit, !order.isEmpty {
+                bytes -= pages.removeValue(forKey: order.removeFirst())!.payloadBytes
+            }
+            order.append(index)
+            pages[index] = page
+            bytes += page.payloadBytes
+        }
+    }
+
+    private let inodePages = OSAllocatedUnfairLock(initialState: InodePages())
+
+    private func coldInode(_ row: Int) -> UInt64 {
+        let rows = BinaryColumn.fileIDs.blockBytes / MemoryLayout<UInt64>.stride
+        let index = row / rows
+        if let page = inodePages.withLock({ $0.pages[index] }) { return page[row % rows] }
+        var page = SnapshotResidentColumn()
+        block(.fileIDs, at: index).withUnsafeBytes { page.append($0, as: UInt64.self) }
+        inodePages.withLock { [page] in $0.admit(page, at: index) }
+        return page[row % rows]
+    }
+
+    var columnBytes: [String: Int] {
+        ["names": nameOffsets.payloadBytes, "parents": parents.payloadBytes, "devices": devices.payloadBytes,
+         "directoryRanks": directoryRanks.payloadBytes,
+         "inodePages": inodePages.withLock { $0.bytes },
+         "inodes": inodes?.payloadBytes ?? 0, "kinds": kinds.count, "decoded": blockCache.payloadBytes]
+    }
+
+    func trimIdleBlocks() {
+        let old = inodeStorage.withLock { column in
+            let old = column
+            column = nil
+            return old
+        }
+        let cold = inodePages.withLock { pages in
+            let prior = pages
+            pages = InodePages()
+            return prior
+        }
+        withExtendedLifetime((old, cold)) { blockCache.trim() }
+    }
     let directoryRanks: DirectoryRanks
     private let blockCache = SnapshotBlockCache()
 
@@ -200,7 +255,10 @@ final class MappedBinaryBase {
                             end = previous.nameOffset(rows)
                         case .parents: parents = complete ? previous.parents : previous.parents.prefix(rows: rows)
                         case .deviceIDs: devices = complete ? previous.devices : previous.devices.prefix(rows: rows)
-                        case .fileIDs: inodes = complete ? previous.inodes : previous.inodes.prefix(rows: rows)
+                        case .fileIDs:
+                            if let retained = previous.inodes {
+                                inodes = complete ? retained : retained.prefix(rows: rows)
+                            } else { first = 0 }
                         case .kinds:
                             kinds = complete ? previous.kinds : previous.kinds.subdata(in: 0..<(rows / 4))
                             ranks = complete ? previous.directoryRanks : previous.directoryRanks.prefix(rows: rows)
@@ -289,7 +347,7 @@ final class MappedBinaryBase {
             self.nameOffsets = nameOffsets
             self.parents = parents
             self.devices = devices
-            self.inodes = inodes
+            inodeStorage = OSAllocatedUnfairLock(initialState: Optional(inodes))
             directoryRanks = ranks
         } catch {
             munmap(raw, byteCount)
@@ -365,10 +423,45 @@ final class MappedBinaryBase {
 
     func withIdentities<R>(_ body: ((Int) -> FileIdentity) -> R) -> R {
         devices.withReader { devices in
-            inodes.withReader { inodes in
+            guard let inodes else {
+                let read = sequentialStoredValues(.fileIDs, as: UInt64.self)
+                return body { FileIdentity(deviceID: Int32(bitPattern: UInt32(devices[$0])), fileID: read(UInt32($0))) }
+            }
+            return inodes.withReader { inodes in
                 body { FileIdentity(deviceID: Int32(bitPattern: UInt32(devices[$0])), fileID: inodes[$0]) }
             }
         }
+    }
+
+    /// The clone column stores clone ID XOR inode. A zero mask and two
+    /// counts at most one rule out explicit sharing without reading the inode.
+    /// Hold one decoded block per column for the whole range, not one lock
+    /// acquisition per field per file. The final block may be short.
+    func forEachSharingBlock(
+        _ visit: (Range<Int>, (Int) -> (links: UInt32, clones: UInt32, mask: UInt64)) -> Bool
+    ) -> Bool {
+        let maskRows = BinaryColumn.cloneIDs.blockBytes / MemoryLayout<UInt64>.stride
+        let countRows = BinaryColumn.linkCounts.blockBytes / MemoryLayout<UInt32>.stride
+        precondition(countRows.isMultiple(of: maskRows) &&
+                     BinaryColumn.linkCounts.blockBytes == BinaryColumn.cloneReferenceCounts.blockBytes)
+        for start in stride(from: 0, to: recordCount, by: maskRows) {
+            let range = start..<min(start + maskRows, recordCount)
+            let first = start - start % countRows
+            let more = block(.cloneIDs, at: start / maskRows).withUnsafeBytes { masks in
+                block(.linkCounts, at: start / countRows).withUnsafeBytes { links in
+                    block(.cloneReferenceCounts, at: start / countRows).withUnsafeBytes { clones in
+                        visit(range) { row in
+                            let offset = (row - first) * MemoryLayout<UInt32>.stride
+                            return (links.loadUnaligned(fromByteOffset: offset, as: UInt32.self),
+                                    clones.loadUnaligned(fromByteOffset: offset, as: UInt32.self),
+                                    masks.loadUnaligned(fromByteOffset: (row - start) * MemoryLayout<UInt64>.stride, as: UInt64.self))
+                        }
+                    }
+                }
+            }
+            if !more { return false }
+        }
+        return true
     }
 
     func withNameOffsets<R>(
@@ -392,7 +485,9 @@ final class MappedBinaryBase {
         case .parents: return Int32(bitPattern: UInt32(parents[row])) as! T
         case .kinds: return ((kinds[row / 4] >> ((row & 3) * 2)) & 3) as! T
         case .deviceIDs: return Int32(bitPattern: UInt32(devices[row])) as! T
-        case .fileIDs: return inodes[row] as! T
+        case .fileIDs:
+            if let inodes { return inodes[row] as! T }
+            return coldInode(row) as! T
         case .totalIndices: return directoryRanks[row] as! T
         case .deleted: return UInt8(0) as! T
         default: break
@@ -431,6 +526,56 @@ final class MappedBinaryBase {
         }
     }
 
+    /// Siblings of many directories can alternate in storage order. A depth
+    /// first walk revisits these same blocks once per directory. Retain at
+    /// most 32 decoded clone blocks (2 MiB) for one writer traversal.
+    func subtreeCloneReader() -> (UInt32, UInt64) -> UInt64 {
+        let width = BinaryColumn.cloneIDs.blockBytes
+        var slots = [(index: Int, data: Data)?](repeating: nil, count: 32)
+        return { row, inode in
+            let offset = Int(row) * MemoryLayout<UInt64>.stride
+            let index = offset / width
+            let slot = index % slots.count
+            if slots[slot]?.index != index {
+                slots[slot] = (index, self.block(.cloneIDs, at: index))
+            }
+            return slots[slot]!.data.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: offset % width, as: UInt64.self) ^ inode
+            }
+        }
+    }
+
+    /// A listing often compares thousands of adjacent rows. Keep one block
+    /// per column for this pass only, instead of locking the shared cache
+    /// for every field. As with sequentialStoredValues, use on one thread.
+    func listingReader() -> (UInt32) -> FileMetadata {
+        let physical = sequentialStoredValues(.physicalDeviceIDs, as: UInt64.self)
+        let logical = sequentialStoredValues(.logicalSizes, as: UInt64.self)
+        let allocated = sequentialStoredValues(.allocatedSizes, as: UInt64.self)
+        let data = sequentialStoredValues(.dataAllocatedSizes, as: UInt64.self)
+        let links = sequentialStoredValues(.linkCounts, as: UInt32.self)
+        let clones = sequentialStoredValues(.cloneIDs, as: UInt64.self)
+        let references = sequentialStoredValues(.cloneReferenceCounts, as: UInt32.self)
+        let flags = sequentialStoredValues(.flags, as: UInt32.self)
+        let extended = sequentialStoredValues(.extendedFlags, as: UInt64.self)
+        let seconds = sequentialStoredValues(.modificationSeconds, as: Int64.self)
+        let nanos = sequentialStoredValues(.modificationNanoseconds, as: Int64.self)
+        return { row in
+            let inode = self.value(.fileIDs, row, as: UInt64.self)
+            let size = allocated(row)
+            // The two relative columns refer to this same immutable row.
+            let clone = clones(row) ^ inode
+            return FileMetadata(path: "",
+                identity: FileIdentity(deviceID: self.value(.deviceIDs, row, as: Int32.self), fileID: inode),
+                physicalDeviceID: physical(row),
+                kind: ItemKind(rawValue: self.value(.kinds, row, as: UInt8.self)) ?? .other,
+                logicalSize: logical(row), allocatedSize: size, dataAllocatedSize: data(row) ^ size,
+                linkCount: links(row), cloneID: clone == 0 ? nil : clone, cloneReferenceCount: references(row),
+                flags: flags(row), extendedFlags: extended(row),
+                modificationSeconds: seconds(row), modificationNanoseconds: nanos(row))
+        }
+    }
+
     func makeSearchNames(isCancelled: () -> Bool) -> SnapshotSearchNames? {
         guard nameByteCount > 0, nameByteCount <= 128 * 1024 * 1024, !isCancelled() else { return nil }
         // Release the decoded bytes promptly when the search ends.
@@ -465,6 +610,67 @@ final class MappedBinaryBase {
         return SnapshotSearchNames(allocation: mapped, byteCount: nameByteCount)
     }
 
+    /// Read only the name blocks touched by this sorted batch. At most
+    /// eight blocks (2 MiB) are retained locally. Both workers read the
+    /// immutable base, while all sibling-table mutations stay on the caller.
+    func withOrderedNames(_ rows: some Sequence<UInt32>, _ visit: ((UInt32) -> String) -> Void) {
+        nameOffsets.withReader { offsets in
+            var indices: [Int] = []
+            for row in rows {
+                guard row < recordCount else { break }
+                let index = Int(offsets[Int(row)]) / SnapshotBlock.byteLimit
+                if indices.last != index, index < columns[Int(BinaryColumn.names.rawValue)].count {
+                    indices.append(index)
+                }
+            }
+            var remaining = indices[...]
+            var window: [Int: Data] = [:]
+            var current = -1
+            var bytes = Data()
+            visit { row in
+                let start = Int(offsets[Int(row)])
+                let next = Int(row) + 1
+                let length = (next == recordCount ? nameByteCount : Int(offsets[next])) - start
+                let index = start / SnapshotBlock.byteLimit
+                let local = start % SnapshotBlock.byteLimit
+                guard length > 0 else { return "" }
+                if current != index {
+                    if window[index] == nil {
+                        window.removeAll(keepingCapacity: true)
+                        remaining = remaining.drop(while: { $0 < index })
+                        let group = remaining.prefix(8)
+                        remaining = remaining.dropFirst(group.count)
+                        if group.count >= 4 {
+                            let decoded = OSAllocatedUnfairLock(initialState: [Int: Data]())
+                            let input = UncheckedTransfer(self)
+                            DispatchQueue.concurrentPerform(iterations: 2) { worker in
+                                for i in stride(from: group.startIndex + worker, to: group.endIndex, by: 2) {
+                                    let block = group[i]
+                                    let data = input.value.block(.names, at: block)
+                                    decoded.withLock { $0[block] = data }
+                                }
+                            }
+                            window = decoded.withLock { $0 }
+                        }
+                    }
+                    bytes = window[index] ?? self.block(.names, at: index)
+                    current = index
+                }
+                if local + length > bytes.count {
+                    // A name can straddle two blocks in this window. The
+                    // smaller shared cache may already have evicted both.
+                    let joined = self.joinName(first: bytes, offset: start, length: length) { next in
+                        window[next] ?? self.block(.names, at: next)
+                    }
+                    return String(decoding: joined, as: UTF8.self)
+                }
+                return bytes.withUnsafeBytes { raw in
+                    String(decoding: raw.bindMemory(to: UInt8.self)[local..<(local + length)], as: UTF8.self)
+                }
+            }
+        }
+    }
+
     func withNameBytes<R>(offset: Int, length: Int, _ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
         guard length > 0 else { return try body(.init(start: nil, count: 0)) }
         let first = offset / SnapshotBlock.byteLimit
@@ -475,12 +681,18 @@ final class MappedBinaryBase {
                 try body(.init(start: raw.baseAddress!.assumingMemoryBound(to: UInt8.self) + localOffset, count: length))
             }
         }
-        var joined = Data(capacity: length)
-        joined.append(bytes[localOffset...])
-        for index in (first + 1)...((offset + length - 1) / SnapshotBlock.byteLimit) {
-            joined.append(block(.names, at: index).prefix(length - joined.count))
-        }
+        let joined = joinName(first: bytes, offset: offset, length: length) { block(.names, at: $0) }
         return try joined.withUnsafeBytes { try body($0.bindMemory(to: UInt8.self)) }
+    }
+
+    private func joinName(first: Data, offset: Int, length: Int, read: (Int) -> Data) -> Data {
+        let limit = SnapshotBlock.byteLimit
+        var joined = Data(capacity: length)
+        joined.append(first[(offset % limit)...])
+        for index in (offset / limit + 1)...((offset + length - 1) / limit) {
+            joined.append(read(index).prefix(length - joined.count))
+        }
+        return joined
     }
 
     /// Copies complete blocks when the writer has a matching block boundary.
@@ -658,6 +870,14 @@ private final class SnapshotBlockCache {
 
     private let lock = NSLock()
     private var entries = [[Entry]](repeating: [], count: BinaryColumn.allCases.count + 1)
+
+    var payloadBytes: Int { lock.withLock { entries.reduce(0) { sum, group in
+        sum + group.reduce(0) { $0 + $1.data.count }
+    } } }
+
+    func trim() {
+        lock.withLock { entries = Array(repeating: [], count: entries.count) }
+    }
 
     func cached(_ column: BinaryColumn, index: Int) -> Data? {
         lock.withLock { entries[Int(column.rawValue)].first { $0.index == index }?.data }

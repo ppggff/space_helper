@@ -30,6 +30,13 @@ struct ActivityBoundaries: Codable, Sendable {
         cache = SplitCache()
     }
 
+    func moved(by move: PathMove) -> ActivityBoundaries {
+        var result = ActivityBoundaries()
+        result.closed = closed.mapValues { $0.mapValues { $0.moved(by: move) } }
+        result.unavailableHours = unavailableHours
+        return result
+    }
+
     mutating func finishMinute(_ key: Int, bucket: ActivityBucket, root: String) {
         var slice = bucket
         slice.compact(root: root, limit: 64)
@@ -97,12 +104,41 @@ struct ActivityBoundaries: Codable, Sendable {
         for (key, slice) in slices where key >= minute {
             result.merge(slice)
         }
+        rebase(&result, from: minute, whole: whole, directory: nil)
+        // Cache just the most recent split, never 24 expanded hours.
+        cache.set(minute, result)
+        return result
+    }
+
+    // A directory report adds immediate children directly from these same
+    // minute slices. Only its own net and extrema need a clipped hour for
+    // the chart. Full-tree readers keep the existing suffix above.
+    func slices(from minute: Int) -> [ActivityBucket]? {
+        guard let entries = closed[minute / 60] else { return nil }
+        return entries.keys.filter { $0 >= minute }.sorted().compactMap { entries[$0] }
+    }
+
+    func trendSuffix(_ slices: [ActivityBucket], from minute: Int, whole: ActivityBucket, directory: String) -> ActivityBucket {
+        var result = ActivityBucket()
+        for slice in slices {
+            if let value = slice.reading(directory).amount {
+                result.add(directory, bytes: value, source: .live)
+            }
+            if let duplicate = slice.duplicate(directory) {
+                result.sources[ActivityBucket.duplicateAllocationKey, default: [:]][directory, default: 0] += duplicate
+            }
+        }
+        rebase(&result, from: minute, whole: whole, directory: directory)
+        return result
+    }
+
+    private func rebase(_ result: inout ActivityBucket, from minute: Int, whole: ActivityBucket, directory: String?) {
         // Rebase the retained extrema for the first hour. The line and
         // its reported total must exclude exactly the same leading minutes.
         if let original = whole.detail {
             var detail = HourDetail()
             detail.precision = original.precision
-            for (path, series) in original.paths {
+            for (path, series) in original.paths where directory == nil || directory == path {
                 guard let total = whole.amount(path), series.last?.level == total,
                       let included = result.paths[path] else { continue }
                 let prefix = total - included
@@ -113,8 +149,5 @@ struct ActivityBoundaries: Codable, Sendable {
             }
             result.detail = detail
         }
-        // Cache just the most recent split, never 24 expanded hours.
-        cache.set(minute, result)
-        return result
     }
 }

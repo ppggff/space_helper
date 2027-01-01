@@ -28,6 +28,25 @@ final class SavedDirectoryAuditTests: XCTestCase {
         return (snapshot, sizes)
     }
 
+    // snapshot() reads allocatedTotals, which include the full size of every
+    // path. The default activity report counts blocks shared by paths once.
+    private func checkpointBucket(_ stored: ActivityBucket) -> ActivityBucket {
+        stored.expanded().byPath
+    }
+
+    func testCheckpointComparisonCountsSharedBlocksAtEveryPath() {
+        for delta: Int64 in [4096, -4096] {
+            var minute = ActivityBucket()
+            let copies = ["/root/folder/link": delta]
+            minute.post(ActivityPosting(copies, root: "/root", owners: [], possiblyShared: copies, duplicate: copies),
+                        source: .live, limited: false)
+            XCTAssertEqual(minute.paths["/root/folder"], 0)
+            XCTAssertEqual(checkpointBucket(minute).paths["/root/folder"], delta)
+            XCTAssertEqual(checkpointBucket(minute).paths["/root"], delta)
+            XCTAssertEqual(minute.paths["/root"], 0)
+        }
+    }
+
     func testCopiedCheckpoints() throws {
         guard let path = ProcessInfo.processInfo.environment["DIRECTORY_AUDIT_COPIES"] else {
             throw XCTSkip("Set DIRECTORY_AUDIT_COPIES to a private directory containing checkpoint copies")
@@ -66,7 +85,7 @@ final class SavedDirectoryAuditTests: XCTestCase {
         guard end > start + 1 else { return XCTFail("No complete minute between snapshots") }
         var edge = Set<String>(), restricted = Set<String>(), recorded = [String: Int64]()
         for (minute, stored) in history.minutes where (start...end).contains(minute) {
-            let bucket = stored.expanded()
+            let bucket = checkpointBucket(stored)
             if minute == start || minute == end {
                 edge.formUnion(bucket.paths.keys)
             } else {
@@ -116,7 +135,7 @@ final class SavedDirectoryAuditTests: XCTestCase {
                 mismatches += 1
                 if mismatches <= 10 {
                     let detail = history.minutes.keys.sorted().filter { (start...end).contains($0) }.compactMap { minute -> String? in
-                        guard let bucket = history.minutes[minute]?.expanded(), let value = bucket.paths[key] else { return nil }
+                        guard let bucket = history.minutes[minute].map(checkpointBucket), let value = bucket.paths[key] else { return nil }
                         let sources = bucket.sources.keys.filter { bucket.sources[$0]?[key] != nil }.sorted()
                         return "\(minute - start):\(value) \(sources)"
                     }

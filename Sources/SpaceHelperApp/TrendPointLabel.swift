@@ -45,12 +45,13 @@ struct TrendPointLabel: View {
     let text: String
     let point: CGPoint
     let curves: [[CGPoint]]
+    var lines = 1
 
     var body: some View {
         TrendPointLabelLayout(point: point, curves: curves) {
             Text(text)
                 .font(zoom.caption2.monospacedDigit().weight(.medium))
-                .lineLimit(1)
+                .lineLimit(lines)
                 .minimumScaleFactor(0.8)
                 .padding(.horizontal, zoom.points(4)).padding(.vertical, zoom.points(2))
                 .background(.background.opacity(0.94), in: RoundedRectangle(cornerRadius: 3))

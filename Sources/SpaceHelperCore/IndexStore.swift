@@ -1,6 +1,7 @@
 import CSpaceHelper
 import Darwin
 import Foundation
+import os
 
 private struct RecordFields {
     let nameBytes: UnsafeBufferPointer<UInt8>
@@ -136,7 +137,117 @@ public final class IndexStore {
     public let rootPath: String
     private var allocationProbeRows: Set<UInt32> = []
     private var allocationProbeBaseCursor = 0
-    var activity: SpaceActivity?
+    var activity: SpaceActivity? {
+        didSet { if activity == nil { sharedAllocation = nil } }
+    }
+    // Only changes to the history need it. It is built from the rows before
+    // the first change and then follows every later one.
+    private var sharedAllocation: SharedAllocation?
+
+    // The writer revision drives persistence. A better estimate invalidates
+    // presentation caches without manufacturing a change or a checkpoint.
+    private var projectionRevision: UInt64 = 0
+    package var presentationRevision: UInt64 { revision &+ projectionRevision }
+    private(set) var cloneReferences: CloneReferences?
+    private var frozenProjection: CloneProjection?
+    private var projection: CloneProjection? { cloneReferences?.projection ?? frozenProjection }
+    private weak var referenceChanges: SaveChanges?
+    private var replayingReferences = false
+    var requestReferenceWork: (() -> Void)?
+
+    func invalidateCloneRows() {
+        projectionRevision &+= 1
+        activeSearch?.renderedRevision = nil
+        directoryPage = nil
+        structuredSearch = nil
+        activityResults.removeAll()
+        activitySizes.removeAll()
+        activityRows.removeAll()
+    }
+
+    private func resetCloneRows() {
+        referenceChanges?.valid = false
+        referenceChanges = nil
+        frozenProjection = nil
+        if cloneReferences != nil {
+            cloneReferences = nil
+            invalidateCloneRows()
+        }
+    }
+
+    func observeUnchangedReferences(_ item: FileMetadata) {
+        guard item.kind == .file, let references = cloneReferences else { return }
+        references.observe(item, in: self)
+        finishCloneChanges()
+    }
+
+    private func finishCloneChanges() {
+        guard !replayingReferences, activityBatch == nil, let references = cloneReferences else { return }
+        references.flush(in: self)
+        if references.needsSamples { requestReferenceWork?() }
+    }
+
+    // Build on a private index. Keep a separate journal from checkpoint and
+    // calibration so any of the three can finish first.
+    func beginCloneBuild() -> (IndexStore, SaveChanges) {
+        let changes = SaveChanges(limit: Self.checkpointWorkLimit(records: recordCount))
+        referenceChanges = changes
+        return (copyForSnapshot(), changes)
+    }
+
+    func buildCloneReferences(cancellation: ScanCancellation = ScanCancellation(),
+                              lookup: @escaping CloneReferences.Lookup) -> Bool {
+        let references = CloneReferences()
+        guard references.build(in: self, cancellation: cancellation, lookup: lookup) else { return false }
+        cloneReferences = references
+        return true
+    }
+
+    /// An offline disk must not be sampled through its former mount path.
+    /// Resolve conflicts from the saved evidence and drop the membership lists.
+    package func prepareStoredAllocationEstimates() throws {
+        let references = CloneReferences()
+        let ticket = ScanCancellation()
+        guard references.build(in: self, cancellation: ticket, lookup: nil) else { throw CancellationError() }
+        frozenProjection = references.projection
+    }
+
+    func installCloneBuild(from prepared: IndexStore, changes: SaveChanges, queue: IndexQueue? = nil) -> Bool {
+        guard referenceChanges === changes, changes.valid, let references = prepared.cloneReferences else { return false }
+        referenceChanges = nil
+        // Replaying into the private copy also reproduces the live row IDs.
+        // Publication is atomic, including moves and whole subtree removals.
+        if changes.count > 0 {
+            let replay = {
+                // Keep the mutation order, but reweight each family only once.
+                // This copy is still private and has no active history batch.
+                prepared.replayingReferences = true
+                let failure = prepared.replayFailure(changes.mutations)
+                prepared.replayingReferences = false
+                if failure == nil { prepared.finishCloneChanges() }
+                return failure
+            }
+            let failure = queue.map { $0.readable(replay) } ?? replay()
+            guard failure == nil else { return false }
+        }
+        guard prepared.count == count, prepared.recordCount == recordCount else { return false }
+        cloneReferences = references
+        frozenProjection = nil
+        if !references.projection.estimates.isEmpty { invalidateCloneRows() }
+        if references.needsSamples { requestReferenceWork?() }
+        return true
+    }
+
+    private func currentMetadata(_ id: UInt32, path: String? = nil) -> FileMetadata {
+        let raw = metadata(id, path: path)
+        return projection?.file(raw, row: id) ?? raw
+    }
+
+    private func currentTotals(_ id: UInt32, raw: DirectoryTotals? = nil) -> DirectoryTotals {
+        let stored = raw ?? totals(of: id)
+        return projection?.totals(stored, row: id) ?? stored
+    }
+
     private var activityBatch: ActivityBatch?
     private var activitySource = ActivitySource.live
     private var activityLimitedBatch = false
@@ -150,12 +261,15 @@ public final class IndexStore {
         return true
     }
 
-    func finishActivityBatch(_ owner: Bool) {
+    func finishActivityBatch(_ owner: Bool, timing: EventTailTiming? = nil) {
         guard owner, let batch = activityBatch else { return }
         activityBatch = nil
+        finishCloneChanges()
+        timing?.clonesFinished = DispatchTime.now().uptimeNanoseconds
         var changes = batch.changes
         var owners = batch.owners
         var possiblyShared = batch.possiblyShared
+        var duplicate = batch.duplicate
         defer { restoredAccess.removeAll() }
         guard let activity else { return }
         for path in restoredAccess where !accessDenied(at: path) {
@@ -172,44 +286,238 @@ public final class IndexStore {
                 changes[key, default: 0] += delta
                 owners.remove(child)
             }
-            if !possiblyShared.isEmpty {
-                // The amount previously supplied by the privileged service
-                // did not carry block-sharing metadata.
-                possiblyShared = possiblyShared.filter { !PathRules.contains($0.key, under: key) }
-            }
+            // The amount previously supplied by the privileged service
+            // did not carry block-sharing metadata.
+            if !possiblyShared.isEmpty { possiblyShared = possiblyShared.filter { !PathRules.contains($0.key, under: key) } }
+            if !duplicate.isEmpty { duplicate = duplicate.filter { !PathRules.contains($0.key, under: key) } }
             owners.insert(key)
             changes[key, default: 0] -= adjustment
         }
         activity.record(changes, source: activitySource, limited: activityLimitedBatch || !owners.isEmpty,
-                        owners: owners, possiblyShared: possiblyShared)
+                        owners: owners, possiblyShared: possiblyShared, duplicate: duplicate, timing: timing)
     }
 
-    private func noteActivity(_ path: String, _ bytes: Int64, subtree: Bool = false, possiblyShared: Int64 = 0) {
-        guard bytes != 0, let activity else { return }
+    /// `disk` is the part of `bytes` that changed the space used on disk.
+    // Rules change the baseline, not the physical files. Keep the ordinary
+    // mutation and clone bookkeeping but suppress postings for these removals.
+    private var applyingExclusions = false
+    func applyExclusions(_ paths: Set<String>) {
+        applyingExclusions = true
+        defer { applyingExclusions = false }
+        for path in paths { remove(at: path) }
+    }
+
+    private func noteActivity(_ path: String, _ bytes: Int64, disk: Int64? = nil, subtree: Bool = false, possiblyShared: Int64 = 0) {
+        let duplicate = bytes - (disk ?? bytes)
+        guard !applyingExclusions, bytes != 0 || duplicate != 0, let activity else { return }
         guard activityBatch != nil else {
             activity.record([path: bytes], source: .live, limited: subtree, owners: subtree ? [path] : [],
-                            possiblyShared: possiblyShared == 0 ? [:] : [path: possiblyShared])
+                            possiblyShared: possiblyShared == 0 ? [:] : [path: possiblyShared],
+                            duplicate: duplicate == 0 ? [:] : [path: duplicate])
             return
         }
-        activityBatch!.add(path, bytes: bytes, directory: subtree, possiblyShared: possiblyShared)
+        activityBatch!.add(path, bytes: bytes, directory: subtree, possiblyShared: possiblyShared, duplicate: duplicate)
     }
 
-    private func possiblySharedAllocation(of row: UInt32, allocated: Int64? = nil) -> Int64 {
-        guard FileMetadata.mayShareAllocation(linkCount: value(.linkCounts, row, as: UInt32.self),
-            cloneCount: value(.cloneReferenceCounts, row, as: UInt32.self),
-            flags: value(.extendedFlags, row, as: UInt64.self)) else { return 0 }
-        return allocated ?? Int64(clamping: value(.allocatedSizes, row, as: UInt64.self))
+    /// Fallback for stores without a restored checkpoint, including private
+    /// replays. A cancelled task must still account for every committed write.
+    func prepareSharedAllocation() {
+        guard activity != nil, sharedAllocation == nil else { return }
+        sharedAllocation = makeSharedAllocation()
+    }
+
+    @discardableResult
+    func installSharedAllocation(_ prepared: SharedAllocationPreparation) -> Bool {
+        guard activity != nil, sharedAllocation == nil, prepared.source === self, prepared.revision == revision,
+              prepared.cursor == lastEventID, prepared.base == base.map(ObjectIdentifier.init),
+              let result = prepared.take() else { return false }
+        sharedAllocation = result
+        return true
+    }
+
+    func makeSharedAllocation(cancellation: ScanCancellation? = nil) -> SharedAllocation? {
+        var shared = SharedAllocation()
+        // Hard links can disagree on their size, because only the one that was
+        // written is read again.
+        var newest: [SharedAllocation.Key: (Int64, Int64)] = [:]
+        let seconds = snapshotColumnValues(.modificationSeconds, as: Int64.self)
+        let nanos = snapshotColumnValues(.modificationNanoseconds, as: Int64.self)
+        let bytes = snapshotColumnValues(.allocatedSizes, as: UInt64.self)
+        func load(_ member: SharedAllocation.Member, row: UInt32) {
+            let modified = (seconds(row), nanos(row))
+            let isNewest = newest[member.key].map { modified > $0 } ?? true
+            if isNewest { newest[member.key] = modified }
+            shared.load(member, isNewest: isNewest)
+        }
+        guard forEachSharingFile(cancellation: cancellation, { row, identity, clone, links, clones in
+            if let member = SharedAllocation.Member(kind: .file, device: identity.deviceID, inode: identity.fileID,
+                    clone: clone, links: links, clones: clones, allocated: bytes(row)) {
+                load(member, row: row)
+            }
+        }) else { return nil }
+        if shared.count == 0 { return shared }
+        // Visit the originals in row order. Finding each by its inode would
+        // unpack another part of the index every time.
+        guard forEachLiveIdentity(cancellation: cancellation, { row, identity in
+            let key = SharedAllocation.Key(device: identity.deviceID, id: identity.fileID)
+            guard shared.contains(key), let member = sharedMember(of: row), member.key == key, !member.shares else { return }
+            load(member, row: row)
+        }) else { return nil }
+        return shared
+    }
+
+    /// Sharing history and the clone projection have the same candidates.
+    /// Visit in row order, including replacements that started or stopped
+    /// sharing since the mapped base was written.
+    func forEachSharingFile(cancellation: ScanCancellation?,
+                            _ visit: (UInt32, FileIdentity, UInt64, UInt32, UInt32) -> Void) -> Bool {
+        func check(_ row: UInt32, _ identity: FileIdentity, _ clone: UInt64, _ links: UInt32, _ clones: UInt32) {
+            if links > 1 || clones > 1 || (clone != 0 && clone != identity.fileID) {
+                visit(row, identity, clone, links, clones)
+            }
+        }
+        if let base {
+            let complete = base.withIdentities { identityAt in
+                base.forEachSharingBlock { range, fields in
+                    if cancelled(cancellation) { return false }
+                    for i in range {
+                        let row = UInt32(i)
+                        if let file = overrides[row] {
+                            if file.kind == .file, isLive(row) {
+                                check(row, file.identity, file.cloneID ?? 0, file.linkCount, file.cloneReferenceCount)
+                            }
+                            continue
+                        }
+                        let (links, clones, mask) = fields(i)
+                        guard links > 1 || clones > 1 || mask != 0, isLive(row),
+                              base.value(.kinds, row, as: UInt8.self) == ItemKind.file.rawValue else { continue }
+                        let identity = identityAt(i)
+                        check(row, identity, mask ^ identity.fileID, links, clones)
+                    }
+                    return true
+                }
+            }
+            if !complete { return false }
+        }
+        for row in UInt32(baseCount)..<UInt32(count) {
+            if row & 4095 == 0, cancelled(cancellation) { return false }
+            guard isLive(row), value(.kinds, row, as: UInt8.self) == ItemKind.file.rawValue else { continue }
+            check(row, identity(at: row), value(.cloneIDs, row, as: UInt64.self),
+                  value(.linkCounts, row, as: UInt32.self), value(.cloneReferenceCounts, row, as: UInt32.self))
+        }
+        return !cancelled(cancellation)
+    }
+
+    func forEachLiveIdentity(cancellation: ScanCancellation?, _ visit: (UInt32, FileIdentity) -> Void) -> Bool {
+        if let base {
+            let complete = base.withIdentities { identityAt in
+                for i in 0..<base.recordCount {
+                    if i & 4095 == 0, cancelled(cancellation) { return false }
+                    let row = UInt32(i)
+                    if isLive(row) { visit(row, overrides[row]?.identity ?? identityAt(i)) }
+                }
+                return true
+            }
+            if !complete { return false }
+        }
+        for row in UInt32(baseCount)..<UInt32(count) {
+            if row & 4095 == 0, cancelled(cancellation) { return false }
+            if isLive(row) { visit(row, identity(at: row)) }
+        }
+        return !cancelled(cancellation)
+    }
+
+    private func cancelled(_ cancellation: ScanCancellation?) -> Bool {
+        guard let cancellation else { return false }
+        return cancellation.isCancelled || Task.isCancelled
+    }
+
+    func sharedMember(of row: UInt32) -> SharedAllocation.Member? {
+        guard value(.kinds, row, as: UInt8.self) == ItemKind.file.rawValue else { return nil }
+        let identity = identity(at: row)
+        return SharedAllocation.Member(kind: .file, device: identity.deviceID, inode: identity.fileID,
+            clone: value(.cloneIDs, row, as: UInt64.self), links: value(.linkCounts, row, as: UInt32.self),
+            clones: value(.cloneReferenceCounts, row, as: UInt32.self), allocated: value(.allocatedSizes, row, as: UInt64.self))
+    }
+
+    /// The first file of a group of clones has the group's ID as its inode.
+    private func originalMember(_ key: SharedAllocation.Key, moving: UInt32? = nil) -> SharedAllocation.Member? {
+        guard let row = identityID(for: FileIdentity(deviceID: key.device, fileID: key.id)), isLive(row), row != moving,
+              let member = sharedMember(of: row), member.key == key else { return nil }
+        return member
+    }
+
+    private func diskChange(from old: FileMetadata?, to new: FileMetadata?) -> Int64? {
+        sharedAllocation?.update(old.flatMap { .init($0) }, to: new.flatMap { .init($0) }, original: { originalMember($0) })
+    }
+
+    private func possiblySharedAllocation(_ file: FileMetadata) -> Int64 {
+        guard file.kind == .file else { return 0 }
+        guard file.mayShareAllocation || SharedAllocation.Member(file).map({ sharedAllocation?.contains($0.key) == true }) == true
+        else { return 0 }
+        return Int64(clamping: file.allocatedSize)
+    }
+
+    typealias CloneReader = (UInt32, UInt64) -> UInt64
+
+    private func subtreeCloneReader(count: Int) -> CloneReader? {
+        guard count >= 4096, let base else { return nil }
+        let read = base.subtreeCloneReader()
+        return { row, inode in
+            if row < base.recordCount, self.overrides[row] == nil { return read(row, inode) }
+            return self.value(.cloneIDs, row, as: UInt64.self)
+        }
+    }
+
+    /// The effect of removing the files, and of adding them again elsewhere.
+    private func diskChanges(of rows: [UInt32], moved: Bool) -> [UInt32: (freed: Int64, added: Int64, shared: Int64)] {
+        var changes: [UInt32: (freed: Int64, added: Int64, shared: Int64)] = [:]
+        var members: [(UInt32, SharedAllocation.Member)] = []
+        // Most files are private. For a large branch read only the flags
+        // and (when groups exist) the group key until a row needs accounting.
+        // Keep the original traversal order: the last link owns the release.
+        let flags = rows.count > 256 ? snapshotColumnValues(.extendedFlags, as: UInt64.self) : nil
+        let hasGroups = (sharedAllocation?.count ?? 0) > 0
+        let clones = hasGroups ? subtreeCloneReader(count: rows.count) : nil
+        for row in rows {
+            if let flags {
+                guard value(.kinds, row, as: UInt8.self) == ItemKind.file.rawValue else { continue }
+                if flags(row) & FileMetadata.sharedBlockFlags == 0 {
+                    guard hasGroups else { continue }
+                    let identity = identity(at: row)
+                    let clone = clones?(row, identity.fileID) ?? value(.cloneIDs, row, as: UInt64.self)
+                    let key = SharedAllocation.Key(device: identity.deviceID, id: clone == 0 ? identity.fileID : clone)
+                    guard sharedAllocation?.contains(key) == true else { continue }
+                }
+            }
+            guard var member = sharedMember(of: row) else { continue }
+            if let bytes = sharedAllocation?.bytes(of: member.key) {
+                member.bytes = bytes
+                member.shares = true
+            } else if value(.extendedFlags, row, as: UInt64.self) & FileMetadata.sharedBlockFlags == 0 {
+                continue
+            }
+            let size = Int64(clamping: value(.allocatedSizes, row, as: UInt64.self))
+            changes[row] = (sharedAllocation?.remove(member) ?? member.bytes, 0, size)
+            if moved { members.append((row, member)) }
+        }
+        guard moved else { return changes }
+        for (row, member) in members {
+            changes[row]!.added = sharedAllocation?.add(member, original: { _ in nil }) ?? member.bytes
+        }
+        return changes
     }
 
     /// Preserve small branches down to the files, including paths that no longer exist.
     /// For a large rename retain direct directory balances instead of file names.
-    private func noteBranch(_ id: UInt32, at path: String, bytes: Int64, movedTo: String? = nil) {
-        guard activity != nil, bytes != 0 else { return }
+    private func noteBranch(_ id: UInt32, at path: String, movedTo: String? = nil, removing: [UInt32]? = nil) {
+        guard activity != nil else { return }
         let owner = beginActivityBatch(source: .live)
         defer { finishActivityBatch(owner) }
         var queue = [(id, "")]
         var cursor = 0
-        while cursor < queue.count && queue.count <= 256 {
+        let knownLarge = (removing?.count ?? 0) > 256
+        while !knownLarge && cursor < queue.count && queue.count <= 256 {
             let (node, suffix) = queue[cursor]
             var child = firstChild(of: node)
             while child >= 0 && queue.count <= 256 {
@@ -219,15 +527,15 @@ public final class IndexStore {
             }
             cursor += 1
         }
-        if queue.count > 256 {
+        if knownLarge || queue.count > 256 {
             // Walk directories, not full file paths. Charge the exclusive
             // amount at each owner so a later removal cancels nested growth.
             activityLimitedBatch = true
             var stack: [(UInt32, String)] = [(id, "")]
+            let changes = diskChanges(of: removing ?? subtreeIDs(under: id), moved: movedTo != nil)
             while let (node, suffix) = stack.popLast() {
-                let current = totals(of: node)
-                var direct = current.allocatedSize
-                var shared: Int64 = 0
+                var direct = totals(of: node).allocatedSize
+                var shared: Int64 = 0, freed: Int64 = 0, added: Int64 = 0
                 var child = firstChild(of: node)
                 while child >= 0 {
                     let row = UInt32(child)
@@ -235,20 +543,25 @@ public final class IndexStore {
                     if kind == ItemKind.directory.rawValue {
                         direct -= totals(of: row).allocatedSize
                         stack.append((row, suffix + "/" + name(of: row)))
-                    } else if kind == ItemKind.file.rawValue, current.freeableSize != current.allocatedSize {
-                        shared += possiblySharedAllocation(of: row)
+                    } else if let change = changes[row] {
+                        shared += change.shared
+                        freed += change.freed
+                        added += change.added
                     }
                     child = nextSiblings[Int(row)]
                 }
-                noteActivity(path + suffix, -direct, subtree: true, possiblyShared: -shared)
-                if let movedTo { noteActivity(movedTo + suffix, direct, subtree: true, possiblyShared: shared) }
+                noteActivity(path + suffix, -direct, disk: shared - direct - freed, subtree: true, possiblyShared: -shared)
+                if let movedTo {
+                    noteActivity(movedTo + suffix, direct, disk: direct - shared + added, subtree: true, possiblyShared: shared)
+                }
             }
         } else {
+            let changes = diskChanges(of: queue.map(\.0), moved: movedTo != nil)
             for (node, suffix) in queue where value(.kinds, node, as: UInt8.self) == ItemKind.file.rawValue {
                 let size = Int64(clamping: value(.allocatedSizes, node, as: UInt64.self))
-                let shared = possiblySharedAllocation(of: node, allocated: size)
-                noteActivity(path + suffix, -size, possiblyShared: -shared)
-                if let movedTo { noteActivity(movedTo + suffix, size, possiblyShared: shared) }
+                let change = changes[node]
+                noteActivity(path + suffix, -size, disk: change.map { -$0.freed }, possiblyShared: -(change?.shared ?? 0))
+                if let movedTo { noteActivity(movedTo + suffix, size, disk: change?.added, possiblyShared: change?.shared ?? 0) }
             }
         }
     }
@@ -297,6 +610,28 @@ public final class IndexStore {
         }.sorted()
     }
 
+    /// Without the coverage problems of other folders.
+    public func status(_ status: MonitoringStatus, under directory: String) -> MonitoringStatus {
+        guard directory != rootPath else { return status }
+        var result = status
+        let paths = uncoveredPaths(under: directory)
+        result.totalIssueCount = paths.count
+        result.issueCounts = Dictionary(grouping: paths) { coverage.retryPaths[$0]! }.mapValues(\.count)
+        result.issues = status.issues.filter { paths.contains($0.path) }
+        result.hasIncompleteSubtrees = status.hasIncompleteSubtrees && !paths.isEmpty
+        if let issue = status.lastScanIssue, !paths.contains(issue.path) {
+            result.lastScanIssue = nil
+            result.lastError = nil
+        }
+        return result
+    }
+
+    /// Links and special files count only for the whole index.
+    public func recordCount(under directory: String) -> Int {
+        guard directory != rootPath else { return recordCount }
+        return totals(at: directory).map { Int($0.fileCount + $0.directoryCount) + 1 } ?? 0
+    }
+
     public private(set) var lastEventID: UInt64
     public private(set) var lastCalibrationDate: Date?
     public private(set) var revision: UInt64 = 0
@@ -335,9 +670,14 @@ public final class IndexStore {
         let changes = SaveChanges(limit: 128)
     }
     private var structuredSearch: StructuredSearch?
-    private var searchNames: SnapshotSearchNames?
+    // A search creates the names while the index work may be reading one.
+    private let searchNamesLock = OSAllocatedUnfairLock<SnapshotSearchNames?>(uncheckedState: nil)
+    private var searchNames: SnapshotSearchNames? {
+        get { searchNamesLock.withLockUnchecked { $0 } }
+        set { searchNamesLock.withLockUnchecked { $0 = newValue } }
+    }
 
-    private var base: MappedBinaryBase?
+    private(set) var base: MappedBinaryBase?
     private var appended = AppendedColumns()
     private var deletedOverlay: Set<UInt32> = []
     private var overrides: [UInt32: FileMetadata] = [:]
@@ -361,7 +701,22 @@ public final class IndexStore {
         mutating func prepend(_ id: UInt32, named name: String) {
             if rows.updateValue(id, forKey: name) != nil { hasDuplicateNames = true }
         }
+
+        mutating func remove(_ name: String) -> Bool {
+            guard rows.removeValue(forKey: name) != nil else { return false }
+            // A large listing can shrink into the small-directory cache.
+            // Swift dictionaries retain their old allocation on removal.
+            if rows.capacity > max(256, rows.count * 4) {
+                var smaller = [String: UInt32](minimumCapacity: rows.count)
+                for (name, id) in rows { smaller[name] = id }
+                rows = smaller
+            }
+            return true
+        }
     }
+    // Presentation reads and update preparation can look up children at the
+    // same time. Everything that changes rows runs alone and needs no lock.
+    private let childLookupLock = NSLock()
     private var childLookupCache: [UInt32: ChildLookup] = [:]
     // Small directories are frequent ancestors in event paths. Give them a
     // separate bounded LRU so a burst of lookups can't evict every hot parent.
@@ -372,7 +727,23 @@ public final class IndexStore {
         return count <= 32 ? 2 : 0
     }
     private var smallLookupUse = LookupRecency(limit: 1_536)
-    private var childLookupUse = LookupRecency(limit: 256)
+    // Charge one slot per 256 names. A complete listing may temporarily use
+    // more than the budget, but does not keep the full table afterwards.
+    private static let largeLookupLimit = 256
+    private static let namesPerSlot = 256
+    private static let fullLookupRows = largeLookupLimit * namesPerSlot
+    private static func largeLookupWeight(_ count: Int) -> Int {
+        min(largeLookupLimit, (count + namesPerSlot - 1) / namesPerSlot)
+    }
+    private var childLookupUse = LookupRecency(limit: largeLookupLimit)
+    private var compactChildren = CompactChildLookups()
+    private var listingParent: UInt32?
+    // The children that the paths of one batch name, with nil for a missing
+    // child. Says nothing about the other children of the directory.
+    private var namedChildren: [UInt32: [String: UInt32?]] = [:]
+    // The last bounded batch only. These are exact sibling results, including
+    // misses. A structural change discards the affected parent's entire group.
+    private var previousChildren: [UInt32: [String: UInt32?]] = [:]
     // Only immutable base rows enter these two bounded generations. Keep
     // paths out of the cache as an ancestor can move independently.
     private var recentComparisons: [UInt32: FileMetadata] = [:]
@@ -428,7 +799,7 @@ public final class IndexStore {
         lastCalibrationDate = mappedBase.calibrationDate
         root = mappedBase.rootID
         if mappedBase.logicalByteCount >= SnapshotDelta.minimumBaseBytes {
-            checkpointChanges = SaveChanges()
+            checkpointJournal = CheckpointJournal(limit: Self.checkpointWorkLimit(records: mappedBase.recordCount))
         }
         if let indexes, indexes.siblings.count == mappedBase.recordCount, indexes.heads.count == mappedBase.directoryCount {
             firstChildByParent = indexes.heads
@@ -448,6 +819,7 @@ public final class IndexStore {
     final class SaveChanges {
         private let limit: Int
         fileprivate let coalesceUpdates: Bool
+        fileprivate var comparisonScope: ComparisonScope?
 
         init(limit: Int = 16_384, coalesceUpdates: Bool = false) {
             self.limit = limit
@@ -457,9 +829,8 @@ public final class IndexStore {
         enum Mutation: Codable {
             case insert(FileMetadata), update(FileMetadata), remove(String), move(String, FileMetadata)
         }
-        enum CheckpointMerge: Equatable {
+        enum CheckpointMerge {
             case fileUpdate, directoryUpdate, barrier
-            case transientInsert, transientRemove(FileIdentity)
         }
         fileprivate var mutations: [Mutation] = []
         fileprivate var valid = true
@@ -468,37 +839,15 @@ public final class IndexStore {
         fileprivate var overflowed: Bool { work > limit }
         var count: Int { mutations.count }
         private var recentUpdates: [FileIdentity: Int] = [:]
-        private var transientInsert: Int?
 
         // Published prefixes are immutable, even if a later write touches the
         // very same file. Start a new coalescing window for the suffix.
         fileprivate func sealPrefix() {
             recentUpdates.removeAll(keepingCapacity: true)
-            transientInsert = nil
         }
 
         fileprivate func append(_ mutation: Mutation, cost: Int = 1, checkpointMerge: CheckpointMerge = .barrier) {
             guard valid else { return }
-            if let index = transientInsert, case .insert(let inserted) = mutations[index] {
-                switch (checkpointMerge, mutation) {
-                case (.transientRemove(let identity), .remove(let path))
-                    where inserted.identity == identity && inserted.path == path:
-                    mutations.remove(at: index)
-                    // Directory updates after the transient insert just shifted.
-                    recentUpdates.removeAll(keepingCapacity: true)
-                    transientInsert = nil
-                    work -= 1
-                    return
-                case (.fileUpdate, .update(let updated))
-                    where inserted.identity == updated.identity && inserted.path == updated.path:
-                    mutations[index] = .insert(updated)
-                    return
-                case (.directoryUpdate, .update(let directory)) where directory.identity != inserted.identity:
-                    break
-                default:
-                    transientInsert = nil
-                }
-            }
             // No structural changes intervene here. Repeated updates to the
             // same directory change its metadata, not the set of children.
             if checkpointMerge == .fileUpdate || checkpointMerge == .directoryUpdate,
@@ -520,18 +869,65 @@ public final class IndexStore {
                 valid = false
                 mutations.removeAll()
                 recentUpdates.removeAll()
-                transientInsert = nil
             } else {
-                // Only this checkpoint journal can reduce transient file work.
-                // Structural dependencies clear the candidate before replay can change order.
-                if checkpointMerge == .transientInsert { transientInsert = mutations.count }
                 mutations.append(mutation)
             }
         }
     }
-    // This journal spans all saves against the same mapped base. Each delta
-    // replaces the preceding delta and can be replayed directly onto that base.
-    private var checkpointChanges: SaveChanges?
+
+    /// Changes to the mapped base that its delta log does not hold yet. Each
+    /// checkpoint takes them along, so the log receives every change once.
+    private final class CheckpointJournal {
+        private let limit: Int
+        private(set) var changes: NetChanges
+        private var position: SnapshotDeltaLog.Position?
+        private var loggedWork = 0
+        private var inFlight: (delta: PendingDelta, changes: NetChanges)?
+
+        init(limit: Int) {
+            self.limit = limit
+            changes = NetChanges(limit: limit)
+        }
+
+        func append(_ change: SaveChanges.Mutation, cost: Int) {
+            changes.append(change, cost: cost)
+        }
+
+        /// The replayed changes came from this log and need no second copy.
+        func adopt(_ position: SnapshotDeltaLog.Position) {
+            self.position = position
+            loggedWork += changes.addedWork
+            changes = NetChanges(limit: limit)
+        }
+
+        // Saves run one at a time. When the next one starts, the previous
+        // worker has either recorded its position or left the log unchanged.
+        func settle() {
+            guard let previous = inFlight else { return }
+            inFlight = nil
+            if let written = previous.delta.written {
+                position = written
+                loggedWork += previous.changes.work
+            } else {
+                changes.prepend(previous.changes)
+            }
+        }
+
+        func freeze(_ make: ([SaveChanges.Mutation]) -> SnapshotDelta) -> PendingDelta? {
+            settle()
+            changes.reduce()
+            guard changes.valid, loggedWork + changes.work <= limit else { return nil }
+            let pending = PendingDelta(make(changes.changes), after: position)
+            inFlight = (pending, changes)
+            changes = NetChanges(limit: limit)
+            return pending
+        }
+    }
+    private var checkpointJournal: CheckpointJournal?
+
+    /// The overlay that the delta log alone accounts for. Loading the log again
+    /// cannot get below it.
+    private(set) var loadedOverlayCount = 0
     private weak var saveChanges: SaveChanges?
 
     private weak var comparisonChanges: SaveChanges?
@@ -619,7 +1015,7 @@ public final class IndexStore {
 
     private func recordMutation(_ mutation: @autoclosure () -> SaveChanges.Mutation, cost: Int = 1,
                                 checkpointMerge: SaveChanges.CheckpointMerge = .barrier) {
-        guard saveChanges != nil || comparisonChanges != nil || checkpointChanges?.valid == true
+        guard saveChanges != nil || comparisonChanges != nil || referenceChanges != nil || checkpointJournal?.changes.valid == true
                 || directoryPage?.valid == true || structuredSearch?.changes.valid == true
                 || !cleanDeferredDirectories.isEmpty else { return }
         let change = mutation()
@@ -629,8 +1025,11 @@ public final class IndexStore {
             let merge = saveChanges.coalesceUpdates && (checkpointMerge == .fileUpdate || checkpointMerge == .directoryUpdate)
             saveChanges.append(change, cost: cost, checkpointMerge: merge ? checkpointMerge : .barrier)
         }
-        comparisonChanges?.append(change, cost: cost)
-        checkpointChanges?.append(change, cost: cost, checkpointMerge: checkpointMerge)
+        if let comparisonChanges, comparisonChanges.isValid, comparisonChanges.comparisonScope?.intersects(change) != false {
+            comparisonChanges.append(change, cost: cost)
+        }
+        referenceChanges?.append(change, cost: cost)
+        checkpointJournal?.append(change, cost: cost)
         directoryPage?.record(change, cost: cost)
         structuredSearch?.changes.append(change, cost: cost)
         if !cleanDeferredDirectories.isEmpty {
@@ -648,8 +1047,53 @@ public final class IndexStore {
         }
     }
 
-    func beginSubtreeComparison() -> (baseline: IndexStore, concurrent: SaveChanges) {
+    /// Paths that rows leave while a scan result is installed. The scan may be
+    /// older than the move that put a row there, so each path is checked again.
+    private var moveSources: [String]?
+
+    func recordingMoveSources<T>(_ install: () throws -> T) rethrows -> (result: T, sources: [String]) {
+        moveSources = []
+        defer { moveSources = nil }
+        let result = try install()
+        return (result, moveSources ?? [])
+    }
+
+    func discardSubtreeComparison() {
+        comparisonChanges = nil
+    }
+
+    /// A comparison publishes only paths below its roots. Structural changes
+    /// above a root can invalidate it, and a move can cross either boundary.
+    fileprivate struct ComparisonScope {
+        let roots: Set<String>
+        private(set) var ancestors = Set<String>()
+
+        init(_ roots: Set<String>) {
+            self.roots = roots
+            for root in roots {
+                var parent = PathRules.parentOfNormalizedPath(root)
+                while let path = parent, ancestors.insert(path).inserted {
+                    parent = PathRules.parentOfNormalizedPath(path)
+                }
+            }
+        }
+
+        func intersects(_ change: SaveChanges.Mutation) -> Bool {
+            func touches(_ path: String) -> Bool {
+                ancestors.contains(path) || ReconciliationPlanner.covers(path, roots: roots)
+            }
+            switch change {
+            case .update(let item): return ReconciliationPlanner.covers(item.path, roots: roots)
+            case .insert(let item): return touches(item.path)
+            case .remove(let path): return touches(path)
+            case .move(let path, let item): return touches(path) || touches(item.path)
+            }
+        }
+    }
+
+    func beginSubtreeComparison(covering roots: Set<String>? = nil) -> (baseline: IndexStore, concurrent: SaveChanges) {
         let concurrent = SaveChanges()
+        concurrent.comparisonScope = roots.map(ComparisonScope.init)
         comparisonChanges = concurrent
         return (copyForSnapshot(), concurrent)
     }
@@ -738,72 +1182,143 @@ public final class IndexStore {
         transferSearch(to: prepared)
         saveChanges?.valid = false
         saveChanges = nil
+        // The same files, so the counts stay valid. They do not refer to rows.
+        let shared = sharedAllocation
         installStorage(from: prepared)
+        sharedAllocation = shared
         activeSearch = prepared.activeSearch
         if lastCalibrationDate == nil { lastCalibrationDate = prepared.lastCalibrationDate }
         revision &+= 1
         return true
     }
 
-    private func replayFailure<Batch: Collection>(_ mutations: Batch) -> SnapshotDelta.Failure?
+    /// `queue` runs the replay of an index that is already shown.
+    private func replayFailure<Batch: Collection>(_ mutations: Batch, on queue: IndexQueue? = nil) -> SnapshotDelta.Failure?
         where Batch.Element == SaveChanges.Mutation {
-        let previous = prepareUpdates(mutations) { mutation in
-            if case .update(let record) = mutation { return record }
-            return nil
+        func prepare() -> PreparedUpdates? {
+            if queue != nil { prepareSharedAllocation() }
+            findNamedChildren(mutations.flatMap { mutation in
+                switch mutation {
+                case .insert(let record), .update(let record): [record.path]
+                case .remove(let path): [path]
+                case .move(let path, let record): [path, record.path]
+                }
+            })
+            return prepareUpdates(mutations) { mutation in
+                if case .update(let record) = mutation { return record }
+                return nil
+            }
         }
-        for (index, mutation) in mutations.enumerated() {
-            switch mutation {
+        let previous = queue.map { $0.readable(prepare) } ?? prepare()
+        defer { forgetNamedChildren() }
+        // A clone build or compacted snapshot can replay the very same
+        // rename burst on a private copy. Preserve mutation order, but
+        // collect predecessor hints in bounded windows of the current tree.
+        var moves: MoveHints?
+        for (index, position) in mutations.indices.enumerated() {
+            queue?.pause()
+            if index.isMultiple(of: Self.preparedRowLimit) {
+                let window = mutations[position...].prefix(Self.preparedRowLimit)
+                moves = replayMoveHints(window)
+            }
+            switch mutations[position] {
             case .insert(let record):
                 guard insert(record) else { return .mutation(index, "insert") }
             case .update(let record):
                 guard let id = id(for: record.path) else { return .mutation(index, "updateMissing") }
                 guard apply(record, at: id, previous: previous) else { return .mutation(index, "update") }
             case .remove(let path):
-                guard remove(at: path) else { return .mutation(index, "remove") }
+                // Rebuilding the path from cold name blocks dominates the replay.
+                guard let id = id(for: path), remove(id, path: path) else { return .mutation(index, "remove") }
             case .move(let path, let record):
-                guard move(from: path, to: record.path, metadata: record) else { return .mutation(index, "move") }
+                guard move(from: path, to: record.path, metadata: record, previous: nil, moves: moves) else {
+                    return .mutation(index, "move")
+                }
             }
         }
         return nil
     }
 
-    func checkpointDelta(volumeUUID: String?) -> SnapshotDelta? {
-        guard let base, let changes = checkpointChanges else { return nil }
-        return makeCheckpointDelta(base: base, changes: changes, volumeUUID: volumeUUID)
+    /// The number of changes worth replaying instead of writing the whole index
+    /// again. A larger index costs more to write, so it keeps a longer log.
+    static func checkpointWorkLimit(records: Int) -> Int { max(16_384, records / 40) }
+
+    /// Bounds memory. Created and deleted files stay in the overlay but not in
+    /// the log, so leave the log room to reach its own limit first. Loading the
+    /// base and its log again drops them.
+    static func overlayLimit(records: Int) -> Int { max(100_000, 2 * checkpointWorkLimit(records: records)) }
+
+    /// Takes the unsaved changes along. They return to the journal if the
+    /// checkpoint is not written before the next one is frozen.
+    func freezeCheckpointDelta(volumeUUID: String?) -> PendingDelta? {
+        guard let base, base.fsEventsUUID == volumeUUID else { return nil }
+        return checkpointJournal?.freeze { makeCheckpointDelta(base: base, mutations: $0) }
     }
 
-    func checkpointDelta(after base: MappedBinaryBase, changes: SaveChanges, volumeUUID: String?) -> SnapshotDelta? {
-        guard saveChanges === changes, base.logicalByteCount >= SnapshotDelta.minimumBaseBytes else { return nil }
-        return makeCheckpointDelta(base: base, changes: changes, volumeUUID: volumeUUID)
+    func settleCheckpointDelta() { checkpointJournal?.settle() }
+
+    func checkpointDelta(after base: MappedBinaryBase, changes: SaveChanges, volumeUUID: String?) -> PendingDelta? {
+        guard saveChanges === changes, changes.valid, base.logicalByteCount >= SnapshotDelta.minimumBaseBytes,
+              base.fsEventsUUID == volumeUUID else { return nil }
+        return PendingDelta(makeCheckpointDelta(base: base, mutations: changes.mutations))
     }
 
-    private func makeCheckpointDelta(base: MappedBinaryBase, changes: SaveChanges, volumeUUID: String?) -> SnapshotDelta? {
-        guard base.fsEventsUUID == volumeUUID, changes.valid else { return nil }
-        return SnapshotDelta(baseHeader: base.header, mutations: changes.mutations, eventID: lastEventID,
-                             calibrationDate: lastCalibrationDate, savedAt: Date(), coverage: coverage, recordCount: liveCount)
+    private func makeCheckpointDelta(base: MappedBinaryBase, mutations: [SaveChanges.Mutation]) -> SnapshotDelta {
+        SnapshotDelta(baseHeader: base.header, mutations: mutations, eventID: lastEventID,
+                      calibrationDate: lastCalibrationDate, savedAt: Date(), coverage: coverage, recordCount: liveCount)
     }
 
-    func restore(_ delta: SnapshotDelta) throws {
-        guard delta.coverage.retryPaths.keys.allSatisfy({ $0.hasPrefix("/") && PathRules.contains($0, under: rootPath) })
+    func restore(_ log: SnapshotDeltaLog, on queue: IndexQueue? = nil) throws {
+        guard log.last.coverage.retryPaths.keys.allSatisfy({ $0.hasPrefix("/") && PathRules.contains($0, under: rootPath) })
         else { throw SnapshotDelta.Failure.invalidCoverage }
-        guard delta.mutations.count <= 16_384 else { throw SnapshotDelta.Failure.mutationLimit }
-        if let failure = replayFailure(delta.mutations) { throw failure }
-        guard liveCount == delta.recordCount else { throw SnapshotDelta.Failure.recordCountMismatch }
-        coverage = delta.coverage
-        lastEventID = delta.eventID
-        lastCalibrationDate = delta.calibrationDate
+        var replayed = 0
+        try log.forEachFrame(on: queue) { delta in
+            switch replayFailure(delta.mutations, on: queue) {
+            case .mutation(let index, let operation):
+                throw SnapshotDelta.Failure.mutation(replayed + index, operation)
+            case let failure?: throw failure
+            case nil: break
+            }
+            guard liveCount == delta.recordCount else { throw SnapshotDelta.Failure.recordCountMismatch }
+            replayed += delta.mutations.count
+            if let position = log.position { checkpointJournal?.adopt(position) }
+        }
+        coverage = log.last.coverage
+        lastEventID = log.last.eventID
+        lastCalibrationDate = log.last.calibrationDate
+        loadedOverlayCount = overlayMutationCount
     }
 
-    func requireRecoveryAfterInvalidDelta() {
+    /// The checkpoint just written beside `url`, loaded into a new index on the
+    /// same mapped base. Returns nil when the log ends with another checkpoint.
+    static func reload(_ delta: SnapshotDelta, onto base: MappedBinaryBase, beside url: URL) throws -> IndexStore? {
+        guard let log = try SnapshotDeltaLog.read(beside: url), log.baseHeader == base.header,
+              log.last.checkpointID == delta.checkpointID else { return nil }
+        let store = IndexStore(mappedBase: base, background: true, indexes: nil)
+        try store.restore(log)
+        return store
+    }
+
+    /// Replay may have applied a prefix. Returns to the validated base and
+    /// forces reconciliation before trusting any new cursor.
+    func discardInvalidDelta(returningTo base: MappedBinaryBase) {
+        let saved = IndexStore(mappedBase: base)
+        // A search during the replay can hold rows that go away now.
+        activeSearch = nil
+        installStorage(from: saved)
+        coverage = saved.coverage
+        lastCalibrationDate = saved.lastCalibrationDate
         lastEventID = 0
-        checkpointChanges = nil
+        checkpointJournal = nil
+        // Readers may have seen a part of the replay.
+        revision &+= 1
     }
 
     func hasSameContent(as other: IndexStore, cancellation: ScanCancellation? = nil) -> Bool {
-        guard recordCount == other.recordCount,
-              totals(at: rootPath) == other.totals(at: other.rootPath) else { return false }
+        guard recordCount == other.recordCount else { return false }
         guard recordCount > 0 else { return true }
-        guard rootPath == other.rootPath, isLive(root), other.isLive(other.root) else { return false }
+        guard rootPath == other.rootPath, isLive(root), other.isLive(other.root),
+              totals(of: root) == other.totals(of: other.root) else { return false }
         // Walk mapped rows in storage order. Resolve the parent once per run
         // of siblings and use the live name index in the replacement, whose
         // row numbers and child order can differ from the original.
@@ -962,10 +1477,14 @@ public final class IndexStore {
     }
 
     private func installStorage(from other: IndexStore) {
+        resetCloneRows()
+        requestReferenceWork?()
         directoryPage = nil
         structuredSearch = nil
         cleanDeferredDirectories = []
-        checkpointChanges = other.checkpointChanges
+        sharedAllocation = nil
+        checkpointJournal = other.checkpointJournal
+        loadedOverlayCount = other.loadedOverlayCount
         if base !== other.base { searchNames = nil }
         base = other.base
         appended = other.appended
@@ -995,7 +1514,7 @@ public final class IndexStore {
         remove(at: path)
         var pending = [path]
         while let current = pending.popLast() {
-            guard let metadata = replacement.record(at: current) else { continue }
+            guard let metadata = replacement.indexedRecord(at: current) else { continue }
             apply(metadata)
             pending.append(contentsOf: replacement.childPaths(at: current))
         }
@@ -1016,29 +1535,112 @@ public final class IndexStore {
         return missing
     }
 
+    /// Only sibling links are touched on the index queue. Do not read a
+    /// compressed totals column just to decide whether to defer a listing.
+    func hasWideMappedDirectory(at path: String, minimum: Int) -> Bool {
+        guard base != nil, let parent = id(for: path) else { return false }
+        var child = firstChild(of: parent), remaining = minimum
+        while child >= 0, remaining > 0 {
+            remaining -= 1
+            child = nextSiblings[Int(child)]
+        }
+        return remaining == 0
+    }
+
+    /// A worker can decode these rows without retaining the live identity
+    /// table or touching any lookup cache owned by the writer.
+    struct ListingInput: @unchecked Sendable {
+        fileprivate let base: MappedBinaryBase
+        fileprivate let ids: [UInt32]
+        var count: Int { ids.count }
+
+        func prepare(cancellation: ScanCancellation) -> ListingRows? {
+            guard !cancellation.isCancelled else { return nil }
+            // All inputs are immutable base row IDs. Do not keep a generation
+            // of live overlays alive while a slow disk reads the directory.
+            let reader = IndexStore(rootPath: base.rootPath)
+            reader.base = base
+            guard let rows = reader.gatherRows(ids, cancellation: cancellation, pause: {}) else { return nil }
+            return ListingRows(base: base, rows: rows)
+        }
+    }
+
+    struct ListingRows {
+        fileprivate let base: MappedBinaryBase
+        fileprivate let rows: SubtreeRows
+        var count: Int { rows.records.count }
+    }
+
+    /// The directory with which the batch is compared can change while the
+    /// worker runs. Keep only immutable row contents, never an edit list.
+    func listingInput(at path: String, limit: Int) -> ListingInput? {
+        guard let base, limit > 0, let parent = id(for: path),
+              !listingComparisons.contains(where: { $0.parent == parent }) else { return nil }
+        let rowsPerBlock = UInt32(BinaryColumn.logicalSizes.blockBytes / MemoryLayout<UInt64>.stride)
+        var blocks = Set<UInt32>(), rows: [UInt32] = []
+        var child = firstChild(of: parent), remaining = min(count, limit)
+        while child >= 0 {
+            guard remaining > 0 else { return nil }
+            remaining -= 1
+            let id = UInt32(child)
+            child = nextSiblings[Int(child)]
+            guard id < baseCount, overrides[id] == nil, isLive(id) else { continue }
+            rows.append(id)
+            if blocks.count <= MappedBinaryBase.cachedBlocksPerColumn { blocks.insert(id / rowsPerBlock) }
+        }
+        guard blocks.count > MappedBinaryBase.cachedBlocksPerColumn else { return nil }
+        return ListingInput(base: base, ids: rows)
+    }
+
     // The caller supplies a complete, successful listing of this directory.
     func reconcileChildren(of path: String, with listing: [FileMetadata],
+                           prepared: ListingRows? = nil,
                            didRemove: (String) -> Void, needsDeepScan: (String) -> Void) throws {
         guard let parent = id(for: path) else {
             throw ScanError.posix(operation: "find directory", path: path, code: ENOENT)
+        }
+        // A complete listing touches every sibling. Decode the names once,
+        // rather than verifying thousands of individual hits in block order.
+        listingParent = parent
+        defer {
+            listingParent = nil
+            if let count = childLookupCache[parent]?.rows.count, count > Self.fullLookupRows {
+                demoteChildLookup(parent)
+            }
+        }
+        let gathered = prepared.flatMap { $0.base === base ? $0.rows : nil } ?? SubtreeRows()
+        if !gathered.records.isEmpty || compactChildren.contains(parent) {
+            _ = childLookup(for: parent, prepared: gathered)
         }
         let listedNames = Set(listing.lazy.map(\.name))
         let missing = missingChildren(of: parent, listedNames: listedNames)
         if missing?.isEmpty != true {
             var predecessor: UInt32?
+            lazy var parentPath = self.path(of: parent)
             for child in childIDs(of: parent) where isLive(child) {
                 if let missing, !missing.contains(child) {
                     predecessor = child
                     continue
                 }
-                let name = name(of: child)
+                let name = name(of: child, prepared: gathered)
                 if listedNames.contains(name) {
                     predecessor = child
                 } else {
-                    remove(child, following: predecessor)
+                    let previous = overrides[child] == nil ? gathered[child] : nil
+                    remove(child, following: predecessor, path: PathRules.join(parentPath, name), prepared: previous)
                     didRemove(PathRules.join(path, name))
                 }
             }
+        }
+        // A directory that just shrank can now fit in the existing two-entry
+        // comparison cache. Keep only live, unmodified rows within that limit.
+        if let base, !gathered.records.isEmpty, listing.count <= Self.listingRowLimit {
+            var rows: [UInt32: FileMetadata] = [:]
+            for (id, offset) in gathered.positions where isLive(id) && overrides[id] == nil {
+                guard rows.count < Self.listingRowLimit else { break }
+                rows[id] = gathered.records[offset].replacing(path: "")
+            }
+            cacheListing(PreparedUpdates(base: base, rows: rows, sourceNames: [:], predecessors: [:]), parent: parent)
         }
         // Even very large listings can be sequential. Only gather when the
         // current batch touches more blocks than the widest columns can cache.
@@ -1049,6 +1651,7 @@ public final class IndexStore {
             listingComparisons.swapAt(0, 1)
         }
         let retained = listingComparisons.first?.parent == parent ? listingComparisons.first?.updates : nil
+        let readBase = listing.count >= 512 ? base?.listingReader() : nil
         var remaining = listing[...]
         while !remaining.isEmpty {
             let batch = remaining.prefix(Self.listingRowLimit)
@@ -1060,18 +1663,24 @@ public final class IndexStore {
                 // child lookup so the row still belongs to this directory.
                 let existing = childID(named: record.name, parent: parent)
                 if let id = existing, id < baseCount, blocks.count <= capacity,
-                   overrides[id] == nil, previous?.rows[id] == nil,
+                   overrides[id] == nil, gathered[id] == nil, previous?.rows[id] == nil,
                    blocks.insert(id / rowsPerBlock).inserted, blocks.count > capacity {
                     previous = prepareUpdates(batch, parent: parent) { $0 }
                     if listing.count <= Self.listingRowLimit, let previous {
-                        listingComparisons.removeAll { $0.parent == parent }
-                        if listingComparisons.count == 2 { listingComparisons.removeLast() }
-                        listingComparisons.insert((parent, previous), at: 0)
+                        cacheListing(previous, parent: parent)
                     }
                 }
                 let scan = record.kind == .directory &&
                     (existing.map { identity(at: $0) } != record.identity || coverage.retryPaths[record.path] != nil)
-                guard existing.map({ apply(record, at: $0, previous: previous) }) ?? applyMissing(record, parent: parent) else {
+                // An earlier edit can replace or move a row during this
+                // listing. Only use the cursor for live, untouched base rows
+                // that weren't already gathered in storage order.
+                var prepared: FileMetadata?
+                if let id = existing, id < baseCount, overrides[id] == nil {
+                    prepared = gathered[id] ?? previous?.rows[id] ?? readBase?(id)
+                }
+                guard existing.map({ apply(record, at: $0, previous: previous, preparedRow: prepared) })
+                        ?? applyMissing(record, parent: parent) else {
                     throw ScanError.posix(operation: "insert child", path: record.path, code: ENOENT)
                 }
                 if scan { needsDeepScan(record.path) }
@@ -1080,11 +1689,153 @@ public final class IndexStore {
         }
     }
 
+    private func cacheListing(_ updates: PreparedUpdates, parent: UInt32) {
+        listingComparisons.removeAll { $0.parent == parent }
+        if listingComparisons.count == 2 { listingComparisons.removeLast() }
+        listingComparisons.insert((parent, updates), at: 0)
+    }
+
+    // Keep the large values dense. A dictionary of 100,000 FileMetadata
+    // values would reserve space for more than twice that many rows.
+    fileprivate struct SubtreeRows {
+        var positions: [UInt32: Int] = [:]
+        var records: [FileMetadata] = []
+
+        subscript(id: UInt32) -> FileMetadata? {
+            positions[id].map { records[$0] }
+        }
+    }
+
+    // Neighboring directories can have old rows interleaved across the entire
+    // file. Gather in storage order, bounded to one calibration segment.
+    // Store just the leaf name as the path, so ancestor moves are immaterial.
+    private func subtreeRows(under roots: [String], pause: () -> Void) -> SubtreeRows {
+        let column = BinaryColumn.logicalSizes
+        let rowsPerBlock = UInt32(column.blockBytes / column.stride)
+        let capacity = MappedBinaryBase.cachedBlocksPerColumn
+        guard baseCount > Int(rowsPerBlock) * capacity else { return SubtreeRows() }
+        var blocks = Set<UInt32>()
+        var ids: [UInt32] = []
+        var parents = roots.compactMap { id(for: $0) }
+        var remaining = CalibrationSegment.recordLimit
+        while let parent = parents.popLast(), remaining > 0 {
+            var next = firstChild(of: parent)
+            while next >= 0, remaining > 0 {
+                let child = UInt32(next)
+                next = nextSiblings[Int(child)]
+                remaining -= 1
+                if remaining.isMultiple(of: 64) { pause() }
+                if firstChild(of: child) >= 0 { parents.append(child) }
+                guard child < baseCount, overrides[child] == nil else { continue }
+                ids.append(child)
+                if blocks.count <= capacity { blocks.insert(child / rowsPerBlock) }
+            }
+        }
+        guard ids.count >= 32, blocks.count > capacity else { return SubtreeRows() }
+        return gatherRows(ids, cancellation: nil, pause: pause) ?? SubtreeRows()
+    }
+
+    private func gatherRows(_ ids: [UInt32], cancellation: ScanCancellation?, pause: () -> Void) -> SubtreeRows? {
+        var rows = SubtreeRows()
+        rows.positions.reserveCapacity(ids.count)
+        rows.records.reserveCapacity(ids.count)
+        for id in ids.sorted() {
+            rows.positions[id] = rows.records.count
+            rows.records.append(metadata(id, path: name(of: id)))
+            if rows.records.count.isMultiple(of: 64) {
+                if cancelled(cancellation) { return nil }
+                pause()
+            }
+        }
+        return rows
+    }
+
+    private func name(of id: UInt32, prepared: SubtreeRows) -> String {
+        if let row = prepared[id], overrides[id] == nil { return row.path }
+        return name(of: id)
+    }
+
+    /// Calls `pause` now and then, between two complete changes.
     @discardableResult
-    func reconcileSubtree(from replacement: IndexStore, at path: String, whileRecording changes: SaveChanges? = nil) -> Bool {
+    func reconcileSubtree(from replacement: IndexStore, at path: String, whileRecording changes: SaveChanges? = nil,
+                          pause: () -> Void = {}) -> Bool {
+        reconcileSubtrees(from: replacement, at: [path], whileRecording: changes, pause: pause)
+    }
+
+    /// Compare a frozen set of sibling subtrees with a freshly scanned segment.
+    /// The replacement has one synthetic parent outside the selected roots.
+    /// An ambiguous identity (e.g. hard links) or any difference takes the
+    /// ordinary name-based reconciliation path, without having made edits.
+    func matchesCalibrationChildren(_ replacement: IndexStore, roots: [String],
+                                    cancellation: ScanCancellation) -> Bool {
+        guard !cancellation.isCancelled, !roots.isEmpty,
+              replacement.count == replacement.recordCount, replacement.count > 1,
+              replacement.count <= CalibrationSegment.recordLimit + 1 else { return false }
+        var rows: [(old: UInt32, parent: UInt32)] = []
+        rows.reserveCapacity(replacement.count - 1)
+        for path in roots {
+            guard PathRules.parent(of: path) == replacement.rootPath,
+                  let old = id(for: path), let new = replacement.id(for: path),
+                  metadata(old, path: "").isSemanticallyEqual(to: replacement.metadata(new, path: "")) else {
+                return false
+            }
+            rows.append((old, replacement.root))
+        }
+
+        // Keep only row numbers and the expected replacement parent. Read
+        // mapped metadata in storage order without retaining a copy of every
+        // file, decoded names or dictionaries for the entire segment.
+        var next = 0
+        while next < rows.count {
+            let row = rows[next].old
+            next += 1
+            var child = firstChild(of: row)
+            if child < 0 { continue }
+            guard let parent = replacement.identityID(for: identity(at: row)) else { return false }
+            while child >= 0 {
+                let id = UInt32(child)
+                guard rows.count < replacement.count - 1, isLive(id) else { return false }
+                rows.append((id, parent))
+                if rows.count.isMultiple(of: 256), cancellation.isCancelled { return false }
+                child = nextSiblings[Int(id)]
+            }
+        }
+        guard rows.count == replacement.count - 1 else { return false }
+        rows.sort { $0.old < $1.old }
+        var seen = [Bool](repeating: false, count: replacement.count)
+        seen[Int(replacement.root)] = true
+        for (offset, row) in rows.enumerated() {
+            if offset.isMultiple(of: 256), cancellation.isCancelled { return false }
+            let prior = metadata(row.old, path: "")
+            guard let match = replacement.identityID(for: prior.identity), !seen[Int(match)],
+                  replacement.value(.parents, match, as: Int32.self) == Int32(row.parent),
+                  withNameBytes(row.old, { bytes in
+                      replacement.withNameBytes(match) { bytes.elementsEqual($0) }
+                  }),
+                  prior.isSemanticallyEqual(to: replacement.metadata(match, path: "")) else { return false }
+            seen[Int(match)] = true
+        }
+        return true
+    }
+
+    func reconcileSubtrees(from replacement: IndexStore, at roots: [String], whileRecording changes: SaveChanges? = nil,
+                           pause: () -> Void = {}) -> Bool {
+        let rows = replacement.recordCount >= 32 ? subtreeRows(under: roots, pause: pause) : SubtreeRows()
+        return roots.allSatisfy {
+            reconcileSubtree(from: replacement, at: $0, rows: rows, whileRecording: changes, pause: pause)
+        }
+    }
+
+    private func reconcileSubtree(from replacement: IndexStore, at path: String, rows: SubtreeRows,
+                                  whileRecording changes: SaveChanges?, pause: () -> Void) -> Bool {
         let path = PathRules.normalize(path)
         guard path == rootPath || PathRules.parent(of: path).flatMap({ kind(at: $0) }) == .directory else { return false }
         guard let newRoot = replacement.id(for: path) else { return false }
+        var steps = 0
+        func pauseIsDue() -> Bool {
+            steps += 1
+            return steps.isMultiple(of: 64)
+        }
         if let oldRoot = id(for: path) {
             // Compare siblings before touching the live tree. Removing a missing
             // branch unlinks its descendants and updates ancestor totals once.
@@ -1095,13 +1846,14 @@ public final class IndexStore {
                 let counterparts = replacement.childLookup(for: newParent).rows
                 var previous: UInt32?
                 for child in childIDs(of: oldParent) where isLive(child) {
-                    if let counterpart = counterparts[name(of: child)] {
+                    if let counterpart = counterparts[name(of: child, prepared: rows)] {
                         previous = child
                         if firstChild(of: child) >= 0 { matched.append((child, counterpart)) }
                     } else {
                         remove(child, following: previous)
                         if changes?.valid == false { return false }
                     }
+                    if pauseIsDue() { pause() }
                 }
             }
         }
@@ -1119,11 +1871,18 @@ public final class IndexStore {
             defer { publishInsertedTotals() }
             for child in replacement.childIDs(of: newParent) where replacement.isLive(child) {
                 let name = replacement.name(of: child)
-                let existing = childID(named: name, parent: oldParent)
+                let existing = childID(named: name, parent: oldParent, prepared: rows)
                 // Sibling lookup already establishes the path. Compare all
                 // metadata, including allocation, before building full names.
                 let incoming = replacement.metadata(child, path: "")
-                let prior = existing.map { metadata($0, path: "") }
+                let prior = existing.map { id in
+                    if let row = rows[id], overrides[id] == nil { return row.replacing(path: "") }
+                    return metadata(id, path: "")
+                }
+                if pauseIsDue() {
+                    publishInsertedTotals()
+                    pause()
+                }
                 if prior?.isSemanticallyEqual(to: incoming) == true {
                     if incoming.kind == .directory { directories.append((child, PathRules.join(parentPath, name))) }
                     continue
@@ -1132,7 +1891,7 @@ public final class IndexStore {
                 let record = incoming.replacing(path: childPath)
                 if existing == nil, existingMoveSource(for: record) == nil, isLive(oldParent),
                    value(.kinds, oldParent, as: UInt8.self) == ItemKind.directory.rawValue {
-                    insertedTotals = insertedTotals + appendInsertion(record, parent: Int32(oldParent), knownNew: true)
+                    insertedTotals = insertedTotals + appendInsertion(record, parent: Int32(oldParent))
                 } else {
                     // A replacement or move can read the totals of a branch
                     // that already contains rows inserted in this pass.
@@ -1156,18 +1915,25 @@ public final class IndexStore {
 
     // The background pass uses the same reconciliation and mutation rules as a
     // live install. Row IDs may change across a save, so publish by path.
-    func installComparedSubtree(from replacement: IndexStore, at root: String,
-                                differences: SaveChanges, concurrent: SaveChanges,
-                                onFallback: ((SubtreeInstallFallback) -> Void)? = nil) -> Bool {
+    func installComparedSubtrees(from replacement: IndexStore, at roots: [String],
+                                 differences: SaveChanges, concurrent: SaveChanges,
+                                 on queue: IndexQueue? = nil,
+                                 onFallback: ((SubtreeInstallFallback) -> Void)? = nil) -> Bool {
+        func pause() { queue?.pause() }
         func reconcile(_ reason: SubtreeInstallFallback) -> Bool {
             onFallback?(reason)
-            return reconcileSubtree(from: replacement, at: root)
+            return reconcileSubtrees(from: replacement, at: roots, pause: pause)
         }
         guard comparisonChanges === concurrent else { return reconcile(.comparisonReplaced) }
         comparisonChanges = nil
         guard differences.valid else { return reconcile(.differencesOverflow) }
         guard concurrent.valid else { return reconcile(.concurrentOverflow) }
-        guard root == rootPath || PathRules.parent(of: root).flatMap({ kind(at: $0) }) == .directory else { return false }
+        guard roots.allSatisfy({ root in
+            root == rootPath || PathRules.parent(of: root).flatMap { kind(at: $0) } == .directory
+        }) else { return false }
+        let scopes = Set(roots)
+        let scope = concurrent.comparisonScope ?? ComparisonScope(scopes)
+        guard scope.roots == scopes else { return reconcile(.comparisonReplaced) }
         var entries = Set<String>()
         var branches = Set<String>()
         for journal in [differences, concurrent] {
@@ -1182,33 +1948,51 @@ public final class IndexStore {
                 }
             }
         }
-        if branches.contains(where: { $0 != root && PathRules.contains(root, under: $0) }) {
+        if !scope.ancestors.isDisjoint(with: branches) {
             return reconcile(.ancestorMutation)
         }
         // A changed directory identity or a rename can affect every descendant.
         // Compare that whole branch. Mere directory metadata needs one update.
         let paths = entries.union(branches).filter { path in
-            guard PathRules.contains(path, under: root) else { return false }
+            guard ReconciliationPlanner.covers(path, roots: scopes) else { return false }
             var ancestor = path
-            while ancestor != root, let parent = PathRules.parent(of: ancestor) {
+            while !scopes.contains(ancestor), let parent = PathRules.parent(of: ancestor) {
                 if branches.contains(parent) { return false }
                 ancestor = parent
             }
             return true
         }.sorted()
+        // Resolve scattered names together, including misses. Mutations
+        // update or invalidate these hints just as in a live event batch.
+        let prepareNames = namedChildren.isEmpty && paths.count >= 32
+        if prepareNames {
+            if let queue { queue.readable { _ = findNamedChildren(paths) } }
+            else { findNamedChildren(paths) }
+        }
+        defer { if prepareNames { forgetNamedChildren() } }
         var present: [(String, FileMetadata)] = []
         for path in paths {
-            if let record = replacement.record(at: path) {
+            if let record = replacement.indexedRecord(at: path) {
                 present.append((path, record))
             } else {
                 _ = remove(at: path)
             }
+            pause()
         }
+        var siblings: EventParent?
         for (path, record) in present {
-            let applied = branches.contains(path)
-                ? reconcileSubtree(from: replacement, at: path)
-                : apply(record)
+            let applied: Bool
+            if branches.contains(path), record.kind == .directory || kind(at: path) == .directory {
+                siblings = nil
+                applied = reconcileSubtree(from: replacement, at: path, pause: pause)
+            } else {
+                // A leaf has no descendants to compare. Reuse the parent
+                // across consecutive children, just like the event pass.
+                applied = applyEvent(record, parentPath: PathRules.parentOfNormalizedPath(record.path),
+                                     siblings: &siblings, previous: nil)
+            }
             if !applied { return reconcile(.applyFailed) }
+            pause()
         }
         return true
     }
@@ -1216,6 +2000,12 @@ public final class IndexStore {
     // Identity checks do not need the name, allocation, flags or timestamp columns.
     func identity(atPath path: String) -> FileIdentity? {
         id(for: path).map { identity(at: $0) }
+    }
+
+    func singleFileIdentity(at path: String) -> FileIdentity? {
+        guard let row = id(for: path), value(.kinds, row, as: UInt8.self) == ItemKind.file.rawValue,
+              value(.linkCounts, row, as: UInt32.self) == 1 else { return nil }
+        return identity(at: row)
     }
 
     // Valid only for the duration of a single presentation-store read.
@@ -1240,7 +2030,7 @@ public final class IndexStore {
         for node in nodes {
             let id = node.id
             if let override = overrides[id] {
-                result = result + .file(override)
+                result = result + .file(projection?.file(override, row: id) ?? override)
             } else if let cached = activitySizes[id] {
                 result = result + cached
             } else {
@@ -1249,12 +2039,22 @@ public final class IndexStore {
         }
         for id in cold.sorted() {
             if Task.isCancelled { return .zero }
+            let estimate: CloneProjection.Estimate?, links: CloneProjection.Estimate?
+            if let projection, !projection.estimates.isEmpty {
+                let identity = identity(at: id)
+                let clone = projection.aliasClones[id] ?? value(.cloneIDs, id, as: UInt64.self)
+                estimate = projection.estimates[.clones(of: identity, clone: clone)]
+                links = projection.estimates[.links(identity)]
+            } else {
+                estimate = nil
+                links = nil
+            }
             let sizes = DirectoryTotals.file(kind: .file,
                 logicalSize: value(.logicalSizes, id, as: UInt64.self),
                 allocatedSize: value(.allocatedSizes, id, as: UInt64.self),
-                linkCount: value(.linkCounts, id, as: UInt32.self),
-                cloneReferenceCount: value(.cloneReferenceCounts, id, as: UInt32.self),
-                extendedFlags: value(.extendedFlags, id, as: UInt64.self))
+                linkCount: links?.count ?? value(.linkCounts, id, as: UInt32.self),
+                cloneReferenceCount: estimate?.count ?? value(.cloneReferenceCounts, id, as: UInt32.self),
+                extendedFlags: value(.extendedFlags, id, as: UInt64.self) | (estimate?.sharedFlags ?? 0) | (links?.sharedFlags ?? 0))
             if id < baseCount {
                 if activitySizes.count >= 32_768 { activitySizes.removeAll() }
                 activitySizes[id] = sizes
@@ -1270,14 +2070,31 @@ public final class IndexStore {
     // Read scattered cold rows in storage order. Only cache immutable base
     // metadata. Resolve the current path and totals before applying overlays.
     package func activityDirectoryRows(_ paths: some Sequence<String>) -> [SearchResult] {
+        activityDirectoryRows(paths) { path in
+            guard let id = self.id(for: path, usingActivityEdges: true),
+                  value(.kinds, id, as: UInt8.self) == ItemKind.directory.rawValue else { return nil }
+            return (id, path)
+        }
+    }
+
+    // These IDs are valid for this read only. Smart grouping can replace a
+    // previously emitted child, so filter against the final ownership map.
+    func activityDirectoryRows(located: [(path: String, node: ActivityNode)],
+                               matching entries: [String: DirectoryActivityWindow.Entry]) -> [SearchResult] {
+        activityDirectoryRows(located) { item in
+            entries[item.path] == nil ? nil : (item.node.id, item.path)
+        }
+    }
+
+    private func activityDirectoryRows<Items: Sequence>(_ items: Items,
+        resolve: (Items.Element) -> (UInt32, String)?) -> [SearchResult] {
         var rows = [SearchResult]()
         var cold = [(id: UInt32, path: String)]()
-        for path in paths {
+        for item in items {
             if Task.isCancelled { return [] }
-            guard let id = id(for: path, usingActivityEdges: true),
-                  value(.kinds, id, as: UInt8.self) == ItemKind.directory.rawValue else { continue }
+            guard let (id, path) = resolve(item) else { continue }
             if let row = activityRows[id], overrides[id] == nil, row.id.utf8.elementsEqual(path.utf8) {
-                rows.append(SearchResult(metadata: row.metadata, totals: totalsOverrides[id] ?? row.totals))
+                rows.append(SearchResult(metadata: row.metadata, totals: currentTotals(id, raw: totalsOverrides[id] ?? row.totals)))
             } else {
                 cold.append((id, path))
             }
@@ -1292,7 +2109,7 @@ public final class IndexStore {
                 if activityRows.count >= 4096 { activityRows.removeAll() }
                 activityRows[id] = row
             }
-            rows.append(row)
+            rows.append(SearchResult(metadata: row.metadata, totals: currentTotals(id, raw: row.totals)))
         }
         return rows
     }
@@ -1309,21 +2126,47 @@ public final class IndexStore {
         }
     }
 
-    func activityChild(_ path: String, of parent: ActivityNode) -> ActivityNode? {
+    private func cacheActivityEdge(_ id: UInt32, named name: String, parent: UInt32) {
+        if activityEdgeCount >= 65_536 {
+            activityEdges.removeAll()
+            activityEdgeCount = 0
+        }
+        if activityEdges[parent, default: [:]].updateValue(id, forKey: name) == nil { activityEdgeCount += 1 }
+    }
+
+    private func activityName(_ path: String) -> String? {
         let bytes = path.utf8
         guard let slash = bytes.lastIndex(of: 47) else { return nil }
-        let name = String(decoding: bytes[bytes.index(after: slash)...], as: UTF8.self)
+        return String(decoding: bytes[bytes.index(after: slash)...], as: UTF8.self)
+    }
+
+    /// Activity paths arrive in change order. Verify compact hits in index
+    /// order instead, so nearby names share a decompressed block. Cache only
+    /// the actual name of each live row, never the string that produced a hash.
+    func prepareActivityChildren(_ paths: ArraySlice<String>, of parent: ActivityNode) {
+        guard paths.count >= 32,
+              let index = childLookupLock.withLock({ compactChildren.lookup(parent.id) }) else { return }
+        var matches = [UInt32]()
+        for path in paths {
+            if Task.isCancelled { return }
+            guard let name = activityName(path), activityEdges[parent.id]?[name] == nil, let id = index.rows[name.hashValue],
+                  index.verified[id] == nil else { continue }
+            matches.append(id)
+        }
+        for id in matches.sorted() {
+            if Task.isCancelled { return }
+            cacheActivityEdge(id, named: name(of: id), parent: parent.id)
+        }
+    }
+
+    func activityChild(_ path: String, of parent: ActivityNode) -> ActivityNode? {
+        guard let name = activityName(path) else { return nil }
         let id: UInt32
         if let cached = activityEdges[parent.id]?[name] {
             id = cached
         } else {
             id = childID(named: name, parent: parent.id) ?? .max
-            if activityEdgeCount >= 65_536 {
-                activityEdges.removeAll()
-                activityEdgeCount = 0
-            }
-            activityEdges[parent.id, default: [:]][name] = id
-            activityEdgeCount += 1
+            cacheActivityEdge(id, named: name, parent: parent.id)
         }
         guard id != .max, isLive(id),
               let kind = ItemKind(rawValue: value(.kinds, id, as: UInt8.self)) else { return nil }
@@ -1340,28 +2183,47 @@ public final class IndexStore {
         revision &+= 1
     }
 
-    func copyForSnapshot() -> IndexStore {
+    /// These workers only read file metadata. Do not carry the live lookup
+    /// caches, identity table, event journal or history into the worker.
+    func copyForReadingMetadata() -> IndexStore {
         let copy = IndexStore(rootPath: rootPath)
-        copy.coverage = coverage
         copy.base = base
         copy.appended = appended
         copy.deletedOverlay = deletedOverlay
         copy.overrides = overrides
-        copy.changedColumns = changedColumns
-        copy.savedIdentityWinners = savedIdentityWinners
+        copy.liveCount = liveCount
+        copy.root = root
+        return copy
+    }
+
+    /// Only the path graph, metadata and raw totals are needed after the
+    /// user selects a historical range. In particular, do not retain a
+    /// generation of the identity table or the clone projection.
+    func copyForHistoricalSizes() -> IndexStore {
+        let copy = copyForReadingMetadata()
+        copy.coverage = coverage
         copy.parentOverrides = parentOverrides
         copy.totalsOverrides = totalsOverrides
         copy.firstChildByParent = firstChildByParent
         copy.firstChildOfOtherRows = firstChildOfOtherRows
         copy.nextSiblings = nextSiblings
+        copy.revision = revision
+        return copy
+    }
+
+    func copyForSnapshot(includingEstimates: Bool = false) -> IndexStore {
+        let copy = copyForHistoricalSizes()
+        copy.changedColumns = changedColumns
+        copy.savedIdentityWinners = savedIdentityWinners
         copy.identityToID = identityToID.copy()
-        copy.liveCount = liveCount
         copy.allocationProbeRows = allocationProbeRows
         copy.allocationProbeBaseCursor = allocationProbeBaseCursor
-        copy.root = root
         copy.lastEventID = lastEventID
         copy.lastCalibrationDate = lastCalibrationDate
-        copy.revision = revision
+        if includingEstimates {
+            copy.frozenProjection = projection
+            copy.projectionRevision = projectionRevision
+        }
         return copy
     }
 
@@ -1577,6 +2439,11 @@ public final class IndexStore {
 
     public func record(at path: String) -> FileMetadata? {
         guard let id = id(for: path) else { return nil }
+        return currentMetadata(id)
+    }
+
+    func indexedRecord(at path: String) -> FileMetadata? {
+        guard let id = id(for: path) else { return nil }
         return metadata(id)
     }
 
@@ -1616,17 +2483,20 @@ public final class IndexStore {
             || (logical > allocated && logical - allocated >= 256 * 1024 * 1024)
     }
 
-    func calibrationCandidates(in range: Range<Int>) -> [(metadata: FileMetadata, allocatedSize: Int64)] {
+    func calibrationCandidates(in range: Range<Int>, maximumRecords: Int64 = .max)
+        -> [(metadata: FileMetadata, allocatedSize: Int64)] {
         range.compactMap { id in
             let id = UInt32(id)
             guard isLive(id), value(.kinds, id, as: UInt8.self) == ItemKind.directory.rawValue else { return nil }
-            return (metadata(id), totals(of: id).allocatedSize)
+            let totals = totals(of: id)
+            guard totals.fileCount + totals.directoryCount <= maximumRecords else { return nil }
+            return (metadata(id), totals.allocatedSize)
         }
     }
 
     public func totals(at path: String) -> DirectoryTotals? {
         guard let id = id(for: path), value(.kinds, id, as: UInt8.self) == ItemKind.directory.rawValue else { return nil }
-        return totals(of: id)
+        return currentTotals(id)
     }
 
     public func childPaths(of parent: UInt32) -> Set<String> {
@@ -1636,6 +2506,34 @@ public final class IndexStore {
     public func childPaths(at path: String) -> Set<String> {
         guard let id = id(for: path) else { return [] }
         return childPaths(of: id)
+    }
+
+    /// Subdirectories with the number of rows in each subtree. Nil unless `path` is an indexed directory.
+    func childDirectories(at path: String) -> [(name: String, records: Int)]? {
+        guard let parent = id(for: path), value(.kinds, parent, as: UInt8.self) == ItemKind.directory.rawValue else { return nil }
+        return childIDs(of: parent).compactMap { child in
+            guard firstChildSlot(of: child) != nil, value(.kinds, child, as: UInt8.self) == ItemKind.directory.rawValue else { return nil }
+            let totals = totals(of: child)
+            return (name(of: child), Int(totals.fileCount + totals.directoryCount))
+        }
+    }
+
+    func inspectionMetadata(_ row: UInt32, parent: String, name: String? = nil) -> FileMetadata {
+        metadata(row, path: PathRules.join(parent, name ?? self.name(of: row)))
+    }
+
+    /// The controller validates the revision and mapped generation before each slice.
+    func compareInspection(_ inspection: inout DirectoryInspection) -> Bool {
+        guard let parent = id(for: inspection.directory.path) else { return false }
+        var child = inspection.next ?? firstChild(of: parent)
+        for _ in 0..<256 {
+            guard child >= 0 else { break }
+            let row = UInt32(child)
+            child = nextSiblings[Int(row)]
+            if isLive(row), !inspection.compare(row, name: name(of: row), store: self) { return false }
+        }
+        inspection.next = child
+        return child >= 0 || inspection.finish(store: self)
     }
 
     func changedChildNames(at path: String, listing: [String: UInt64], limit: Int) -> [String]? {
@@ -1697,8 +2595,8 @@ public final class IndexStore {
         let affected = token.affected
         let rows: [SearchResult] = affected.compactMap { child in
             guard let id = id(for: child) else { return nil }
-            let record = metadata(id, path: child)
-            return SearchResult(metadata: record, totals: record.kind == .directory ? totals(of: id) : nil)
+            let record = currentMetadata(id, path: child)
+            return SearchResult(metadata: record, totals: record.kind == .directory ? currentTotals(id) : nil)
         }
         return (affected, rows)
     }
@@ -1737,6 +2635,31 @@ public final class IndexStore {
         return sizes
     }
 
+    /// Intersect the selected history with a single index revision. A missing
+    /// parent rules out the entire subtree. The direct children already have
+    /// sizes on the historical page, including its missing-detail decisions.
+    func historicalDescendantSizes(in tree: HistoricalChangeTree, limit: Int) throws -> [String: Int64]? {
+        guard let start = id(for: tree.directory) else { return [:] }
+        var sizes = [String: Int64]()
+        var stack = [(HistoricalChangeTree.ID(0), start, tree.directory)]
+        var visited = 0
+        while let (id, parent, path) = stack.popLast() {
+            if sizes.count >= limit { return nil }
+            try tree.forEachChild(of: id) { child, row in
+                guard sizes.count < limit else { return }
+                visited += 1
+                if visited.isMultiple(of: 512) { try Task.checkCancellation() }
+                guard row.directory, id != 0 || row.first >= 0,
+                      let live = childID(named: tree.component(child), parent: parent), isLive(live),
+                      value(.kinds, live, as: UInt8.self) == ItemKind.directory.rawValue else { return }
+                let full = tree.path(child, under: path)
+                if id != 0 { sizes[full] = value(.allocatedTotals, live, as: Int64.self) }
+                if row.first >= 0 { stack.append((child, live, full)) }
+            }
+        }
+        return sizes.count >= limit ? nil : sizes
+    }
+
     // Never let a partial listing become a tracked page.
     package func directoryContents(at path: String, isCancelled: () -> Bool) -> [SearchResult]? {
         guard !isCancelled() else { return nil }
@@ -1749,8 +2672,8 @@ public final class IndexStore {
         for child in children where isLive(child) {
             if results.count.isMultiple(of: 256), isCancelled() { return nil }
             let childPath = PathRules.join(parentPath, name(of: child))
-            let record = metadata(child, path: childPath)
-            results.append(SearchResult(metadata: record, totals: record.kind == .directory ? totals(of: child) : nil))
+            let record = currentMetadata(child, path: childPath)
+            results.append(SearchResult(metadata: record, totals: record.kind == .directory ? currentTotals(child) : nil))
         }
         return results
     }
@@ -1776,13 +2699,15 @@ public final class IndexStore {
     /// When partial totals are disabled, directory totals are complete after
     /// `finishReplaceAll()` rolls up the scanned tree.
     public func beginReplaceAll(publishingPartialTotals: Bool = true) {
+        resetCloneRows()
+        sharedAllocation = nil
         publishesPartialTotals = publishingPartialTotals
         directoryPage = nil
         cleanDeferredDirectories = []
         releaseNameSearchResources()
         saveChanges?.valid = false
         comparisonChanges?.valid = false
-        checkpointChanges = nil
+        checkpointJournal = nil
         base = nil
         appended.removeAll()
         deletedOverlay.removeAll()
@@ -1807,10 +2732,12 @@ public final class IndexStore {
 
     @discardableResult
     public func appendInitial(_ record: FileMetadata) -> Bool {
+        sharedAllocation = nil
+        resetCloneRows()
         directoryPage = nil
         structuredSearch = nil
         cleanDeferredDirectories = []
-        checkpointChanges = nil
+        checkpointJournal = nil
         saveChanges?.valid = false
         comparisonChanges?.valid = false
         guard PathRules.contains(record.path, under: rootPath) else { return false }
@@ -1904,7 +2831,7 @@ public final class IndexStore {
     private func prepareInitialBatch(for recordCount: Int, indexIdentities: Bool = true) {
         directoryPage = nil
         cleanDeferredDirectories = []
-        checkpointChanges = nil
+        checkpointJournal = nil
         saveChanges?.valid = false
         comparisonChanges?.valid = false
         guard recordCount > 0 else { return }
@@ -2004,14 +2931,46 @@ public final class IndexStore {
         lastEventID = max(lastEventID, eventID)
     }
 
+    /// Moves the checkpoint back in front of events that still have to be replayed.
+    func limitEventCursor(to eventID: UInt64) {
+        guard eventID < lastEventID else { return }
+        lastEventID = eventID
+        revision &+= 1
+    }
+
     // The compressed base has a small per-column block cache. Interleaved
     // directory changes can evict a block before its next row is read. Gather
     // immutable rows in storage order without reordering any mutations.
     struct PreparedUpdates {
-        fileprivate let base: MappedBinaryBase
+        fileprivate let base: MappedBinaryBase?
         fileprivate let rows: [UInt32: FileMetadata]
         fileprivate let sourceNames: [UInt32: String]
         fileprivate let predecessors: [UInt32: UInt32]
+
+        func moveHints() -> MoveHints? {
+            MoveHints(predecessors, base: base)
+        }
+    }
+
+    // One writer turn only. Prepared rows can be shared by snapshots;
+    // updating this separate table never mutates a reader's preparation.
+    final class MoveHints {
+        fileprivate var preceding: [UInt32: UInt32]
+        fileprivate let base: MappedBinaryBase?
+        fileprivate init?(_ preceding: [UInt32: UInt32], base: MappedBinaryBase?) {
+            guard !preceding.isEmpty else { return nil }
+            self.base = base
+            self.preceding = preceding
+        }
+    }
+
+    private func replayMoveHints(_ window: some Collection<SaveChanges.Mutation>) -> MoveHints? {
+        guard window.count >= 8 else { return nil }
+        var sources = [UInt32]()
+        for case .move(let path, _) in window {
+            if let source = id(for: path) { sources.append(source) }
+        }
+        return MoveHints(siblingPredecessors(sources), base: base)
     }
 
     private static let preparedRowLimit = 4096
@@ -2047,14 +3006,17 @@ public final class IndexStore {
         for id in rows.sorted() { _ = comparisonMetadata(id, path: "") }
     }
 
-    func prepareUpdates<Batch: Collection>(_ batch: Batch, parent: UInt32? = nil,
+    func prepareUpdates<Batch: Collection>(_ batch: Batch, parent: UInt32? = nil, movingFiles: Bool = false,
                                            record: (Batch.Element) -> FileMetadata?) -> PreparedUpdates? {
-        guard let base, batch.count >= 32 else { return nil }
+        guard batch.count >= 32, base != nil || movingFiles else { return nil }
         let limit = parent == nil ? Self.preparedRowLimit : Self.listingRowLimit
         var ids = Set<UInt32>()
         ids.reserveCapacity(min(batch.count, limit))
         var moves = Set<UInt32>()
         var lastParent: EventParent?
+        // Event order interleaves siblings. Reuse successful resolutions
+        // only during this read-only pass, never after the first mutation.
+        var parents = [String: EventParent]()
         for element in batch {
             guard let item = record(element) else { continue }
             let row: UInt32?
@@ -2067,19 +3029,27 @@ public final class IndexStore {
                 // sibling hints once while this pass is strictly read-only.
                 if item.path != rootPath, let path = PathRules.parentOfNormalizedPath(item.path) {
                     if path != lastParent?.path {
-                        lastParent = eventParent(path)
+                        if let known = parents[path] {
+                            lastParent = known
+                        } else {
+                            lastParent = eventParent(path)
+                            if let lastParent, parents.count < Self.comparisonWindow { parents[path] = lastParent }
+                        }
                     }
                     row = lastParent.flatMap { childID(named: item.name, parent: $0.id) }
                 } else {
                     row = id(for: item.path)
                 }
             }
-            guard let id = row ?? existingMoveSource(for: item), id < baseCount, overrides[id] == nil else { continue }
-            if row == nil { moves.insert(id) }
+            guard let id = row ?? existingMoveSource(for: item) else { continue }
+            // Appended and already-renamed rows still need to be unlinked.
+            // Hints are checked against the live sibling chain in unlink().
+            if row == nil, moves.count < limit { moves.insert(id) }
+            guard id < baseCount, overrides[id] == nil else { continue }
             ids.insert(id)
             if ids.count == limit { break }
         }
-        guard ids.count >= 32 else { return nil }
+        guard ids.count >= 32 || moves.count >= 8 else { return nil }
         // A sequential listing would evict the working set of direct events.
         let cacheComparisons = parent == nil && batch.count <= Self.comparisonWindow * 2
         var rows: [UInt32: FileMetadata] = [:]
@@ -2106,7 +3076,7 @@ public final class IndexStore {
     // Consecutive direct children cannot replace their own parent. Discard the
     // hint as soon as the ordered event pass leaves this directory.
     func applyEvent(_ item: FileMetadata, parentPath: String?, siblings: inout EventParent?,
-                    previous: PreparedUpdates?) -> Bool {
+                    previous: PreparedUpdates?, moves: MoveHints? = nil) -> Bool {
         guard let path = parentPath, item.path != rootPath else {
             siblings = nil
             return apply(item, previous: previous)
@@ -2116,7 +3086,7 @@ public final class IndexStore {
         if let child = childID(named: item.name, parent: parent) {
             return apply(item, at: child, previous: previous, cacheComparison: true)
         }
-        return applyMissing(item, parent: parent, previous: previous)
+        return applyMissing(item, parent: parent, previous: previous, moves: moves)
     }
 
     @discardableResult
@@ -2135,7 +3105,8 @@ public final class IndexStore {
 
     // A complete listing has already resolved its parent and checked the live
     // child lookup. Still honor identity moves before appending a missing row.
-    private func applyMissing(_ metadata: FileMetadata, parent: UInt32?, previous: PreparedUpdates? = nil) -> Bool {
+    private func applyMissing(_ metadata: FileMetadata, parent: UInt32?, previous: PreparedUpdates? = nil,
+                              moves: MoveHints? = nil) -> Bool {
         let previousID = existingMoveSource(for: metadata)
         if let previousID, isLive(previousID) {
             // A parent may have moved since preparation. Only the unmodified
@@ -2144,29 +3115,35 @@ public final class IndexStore {
                 ? previous?.sourceNames[previousID] : nil
             let previousPath = path(of: previousID, leafName: sourceName)
             if previousPath != metadata.path {
-                return move(from: previousPath, to: metadata.path, metadata: metadata, previous: previous)
+                return move(from: previousPath, to: metadata.path, metadata: metadata, previous: previous, moves: moves)
             }
         }
         if let parent {
             let parentID = Int32(parent)
-            propagate(appendInsertion(metadata, parent: parentID, knownNew: previousID == nil), including: parentID)
+            propagate(appendInsertion(metadata, parent: parentID), including: parentID)
             return true
         }
-        return insert(metadata, knownNew: previousID == nil)
+        return insert(metadata)
     }
 
     private func existingMoveSource(for metadata: FileMetadata) -> UInt32? {
-        metadata.kind == .directory || metadata.linkCount == 1 ? identityID(for: metadata.identity) : nil
+        guard metadata.kind == .directory || metadata.linkCount == 1, let id = identityID(for: metadata.identity),
+              // Some volumes reuse file IDs. A directory row cannot become a file.
+              value(.kinds, id, as: UInt8.self) == metadata.kind.rawValue else { return nil }
+        return id
     }
 
     @discardableResult
     private func apply(_ metadata: FileMetadata, at id: UInt32, previous batch: PreparedUpdates? = nil,
-                       cacheComparison: Bool = false, changedFrom: FileMetadata? = nil) -> Bool {
+                       cacheComparison: Bool = false, changedFrom: FileMetadata? = nil,
+                       preparedRow: FileMetadata? = nil) -> Bool {
         // Resolve the live path first. A move, hard link, earlier update or
         // base replacement can make an identity hint inapplicable.
         let previous: FileMetadata
         if let changedFrom {
             previous = changedFrom
+        } else if let preparedRow, overrides[id] == nil {
+            previous = preparedRow.replacing(path: metadata.path)
         } else if let batch, batch.base === base, overrides[id] == nil, let cached = batch.rows[id] {
             previous = cached.replacing(path: metadata.path)
         } else if cacheComparison {
@@ -2178,12 +3155,19 @@ public final class IndexStore {
             remove(id)
             return insert(metadata)
         }
-        if changedFrom == nil, previous.isSemanticallyEqual(to: metadata) { return true }
+        if changedFrom == nil, previous.isSemanticallyEqual(to: metadata) {
+            observeUnchangedReferences(metadata)
+            return true
+        }
+        prepareSharedAllocation()
+        let shared = previous.kind == .directory ? 0
+            : max(possiblySharedAllocation(previous), possiblySharedAllocation(metadata))
+        let disk = previous.kind == .directory ? nil : diskChange(from: previous, to: metadata)
         if previous.identity != metadata.identity, identityID(for: previous.identity) == id {
             removeIdentity(previous.identity)
         }
         // These updates change only the final metadata and additive totals
-        // for one ordinary file. Other journals retain every mutation.
+        // for one ordinary file.
         let checkpointMerge: SaveChanges.CheckpointMerge
         if metadata.kind == .directory {
             // This directory still has the same identity and children.
@@ -2197,7 +3181,15 @@ public final class IndexStore {
         }
         recordMutation(.update(metadata), checkpointMerge: checkpointMerge)
         let current = previous.identity == metadata.identity ? identityID(for: metadata.identity) : nil
+        if previous.kind == .file {
+            cloneReferences?.remove(row: id, subtree: false, in: self)
+            cloneReferences?.includeOriginal(of: metadata, excluding: id, in: self)
+        }
         setMetadata(metadata, at: id, replacing: previous)
+        if metadata.kind == .file {
+            cloneReferences?.insert(metadata, row: id, in: self)
+            finishCloneChanges()
+        }
         if current != id {
             // A write to an earlier hard link changes the live lookup but
             // not the winner after reopening. Bound the saved corrections.
@@ -2213,19 +3205,21 @@ public final class IndexStore {
         }
         if previous.kind != .directory {
             let delta = DirectoryTotals.file(metadata) - .file(previous)
-            let shared = previous.mayShareAllocation || metadata.mayShareAllocation ? delta.allocatedSize : 0
+            let possiblyShared = shared != 0 ? delta.allocatedSize : 0
+            let duplicate = delta.allocatedSize - (disk ?? delta.allocatedSize)
             // A write during shutdown can reach FSEvents after HistoryDone.
             // Use the advancing modification time of the same file to keep
             // that allocation change out of the current live rate.
-            if delta.allocatedSize != 0, let activity, activityBatch == nil || activitySource == .live,
+            if delta.allocatedSize != 0 || duplicate != 0, let activity, activityBatch == nil || activitySource == .live,
                previous.kind == .file, previous.identity == metadata.identity,
                (previous.modificationSeconds, previous.modificationNanoseconds) <
                    (metadata.modificationSeconds, metadata.modificationNanoseconds),
                activity.modificationPredatesSession(metadata) {
                 activity.record([metadata.path: delta.allocatedSize], source: .replay,
-                                possiblyShared: shared == 0 ? [:] : [metadata.path: shared])
+                                possiblyShared: possiblyShared == 0 ? [:] : [metadata.path: possiblyShared],
+                                duplicate: duplicate == 0 ? [:] : [metadata.path: duplicate])
             } else {
-                noteActivity(metadata.path, delta.allocatedSize, possiblyShared: shared)
+                noteActivity(metadata.path, delta.allocatedSize, disk: disk, possiblyShared: possiblyShared)
             }
             if delta != .zero { propagate(delta, from: id) }
         }
@@ -2235,10 +3229,6 @@ public final class IndexStore {
 
     @discardableResult
     public func insert(_ metadata: FileMetadata) -> Bool {
-        insert(metadata, knownNew: false)
-    }
-
-    private func insert(_ metadata: FileMetadata, knownNew: Bool) -> Bool {
         let parentID: Int32
         if metadata.path == rootPath {
             parentID = -1
@@ -2248,20 +3238,21 @@ public final class IndexStore {
                   value(.kinds, parent, as: UInt8.self) == ItemKind.directory.rawValue else { return false }
             parentID = Int32(parent)
         }
-        propagate(appendInsertion(metadata, parent: parentID, knownNew: knownNew), including: parentID)
+        propagate(appendInsertion(metadata, parent: parentID), including: parentID)
         return true
     }
 
-    private func appendInsertion(_ metadata: FileMetadata, parent: Int32, knownNew: Bool) -> DirectoryTotals {
-        let transient = checkpointChanges?.valid == true && metadata.isStandaloneFile && parent >= 0
-            && (knownNew || identityID(for: metadata.identity) == nil
-                && childID(named: metadata.name, parent: UInt32(parent)) == nil)
-        recordMutation(.insert(metadata), checkpointMerge: transient ? .transientInsert : .barrier)
+    private func appendInsertion(_ metadata: FileMetadata, parent: Int32) -> DirectoryTotals {
+        prepareSharedAllocation()
+        let disk = diskChange(from: nil, to: metadata)
+        recordMutation(.insert(metadata))
+        cloneReferences?.includeOriginal(of: metadata, in: self)
         let id = append(metadata, parent: parent)
+        cloneReferences?.insert(metadata, row: id, in: self)
+        finishCloneChanges()
         if parent == -1 { root = id }
         let contribution: DirectoryTotals = metadata.kind == .directory ? .directory : .file(metadata)
-        noteActivity(metadata.path, contribution.allocatedSize,
-                     possiblyShared: metadata.mayShareAllocation ? contribution.allocatedSize : 0)
+        noteActivity(metadata.path, contribution.allocatedSize, disk: disk, possiblyShared: possiblySharedAllocation(metadata))
         revision &+= 1
         return contribution
     }
@@ -2300,14 +3291,18 @@ public final class IndexStore {
     }
 
     /// Keep the original event order for activity, identity and save journals.
-    func removeBatch(_ paths: [String]) {
+    func removeBatch(_ paths: [String], afterEach: () -> Void = {}) {
         guard paths.count >= 8 else {
-            for path in paths { remove(at: path) }
+            for path in paths {
+                remove(at: path)
+                afterEach()
+            }
             return
         }
         let ids = paths.map { id(for: $0) }
         var predecessors = siblingPredecessors(ids.compactMap { $0 })
         for (path, candidate) in zip(paths, ids) {
+            defer { afterEach() }
             // Removing an ancestor or a shadowing name can expose another row.
             guard let id = candidate, isLive(id) else {
                 remove(at: path)
@@ -2316,31 +3311,44 @@ public final class IndexStore {
             let previous = predecessors[id]
             let next = nextSiblings[Int(id)]
             if next >= 0, predecessors[UInt32(next)] == id { predecessors[UInt32(next)] = previous }
-            remove(id, following: previous)
+            remove(id, following: previous, path: path)
         }
     }
 
     @discardableResult
-    private func remove(_ id: UInt32, following predecessor: UInt32? = nil) -> Bool {
-        let existing = metadata(id)
+    private func remove(_ id: UInt32, following predecessor: UInt32? = nil, path: String? = nil,
+                        prepared: FileMetadata? = nil) -> Bool {
+        let existing: FileMetadata
+        if let path, let prepared, overrides[id] == nil {
+            existing = prepared.replacing(path: path)
+        } else {
+            existing = metadata(id, path: path)
+        }
         let subtree = subtreeIDs(under: id)
-        let transient = id >= baseCount && existing.isStandaloneFile && subtree.count == 1
-        recordMutation(.remove(existing.path), cost: subtree.count,
-                       checkpointMerge: transient ? .transientRemove(existing.identity) : .barrier)
+        prepareSharedAllocation()
+        recordMutation(.remove(existing.path), cost: subtree.count)
         let delta = existing.kind == .directory ? totals(of: id) : .file(existing)
-        if existing.kind == .directory { noteBranch(id, at: existing.path, bytes: delta.allocatedSize) }
-        else { noteActivity(existing.path, -delta.allocatedSize, possiblyShared: existing.mayShareAllocation ? -delta.allocatedSize : 0) }
+        if existing.kind == .directory { noteBranch(id, at: existing.path, removing: subtree) }
+        else {
+            let shared = possiblySharedAllocation(existing)
+            noteActivity(existing.path, -delta.allocatedSize, disk: diskChange(from: existing, to: nil), possiblyShared: -shared)
+        }
         removeCachedName(existing.name, parent: value(.parents, id, as: Int32.self))
         // Only the subtree root has a surviving parent. Its descendants can
         // drop their links directly instead of scanning a shrinking sibling list.
         unlink(id, following: predecessor)
+        let clones = (cloneReferences?.familyCount ?? 0) > 0 ? subtreeCloneReader(count: subtree.count) : nil
         for current in subtree {
+            cloneReferences?.remove(row: current, subtree: current != id, in: self,
+                                    existing: current == id ? existing : nil, readClone: clones)
             let identity = self.identity(at: current)
             if identityID(for: identity) == current {
                 removeIdentity(identity)
             }
             invalidateActivityEdges(current)
             discardChildLookup(current)
+            if !previousChildren.isEmpty { previousChildren[current] = nil }
+            if !namedChildren.isEmpty { namedChildren[current] = nil }
             markDeleted(current)
             if current != id { nextSiblings[Int(current)] = -1 }
             overrides.removeValue(forKey: current)
@@ -2352,6 +3360,7 @@ public final class IndexStore {
             }
         }
         propagate(.zero - delta, from: id)
+        finishCloneChanges()
         revision &+= 1
         return true
     }
@@ -2362,7 +3371,7 @@ public final class IndexStore {
     }
 
     private func move(from oldPath: String, to newPath: String, metadata: FileMetadata,
-                      previous: PreparedUpdates?) -> Bool {
+                      previous: PreparedUpdates?, moves: MoveHints? = nil) -> Bool {
         guard oldPath != newPath,
               PathRules.contains(newPath, under: rootPath),
               !PathRules.contains(newPath, under: oldPath),
@@ -2379,14 +3388,17 @@ public final class IndexStore {
         } else {
             existing = self.metadata(oldID)
         }
+        prepareSharedAllocation()
         let delta = existing.kind == .directory ? totals(of: oldID) : .file(existing)
         let ownsBatch = beginActivityBatch(source: .live)
         defer { finishActivityBatch(ownsBatch) }
-        if existing.kind == .directory { noteBranch(oldID, at: oldPath, bytes: delta.allocatedSize, movedTo: newPath) }
+        if existing.kind == .directory { noteBranch(oldID, at: oldPath, movedTo: newPath) }
         else {
             let inserted = DirectoryTotals.file(metadata)
-            noteActivity(oldPath, -delta.allocatedSize, possiblyShared: existing.mayShareAllocation ? -delta.allocatedSize : 0)
-            noteActivity(newPath, inserted.allocatedSize, possiblyShared: metadata.mayShareAllocation ? inserted.allocatedSize : 0)
+            let shared = (possiblySharedAllocation(existing), possiblySharedAllocation(metadata))
+            let disk = sharedAllocation?.move(.init(existing), to: .init(metadata), original: { originalMember($0, moving: oldID) })
+            noteActivity(oldPath, -delta.allocatedSize, disk: disk.map { -$0.freed }, possiblyShared: -shared.0)
+            noteActivity(newPath, inserted.allocatedSize, disk: disk?.added, possiblyShared: shared.1)
         }
         let previousParent = value(.parents, oldID, as: Int32.self)
         if existing.kind == .directory, !deniedRows.isEmpty {
@@ -2399,14 +3411,39 @@ public final class IndexStore {
         removeCachedName(existing.name, parent: previousParent)
         prependCachedChild(oldID, parent: parent, name: PathRules.name(of: newPath))
         savedIdentityWinners = nil
-        unlink(oldID, following: previous?.base === base ? previous?.predecessors[oldID] : nil)
+        // Removing a sibling changes the predecessor of the next source.
+        // Keep its hint current instead of walking the same chain again.
+        // Unlink still validates every hint against the live sibling link.
+        let hints = moves?.base === base ? moves : nil
+        let prior = hints?.preceding[oldID] ?? (previous?.base === base ? previous?.predecessors[oldID] : nil)
+        if let hints {
+            let next = nextSiblings[Int(oldID)]
+            if next >= 0, hints.preceding[UInt32(next)] == oldID {
+                hints.preceding[UInt32(next)] = prior
+            }
+        }
+        unlink(oldID, following: prior)
+        if existing.kind == .directory {
+            cloneReferences?.moveDirectory(oldID, from: previousParent, to: parentID, in: self)
+        } else {
+            cloneReferences?.remove(row: oldID, subtree: false, in: self)
+            cloneReferences?.includeOriginal(of: metadata, excluding: oldID, in: self)
+        }
         setParent(parentID, for: oldID)
         let parentSlot = firstChildSlot(of: parent)
-        nextSiblings[Int(oldID)] = firstChild(of: parent, slot: parentSlot)
+        let head = firstChild(of: parent, slot: parentSlot)
+        if head >= 0 { hints?.preceding[UInt32(head)] = oldID }
+        nextSiblings[Int(oldID)] = head
         setFirstChild(Int32(oldID), of: parent, slot: parentSlot)
         let updated = metadata.replacing(path: newPath, name: PathRules.name(of: newPath))
         recordMutation(.move(oldPath, updated))
+        moveSources?.append(oldPath)
+        let replaced = existing.identity != updated.identity
+        if replaced, identityID(for: existing.identity) == oldID { removeIdentity(existing.identity) }
         setMetadata(updated, at: oldID, replacing: existing)
+        cloneReferences?.insert(updated, row: oldID, in: self)
+        finishCloneChanges()
+        if replaced { setIdentityID(oldID, for: updated.identity) }
         setName(updated.name, for: oldID)
         // A moved directory can bring previously omitted descendants into
         // the lexical page, even when its own name does not match.
@@ -2444,6 +3481,14 @@ public final class IndexStore {
             }
             if old.kind == .directory { pending.append(contentsOf: other.childIDs(of: id)) }
         }
+    }
+
+    /// Replaces the subtree at `path` with the one in a newer index, even if it was elsewhere in this one.
+    func adoptSubtree(from newer: IndexStore, at path: String) {
+        guard let identity = newer.identity(atPath: path) else { return }
+        remove(at: path)
+        if let found = identityID(for: identity), isLive(found), found != root { remove(found) }
+        preserveSubtree(from: newer, at: path)
     }
 
     public func subtreePaths(under rootPath: String) -> [String] {
@@ -2812,7 +3857,7 @@ public final class IndexStore {
     }
 
     private func searchResult(_ match: RankedMatch) -> SearchResult {
-        SearchResult(metadata: metadata(match.id, path: match.path), totals: totals(of: match.id))
+        SearchResult(metadata: currentMetadata(match.id, path: match.path), totals: currentTotals(match.id))
     }
 
     private func renderSearchPage(
@@ -3042,7 +4087,7 @@ public final class IndexStore {
         return heap.items.sorted { $0.path < $1.path }
     }
 
-    private func identity(at id: UInt32) -> FileIdentity {
+    func identity(at id: UInt32) -> FileIdentity {
         if let base, id < base.recordCount {
             if let override = overrides[id] { return override.identity }
             return FileIdentity(deviceID: base.value(.deviceIDs, id, as: Int32.self),
@@ -3052,7 +4097,7 @@ public final class IndexStore {
         return FileIdentity(deviceID: appended.devices[index].logical, fileID: appended.inodes.reference[index])
     }
 
-    private func identityID(for identity: FileIdentity) -> UInt32? {
+    func identityID(for identity: FileIdentity) -> UInt32? {
         identityToID.id(for: identity, identityAt: identity(at:))
     }
 
@@ -3189,7 +4234,7 @@ public final class IndexStore {
         withNameBytes(id) { String(decoding: $0, as: UTF8.self) }
     }
 
-    private func path(of id: UInt32, leafName: String? = nil) -> String {
+    func path(of id: UInt32, leafName: String? = nil) -> String {
         if id == root { return rootPath }
         var components: [String] = []
         var current = id
@@ -3218,28 +4263,293 @@ public final class IndexStore {
         return isLive(current) ? current : nil
     }
 
-    private func childID(named name: String, parent: UInt32) -> UInt32? {
-        childLookup(for: parent).rows[name]
+    private func childID(named name: String, parent: UInt32, prepared: SubtreeRows = SubtreeRows()) -> UInt32? {
+        let (known, compact) = childLookupLock.withLock { () -> (UInt32??, CompactChildLookups.Entry?) in
+            if let hit = namedChildren[parent]?[name] { return (.some(hit), nil) }
+            if let full = cachedChildLookup(for: parent) { return (.some(full.rows[name]), nil) }
+            return (nil, compactChildren.lookup(parent))
+        }
+        if let known { return known }
+        if let compact {
+            guard let candidate = compact.rows[name.hashValue] else { return nil }
+            if let verified = compact.verified[candidate] { return verified == name ? candidate : nil }
+            guard self.name(of: candidate, prepared: prepared) == name else { return nil }
+            childLookupLock.withLock { compactChildren.remember(name, id: candidate, in: parent) }
+            return candidate
+        }
+        let children = childIDs(of: parent)
+        guard children.count > Self.fullLookupRows, listingParent != parent else {
+            return childLookup(for: parent, children: children, prepared: prepared).rows[name]
+        }
+        // A point query must not materialize all names of a giant folder.
+        // Even when the table will not fit, the first matching sibling wins.
+        var rows = CompactChildLookups.makeRows(count: children.count)
+        var match: UInt32?
+        for id in children where isLive(id) {
+            let child = self.name(of: id, prepared: prepared)
+            if match == nil, child == name { match = id }
+            if rows?.updateValue(id, forKey: child.hashValue) != nil { rows = nil }
+            if match != nil, rows == nil { break }
+        }
+        if let rows {
+            childLookupLock.withLock {
+                if childLookupCache[parent] == nil { compactChildren.install(rows, for: parent) }
+            }
+        }
+        return match
     }
 
-    private func childLookup(for parent: UInt32) -> ChildLookup {
-        if let cached = childLookupCache[parent] {
-            if Self.smallLookupWeight(cached.rows.count) > 0 { smallLookupUse.touch(cached.slot) }
-            else { childLookupUse.touch(cached.slot) }
-            return cached
+    struct NameLookupWork {
+        var coldDirectories = 0
+        var coldRows = 0
+        var compactDirectories = 0
+    }
+
+    /// Finds the rows of `paths` and their ancestors one level at a time, and
+    /// reads the names of a level in row order. The children of many directories
+    /// share the same blocks, which separate lookups would decode repeatedly.
+    /// The rows stay known until `forgetNamedChildren`.
+    @discardableResult
+    func findNamedChildren(_ paths: [String]) -> NameLookupWork {
+        var work = NameLookupWork()
+        guard let base, paths.count > 1 else { return work }
+        let prefix = rootPath == "/" ? 0 : rootPath.utf8.count
+        if paths.count < 32 {
+            // One sibling lookup already warms a single directory. Even a
+            // handful of different parents can span the same hundreds of
+            // compressed name blocks. Read those blocks once per level.
+            guard base.nameByteCount > BinaryColumn.names.blockBytes * MappedBinaryBase.cachedBlocksPerColumn else { return work }
+            let parent = PathRules.parentOfNormalizedPath(paths[0])
+            guard paths.dropFirst().contains(where: { PathRules.parentOfNormalizedPath($0) != parent }),
+                  hasColdParents(paths, prefix: prefix) else { return work }
         }
+        // Most event batches repeat the same ancestors for many siblings.
+        // Split each parent once. Resolve all leaves at their original level
+        // so a directory requested both directly and as an ancestor shares
+        // the same exact lookup (including a negative result).
+        var leaves: [String: [String]] = [:]
+        for path in paths where PathRules.contains(path, under: rootPath) {
+            var suffix = path.utf8.dropFirst(prefix)
+            while suffix.last == 47 { suffix.removeLast() }
+            guard !suffix.isEmpty else { continue }
+            let split = suffix.lastIndex(of: 47)
+            let start = split.map { suffix.index(after: $0) } ?? suffix.startIndex
+            let parent = String(decoding: suffix[..<(split ?? suffix.startIndex)], as: UTF8.self)
+            leaves[parent, default: []].append(String(decoding: suffix[start...], as: UTF8.self))
+        }
+        var pending = leaves.map { parent, names in
+            (parent: root, ancestors: parent.utf8.split(separator: 47).map { String(decoding: $0, as: UTF8.self) }[...],
+             names: names)
+        }
+        leaves.removeAll()
+        var found: [UInt32: [String: UInt32?]] = [:]
+        while !pending.isEmpty {
+            var level: [UInt32: [String: UInt32?]] = [:]
+            for (parent, ancestors, names) in pending {
+                if let next = ancestors.first {
+                    level[parent, default: [:]].updateValue(nil, forKey: next)
+                } else {
+                    for name in names { level[parent, default: [:]].updateValue(nil, forKey: name) }
+                }
+            }
+            var reused: [UInt32: [String: UInt32?]] = [:]
+            if !previousChildren.isEmpty {
+                for (parent, names) in level {
+                    guard let prior = previousChildren[parent], names.keys.allSatisfy({ prior[$0] != nil }) else { continue }
+                    for name in names.keys { reused[parent, default: [:]][name] = prior[name] }
+                }
+                for parent in reused.keys { level[parent] = nil }
+            }
+            if !level.isEmpty { readNamedChildren(&level, work: &work) }
+            for (parent, names) in reused { level[parent] = names }
+            pending = pending.compactMap { parent, ancestors, names in
+                guard let next = ancestors.first, let child = level[parent]?[next] ?? nil else { return nil }
+                return (child, ancestors.dropFirst(), names)
+            }
+            found.merge(level) { $0.merging($1) { $1 } }
+        }
+        childLookupLock.withLock { namedChildren = found }
+        return work
+    }
+
+    /// A hint only. Never warm a table or resolve a compact hash just to
+    /// decide whether a short burst benefits from a grouped read.
+    private func hasColdParents(_ paths: [String], prefix: Int) -> Bool {
+        childLookupLock.withLock {
+            var cold: UInt32?
+            for path in paths {
+                var parent = root
+                for component in path.utf8.dropFirst(prefix).split(separator: 47).dropLast() {
+                    guard let next = childLookupCache[parent]?.rows[String(decoding: component, as: UTF8.self)] else { return true }
+                    parent = next
+                }
+                if childLookupCache[parent] != nil || compactChildren.contains(parent) { continue }
+                if let cold, cold != parent { return true }
+                cold = parent
+            }
+            return false
+        }
+    }
+
+    func forgetNamedChildren() {
+        defer { namedChildren = [:] }
+        guard !namedChildren.isEmpty else { return }
+        previousChildren = [:]
+        var remaining = 4096
+        for names in namedChildren.values {
+            remaining -= names.count
+            if remaining < 0 { return }
+        }
+        previousChildren = namedChildren
+    }
+
+    private func readNamedChildren(_ level: inout [UInt32: [String: UInt32?]], work: inout NameLookupWork) {
+        // Keep the group number next to the row. Cold batches can visit
+        // millions of siblings, so avoid hashing the parent on every row.
+        struct Group {
+            let parent: UInt32
+            var full: ChildLookup?
+            var compact: CompactChildLookups.Rows?
+        }
+        // A cold batch can visit millions of rows. Release the large
+        // scratch buffer at the end of this read, even with a warm heap.
+        struct Visit: BitwiseCopyable {
+            let id: UInt32
+            let group: UInt32
+        }
+        var groups: [Group] = []
+        var rows = ColumnBuffer<Visit>()
+        var remaining = CompactChildLookups.capacityLimit
+        for (parent, names) in level {
+            if let lookup = childLookupLock.withLock({ cachedChildLookup(for: parent) }) {
+                if lookup.hasDuplicateNames { level[parent] = nil }
+                else { for name in names.keys { level[parent]?.updateValue(lookup.rows[name], forKey: name) } }
+            } else if let candidates = childLookupLock.withLock({ compactChildren.lookup(parent) }) {
+                work.compactDirectories += 1
+                let slot = UInt32(groups.count)
+                groups.append(Group(parent: parent))
+                // Check each hit against the real name in the ordered read below.
+                for name in names.keys {
+                    guard let id = candidates.rows[name.hashValue] else { continue }
+                    if let verified = candidates.verified[id] {
+                        if verified == name { level[parent]?.updateValue(id, forKey: name) }
+                    } else {
+                        rows.append(Visit(id: id, group: slot))
+                    }
+                }
+            } else {
+                let slot = UInt32(groups.count)
+                // Append directly to the ordered read. A cold burst can
+                // otherwise copy millions of IDs through two temporary arrays.
+                let start = rows.count
+                var child = firstChild(of: parent), remainingLinks = count
+                while child >= 0, remainingLinks > 0 {
+                    let id = UInt32(child)
+                    if isLive(id) { rows.append(Visit(id: id, group: slot)) }
+                    child = nextSiblings[Int(id)]
+                    remainingLinks -= 1
+                }
+                let childCount = rows.count - start
+                work.coldDirectories += 1
+                work.coldRows += childCount
+                var group = Group(parent: parent)
+                if childCount < CompactChildLookups.minimumRows {
+                    group.full = ChildLookup()
+                } else if let index = CompactChildLookups.makeRows(count: childCount, budget: remaining) {
+                    remaining -= index.cost
+                    group.compact = index
+                }
+                groups.append(group)
+            }
+        }
+        rows.withUnsafeMutableBufferPointer { buffer in
+            var ordered = buffer
+            ordered.sort { $0.id < $1.id }
+        }
+        var ambiguous: [(parent: UInt32, name: String)] = []
+        // Filter obvious misses with the hash already needed by the compact
+        // table. Only an exact name in the correct parent can become a hit.
+        var wanted = Set<Int>()
+        if rows.count > 1024 {
+            for names in level.values { for name in names.keys { wanted.insert(name.hashValue) } }
+        }
+        func resolve(_ visits: UnsafeBufferPointer<Visit>, _ read: (UInt32) -> String) {
+            for row in visits {
+                let id = row.id
+                let name = read(id)
+                let i = Int(row.group)
+                if groups[i].full != nil {
+                    if groups[i].full?.rows.updateValue(id, forKey: name) != nil { groups[i].full = nil }
+                } else {
+                    let hash = name.hashValue
+                    if groups[i].compact?.updateValue(id, forKey: hash) != nil { groups[i].compact = nil }
+                    if !wanted.isEmpty && !wanted.contains(hash) { continue }
+                }
+                let parent = groups[i].parent
+                guard let known = level[parent]?[name] else { continue }
+                if known == nil { level[parent]?.updateValue(id, forKey: name) }
+                else { ambiguous.append((parent, name)) }
+            }
+        }
+        rows.withUnsafeBufferPointer { visits in
+            if let base, searchNames == nil, visits.count >= 32 {
+                base.withOrderedNames(visits.lazy.map(\.id)) { read in
+                    resolve(visits) { id in
+                        id < baseCount && overrides[id] == nil ? read(id) : name(of: id)
+                    }
+                }
+            } else {
+                resolve(visits) { name(of: $0) }
+            }
+        }
+        // The first sibling wins, which only a complete lookup tells.
+        for (parent, name) in ambiguous { level[parent]?.removeValue(forKey: name) }
+        childLookupLock.withLock {
+            for group in groups where childLookupCache[group.parent] == nil {
+                let parent = group.parent
+                if var lookup = group.full {
+                    compactChildren.remove(parent)
+                    lookup.slot = trackChildLookup(parent, count: lookup.rows.count)
+                    childLookupCache[parent] = lookup
+                } else if let index = group.compact {
+                    compactChildren.install(index, for: parent)
+                }
+            }
+            for (parent, names) in level where names.count <= CompactChildLookups.verifiedLimit && compactChildren.contains(parent) {
+                for (name, id) in names {
+                    if let id { compactChildren.remember(name, id: id, in: parent) }
+                }
+            }
+        }
+    }
+
+    private func cachedChildLookup(for parent: UInt32) -> ChildLookup? {
+        guard let cached = childLookupCache[parent] else { return nil }
+        if Self.smallLookupWeight(cached.rows.count) > 0 { smallLookupUse.touch(cached.slot) }
+        else { childLookupUse.touch(cached.slot) }
+        return cached
+    }
+
+    private func childLookup(for parent: UInt32, children: [UInt32]? = nil,
+                             prepared: SubtreeRows = SubtreeRows()) -> ChildLookup {
+        if let cached = childLookupLock.withLock({ cachedChildLookup(for: parent) }) { return cached }
         var lookup = ChildLookup()
-        for id in childIDs(of: parent) where isLive(id) {
-            let childName = self.name(of: id)
+        for id in children ?? childIDs(of: parent) where isLive(id) {
+            let childName = name(of: id, prepared: prepared)
             if lookup.rows[childName] == nil {
                 lookup.rows[childName] = id
             } else {
                 lookup.hasDuplicateNames = true
             }
         }
-        lookup.slot = trackChildLookup(parent, count: lookup.rows.count)
-        childLookupCache[parent] = lookup
-        return lookup
+        return childLookupLock.withLock {
+            if let cached = cachedChildLookup(for: parent) { return cached }
+            if lookup.rows.count > Self.fullLookupRows, listingParent != parent { return lookup }
+            compactChildren.remove(parent)
+            lookup.slot = trackChildLookup(parent, count: lookup.rows.count)
+            childLookupCache[parent] = lookup
+            return lookup
+        }
     }
 
     private func trackChildLookup(_ parent: UInt32, count: Int) -> Int {
@@ -3249,12 +4559,19 @@ public final class IndexStore {
             while let oldest = smallLookupUse.victim { discardChildLookup(oldest) }
             return slot
         }
-        let slot = childLookupUse.insert(parent, cost: 1)
-        if let oldest = childLookupUse.victim { discardChildLookup(oldest) }
+        let slot = childLookupUse.insert(parent, cost: Self.largeLookupWeight(count))
+        while let oldest = childLookupUse.victim { demoteChildLookup(oldest) }
         return slot
     }
 
+    private func demoteChildLookup(_ parent: UInt32) {
+        guard let lookup = childLookupCache.removeValue(forKey: parent) else { return }
+        stopTrackingLookup(slot: lookup.slot, count: lookup.rows.count)
+        if !lookup.hasDuplicateNames { compactChildren.retain(lookup.rows, for: parent) }
+    }
+
     private func discardChildLookup(_ parent: UInt32) {
+        compactChildren.remove(parent)
         guard let lookup = childLookupCache.removeValue(forKey: parent) else { return }
         stopTrackingLookup(slot: lookup.slot, count: lookup.rows.count)
     }
@@ -3262,11 +4579,16 @@ public final class IndexStore {
     private func stopTrackingLookup(slot: Int, count: Int) {
         let cost = Self.smallLookupWeight(count)
         if cost > 0 { smallLookupUse.remove(slot, cost: cost) }
-        else { childLookupUse.remove(slot, cost: 1) }
+        else { childLookupUse.remove(slot, cost: Self.largeLookupWeight(count)) }
     }
 
     private func resizeLookup(_ parent: UInt32, from old: Int, to new: Int) {
-        guard Self.smallLookupWeight(old) != Self.smallLookupWeight(new),
+        if new > Self.fullLookupRows, listingParent != parent {
+            demoteChildLookup(parent)
+            return
+        }
+        guard Self.smallLookupWeight(old) != Self.smallLookupWeight(new) ||
+                Self.largeLookupWeight(old) != Self.largeLookupWeight(new),
               let slot = childLookupCache[parent]?.slot else { return }
         stopTrackingLookup(slot: slot, count: old)
         let replacement = trackChildLookup(parent, count: new)
@@ -3274,16 +4596,80 @@ public final class IndexStore {
     }
 
     private func removeCachedName(_ name: String, parent: Int32) {
-        if parent >= 0 { invalidateActivityEdges(UInt32(parent)) }
+        if parent >= 0 {
+            invalidateActivityEdges(UInt32(parent))
+            compactChildren.remove(name, from: UInt32(parent))
+            if !previousChildren.isEmpty { previousChildren[UInt32(parent)] = nil }
+            if !namedChildren.isEmpty { namedChildren[UInt32(parent)]?.removeValue(forKey: name) }
+        }
         guard parent >= 0, let ambiguous = childLookupCache[UInt32(parent)]?.hasDuplicateNames else { return }
         let parent = UInt32(parent)
         if ambiguous {
             // Unlinking the first row can expose a second row with the same name.
             discardChildLookup(parent)
-        } else if childLookupCache[parent]?.rows.removeValue(forKey: name) != nil,
+        } else if childLookupCache[parent]?.remove(name) == true,
                   let count = childLookupCache[parent]?.rows.count {
             resizeLookup(parent, from: count + 1, to: count)
         }
+    }
+
+    /// Payload counts, excluding allocator slack, VM residency and dictionary overhead.
+    /// The mapped file length is deliberately separate from the in-memory tables.
+    package var residentIndexUsage: [String: Int] {
+        var bytes = base?.columnBytes ?? [:]
+        bytes["mappedFileLength"] = base?.byteCount ?? 0
+        bytes["identitySlots"] = identityToID.bytes
+        bytes["childHeads"] = firstChildByParent.count * MemoryLayout<Int32>.stride
+        bytes["siblingLinks"] = nextSiblings.payloadBytes
+        bytes["searchNames"] = searchNames?.bytes.count ?? 0
+        // Live payloads only. Dictionary buckets, heap strings and allocator
+        // slack are not included. Never add the file mapping to this sum.
+        bytes["overrideValues"] = overrides.count * MemoryLayout<FileMetadata>.stride
+        bytes["changedTotals"] = totalsOverrides.count * MemoryLayout<DirectoryTotals>.stride
+        bytes["deletedIDs"] = deletedOverlay.count * MemoryLayout<UInt32>.stride
+        bytes["appendedNames"] = appended.names.count + appended.nameLengths.payloadBytes
+        bytes["appendedIdentities"] = appended.devices.payloadBytes + appended.inodes.payloadBytes
+        bytes["appendedAttributes"] = appended.allocations.payloadBytes + appended.logicalSizes.count * 8
+            + appended.flags.count * 4 + appended.extendedFlags.payloadBytes
+            + appended.linkCounts.payloadBytes + appended.cloneReferenceCounts.payloadBytes
+            + appended.modificationSeconds.payloadBytes + appended.modificationNanoseconds.payloadBytes
+        bytes["overlayLinks"] = (parentOverrides.count + firstChildOfOtherRows.count) * 8
+        childLookupLock.withLock {
+            bytes["compactLookups"] = compactChildren.payloadBytes
+            bytes["fullLookupEntries"] = childLookupCache.values.reduce(0) {
+                $0 + $1.rows.count * (MemoryLayout<String>.stride + MemoryLayout<UInt32>.stride)
+            }
+        }
+        bytes["appendedTotals"] = appended.logicalTotals.count * 6 * MemoryLayout<Int64>.stride
+        bytes["appendedNavigation"] = appended.nameOffsets.count * 4 + appended.parents.count * 4
+            + appended.kinds.count + appended.deleted.count + appended.totalIndices.payloadBytes
+        return bytes
+    }
+
+    /// Obtain a COW view under the writer; build the bitmap without its lock.
+    struct IdentityPacking: @unchecked Sendable {
+        fileprivate let original: IdentityIndex
+        fileprivate let candidate: IdentityIndex
+        func prepare() { candidate.pack() }
+    }
+
+    func idlePacking() -> IdentityPacking? {
+        guard identityToID.canPack else { return nil }
+        return .init(original: identityToID, candidate: identityToID.copy())
+    }
+
+    @discardableResult
+    func installPacking(_ work: IdentityPacking) -> Bool {
+        guard identityToID === work.original, identityToID.mutation == work.candidate.mutation else { return false }
+        identityToID = work.candidate
+        return true
+    }
+
+    package func trimIdleIndex(pack: Bool = true) {
+        if pack { identityToID.pack() }
+        releaseNameSearchResources()
+        clearLookupCaches()
+        base?.trimIdleBlocks()
     }
 
     private func clearLookupCaches() {
@@ -3294,6 +4680,9 @@ public final class IndexStore {
         activityResults.removeAll()
         activityRows.removeAll()
         childLookupCache.removeAll()
+        compactChildren = CompactChildLookups()
+        namedChildren.removeAll()
+        previousChildren.removeAll()
         smallLookupUse.removeAll()
         childLookupUse.removeAll()
         recentComparisons.removeAll()
@@ -3337,6 +4726,9 @@ public final class IndexStore {
 
     private func prependCachedChild(_ id: UInt32, parent: UInt32, name: @autoclosure () -> String) {
         invalidateActivityEdges(parent)
+        if !previousChildren.isEmpty { previousChildren[parent] = nil }
+        if !namedChildren.isEmpty { namedChildren[parent]?.updateValue(id, forKey: name()) }
+        compactChildren.insert(id, named: name(), in: parent)
         guard !childLookupCache.isEmpty, let count = childLookupCache[parent]?.rows.count else { return }
         // The new row becomes the first child, including duplicate names.
         childLookupCache[parent]?.prepend(id, named: name())
@@ -3485,7 +4877,12 @@ public final class IndexStore {
         while let current = pending.popLast() {
             guard isLive(current) else { continue }
             result.append(current)
-            pending.append(contentsOf: childIDs(of: current))
+            var child = firstChild(of: current), remaining = count
+            while child >= 0, remaining > 0 {
+                pending.append(UInt32(child))
+                child = nextSiblings[Int(child)]
+                remaining -= 1
+            }
         }
         return result
     }
@@ -3501,7 +4898,7 @@ public final class IndexStore {
         }
     }
 
-    private func isLive(_ id: UInt32) -> Bool {
+    func isLive(_ id: UInt32) -> Bool {
         guard id < count else { return false }
         if id < baseCount {
             return !deletedOverlay.contains(id)

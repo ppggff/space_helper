@@ -16,7 +16,7 @@ git config --local core.hooksPath .githooks
 python3 Scripts/release-macos.py --version 0.1.3 --build 78 --notes docs/releases/0.1.3.md
 ```
 
-脚本从指定 Git 提交构建签名应用，运行自检，从 ZIP 解包复核签名并验证 Sparkle 签名，然后写入 `build/releases/`。同一版本再次运行会核对原提交、更新说明和产物摘要，并复用 ZIP。
+脚本从指定 Git 提交构建签名应用，运行 `SpaceHelperAppTests`，对打包后的应用执行 API 冒烟测试，从 ZIP 解包复核签名并验证 Sparkle 签名，然后写入 `build/releases/`。同一版本再次运行会核对原提交、更新说明和产物摘要，并复用 ZIP。
 
 从 0.2.0 起，公开包固定包含普通后台和按需启动的特权服务，两者均由用户主动启用。构建时隔离本地环境开关。新建和复用归档时都会解压核验两个服务的签名、可执行文件摘要、启动配置与组件范围，并拒绝预览数据路径。可用 `python3 Scripts/test_release_guards.py` 离线检查这些边界。
 

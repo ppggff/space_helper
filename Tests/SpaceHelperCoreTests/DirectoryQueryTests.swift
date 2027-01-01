@@ -95,7 +95,7 @@ extension DirectoryQueryTests {
             })
             activity.record(changes, source: .live, now: start + Double(i + 1))
         }
-        let window = activity.directoryWindow(directory: "/r", interval: nil, now: start + 20)
+        let window = activity.directoryWindow(directory: "/r", interval: 604_800, now: start + 20)
         let snapshot = try activity.timelineHistory(from: start, through: start + 20, now: start + 20)
             .analysisSnapshot(directory: "/r")
         for threshold: UInt64 in [0, 5, 20, 50, 100] {

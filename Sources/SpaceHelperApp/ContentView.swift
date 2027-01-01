@@ -20,13 +20,14 @@ private struct QueryTimingLabel: View {
 private struct AllocationProbeCountButton: View {
     @Environment(\.interfaceLanguage) private var language
     @ObservedObject var probes: AllocationProbes
-    let locationID: UUID
+    let location: MonitorLocation
+    let ownerID: UUID
     let isMonitoring: Bool
     let open: () -> Void
 
     var body: some View {
-        let count = isMonitoring && probes.discoveredLocations.contains(locationID)
-            ? (probes.rows[locationID]?.count ?? 0).formatted(.number.locale(language.locale))
+        let count = isMonitoring && probes.discoveredLocations.contains(ownerID)
+            ? probes.rows(of: location, ownerID: ownerID).count.formatted(.number.locale(language.locale))
             : "—"
         let title = language.text("复测文件 \(count)")
         Button(action: open) {
@@ -55,6 +56,7 @@ struct ContentView: View {
     @State private var timelineTableScope: DashboardStorageScope?
     @State private var analysisSettings = AnalysisOptions()
     @State private var timelineResult: TimelinePresentation?
+    @State private var diskSearch = DiskSearch()
 
     private var historicalDirectory: TimelineDirectoryNavigation {
         timelineDirectory ?? TimelineDirectoryNavigation(path: model.currentDirectoryPath, history: model.directoryNavigationHistory)
@@ -87,52 +89,84 @@ struct ContentView: View {
     }
 
     private var timelineRequest: TimelineRequest? {
-        timelineSelection.map {
-            TimelineRequest(selection: $0, directory: historicalDirectory.path, identity: timelineIdentity, source: inspection.source)
-        }
+        guard let selection = timelineSelection else { return nil }
+        let folder = historicalDirectory.path
+        let page = catalog.pageDisks(for: model, at: folder)
+        return TimelineRequest(selection: selection, directory: folder, identity: timelineIdentity + page.identity, source: inspection.source)
     }
 
     private var timelinePresentation: TimelinePresentation? {
+        // Keep the previous page together while a different historical folder loads.
         guard let timelineResult, timelineSelection != nil,
-              timelineResult.request.identity == timelineIdentity else { return nil }
+              timelineResult.request.identity.starts(with: timelineIdentity) else { return nil }
         return timelineResult
     }
 
+    private var pageDisks: PageDisks {
+        let searchesAll = !model.query.isEmpty && model.searchScope == .location
+        let folder = searchesAll ? model.rootPath : timelinePresentation?.request.directory ?? model.currentDirectoryPath
+        let page = catalog.pageDisks(for: model, at: folder)
+        return page.showingOwner(timelinePresentation?.ownerID)
+    }
+
     var body: some View {
+        let disks = pageDisks, counting = disks.counting
+        let quality = timelinePresentation.map { $0.quality ?? ReadingQuality.history($0.page, omitted: $0.uncounted) }
+            ?? counting.readingQuality
         VStack(spacing: zoom.points(8)) {
+            ScopeConfirmationNotice(catalog: catalog, language: language)
             if catalog.settingsReadFailed {
                 Text(language.text("无法读取原设置，已暂停保存。请检查设置文件并重新启动。"))
                     .foregroundStyle(.orange)
             }
             if !catalog.selectedLocation.isDisk {
                 let navigation = historicalNavigation
-                DirectoryBreadcrumb(root: model.rootPath, rootName: catalog.selectedLocation.displayName(in: language),
-                                    path: navigation?.path ?? model.currentDirectoryPath,
-                                    trail: navigation?.trail ?? model.directoryTrail,
-                                    model: navigation == nil ? model : nil, compact: true,
-                                    open: navigation?.open ?? { model.openDirectory($0) })
-                    .accessibilityIdentifier("directory-breadcrumb")
+                HStack(spacing: zoom.points(8)) {
+                    DirectoryBreadcrumb(root: model.rootPath, rootName: catalog.selectedLocation.displayName(in: language),
+                                        path: navigation?.path ?? model.currentDirectoryPath,
+                                        trail: navigation?.trail ?? model.directoryTrail,
+                                        model: navigation == nil ? model : nil, compact: true,
+                                        open: navigation?.open ?? { model.openDirectory($0) })
+                        .accessibilityIdentifier("directory-breadcrumb")
+                    if let issue = quality.headerIssue {
+                        Label(language.text(issue.label), systemImage: "exclamationmark.triangle")
+                            .font(zoom.caption).foregroundStyle(.orange).lineLimit(1)
+                            .accessibilityIdentifier("directory-quality")
+                    }
+                    if counting.isOffered {
+                        DiskScopePicker(counting: counting, uncounted: timelineSelection == nil ? counting.uncounted : timelinePresentation?.uncounted ?? [])
+                    }
+                }
             }
 
             if !model.canBrowseIndex || model.query.isEmpty {
                 if catalog.selectedLocation.isDisk {
                     DiskMetrics(history: catalog.selectedVolumeHistory, interval: model.changeInterval,
                                 availableCapacity: model.availableCapacity, totalCapacity: model.totalCapacity,
-                                mounted: catalog.selectedLocation.isMounted,
+                                mounted: catalog.activeCapacityIDs.contains(catalog.selectedID),
                                 historical: timelinePresentation != nil, historicalReport: timelinePresentation?.diskReport)
                 } else {
-                    DirectoryMetrics(model: model, history: catalog.selectedVolumeHistory,
+                    DirectoryMetrics(model: model, counting: counting, disk: disks.own, otherDisks: disks.others,
                                      selection: timelinePresentation?.effectiveSelection, timelinePage: timelinePresentation?.page,
                                      historicalOccupancy: timelinePresentation?.occupancy ?? .unavailable,
-                                     timelineDiskReport: timelinePresentation?.diskReport)
+                                     timelineDiskReport: timelinePresentation?.diskReport) {
+                        for pane in DashboardPane.allCases { catalog.dashboardView[pane] = .disk }
+                        if timelineSelection != nil { timelineTableScope = .disk }
+                    }
                 }
                 dashboard
             } else {
-                DirectoryTableView(model: model, volumeHistory: catalog.volumeHistory)
+                DirectoryTableView(model: model, counting: counting, diskSearch: counting.isMerged ? diskSearch : nil)
             }
 
-            footer
+            HStack(spacing: zoom.points(4)) {
+                MonitoringNotesButton {
+                    catalog.additionalMonitoringAlerts(for: counting, historical: quality.basis == .history)
+                }
+                footer
+            }
         }
+        .environment(\.readingQuality, catalog.selectedLocation.isDisk ? nil : quality)
         .padding([.horizontal, .bottom], zoom.points(10))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
@@ -142,6 +176,11 @@ struct ContentView: View {
                 return await Self.confirmOpen(path, count: count, language: catalog.interfaceLanguage)
             }
         }
+        .task(id: DiskSummaryKey(disks: disks.others, model: model)) {
+            catalog.summarize(disks.others, as: ChangeSummary(interval: model.changeInterval, byPath: model.changesByPath,
+                                                               merged: model.includesOtherDisks))
+        }
+        .task(id: DiskSearch.request(counting)) { await diskSearch.follow(DiskSearch.request(counting), counting: counting) }
         .onChange(of: model.query) {
             inspection.reset()
             model.refresh()
@@ -159,12 +198,26 @@ struct ContentView: View {
             let mode = timelineMode ?? (model.rapidFileVisit == nil ? catalog.dashboardView.directoryMode : .contents)
             let filters = DirectoryAnalysisFilters(settings: analysisSettings, threshold: catalog.rapidChangeThreshold,
                                                    direction: catalog.dashboardView.rapidChangeDirection)
-            let query = TimelineQuery(queries: model.queries, readVolume: catalog.selectedVolumeHistory.historicalReport,
+            let page = catalog.pageDisks(for: model, at: request.directory)
+            let deadline = ContinuousClock.now.advanced(by: mode == .analysis ? .seconds(30) : .seconds(15))
+            let historicalOwner = await DiskReadWindow.$outerDeadline.withValue(deadline) {
+                await page.forHistory(request.selection)
+            }
+            guard let disks = historicalOwner else {
+                guard !Task.isCancelled, request == timelineRequest else { return }
+                timelineResult = TimelinePresentation(request: request, page: nil, occupancy: .unavailable,
+                                                      diskReport: nil, trend: nil, analysis: nil)
+                return
+            }
+            let query = TimelineQuery(queries: disks.counting.queries, readVolume: { [disk = disks.own] in
+                await disk.history.historicalReport(from: $0, through: $1, stored: disk.isAway)
+            },
+                disks: [disks.own] + disks.others,
                 diskOnly: catalog.selectedLocation.isDisk, interval: model.changeInterval.seconds,
-                liveDirectory: model.currentDirectoryPath, now: model.changeReferenceDate ?? Date(),
+                liveDirectory: disks.counting.holder == nil ? model.currentDirectoryPath : nil, now: model.changeReferenceDate ?? Date(),
                 filters: mode == .analysis ? filters : nil, previous: timelineResult)
-            let result = await query.load(request)
-            if result.matches(timelineRequest) {
+            let result = await DiskReadWindow.$outerDeadline.withValue(deadline) { await query.load(request) }
+            if !Task.isCancelled, result.matches(self.timelineRequest) {
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { timelineResult = result }
@@ -184,7 +237,7 @@ struct ContentView: View {
         }
         .sheet(item: $probeLocation) { location in
             if let model = catalog.model(for: location.id) {
-                AllocationProbeList(location: location, model: model, probes: catalog.allocationProbes).scaleAppSheet()
+                AllocationProbeList(location: location, ownerID: catalog.dataOwner(of: location)?.id ?? location.id, model: model, probes: catalog.allocationProbes).scaleAppSheet()
             }
         }
     }
@@ -211,6 +264,7 @@ struct ContentView: View {
         let timeline = timelinePresentation
         let selection = timeline?.effectiveSelection
         let navigation = historicalNavigation
+        let disks = pageDisks, all = [disks.own] + disks.others, counting = disks.counting
         return DashboardWorkspace(arrangement: $catalog.dashboardArrangement) { pane, swipes in
             let scope = isDisk ? nil : Binding(
                 get: {
@@ -224,7 +278,7 @@ struct ContentView: View {
             )
             switch pane {
             case .directory:
-                DirectoryTableView(model: model, volumeHistory: catalog.selectedVolumeHistory, swipeUpdates: swipes,
+                DirectoryTableView(model: model, swipeUpdates: swipes,
                                    storageScope: scope, directoryMode: $catalog.dashboardView.directoryMode,
                                    rapidChangeThreshold: $catalog.rapidChangeThreshold,
                                    rapidChangeDirection: $catalog.dashboardView.rapidChangeDirection,
@@ -234,26 +288,28 @@ struct ContentView: View {
                                    historicalNavigation: navigation, timelinePage: timeline?.page,
                                    historicalMode: $timelineMode,
                                    timelineFailed: timeline != nil && timeline?.page == nil,
-                                   timelineDiskReport: timeline?.diskReport, analysisSettings: $analysisSettings,
-                                   historicalAnalysis: timeline?.analysis)
-            case .map: SpaceMapView(model: model, volumeHistory: catalog.selectedVolumeHistory,
+                                   timelineDiskReports: timeline?.diskReports ?? [:], analysisSettings: $analysisSettings,
+                                   historicalAnalysis: timeline?.analysis, disks: all, counting: counting)
+            case .map: SpaceMapView(model: model, disks: all,
                                     style: $catalog.spaceMapStyle, swipeUpdates: swipes, scope: scope,
                                     minimumMB: $catalog.spaceMapMinimumMB, timelineSelection: selection, timelinePage: timeline?.page,
-                                    historicalNavigation: navigation, timelineDiskReport: timeline?.diskReport)
+                                    historicalNavigation: navigation, timelineDiskReports: timeline?.diskReports ?? [:], counting: counting)
             case .changes:
-                ChangeView(model: model, volumeHistory: catalog.selectedVolumeHistory, scope: scope,
+                ChangeView(model: model, disks: all, scope: scope,
                            preferences: $catalog.dashboardView, inspection: $inspection,
                            loadingSelection: timelineRequest != timeline?.request,
                            presentedSelection: selection, timelinePage: timeline?.page,
                            historicalOccupancy: timeline?.occupancy ?? .unavailable,
-                           historicalDirectory: timeline?.request.directory == model.currentDirectoryPath ? nil : timeline?.request.directory,
+                           historicalDirectory: timeline?.request.directory == model.currentDirectoryPath && counting.holder == nil
+                               ? nil : timeline?.request.directory,
                            historicalTrend: timeline?.trend,
                            showHistoricalAnalysis: {
                                timelineTableScope = .directory
                                timelineMode = .analysis
                            },
                            openHistorical: { navigation?.open($0) },
-                           timelineDiskReport: timeline?.diskReport)
+                           timelineDiskReports: timeline?.diskReports ?? [:], counting: counting,
+                           activityScope: { catalog.pageDisks(for: model, at: $0).counting })
             }
         }
     }
@@ -261,7 +317,7 @@ struct ContentView: View {
     @ViewBuilder private var footer: some View {
         if catalog.selectedLocation.isDisk {
             HStack(spacing: zoom.points(6)) {
-                Text(language.text(catalog.selectedLocation.isMounted ? "正在监控磁盘容量" : "磁盘未挂载"))
+                Text(language.text(catalog.activeCapacityIDs.contains(catalog.selectedID) ? "正在监控磁盘容量" : "磁盘未挂载"))
                 Spacer(minLength: 0)
                 Text(language.text("只读"))
             }
@@ -269,7 +325,7 @@ struct ContentView: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, zoom.points(2))
         } else {
-            FolderFooter(location: catalog.selectedLocation, probes: catalog.allocationProbes, model: model,
+            FolderFooter(location: catalog.selectedLocation, ownerID: catalog.dataOwner(of: catalog.selectedLocation)?.id ?? catalog.selectedLocation.id, probes: catalog.allocationProbes, model: model,
                          issueDetail: $issueDetail, probeLocation: $probeLocation)
         }
     }
@@ -279,6 +335,7 @@ private struct FolderFooter: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let location: MonitorLocation
+    let ownerID: UUID
     let probes: AllocationProbes
     let model: IndexViewModel
     @Binding var issueDetail: ScanIssueCategory?
@@ -297,7 +354,7 @@ private struct FolderFooter: View {
         let stopTime = model.stoppedAt?.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale))
         return HStack(spacing: 0) {
             if let stopTime, !model.isStopping {
-                footerValue(language.text("已停止 · \(stopTime)"))
+                footerValue(language.text(model.availability.stopMessage(at: stopTime)))
             } else {
                 footerValue(language.text(model.statusMessage)).layoutPriority(1)
             }
@@ -314,10 +371,10 @@ private struct FolderFooter: View {
             gap
             Button { issueDetail = .permissions } label: {
                 Text(model.restrictedCounts(in: language))
-                    .foregroundStyle(model.permissionIssueCount > 0 ? Color.orange : Color.secondary)
+                    .foregroundStyle(.secondary)
                     .fixedSize()
             }
-            .buttonStyle(BrowseButtonStyle(tint: .orange))
+            .buttonStyle(BrowseButtonStyle())
             .disabled(model.permissionIssueCount == 0)
             .help(language.text("查看访问受限的路径") + " · " + model.restrictedSummary(in: language))
             .accessibilityIdentifier("restricted-results")
@@ -331,7 +388,7 @@ private struct FolderFooter: View {
             .help(language.text("查看错误路径"))
             .accessibilityIdentifier("scan-errors")
             gap
-            AllocationProbeCountButton(probes: probes, locationID: location.id,
+            AllocationProbeCountButton(probes: probes, location: location, ownerID: ownerID,
                                        isMonitoring: model.isMonitoring) {
                 probeLocation = location
             }
@@ -361,23 +418,58 @@ private struct FolderFooter: View {
     }
 }
 
+/// Chooses whether the page also counts the other disks below the open folder.
+private struct DiskScopePicker: View {
+    @Environment(\.interfaceScale) private var zoom
+    @Environment(\.interfaceLanguage) private var language
+    let counting: DiskScope
+    let uncounted: [UncountedDisk]
+
+    var body: some View {
+        if counting.isMerged, let note = UncountedDisk.note(uncounted, in: language) {
+            Text(note).font(zoom.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(note)
+                .accessibilityIdentifier("uncounted-disks")
+        }
+        let names = counting.mergeable.map(\.name).joined(separator: language.text("、"))
+        Picker(language.text("统计的磁盘"), selection: Binding(get: { counting.model.includesOtherDisks },
+                                                          set: { counting.model.includesOtherDisks = $0 })) {
+            Text(language.text("仅本盘")).tag(false)
+            Text(language.text("包含其他盘")).tag(true)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .controlSize(zoom.smallControl)
+        .fixedSize()
+        .help(language.text("切换是否将 \(names) 计入当前目录的占用、变化和搜索结果。监控设置不变，可用空间始终分盘显示。"))
+        .accessibilityIdentifier("disk-scope")
+    }
+}
+
 private struct DirectoryMetrics: View {
+    @Environment(\.readingQuality) private var quality
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let model: IndexViewModel
-    let history: VolumeHistoryModel
+    let counting: DiskScope
+    let disk: DiskReading
+    let otherDisks: [DiskReading]
     var selection: TimelineSelection?
     var timelinePage: HistoricalDirectoryPage?
     var historicalOccupancy: HistoricalOccupancy = .unavailable
     var timelineDiskReport: VolumeCapacityReport?
+    let showDisks: () -> Void
 
     var body: some View {
-        let totals = model.currentDirectoryTotals
-        let supplemented = model.restrictedSizes.keys.contains {
-            PathRules.contains($0.path, under: model.currentDirectoryPath)
+        let totals = counting.totals(model.currentDirectoryTotals)
+        let liveChange = counting.change, rate = counting.rate, changeAvailable = counting.changeAvailable
+        let sources = [model.directorySource] + counting.counted.compactMap(\.model)
+        let supplemented = sources.contains { source in
+            source.restrictedSizes.keys.contains { PathRules.contains($0.path, under: model.currentDirectoryPath) }
         }
-        let partial = model.restrictedSizes.contains {
-            $0.value.partialGeneration != nil && PathRules.contains($0.key.path, under: model.currentDirectoryPath)
+        let partial = sources.contains { source in
+            source.restrictedSizes.contains {
+                $0.value.partialGeneration != nil && PathRules.contains($0.key.path, under: model.currentDirectoryPath)
+            }
         }
         let change = timelinePage?.change
         let historicalNet = change?.coverage.from == nil ? nil : change?.net
@@ -386,9 +478,13 @@ private struct DirectoryMetrics: View {
             Double(change.net) / through.timeIntervalSince(from)
         } else { nil }
         let selected = selection != nil
+        let partialTotal = quality?.hasOmissions == true
+        let provisional = quality?.notices.contains { [.pending, .offline, .rebuilding, .failed, .checkingShares].contains($0.issue) } == true
         return HStack(spacing: zoom.points(7)) {
             if selected {
-                let accuracy: String.LocalizationValue = if timelinePage?.estimateInterrupted == true {
+                let accuracy: String.LocalizationValue = if timelinePage == nil {
+                    "暂时无法读取"
+                } else if timelinePage?.estimateInterrupted == true {
                     "回推时段有记录缺口"
                 } else if timelinePage?.coverageSummarized == true {
                     "历史覆盖不完整"
@@ -397,7 +493,7 @@ private struct DirectoryMetrics: View {
                 }
                 switch historicalOccupancy {
                 case .directory(let bytes):
-                    MetricView(title: language.text("目录占用"), value: language.text("约 \(language.bytes(bytes))"),
+                    MetricView(title: language.text(partialTotal ? "已计入目录小计" : "目录占用"), value: language.text("约 \(language.bytes(bytes))"),
                                detail: language.text(accuracy))
                 case let .children(bytes, count, total):
                     MetricView(title: language.text("可估算子目录小计"), value: language.text("约 \(language.bytes(bytes))"),
@@ -406,34 +502,70 @@ private struct DirectoryMetrics: View {
                     MetricView(title: language.text("目录占用"), value: "—", detail: language.text(accuracy))
                 }
             } else {
+                let measure = model.allocationMeasure
+                let restrictedEstimate = supplemented && measure == .estimated
+                let checking = sources.contains { $0.cachedMonitoringStatus?.status.isCheckingReferences == true }
                 MetricView(
-                title: language.text(supplemented ? "仅普通索引去重" : "当前目录占用"),
-                value: totals.map { language.bytes($0.uniqueAllocatedSize) } ?? "—",
-                detail: totals.map {
-                    partial ? language.text("含部分统计 · 按路径 ≥\(language.bytes($0.allocatedSize))")
-                        : supplemented ? language.text("含受限汇总 · 按路径 \(language.bytes($0.allocatedSize))")
-                        : language.text("去重估算 · 按路径 \(language.bytes($0.allocatedSize))")
-                } ?? language.text("正在读取索引")
-            )
-                .help(totals.map { language.text("逻辑大小 \(language.bytes($0.logicalSize))") } ?? language.text("正在读取索引"))
+                    title: language.text(partialTotal ? "已计入目录小计" : restrictedEstimate ? "仅普通索引去重" : "当前目录占用"),
+                    value: totals.map {
+                        let bytes = language.bytes(measure.bytes($0))
+                        if provisional { return language.text("约 \(bytes)") }
+                        return partial && measure == .byPath ? "≥" + bytes : bytes
+                    } ?? "—",
+                    detail: totals.map {
+                        if measure == .byPath {
+                            return supplemented ? language.text("按路径 · 普通索引去重 \(language.bytes($0.uniqueAllocatedSize))")
+                                : language.text("按路径 · 去重估算 \(language.bytes($0.uniqueAllocatedSize))")
+                        }
+                        if checking { return language.text("正在核对克隆和硬链接…") }
+                        return partial ? language.text("含部分统计 · 按路径 ≥\(language.bytes($0.allocatedSize))")
+                            : supplemented ? language.text("含受限汇总 · 按路径 \(language.bytes($0.allocatedSize))")
+                            : language.text("去重估算 · 按路径 \(language.bytes($0.allocatedSize))")
+                    } ?? language.text("正在读取索引"),
+                    allocationModel: model
+                )
+                .help(totals.map { language.text("逻辑大小 \(language.bytes($0.logicalSize))") + "\n" + language.text("文件数 \($0.fileCount.formatted(.number.locale(language.locale)))") } ?? language.text("正在读取索引"))
             }
-            DiskAvailabilityMetric(history: history, interval: model.changeInterval,
-                                   availableCapacity: model.availableCapacity, totalCapacity: model.totalCapacity,
+            DiskAvailabilityMetric(disk: disk, others: otherDisks, history: disk.history, model: model, showInPanels: showDisks,
                                    historical: selected, historicalReport: timelineDiskReport)
             MetricView(
-                title: language.text(selected ? "目录净变化" : "当前目录净变化"),
+                title: language.text(partialTotal ? "已计入净变化" : selected ? "目录净变化" : "当前目录净变化"),
                 value: selected ? historicalNet.map(language.signedBytes) ?? "—"
-                    : model.recordsCount > 0 && model.intervalAvailable ? language.signedBytes(model.intervalChangeBytes) : "—",
+                    : model.directorySource.recordsCount > 0 && model.intervalAvailable && changeAvailable ? language.signedBytes(liveChange) : "—",
                 detail: selected ? language.text(change?.coverage.incomplete == true ? "部分记录" : "所选时段") : language.text(model.changeInterval.label),
-                tint: MetricView.changeTint(selected ? historicalNet ?? 0 : model.intervalChangeBytes)
+                tint: MetricView.changeTint(selected ? historicalNet ?? 0 : liveChange)
             )
             MetricView(
                 title: language.text(selected ? "目录净速率" : "当前目录净速率"),
                 value: selected ? historicalRate.map(language.rate) ?? "—"
-                    : model.recordsCount > 0 && model.shortHistoryAvailable ? language.rate(model.directoryRatePerSecond) : "—",
+                    : quality?.rateUnavailable != true && model.intervalAvailable && model.directorySource.recordsCount > 0 && model.directorySource.shortHistoryAvailable && !model.directorySource.isRestoringHistory && changeAvailable ? language.rate(rate) : "—",
                 detail: language.text(selected ? "所选时段平均值" : model.stoppedAt == nil ? "最近 60 秒 · 实时变化" : "停止时的读数"),
-                tint: MetricView.changeTint(selected ? historicalNet ?? 0 : Int64(model.directoryRatePerSecond.rounded()))
+                tint: MetricView.changeTint(selected ? historicalNet ?? 0 : Int64(rate.rounded()))
             )
+        }
+    }
+}
+
+struct ScopeConfirmationNotice: View {
+    @ObservedObject var catalog: MonitoringCatalog
+    let language: InterfaceLanguage
+
+    var body: some View {
+        if catalog.scopeSaveFailed {
+            Text(language.text(MonitorLocationError.locationSaveFailed.message)).foregroundStyle(.red)
+        }
+        switch catalog.scopeConfirmation {
+        case .waiting:
+            Text(language.text("监控设置已保存，正在等待后台确认。"))
+                .foregroundStyle(.secondary)
+        case .failed:
+            HStack {
+                Text(language.text("后台尚未确认新设置，原监控范围可能仍然有效。"))
+                    .foregroundStyle(.orange)
+                Button(language.text("重试")) { catalog.confirmDiskSettingsIfNeeded() }
+            }
+        case nil:
+            EmptyView()
         }
     }
 }

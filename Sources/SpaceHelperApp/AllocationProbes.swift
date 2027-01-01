@@ -25,12 +25,19 @@ final class AllocationProbes: ObservableObject {
     @Published private(set) var rows: [UUID: [AllocationProbeRow]] = [:]
     @Published private(set) var discoveredLocations: Set<UUID> = []
 
-    private struct Key: Hashable, Sendable {
+    /// `ownerID` names the location whose index has the files. It can cover more than this one.
+    func rows(of location: MonitorLocation, ownerID: UUID) -> [AllocationProbeRow] {
+        let all = rows[ownerID] ?? []
+        return location.ownsData ? all : all.filter { PathRules.contains($0.path, under: location.path) }
+    }
+
+
+    struct Key: Hashable, Sendable {
         let identity: FileIdentity
         let path: String
     }
 
-    private struct Candidate: Sendable {
+    struct Candidate: Sendable {
         let location: UUID
         let controller: IndexController
         let metadata: FileMetadata
@@ -43,7 +50,7 @@ final class AllocationProbes: ObservableObject {
         }
     }
 
-    private struct ProbeState {
+    struct ProbeState {
         let discovered: Date
         var lastAttempt: Date?
         var lastGrowth: Date?
@@ -65,7 +72,7 @@ final class AllocationProbes: ObservableObject {
         let grew: Bool
     }
 
-    private var states: [Key: ProbeState] = [:]
+    var states: [Key: ProbeState] = [:]
     private var rounds: [UInt64: Round] = [:]
     private var task: Task<Void, Never>?
     private var urgent = false
@@ -154,9 +161,10 @@ final class AllocationProbes: ObservableObject {
         }
     }
 
-    private func plan(_ candidates: [Key: [Candidate]], settings: AllocationProbeSettings,
-                      now: Date, urgent: Bool) -> [Key] {
-        let perVolume = Dictionary(grouping: candidates.keys) { candidates[$0]?.first?.volume ?? 0 }
+    func plan(_ candidates: [Key: [Candidate]], settings: AllocationProbeSettings,
+              now: Date, urgent: Bool) -> [Key] {
+        let eligible = candidates.keys.filter { candidates[$0]?.first?.controller.allowsAutomaticDiskIO == true }
+        let perVolume = Dictionary(grouping: eligible) { candidates[$0]?.first?.volume ?? 0 }
         var batch: [Key] = []
         for (volume, keys) in perVolume {
             var round = rounds[volume, default: Round()]
@@ -189,6 +197,7 @@ final class AllocationProbes: ObservableObject {
         var completed: [Observation] = []
         for group in batch {
             guard !Task.isCancelled, let first = group.first else { break }
+            guard first.controller.allowsAutomaticDiskIO else { continue }
             do {
                 let observed = try scanner.metadata(at: first.metadata.path)
                 var accepted = false
@@ -229,42 +238,5 @@ final class AllocationProbes: ObservableObject {
             }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
         }
         if grouped != rows { rows = grouped }
-    }
-}
-
-extension AllocationProbes {
-    static func verifyRoundBudget() throws {
-        let scheduler = AllocationProbes()
-        let controller = IndexController(rootPath: "/fixture")
-        let firstLocation = UUID()
-        let secondLocation = UUID()
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
-        let entries = (0..<320).flatMap { number in
-            let metadata = FileMetadata(path: "/fixture/disk-\(number)",
-                identity: FileIdentity(deviceID: 1, fileID: UInt64(number + 1)),
-                physicalDeviceID: 1, kind: .file, logicalSize: 2_000_000_000,
-                allocatedSize: 4096, dataAllocatedSize: 4096, linkCount: 1, cloneID: nil,
-                cloneReferenceCount: 1, flags: 0, extendedFlags: 0,
-                modificationSeconds: 0, modificationNanoseconds: 0)
-            return [firstLocation, secondLocation].map {
-                Candidate(location: $0, controller: controller, metadata: metadata)
-            }
-        }
-        let candidates = Dictionary(grouping: entries, by: \.key)
-        for key in candidates.keys { scheduler.states[key] = ProbeState(discovered: start) }
-        let settings = AllocationProbeSettings()
-        var tested = Set<Key>()
-        for round in 0..<10 {
-            let now = start + Double(round * 60)
-            let batch = scheduler.plan(candidates, settings: settings, now: now, urgent: false)
-            guard batch.count == 32, tested.isDisjoint(with: batch),
-                  scheduler.plan(candidates, settings: settings, now: now + 15, urgent: true).isEmpty else {
-                throw SelfTest.Failure("Sparse file rechecks exceeded the shared volume budget or repeated a round early")
-            }
-            tested.formUnion(batch)
-            for key in batch { scheduler.states[key]?.lastAttempt = now }
-        }
-        guard tested.count == 320 else { throw SelfTest.Failure("Sparse file rechecks starved queued files") }
-        print("ALLOCATION_PROBE_SCHEDULING PASS (320 files, overlapping scopes, per-volume budget)")
     }
 }

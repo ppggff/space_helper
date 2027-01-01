@@ -6,7 +6,7 @@ Space Helper **monitors disk usage in real time** on your Mac and helps you **qu
 
 When free space suddenly drops, check **Live Changes** to see when it happened. Select a time range, then open **Rapid Changes** to find the folders behind the change, even when growth in one subfolder offsets shrinkage in another. Space Helper never modifies the files it monitors.
 
-[What’s new in 0.4.0](docs/releases/0.4.0.md) · [Install](#install) · [First steps](#first-steps) · [Background monitoring](#background-monitoring) · [Updates](#updates-and-removal)
+[What’s new in 0.5.0](docs/releases/0.5.0.md) · [Install](#install) · [First steps](#first-steps) · [Background monitoring](#background-monitoring) · [Updates](#updates-and-removal)
 
 ![Sample workspace showing a space usage treemap, the last hour of net changes, and folders that grew or shrank in Rapid Changes](docs/images/dashboard.png)
 
@@ -35,8 +35,23 @@ Releases are signed with the project's self-signed certificate and are currently
 
 **Start** and **Stop** apply to all enabled folders. Switch between them at the upper left. Stopping leaves the last index available to browse and keeps disk capacity sampling active. When monitoring the startup disk, Space Helper includes directories found only on the Data volume and avoids counting their mapped counterparts twice.
 
+## Monitor external disks
+
+Open **Settings → Monitoring Location → Add Custom Location**. Select a local folder or disk, enter a path such as `~/Documents`, or choose **Root Folder /** for the startup disk.
+
+**New disks start with capacity tracking only.** Select disks when adding a location, or turn on file monitoring under **Other Disks** in that location’s settings. Choices follow the volume UUID within each location. Upgrading preserves explicit locations and exclusions. Independently monitored disks are visible under their parent folders. Disabling or removing a separate location does not grant permission to its parent. A folder that borrowed an automatic whole-disk index may need its own scan and a fresh history. The old disk index and history stay on this Mac.
+
+- When monitoring `/`, open `Volumes` to browse a mounted disk. Go up one level from the disk to return to `Volumes`. Disks sort alongside folders at their actual mount points. Browsing, locating search results and using Back or Forward leave your monitored locations and selection unchanged.
+- **This Disk Only** is the default for each location. You can still open a monitored disk and see its own usage and changes. **Include Other Disks** rolls those amounts up through parent folders and includes the disks in rates, charts and searches. Each disk keeps its own index and history.
+- Click the available-space box to choose a second disk. Free space always belongs to an individual disk. In disk view, select a disk or **All**. The lines in **All** share a zero line but use separate scales. Compare the amounts in the legend or point at a sample.
+- Disconnecting a disk preserves its data and leaves it out of current totals. A historical estimate includes it only when its size can be reconstructed. A disk without a usable event log needs a full scan on reconnect, which can make earlier sizes unavailable. The background service can miss a quick disconnect and reconnect between checks.
+- A new subfolder can reuse a parent index and history. Browsing stays inside the folder. When you change excluded paths, earlier history is kept if the disk and event log can be verified. Statistics across that change may be incomplete. If identity cannot be confirmed, recording starts again. Capacity and connection records remain when you turn off file monitoring.
+
+Network volumes, hidden volumes, disk images and volumes without a readable UUID cannot be added for file monitoring. Time Machine disks are excluded from automatic monitoring. Unknown disk types require explicit opt-in. Restricted folder measurements and minute-by-minute capacity reconciliation are limited to the startup disk. If two copies have the same UUID, only the copy at the recorded mount path can resume monitoring.
+
 ## Explore the dashboard
 
+- **Choose how to count current usage.** Click **Current Folder Usage** or **Deduplicated** below the space map. The default estimate divides space among APFS clones and hard links. Three paths sharing the same 12 MB of data contribute about 4 MB each. **By path** counts 12 MB for each path. The choice applies to the folder list, search results, percentages, sorting, bars, treemap and size threshold. Each location remembers its own choice.
 - **Find large items.** Browse folders during the first scan. Switch between bars and a treemap, then click a folder to drill down. **Minimum** hides small entries without changing totals. Swipe horizontally in the folder list or space chart to move along the breadcrumb trail.
 - **Investigate changes.** In **Live Changes**, switch between disk and folder views without losing the time range. The disk chart shows used space. The folder chart shows cumulative net change. **Settings → General → Stable Y-Axis in Live Changes** is on by default. Drag the plot to pan or pinch to zoom. Click the sliders at the bottom left of the chart to select a preset, enter whole megabytes, or choose **Automatic**. Folder charts start at ±100 MB around zero. Disk charts start with a 1 GB span of used space. The app remembers each choice separately, adjusts immediately to fit new peaks, and waits 30 seconds before narrowing the range down to the selected minimum. **View All Changes** lets you drill into growth and shrinkage, including items that have moved or disappeared.
 - **Opening large folders.** The folder list, Rapid Changes, space map and live changes ask before opening a folder with 32,768 or more directly indexed items. The prompt shows the path and count. Cancel keeps the current view and history. Background refreshes never prompt.
@@ -51,7 +66,7 @@ Click a column heading in a detail table to sort it. Click again to reverse the 
 
 ### Search by name or path
 
-Press `⌘F` or `/`, then choose the entire location or the current folder and its descendants. The **Search Results** panel shows the scope and number of matches displayed. Click a column heading to sort the displayed results (up to 100). Press `Esc` to leave the search field.
+Press `⌘F` or `/`, then choose the entire location or the current folder and its descendants. The **Search Results** panel shows the scope and number of matches displayed. The first 100 matches in path order across the selected disks form the result page. Click a column heading to sort that page. Press `Esc` to leave the search field.
 
 | Query | Match |
 | --- | --- |
@@ -85,7 +100,9 @@ The service runs as root on demand. It checks newly discovered restricted folder
 
 The first measurement sets a baseline. Later comparable changes appear in trends. The **Uncovered** count tracks paths that the regular index could not fully read. A measured folder can still count as uncovered because its contents may remain unsearchable.
 
-**Why totals differ.** Allocated space counts each path separately, even when multiple paths refer to the same file. Restricted measurements contribute to this total and to file counts. Deduplicated and reclaimable estimates use the regular index’s hard-link and APFS clone metadata. Partially shared blocks can affect these estimates. Disk free space comes directly from the filesystem.
+**Why totals differ.** The regular index checks clone and hard-link counts in the background. A partially rewritten clone may still share blocks, so deduplicated sizes are estimates. The amount a deletion frees also depends on other references. Restricted measurements contribute to the by-path total and file count. Free space comes directly from the file system.
+
+**Does switching affect history?** Your history stays intact. The default change measure counts shared space when the first copy appears and when the last copy disappears. The time range popover has an independent **By path** option. Historical size estimates continue to use recorded path totals. Older entries that only recorded path totals appear the same under either change measure.
 
 ## Updates and removal
 
@@ -120,7 +137,7 @@ If rescans recur, turn on **Record Diagnostics** before the next restart. Starti
 Use macOS 14 or later and a Swift 6 toolchain. Run these commands from the repository root.
 
 ```sh
-swift test
+Scripts/run_tests.py
 Scripts/package_app.sh
 open "build/Space Helper.app"
 ```
@@ -134,7 +151,7 @@ swift build -c release --product space-helper
 sample_dir="$(mktemp -d)"
 snapshot="$sample_dir/sample.shidx"
 .build/release/space-helper scan "$PWD/Sources" --output "$snapshot"
-.build/release/space-helper search "$snapshot" ChangeTracker
+.build/release/space-helper search "$snapshot" ChangeInterval
 .build/release/space-helper verify "$snapshot" "$PWD/Sources"
 ```
 
@@ -145,8 +162,8 @@ The app can run its monitoring and search model against a real folder with tempo
 ```sh
 swift run -c release space-helper-app --test-api Sources <<'JSONL'
 {"op":"status"}
-{"op":"search","query":"ChangeTracker"}
-{"op":"open","path":"SpaceHelperApp/ChangeTracker.swift"}
+{"op":"search","query":"ChangeInterval"}
+{"op":"open","path":"SpaceHelperApp/ChangeInterval.swift"}
 {"op":"changes","interval":"minute"}
 {"op":"quit"}
 JSONL

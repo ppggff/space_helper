@@ -59,7 +59,7 @@ final class ActivityStorageTests: XCTestCase {
             let second = new.chartHistory(directory: path, now: b.saved)
             XCTAssertTrue(first.points == second.points, "pan series changed")
             XCTAssertEqual(first.gaps, second.gaps)
-            for span: Double? in [nil, 60, 3600, 21600, 43200, 86400] {
+            for span: TimeInterval in [60, 300, 1800, 604_800, 3600, 21600, 43200, 86400] {
                 let x = old.report(directory: path, interval: span, now: a.saved)
                 let y = new.report(directory: path, interval: span, now: b.saved)
                 XCTAssertEqual(x.net, y.net)
@@ -76,6 +76,57 @@ final class ActivityStorageTests: XCTestCase {
                 XCTAssertTrue(x.trend == y.trend, "live series changed")
             }
         }
+    }
+
+    /// Compares with the history of the same changes under the other path.
+    func testHistoryFollowsItsFolderToAnotherPath() throws {
+        try fixture { url in
+            func record(under root: String) -> ActivityArchive {
+                let activity = SpaceActivity(root: root, now: start)
+                activity.setRetention(days: 7)
+                for step in 0..<400 {
+                    let now = start + Double(step) * 97, file = root + "/a\(step % 5)/b\(step % 3)/cafe\u{301}\(step % 40)"
+                    let source: ActivitySource = step % 11 == 0 ? .replay : step % 13 == 0 ? .calibration : .live
+                    activity.record([file: Int64(step * 4096 - 500_000), root + "/top": 512], source: source, limited: step % 17 == 0,
+                                    now: now, possiblyShared: step % 7 == 0 ? [file: 4096] : [:], duplicate: step % 9 == 0 ? [file: 2048] : [:])
+                }
+                return activity.archive(scope: ["journal", root + "/z", "/elsewhere"], fileSystemVolumeUUID: "volume", eventID: 9,
+                                        records: 5, allocated: 7, now: start + 400 * 97)
+            }
+            let old = "/Volumes/big", new = "/Volumes/a/new name"
+            let control = record(under: new)
+            try ChangeHistoryStore.saveSync(StoredChangeHistory(activity: record(under: old)), to: url)
+            let stored = try XCTUnwrap(ChangeHistoryStore.load(from: url)?.activity)
+            XCTAssertTrue(stored.hours.values.contains { $0.cold != nil })
+            let moved = stored.moved(to: new)
+            XCTAssertEqual(moved.scope, ["journal", "/Volumes/a/new name/z", "/elsewhere"].prefix(1) + ["/Volumes/a/new name/z", "/elsewhere"].sorted())
+            let paths = [new, new + "/a1", new + "/a1/b1", new + "/a1/b1/cafe\u{301}16", new + "/top"]
+            try verify(moved, control, paths: paths)
+            for (hour, bucket) in moved.hours {
+                guard let cold = bucket.cold else { continue }
+                XCTAssertEqual(cold.id, try ActivitySegment(bucket: bucket.expanded()).id)
+                XCTAssertEqual(cold.id, try ActivitySegment(bucket: try XCTUnwrap(control.hours[hour])).id)
+            }
+            // Saved and moved back, nothing has changed.
+            try ChangeHistoryStore.saveSync(StoredChangeHistory(activity: moved), to: url)
+            let back = try XCTUnwrap(ChangeHistoryStore.load(from: url)?.activity).moved(to: old)
+            try verify(back, stored, paths: [old, old + "/a1", old + "/a2/b2"])
+            XCTAssertEqual(back.scope.first, "journal")
+        }
+    }
+
+    func testPathMoveKeepsOtherPaths() {
+        let accented = PathMove(from: "/Volumes/Caf\u{e9}", to: "/Volumes/B")
+        XCTAssertEqual(accented("/Volumes/Cafe\u{301}/skip"), "/Volumes/B/skip")
+        XCTAssertEqual(accented("/Volumes/Cafe\u{301}"), "/Volumes/B")
+        XCTAssertEqual(accented("/Volumes/Cafe"), "/Volumes/Cafe")
+        let move = PathMove(from: "/Volumes/big", to: "/Volumes/big 1")
+        XCTAssertEqual(move("/Volumes/big"), "/Volumes/big 1")
+        XCTAssertEqual(move("/Volumes/big/a"), "/Volumes/big 1/a")
+        XCTAssertEqual(move("/Volumes/bigger/a"), "/Volumes/bigger/a")
+        XCTAssertEqual(PathMove(from: "/", to: "/x")("/a"), "/x/a")
+        XCTAssertEqual(PathMove(from: "/x", to: "/")("/x/a"), "/a")
+        XCTAssertEqual(PathMove(from: "/x", to: "/")("/x"), "/")
     }
 
     func testSharedAllocationSurvivesCompactHistoryWithoutChangingRates() throws {
@@ -106,6 +157,112 @@ final class ActivityStorageTests: XCTestCase {
         }
     }
 
+    private func anchored(directories: Int) -> (SpaceActivity, UUID) {
+        let live = SpaceActivity(root: "/", now: start)
+        let base = UUID()
+        live.record(["/closed/f": 1], source: .live, now: start - 7200)
+        live.attachIndexCheckpoint(savedAt: start, checkpointID: base, baseID: base, eventID: 1, records: 9, allocated: 100)
+        // Balanced changes must not make a reader without the details accept them.
+        for index in 0..<directories {
+            live.record(["/資料/long-directory-name-\(index)/f": index % 2 == 0 ? 4096 : -4096], source: .live, now: start + 1)
+        }
+        return (live, base)
+    }
+
+    func testLargeAnchorsArePackedAndStillMatchTheirCheckpoint() throws {
+        try fixture { url in
+            let (live, base) = anchored(directories: 4_000)
+            let writer = ChangeHistoryStore.Writer()
+            func save(_ seconds: Double) throws -> ActivityArchive {
+                let archive = live.archive(scope: ["disk"], eventID: 2, records: 9, allocated: 100, now: start + seconds)
+                try writer.save(archive, to: url, periodic: true)
+                return archive
+            }
+            _ = try save(2)
+            let recent = ChangeHistoryStore.recentURL(for: url)
+            var saved = try save(3)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: recent.path))
+            for file in [url, recent] {
+                XCTAssertLessThan(try Data(contentsOf: file).count, 8_192)
+            }
+            func parts() throws -> Set<String> {
+                Set(try FileManager.default.contentsOfDirectory(atPath: ChangeHistoryStore.segmentURL(for: url).path))
+            }
+            let before = try parts()
+            for index in 0..<5 {
+                live.record(["/more-\(index)/f": 8192, "/less-\(index)/f": -8192], source: .live, now: start + 4)
+                saved = try save(Double(5 + index))
+            }
+            // Replaced details are removed and the ones the base refers to stay.
+            XCTAssertLessThanOrEqual(try parts().count, before.count + 3)
+            let loaded = try XCTUnwrap(ChangeHistoryStore.load(from: url)?.activity)
+            XCTAssertEqual(loaded.anchors?.map(\.direct), saved.anchors?.map(\.direct))
+            XCTAssertEqual(loaded.anchors?.first?.direct.count, 4_010)
+            let next = SpaceActivity(root: "/", now: start + 20)
+            XCTAssertEqual(next.restore(loaded, scope: ["disk"], eventID: 0, records: 9, allocated: 100,
+                                        indexSavedAt: start, checkpointID: base), .anchored)
+            next.record(["/more-1/f": 8192], source: .replay, now: start + 21)
+            XCTAssertEqual(next.report(directory: "/more-1", interval: 3600, now: start + 22).net, 8192)
+        }
+    }
+
+    func testPlaceholderWrittenBackByAnOlderVersionDoesNotBlockSaving() throws {
+        try fixture { url in
+            let (live, base) = anchored(directories: 100)
+            var archive = live.archive(scope: ["disk"], eventID: 2, records: 9, allocated: 100, now: start + 2)
+            archive.anchors![0].direct[""] = .min
+            try ChangeHistoryStore.Writer().save(archive, to: url, periodic: false, requiredForIndex: true)
+            let loaded = try XCTUnwrap(ChangeHistoryStore.load(from: url)?.activity)
+            XCTAssertEqual(loaded.anchors?.first?.direct.count, 101)
+            let next = SpaceActivity(root: "/", now: start + 3)
+            XCTAssertEqual(next.restore(loaded, scope: ["disk"], eventID: 0, records: 9, allocated: 100,
+                                        indexSavedAt: start, checkpointID: base), .unverified)
+        }
+    }
+
+    func testOnlyLargeAnchorsUseSegments() throws {
+        for (directories, packed) in [(ActivityAnchor.inlineLimit, false), (ActivityAnchor.inlineLimit + 1, true)] {
+            try fixture { url in
+                let (live, _) = anchored(directories: directories)
+                let archive = live.archive(scope: ["disk"], eventID: 2, records: 9, allocated: 100, now: start + 2)
+                try ChangeHistoryStore.Writer().save(archive, to: url, periodic: false)
+                XCTAssertEqual(try String(contentsOf: url, encoding: .utf8).contains("-9223372036854775808"), packed)
+                let export = url.appendingPathExtension("export")
+                try ChangeHistoryStore.exportJSON(from: url, to: export)
+                let copy = try JSONDecoder().decode(StoredChangeHistory.self, from: Data(contentsOf: export))
+                XCTAssertEqual(copy.activity?.anchors?.first?.direct, archive.anchors?.first?.direct)
+            }
+        }
+    }
+
+    func testPackedAnchorsAreRejectedWithoutTheirSegment() throws {
+        try fixture { url in
+            let (live, base) = anchored(directories: 100)
+            let archive = live.archive(scope: ["disk"], eventID: 2, records: 9, allocated: 100, now: start + 2)
+            try ChangeHistoryStore.Writer().save(archive, to: url, periodic: false)
+            // Read the manifest the way a version without anchor segments does.
+            struct Manifest: Decodable {
+                struct Activity: Decodable { let anchors: [Anchor] }
+                struct Anchor: Decodable { let direct: [String: Int64]; let segment: String }
+                let activity: Activity
+            }
+            let stored = try XCTUnwrap(JSONDecoder().decode(Manifest.self, from: Data(contentsOf: url)).activity.anchors.first)
+            let older = ActivityAnchor(savedAt: start, eventID: 1, records: 9, allocated: 100,
+                                       direct: stored.direct, checkpointID: base)
+            for difference: Int64 in [-1, 0, 1] {
+                var total = archive
+                total.allocated += difference
+                XCTAssertFalse(older.matches(savedAt: start, checkpointID: base, eventID: 1, records: 9,
+                                             allocated: 100, archive: total))
+            }
+            XCTAssertTrue(try XCTUnwrap(archive.anchors?.first).matches(savedAt: start, checkpointID: base, eventID: 1,
+                                                                        records: 9, allocated: 100, archive: archive))
+            try FileManager.default.removeItem(at: ChangeHistoryStore.segmentURL(for: url)
+                .appendingPathComponent("space-v2-\(stored.segment).shb"))
+            XCTAssertNil(ChangeHistoryStore.load(from: url))
+        }
+    }
+
     func testLegacyMigrationAndColdQueries() throws {
         try fixture { url in
             let live = SpaceActivity(root: "/r", now: start)
@@ -128,8 +285,164 @@ final class ActivityStorageTests: XCTestCase {
             try verify(old, packed, paths: ["/r", "/r/資料/e\u{301}", "/r/b", "/r/missing"])
             let new = restore(packed)
             new.record(["/r/c/f": 19], source: .live, now: end)
-            XCTAssertEqual(new.report(directory: "/r/c", interval: nil, now: end).net, 1519)
-            XCTAssertEqual(restore(packed).report(directory: "/r/c", interval: nil, now: end).net, 1500)
+            XCTAssertEqual(new.report(directory: "/r/c", interval: 604_800, now: end).net, 1519)
+            XCTAssertEqual(restore(packed).report(directory: "/r/c", interval: 604_800, now: end).net, 1500)
+        }
+    }
+
+    func testPrivateBackingSurvivesTruncationEvictionAndUnlink() throws {
+        try fixture { url in
+            let fm = FileManager.default
+            let scratch = url.deletingLastPathComponent().appendingPathComponent("private", isDirectory: true)
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let bucket = wideBucket()
+            let parts = HistoryParts(url)
+            let original = try ActivitySegment(bucket: bucket)
+            XCTAssertGreaterThan(original.byteCount, 65_536)
+            let id = try parts.save(original)
+            let file = parts.directory.appendingPathComponent("space-v2-\(id).shb")
+            let probe = scratch.appendingPathComponent("probe")
+            guard clonefile(file.path, probe.path, 0) == 0 else { throw XCTSkip("Requires volume cloning") }
+            try fm.removeItem(at: probe)
+            let held = try HistoryParts(url, temporaryDirectory: scratch).load(id)
+            XCTAssertTrue(held.isFileBacked)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: scratch.path), [])
+            XCTAssertFalse(try HistoryParts(url).load(id).isFileBacked)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scratch.path)
+            XCTAssertFalse(try HistoryParts(url, temporaryDirectory: scratch).load(id).isFileBacked)
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.truncate(atOffset: 1)
+            try handle.close()
+            XCTAssertThrowsError(try HistoryParts(url).load(id))
+            parts.discardObsolete(keeping: [])
+            // Revalidate bytes from the retained generation, bypassing any decoded hit.
+            let reread = try ActivitySegment(validating: held.bytes, expected: id)
+            XCTAssertEqual(reread.tree().expand().paths, bucket.paths)
+            XCTAssertEqual(held.bytes, original.bytes)
+        }
+    }
+
+    private func wideBucket() -> ActivityBucket {
+        var amounts = [String: Int64]()
+        for i in 1...16_384 {
+            let token = String(UInt64(i) &* 0x9e3779b97f4a7c15, radix: 16)
+            amounts["/r/" + token] = Int64(i)
+        }
+        amounts["/r"] = amounts.values.reduce(0, +)
+        return ActivityBucket(paths: amounts, owners: ["/r"], folded: [], sources: [:])
+    }
+
+    func testPeriodicWriterOnlyPromotesSealedHoursAndReadOnlyLoadsStayInMemory() throws {
+        try fixture { url in
+            let fm = FileManager.default
+            let scratch = url.deletingLastPathComponent().appendingPathComponent("private", isDirectory: true)
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let live = SpaceActivity(root: "/r", now: start)
+            var archive = live.archive(scope: [], eventID: 10, records: 1, allocated: 0, now: start + 3601)
+            let hour = archive.hour
+            let closed = wideBucket()
+            var active = wideBucket()
+            active.paths["/r"] = 123
+            archive.hours[hour - 1] = closed
+            archive.hours[hour] = active
+            let writer = ChangeHistoryStore.Writer(temporaryDirectory: scratch)
+            try writer.save(archive, to: url, periodic: true)
+            let part = try XCTUnwrap(closed.version.segment)
+            let probe = scratch.appendingPathComponent("probe")
+            if clonefile(url.path, probe.path, 0) == 0 {
+                try fm.removeItem(at: probe)
+                XCTAssertTrue(part.isFileBacked)
+            }
+            XCTAssertFalse(try XCTUnwrap(active.version.segment).isFileBacked)
+            let before = try Data(contentsOf: url)
+            try writer.save(archive, to: url, periodic: true)
+            XCTAssertEqual(try Data(contentsOf: url), before)
+            let plain = try XCTUnwrap(ChangeHistoryStore.load(from: url)?.activity)
+            let plainPart = try XCTUnwrap(plain.hours[hour - 1]?.cold)
+            XCTAssertFalse(plainPart.isFileBacked)
+            var wrong = plainPart.bytes
+            wrong[wrong.startIndex] ^= 1
+            plainPart.adoptMapping(wrong)
+            XCTAssertFalse(plainPart.isFileBacked)
+            let reopened = try XCTUnwrap(ChangeHistoryStore.Writer(temporaryDirectory: scratch).prepare(url).history?.activity)
+            let restored = try XCTUnwrap(reopened.hours[hour - 1]?.cold)
+            XCTAssertEqual(restored.isFileBacked, part.isFileBacked)
+            XCTAssertEqual(restored.bytes, plainPart.bytes)
+            ChangeHistoryStore.delete(at: url)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: scratch.path), [])
+            XCTAssertEqual(restored.tree().expand().paths, closed.paths)
+        }
+    }
+
+    func testUnvisitedComponentStillRequiresValidUTF8AndTreeStructure() throws {
+        // A root and one leaf. No projection has requested either name yet.
+        func segment(_ name: [UInt8], root: UInt8 = 47, children: UInt8 = 1) throws -> ActivitySegment {
+            let raw = Data([2, 8, children, 1, root, 9, 0, UInt8(name.count)] + name + [2, 0])
+            var length = UInt64(raw.count).littleEndian
+            var bytes = Data(bytes: &length, count: 8)
+            bytes.append(try (raw as NSData).compressed(using: .lzfse) as Data)
+            return try ActivitySegment(validating: bytes, expected: nil)
+        }
+        for name: [UInt8] in [[], [47], [97, 47, 98], [0xff], [0xc0, 0xaf], [0xe2, 0x82], [0xed, 0xa0, 0x80]] {
+            XCTAssertThrowsError(try segment(name))
+        }
+        XCTAssertThrowsError(try segment([97], root: 97))
+        XCTAssertThrowsError(try segment([97], children: 2))
+        for name in ["文档", "e\u{301}", "📁", "\u{FEFF}abc", "a\u{0}b"] {
+            let tree = try segment(Array(name.utf8)).tree()
+            XCTAssertTrue(tree.component(1).utf8.elementsEqual(name.utf8))
+            XCTAssertEqual(tree.find("/" + name), 1)
+        }
+    }
+
+    func testTimelineFlagsDoNotDecodeClosedSegments() throws {
+        let path = "/r/unique-" + UUID().uuidString
+        var bucket = ActivityBucket(paths: ["/r": 12, path: 10], owners: ["/r"], folded: [], sources: [:])
+        bucket.limited = true
+        let part = try ActivitySegment(bucket: bucket)
+        bucket.version.publish(part)
+        bucket.adoptSegment()
+        XCTAssertNil(ActivitySegment.cache.find(part.id))
+        XCTAssertTrue(bucket.hasOpaqueTimelineTotals)
+        XCTAssertTrue(bucket.byPath.cold === part)
+        XCTAssertNil(ActivitySegment.cache.find(part.id))
+        XCTAssertEqual(bucket.amount(path), 10)
+    }
+
+    func testLargeSegmentKeepsOriginalSpellingsAfterProjectionAndDeletion() throws {
+        try fixture { url in
+            let paths = (0..<18_000).map { "/r/组-\($0 % 9)/e\u{301}-文件-📁-\($0)" }
+            var amounts = [String: Int64]()
+            for (i, path) in paths.enumerated() { amounts[path] = Int64(i - 9000) }
+            let target = paths[17_999]
+            let extras: [String: Int64] = [target: 1234]
+            let bucket = ActivityBucket(paths: amounts, owners: ["/r"], folded: [],
+                sources: [ActivityBucket.duplicateAllocationKey: extras])
+            let saved = try ActivitySegment(bucket: bucket)
+            let parts = HistoryParts(url)
+            let id = try parts.save(saved)
+            let original = try HistoryParts(url).load(id)
+            parts.discardObsolete(keeping: [])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: parts.directory.path))
+            let tree = original.tree()
+            let projection = tree.countingEachPath()
+            let targetID = try XCTUnwrap(tree.find(target))
+            XCTAssertEqual(projection.nodes[targetID].bytes, 8999 + 1234)
+            XCTAssertEqual(tree.nodes[targetID].bytes, 8999)
+            XCTAssertEqual(tree.expand().paths, amounts)
+            let exported = projection.expand()
+            XCTAssertEqual(exported.paths[target], 8999 + 1234)
+            DispatchQueue.concurrentPerform(iterations: 8) { worker in
+                for i in stride(from: worker, to: paths.count, by: 8) {
+                    let path = paths[i]
+                    guard let index = tree.find(path), let other = projection.find(path),
+                          index == other, tree.nodes[index].bytes == Int64(i - 9000),
+                          tree.component(index).utf8.elementsEqual(path.utf8.split(separator: 47).last!) else {
+                        XCTFail("Changed component or amount at row \(i)")
+                        return
+                    }
+                }
+            }
         }
     }
 
@@ -229,6 +542,49 @@ final class ActivityStorageTests: XCTestCase {
             XCTAssertThrowsError(try ChangeHistoryStore.Writer().save(a, to: url, periodic: false))
             ChangeHistoryStore.delete(at: url)
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [dir.lastPathComponent])
+        }
+    }
+
+    func testDelayedReplayProofSurvivesIncrementalSaveWithoutChangingClosedHistory() throws {
+        try fixture { url in
+            let prior = SpaceActivity(root: "/r", now: start)
+            prior.record(["/r/old/file": 20], source: .live, now: start + 10)
+            let saved = prior.archive(scope: [], eventID: 4, records: 3, allocated: 100, now: start + 3700)
+            let current = SpaceActivity(root: "/r", now: start + 3720)
+            XCTAssertEqual(current.restore(saved, scope: [], eventID: 4, records: 3, allocated: 100), .exact)
+            let delay = MonitoringGap(start: start + 3722, end: start + 4635)
+            current.recordDeferredGap(delay)
+            current.record(["/r/new/file": 30], source: .replay, now: start + 4640)
+            current.caughtUp(now: start + 4642)
+            let writer = ChangeHistoryStore.Writer()
+            func save(_ offset: Double) throws {
+                try writer.save(current.archive(scope: [], eventID: 9, records: 4, allocated: 130, now: start + offset),
+                                to: url, periodic: true)
+            }
+            try save(4645)
+            let interrupted = try XCTUnwrap(ChangeHistoryStore.load(from: url)?.activity)
+            XCTAssertEqual(interrupted.gaps.count, 2)
+            XCTAssertTrue(interrupted.gaps.allSatisfy { $0.replayVerifiedAt == nil })
+            let base = try Data(contentsOf: url)
+            let revision = current.persistenceRevision
+            XCTAssertTrue(current.verifyRestartReplay(now: start + 4644, deferred: delay))
+            XCTAssertGreaterThan(current.persistenceRevision, revision)
+            try save(4650)
+            XCTAssertEqual(try Data(contentsOf: url), base)
+            let verified = try XCTUnwrap(ChangeHistoryStore.load(from: url)?.activity)
+            XCTAssertEqual(verified.gaps.compactMap(\.replayVerifiedAt), [start + 4644, start + 4644])
+            let reopened = restore(verified)
+            let now = start + 4800
+            let report = reopened.report(directory: "/r", interval: 3600, now: now)
+            XCTAssertTrue(report.complete)
+            XCTAssertFalse(report.gap)
+            XCTAssertEqual(report.replayed, true)
+            XCTAssertEqual(report.net, 30)
+            XCTAssertTrue(reopened.report(directory: "/r", interval: 900, now: now).gap)
+            let full = try reopened.timelineHistory(from: start, through: now, now: now).changes(in: "/r")
+            XCTAssertFalse(full.coverage.incomplete)
+            XCTAssertEqual(full.net, 50)
+            XCTAssertEqual(full.coverage.replayed, true)
         }
     }
 

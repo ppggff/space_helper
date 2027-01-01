@@ -349,6 +349,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
     let swipeUpdates: AnyPublisher<DirectorySwipeUpdate, Never>
     let title: String
     var storageScope: Binding<DashboardStorageScope>? = nil
+    var topInset = DashboardPanelMetrics.inset
     var allowsSwipe = true
     var usesVisitHistory = false
     var historicalNavigation: HistoricalDirectoryActions?
@@ -372,7 +373,7 @@ struct DashboardSwipePanel<Trailing: View, Content: View, Preview: View>: View {
     @State private var gestureSource: String?
 
     var body: some View {
-        PanelView(title: title, storageScope: storageScope, trailing: { trailing }) {
+        PanelView(title: title, storageScope: storageScope, topInset: topInset, trailing: { trailing }) {
             GeometryReader { geometry in
                 let width = geometry.size.width
                 let pageTravel = width + zoom.points(DashboardPanelMetrics.inset)

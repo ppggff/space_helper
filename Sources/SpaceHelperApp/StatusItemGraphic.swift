@@ -9,6 +9,17 @@ struct StatusItemReadings: Equatable {
     var folderName: String?
     var size: Int64?
     var rate: Double?
+    var folderQuality: ReadingQuality?
+    var otherAlerts: [ReadingQuality.Notice] = []
+
+    var alerts: [ReadingQuality.Notice] {
+        (folderQuality?.notices.filter { $0.issue.warning } ?? []) + otherAlerts
+    }
+
+    var displayedRate: Double? {
+        guard let quality = folderQuality else { return rate }
+        return quality.rateUnavailable ? nil : rate
+    }
 
     var usage: Int? {
         guard let total, total > 0 else { return nil }
@@ -29,7 +40,7 @@ struct StatusItemReadings: Equatable {
             guard let size else { return .unavailable }
             return Metric.compactBytes(Double(size))
         case .locationRate:
-            guard let rate else { return .unavailable }
+            guard let rate = displayedRate else { return .unavailable }
             return Metric.compactBytes(rate, rate: true)
         }
     }
@@ -45,9 +56,14 @@ struct StatusItemReadings: Equatable {
         }
         if let folderName {
             let amount = size.map(language.bytes) ?? "—"
-            let speed = rate.map(language.rate) ?? "—"
+            let speed = displayedRate.map(language.rate) ?? "—"
             lines.append("\(folderName) · \(language.text("位置总占用")) \(amount) · \(language.text("位置净速率")) \(speed)")
         }
+        if let quality = folderQuality {
+            lines.append([language.text(quality.basisLabel), quality.title(language)].joined(separator: " · "))
+            lines += quality.notices.map { $0.text(language) }
+        }
+        lines += otherAlerts.map { $0.text(language) }
         return lines.joined(separator: "\n")
     }
 }
@@ -191,6 +207,8 @@ struct StatusItemGraphic: Equatable {
         case .disk: NSImage(systemSymbolName: "internaldrive", accessibilityDescription: nil)
         default: nil
         }
+        // Monitoring details belong to the tooltip and the window. They
+        // must not move the other items in the system menu bar.
         let image = NSImage(size: layout.size, flipped: false) { _ in
             NSColor.black.set()
             switch icon {

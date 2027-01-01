@@ -2,9 +2,33 @@
 /// directory rows. A row's rank indexes the directory totals columns.
 struct DirectoryRanks {
     private var words = ColumnBuffer<UInt64>()
+    var payloadBytes: Int { words.count * MemoryLayout<UInt64>.stride }
     private var tail: UInt64 = 0
     private(set) var count = 0
     private(set) var directoryCount = 0
+
+    /// Build the same rank table from unordered row IDs, without sorting
+    /// or visiting every intervening file. Pad the last word with clear bits.
+    static func covering(_ rows: some Collection<UInt32>, through last: UInt32) -> Self {
+        var result = Self()
+        let length = (Int(last) >> 5) + 1
+        result.count = length * 32
+        result.words = ColumnBuffer(repeating: 0, count: length)
+        var preceding = 0
+        result.words.withUnsafeMutableBufferPointer { words in
+            for row in rows {
+                words[Int(row) >> 5] |= UInt64(1) << (row & 31)
+            }
+            for i in words.indices {
+                let bits = words[i]
+                words[i] = bits | (UInt64(preceding) << 32)
+                preceding += bits.nonzeroBitCount
+            }
+        }
+        result.directoryCount = preceding
+        result.tail = UInt64(preceding) << 32
+        return result
+    }
 
     func prefix(rows: Int) -> Self {
         precondition(rows.isMultiple(of: 32) && rows <= count)

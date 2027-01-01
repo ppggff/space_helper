@@ -5,7 +5,7 @@ import SpaceHelperCore
 struct HistoricalTableQuery: Equatable, Sendable {
     let snapshot: UUID
     let directory: String
-    let interval: TimeInterval?
+    let interval: TimeInterval
     let rapid: Bool
     let threshold: RapidChangeThreshold
     let direction: RapidChangeDirection
@@ -19,7 +19,7 @@ struct HistoricalTableQuery: Equatable, Sendable {
         var id: String { estimate.path }
     }
 
-    @MainActor func load(page: HistoricalDirectoryPage, queries: DirectoryQueries) async throws -> [Row] {
+    @MainActor func load(page: HistoricalDirectoryPage, queries: any DirectoryQueries) async throws -> [Row] {
         guard snapshot == page.analysisID, directory == page.directory.path else { throw ServiceFailure.busy }
         let changes = rapid ? try await queries.historicalRapid(directory: directory, snapshotID: snapshot,
             interval: interval, threshold: threshold, direction: direction, depth: depth) : nil
@@ -78,6 +78,7 @@ struct AnalysisTableQuery: Equatable, Sendable {
     let rows: [DirectoryAnalysis.Row]
     let sort: RapidChangeSort
     let language: InterfaceLanguage
+    var allocation = AllocationMeasure.estimated
     static func name(_ row: DirectoryAnalysis.Row, language: InterfaceLanguage) -> String {
         switch row.kind {
         case .folder, .file:
@@ -111,8 +112,9 @@ struct AnalysisTableQuery: Equatable, Sendable {
                 switch field {
                 case .name: order = (names[$0.id] ?? "").localizedStandardCompare(names[$1.id] ?? "")
                 case .allocated:
-                    if ($0.allocated == nil) != ($1.allocated == nil) { return $0.allocated != nil }
-                    order = ($0.allocated ?? 0).compareBytes($1.allocated ?? 0)
+                    let left = allocation.bytes($0), right = allocation.bytes($1)
+                    if (left == nil) != (right == nil) { return left != nil }
+                    order = (left ?? 0).compareBytes(right ?? 0)
                 default: return sort.changePrecedes($0.delta, $1.delta, $0.id, $1.id)
                 }
                 if order == .orderedSame { return $0.id < $1.id }

@@ -6,6 +6,11 @@ struct RelativeColumn<Reference: FixedWidthInteger & UnsignedInteger & BitwiseCo
     private(set) var dense: ColumnBuffer<UInt64>?
     private var estimatedCount = 0
 
+    var payloadBytes: Int {
+        reference.count * MemoryLayout<Reference>.stride + (dense?.count ?? 0) * MemoryLayout<UInt64>.stride
+            + differences.count * (MemoryLayout<Int>.stride + MemoryLayout<UInt64>.stride)
+    }
+
     subscript(index: Int) -> UInt64 {
         if let dense { return dense[index] }
         return differences[index] ?? UInt64(reference[index])

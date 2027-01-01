@@ -19,26 +19,40 @@ final class DailyVolumes {
     private let base: URL
     private var sources: [UUID: Source] = [:]
     private let startup = MountedDisk.startup.location.id
+    private var observedMounts = [MountedDisk]()
     private var nextMountCheck = Date.distantPast
     private var retention = 7
     private var logging = false
 
-    init(base: URL) { self.base = base }
+    private let connections: DiskConnectionLog
 
-    func reconcile(_ configuration: StoredMonitoringSettings?, force: Bool) {
+    init(base: URL) {
+        self.base = base
+        connections = DiskConnectionLog(base: base)
+    }
+
+    func reconcile(_ configuration: StoredMonitoringSettings?, mounted: [MountedDisk], force: Bool) {
         let days = configuration?.historyRetentionDays ?? 7
         let enabled = configuration?.diagnosticsEnabled ?? false
         let now = Date()
-        guard force || now >= nextMountCheck || days != retention || enabled != logging else { return }
+        let changed = mounted.count != observedMounts.count || !zip(mounted, observedMounts).allSatisfy {
+            $0.sameMount(as: $1) && $0.name == $1.name
+        }
+        guard changed || force || now >= nextMountCheck || days != retention || enabled != logging else { return }
+        observedMounts = mounted
         nextMountCheck = now.addingTimeInterval(10)
-        let mounted = MountedDisk.localVolumes()
-        for (id, source) in sources where !mounted.contains(source.disk) {
+        for (id, source) in sources where !mounted.contains(where: {
+            $0.sameMount(as: source.disk) && $0.name == source.disk.name
+        }) {
             source.sampler.stop()
             source.sampler.flushHistory()
             sources[id] = nil
         }
+        func historyID(_ disk: MountedDisk) -> UUID { configuration?.locations.first(where: disk.matches)?.id ?? disk.location.id }
+        connections.update(Dictionary(mounted.filter { $0.path != "/" }.map { (historyID($0), $0) }) { first, _ in first },
+                           polling: 30, at: now)
         for disk in mounted {
-            let id = configuration?.locations.first(where: disk.matches)?.id ?? disk.location.id
+            let id = historyID(disk)
             let key = disk.path == "/" ? startup : id
             if let existing = sources[key] {
                 if retention != days { existing.sampler.setRetention(days) }
@@ -63,6 +77,12 @@ final class DailyVolumes {
         }
         retention = days
         logging = enabled
+    }
+
+    func observeActivity(_ controllers: [String: IndexController]) {
+        for source in sources.values where source.disk.volumeUUID != nil {
+            source.sampler.observeActivity(of: controllers[source.disk.path])
+        }
     }
 
     func read(_ request: DailyRequest) async throws -> DailyResponse {

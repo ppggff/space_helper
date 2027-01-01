@@ -65,6 +65,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let language = catalog.interfaceLanguage
+        let warnings = catalog.statusItemReadings.alerts
+        if !warnings.isEmpty {
+            for warning in warnings {
+                let item = NSMenuItem(title: warning.text(language), action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+        }
         addItem(language.text("打开主窗口"), action: #selector(openMonitoring), to: menu)
         addItem(language.text("设置…"), action: #selector(openSettings), to: menu)
         if !catalog.hasCustomLocations {

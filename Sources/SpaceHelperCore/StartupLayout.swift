@@ -4,6 +4,13 @@ import Foundation
 /// have a logical entry in the startup namespace.
 package enum StartupLayout {
     package static let data = "/System/Volumes/Data"
+
+    static func isOnStartupDisk(_ path: String) -> Bool {
+        var file = stat(), disk = stat()
+        guard stat(path, &file) == 0 else { return false }
+        return ["/", data].contains { stat($0, &disk) == 0 && disk.st_dev == file.st_dev }
+    }
+
     static let links: [String: String] = {
         guard let text = try? String(contentsOfFile: "/usr/share/firmlinks", encoding: .utf8) else { return [:] }
         return parse(text)

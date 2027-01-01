@@ -84,8 +84,10 @@ public struct FileMetadata: Codable, Equatable, Sendable {
     }
 
     static func mayShareAllocation(linkCount: UInt32, cloneCount: UInt32, flags: UInt64) -> Bool {
-        linkCount > 1 || cloneCount > 1 || flags & UInt64(EF_MAY_SHARE_BLOCKS | EF_SHARES_ALL_BLOCKS) != 0
+        linkCount > 1 || cloneCount > 1 || flags & sharedBlockFlags != 0
     }
+
+    static let sharedBlockFlags = UInt64(EF_MAY_SHARE_BLOCKS | EF_SHARES_ALL_BLOCKS)
 
     public var name: String {
         String(decoding: nameBytes, as: UTF8.self)
@@ -136,6 +138,10 @@ public struct FileMetadata: Codable, Equatable, Sendable {
     }
 
     public func replacing(path: String, name: String = "") -> FileMetadata {
+        replacing(path: path, clones: cloneReferenceCount, extendedFlags: extendedFlags)
+    }
+
+    func replacing(path: String, clones: UInt32, links: UInt32? = nil, clone: UInt64? = nil, extendedFlags: UInt64) -> FileMetadata {
         FileMetadata(
             path: path,
             name: name,
@@ -145,9 +151,9 @@ public struct FileMetadata: Codable, Equatable, Sendable {
             logicalSize: logicalSize,
             allocatedSize: allocatedSize,
             dataAllocatedSize: dataAllocatedSize,
-            linkCount: linkCount,
-            cloneID: cloneID,
-            cloneReferenceCount: cloneReferenceCount,
+            linkCount: links ?? linkCount,
+            cloneID: clone ?? cloneID,
+            cloneReferenceCount: clones,
             flags: flags,
             extendedFlags: extendedFlags,
             modificationSeconds: modificationSeconds,
@@ -163,8 +169,8 @@ public struct DirectoryTotals: Codable, Equatable, Sendable {
     public var allocatedSize: Int64
     public var fileCount: Int64
     public var directoryCount: Int64
-    /// 按引用均摊后的分配大小。hard link 与 clone 家族共享的块只计一次，
-    /// 因此子树求和不会因为多路径重复计数而膨胀；用于回答“实际占用多少物理空间”。
+    /// 按硬链接和 APFS 克隆引用数均摊的分配大小估算。部分写时复制后，
+    /// 系统不提供仍共享的区块数，不能视为精确的物理用量。
     public var uniqueAllocatedSize: Int64
     /// 保守估计的“删除该路径后真正能释放的分配大小”。
     /// 要求 linkCount == 1、cloneReferenceCount <= 1 且 `extendedFlags == 0`。
@@ -231,9 +237,7 @@ public struct DirectoryTotals: Codable, Equatable, Sendable {
         let allocated = Int64(clamping: allocatedSize)
         // 共享该文件块的不同 inode 数（clone 家族），以及每个 inode 的目录项数（hard link）。
         // 二者相乘才是共享这些块的路径总数，因此按该值均摊。
-        let links = Int64(max(1, linkCount))
-        let clones = Int64(max(1, cloneReferenceCount))
-        let divisor = max(1, links * clones)
+        let divisor = UInt64(max(1, linkCount)) * UInt64(max(1, cloneReferenceCount))
         // extendedFlags != 0 表示该文件仍可能持有共享 extent，此时一律不计入可释放
         let exclusive = divisor == 1 && extendedFlags == 0
         return DirectoryTotals(
@@ -241,7 +245,7 @@ public struct DirectoryTotals: Codable, Equatable, Sendable {
             allocatedSize: allocated,
             fileCount: 1,
             directoryCount: 0,
-            uniqueAllocatedSize: allocated / divisor,
+            uniqueAllocatedSize: Int64(UInt64(allocated) / divisor),
             freeableSize: exclusive ? allocated : 0
         )
     }
@@ -313,6 +317,14 @@ public enum PathRules {
 
     public static func join(_ parent: String, _ name: String) -> String {
         parent == "/" ? "/" + name : parent + "/" + name
+    }
+
+    /// The single row through which a descendant is reached in a directory listing.
+    package static func child(toward path: String, in directory: String) -> String? {
+        guard path != directory, contains(path, under: directory) else { return nil }
+        let remainder = path.dropFirst(directory == "/" ? 1 : directory.count + 1)
+        guard let name = remainder.split(separator: "/", maxSplits: 1).first else { return nil }
+        return join(directory, String(name))
     }
 
     public static func canonicalEventPath(_ path: String, under root: String) -> String {

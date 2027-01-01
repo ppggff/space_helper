@@ -13,8 +13,15 @@ import SpaceHelperProtocol
 struct DailyRequest: Codable, Sendable {
     enum Operation: String, Codable {
         case probe, synchronize, page, directoryCount, chart, activity, rapid, historicalDirectory, paths, coverage, calibrate, clear, probes, drain, capacity, clearDiagnostics
+        case releaseHistoricalPage
 
-        var supportsCancellation: Bool { self == .page || self == .rapid || self == .activity || self == .historicalDirectory }
+        var supportsCancellation: Bool {
+            switch self {
+            case .page, .rapid, .activity, .historicalDirectory, .chart, .capacity, .paths, .directoryCount, .coverage:
+                return true
+            default: return false
+            }
+        }
     }
     var version = 1
     var op: Operation
@@ -25,6 +32,7 @@ struct DailyRequest: Codable, Sendable {
     var scoped = false
     var visible = true
     var interval: TimeInterval?
+    var changesByPath: Bool?
     var paths: [String] = []
     var includeHistory = false
     var omitPageHistory: Bool?
@@ -42,6 +50,19 @@ struct DailyRequest: Codable, Sendable {
     var acceptsDirectoryBatchV1: Bool?
     var directoryToken: UUID?
     var queryID: UUID?
+
+    /// Requests that name no range read the one shown by default.
+    var range: TimeInterval { interval ?? ChangeInterval.minute.seconds }
+}
+
+extension DailyRequest {
+    /// A cancelled transport can lose the race with creation of a page.
+    /// Release only that exact token, never the next page of the same owner.
+    func discardedPage(in response: DailyResponse) -> DailyRequest? {
+        guard op == .historicalDirectory, let id, let token = response.historicalDirectory?.analysisID else { return nil }
+        return DailyRequest(op: .releaseHistoricalPage, id: id, directory: directory,
+                            changesByPath: changesByPath, analysisSnapshot: token)
+    }
 }
 
 struct DailyResponse: Codable, Sendable {
@@ -52,8 +73,11 @@ struct DailyResponse: Codable, Sendable {
     var supportsDirectoryQueries: Bool?
     var supportsTimelineSnapshots: Bool?
     var supportsHistoricalRapid: Bool?
+    var supportsMinuteRanges: Bool?
+    var supportsDiskOptIn: Bool?
     var supportsDashboard: Bool {
         supportsDirectoryQueries == true && supportsTimelineSnapshots == true && supportsHistoricalRapid == true
+            && supportsMinuteRanges == true && supportsDiskOptIn == true
     }
     var supportsQueryCancellation: Bool?
     var session: UUID?
@@ -61,7 +85,10 @@ struct DailyResponse: Codable, Sendable {
     var revision: UInt64?
     var records = 0
     var status: MonitoringStatus?
+    /// Monitoring is starting. A reply with a revision shows the saved index.
     var warming = false
+    /// The change history is not restored yet, so its absence means unknown.
+    var historyPending: Bool?
     var rootTotals: DirectoryTotals?
     var directoryTotals: DirectoryTotals?
     var directEntryCount: Int?
@@ -81,6 +108,7 @@ struct DailyResponse: Codable, Sendable {
     var pathStates: [String: ActivityPathStatus] = [:]
     var nextCalibration: Date?
     var lastLocalCalibration: Date?
+    var isCalibrating: Bool?
     var probeRows: [UUID: [AllocationProbeRow]] = [:]
     var discovered: Set<UUID> = []
     var primaryCapacity: DailyCapacity?
@@ -216,7 +244,9 @@ enum DailyConnection {
                                 response.rows = try batch.unpack()
                                 response.directoryBatchV1 = nil
                             }
-                            pending.finish(.success(response))
+                            if !pending.finish(.success(response)), let release = request.discardedPage(in: response) {
+                                Task { _ = try? await DailyConnection.send(release) }
+                            }
                         } catch { pending.finish(.failure(error)) }
                     }
                     cancellation?.track {
@@ -234,7 +264,7 @@ enum DailyConnection {
                         connection.resume()
                         submit(connection, pending, {}, { pending.finish(.failure(ServiceFailure.disconnected)) })
                     } else {
-                        try transport.send(timeout: timeout, resetOnTimeout: !cancellable,
+                        try transport.send(timeout: timeout, resetOnTimeout: !cancellable && request.op != .releaseHistoricalPage,
                                            completion: completion, perform: submit)
                     }
                 } catch { completion(.failure(error)) }

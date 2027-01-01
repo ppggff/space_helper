@@ -31,6 +31,9 @@ package struct DirectoryAnalysis: Codable, Equatable, Sendable {
         package let delta: Int64
         package let expanded: Bool?
         package var allocated: Int64?
+        /// Present-day rows only. Historical reconstruction keeps its own
+        /// path-based estimate and older service replies can omit this field.
+        package var estimatedAllocation: Int64? = nil
     }
     package let growth: Int64
     package let shrinkage: Int64
@@ -45,6 +48,7 @@ package struct DirectoryAnalysis: Codable, Equatable, Sendable {
 fileprivate struct AnalysisBranch: Sendable {
     let path: String
     var kind: DirectoryAnalysis.Kind = .folder
+    var historyID: HistoricalChangeTree.ID = -1
     var children = [AnalysisBranch]()
     var up: Int64 = 0
     var down: Int64 = 0
@@ -70,51 +74,52 @@ fileprivate struct AnalysisBranch: Sendable {
     }
 }
 
-/// Retain one outline briefly for interactive regrouping. No history bucket
-/// or index is held alive by the cache. Refreshes can reuse an outline when
-/// the exact selected bucket versions are still current.
+/// Retain one outline briefly for interactive regrouping. Refreshes can
+/// reuse an outline when the exact selected versions are still current.
 package final class AnalysisCache: @unchecked Sendable {
-    private let lock = NSLock()
-    private weak var history: SpaceActivity?
-    private var token = UUID()
-    private var interval: TimeInterval?
-    private var range: ClosedRange<Date>?
-    private var blocked = Set<String>()
-    private var versions = [ActivityBucket.Version]()
-    private var tree: AnalysisBranch?
-    package init() {}
+    private struct Version {
+        // A hot bucket uses uniqueness to decide when it needs a new version.
+        // Once prepared it always detaches on write, so its compressed segment
+        // need not stay alive on behalf of the outline.
+        private let hot: ActivityBucket.Version?
+        private weak var prepared: ActivityBucket.Version?
 
-    fileprivate func read(_ activity: SpaceActivity, directory: String, interval: TimeInterval?,
-                          blocked: Set<String>, range: ClosedRange<Date>? = nil,
-                          versions: [ActivityBucket.Version]? = nil) -> AnalysisBranch? {
-        lock.withLock {
-            guard history === activity, self.interval == interval, self.range == range, self.blocked == blocked,
-                  tree?.path == directory, versions.map({ $0 == self.versions }) ?? true else { return nil }
-            return tree
+        init(_ version: ActivityBucket.Version) {
+            if version.segment == nil { hot = version }
+            else { hot = nil; prepared = version }
         }
+
+        var value: ActivityBucket.Version? { hot ?? prepared }
     }
 
-    fileprivate func save(_ root: AnalysisBranch, history: SpaceActivity, interval: TimeInterval?,
-                          blocked: Set<String>, range: ClosedRange<Date>?, versions: [ActivityBucket.Version]) {
-        let id = UUID()
-        lock.withLock {
-            token = id
-            self.history = history
-            self.interval = interval
-            self.range = range
-            self.blocked = blocked
-            self.versions = versions
-            tree = root
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30) { [weak self] in
-            guard let self else { return }
-            self.lock.withLock {
-                if self.token == id {
-                    self.tree = nil
-                    self.blocked = []
-                    self.versions = []
-                }
-            }
+    private struct Outline {
+        weak var history: SpaceActivity?
+        let interval: TimeInterval
+        let byPath: Bool
+        let blocked: Set<String>
+        let versions: [Version]
+        let tree: HistoricalChangeTree
+    }
+    private let slot = QueryResultCache.Slot<Outline>()
+    package init() {}
+
+    fileprivate func read(_ activity: SpaceActivity, directory: String, interval: TimeInterval,
+                          byPath: Bool, blocked: Set<String>,
+                          versions: [ActivityBucket.Version]? = nil) -> HistoricalChangeTree? {
+        guard let entry = slot.value, entry.history === activity, entry.interval == interval, entry.byPath == byPath,
+              entry.blocked == blocked, entry.tree.directory == directory else { return nil }
+        if let versions, !entry.versions.elementsEqual(versions, by: { $0.value === $1 }) { return nil }
+        return entry.tree
+    }
+
+    fileprivate func save(_ root: HistoricalChangeTree, history: SpaceActivity, interval: TimeInterval,
+                          byPath: Bool, blocked: Set<String>, versions: [ActivityBucket.Version]) {
+        let outline = Outline(history: history, interval: interval, byPath: byPath, blocked: blocked,
+                              versions: versions.map(Version.init), tree: root)
+        let cost = root.estimatedBytes + versions.count * 64 + blocked.reduce(0) { $0 + $1.utf8.count + 64 }
+        guard let token = slot.store(outline, cost: cost) else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30) { [weak slot] in
+            slot?.clear(ifCurrent: token)
         }
     }
 }
@@ -128,67 +133,116 @@ extension IndexStore {
 extension SpaceActivity {
     /// Read the same buckets as the normal table. Keep paths until they have
     /// netted across the entire window, then split by sign exactly once.
-    package func analysis(directory: String, interval: TimeInterval?, now: Date, minimum: UInt64,
+    package func analysis(directory: String, interval: TimeInterval, now: Date, minimum: UInt64,
                           options: AnalysisOptions, blocked: Set<String> = [],
                           cache: AnalysisCache? = nil, reuse: Bool = false,
-                          range: ClosedRange<Date>? = nil) throws -> DirectoryAnalysis {
+                          range: ClosedRange<Date>? = nil, byPath: Bool = false) throws -> DirectoryAnalysis {
         if let range {
-            return try timelineHistory(from: range.lowerBound, through: range.upperBound, now: now)
+            return try timelineRead(now: now).history(from: range.lowerBound, through: range.upperBound, byPath: byPath)
                 .analysisSnapshot(directory: directory, blocked: blocked).analysis(minimum: minimum, options: options)
         }
-        let root: AnalysisBranch
-        if reuse, let hit = cache?.read(self, directory: directory, interval: interval, blocked: blocked) {
-            root = hit
+        let tree: HistoricalChangeTree
+        if reuse, let hit = cache?.read(self, directory: directory, interval: interval, byPath: byPath, blocked: blocked) {
+            tree = hit
         } else {
             let buckets = directoryBuckets(interval: interval, now: now)
             let versions = cache == nil ? [] : buckets.map(\.version)
-            if let hit = cache?.read(self, directory: directory, interval: interval, blocked: blocked,
+            if let hit = cache?.read(self, directory: directory, interval: interval, byPath: byPath, blocked: blocked,
                                      versions: versions) {
-                root = hit
+                tree = hit
             } else {
-                root = try analysisTree(directory: directory, buckets: buckets, blocked: blocked, timeline: nil)
+                tree = try HistoricalChangeTree(directory: directory, root: root, buckets: buckets,
+                                                byPath: byPath, blocked: blocked)
                 try Task.checkCancellation()
-                cache?.save(root, history: self, interval: interval, blocked: blocked, range: nil, versions: versions)
+                cache?.save(tree, history: self, interval: interval, byPath: byPath, blocked: blocked, versions: versions)
             }
         }
-        return try renderAnalysis(root, minimum: minimum, options: options, coverage: nil)
+        return try renderAnalysis(tree, minimum: minimum, options: options, coverage: nil)
     }
 }
 
 extension TimelineHistory {
     package func analysisSnapshot(directory: String, blocked: Set<String> = []) throws -> HistoricalAnalysisSnapshot {
-        let tree = try analysisTree(directory: directory, buckets: buckets, blocked: unavailable.union(blocked), timeline: self)
-        return HistoricalAnalysisSnapshot(root: tree, coverage: coverage(for: directory))
+        let tree = try HistoricalChangeTree(directory: directory, history: self, blocked: unavailable.union(blocked))
+        return HistoricalAnalysisSnapshot(tree: tree, coverage: coverage(for: directory))
     }
 }
 
 package struct HistoricalAnalysisSnapshot: Sendable {
-    fileprivate let root: AnalysisBranch
+    let tree: HistoricalChangeTree
     let coverage: TimelineCoverage
+
+    package var estimatedBytes: Int { tree.estimatedBytes }
 
     package var summary: TimelineDirectoryChange {
         var children = [String: Int64]()
         var directories = Set<String>()
         var unknown = Set<String>()
-        for child in root.children where child.kind == .folder || child.kind == .file {
-            children[child.path] = child.amount(.all)
-            if child.kind == .folder { directories.insert(child.path) }
-            if child.hasUnknown { unknown.insert(child.path) }
+        tree.forEachChild(of: 0) { id, child in
+            let path = tree.path(id, under: tree.directory)
+            children[path] = child.net
+            if child.directory { directories.insert(path) }
+            if child.flags.contains(.hasUnknown) { unknown.insert(path) }
         }
-        return TimelineDirectoryChange(coverage: coverage, net: root.amount(.all), children: children,
+        return TimelineDirectoryChange(coverage: coverage, net: tree[0].net, children: children,
                                        unknownChildren: unknown, directories: directories)
     }
 
     package func analysis(minimum: UInt64, options: AnalysisOptions) throws -> DirectoryAnalysis {
-        try renderAnalysis(root, minimum: minimum, options: options, coverage: coverage)
+        try renderAnalysis(tree, minimum: minimum, options: options, coverage: coverage)
     }
 }
 
-private func renderAnalysis(_ root: AnalysisBranch, minimum: UInt64, options: AnalysisOptions,
+private extension AnalysisOptions.Direction {
+    func includes(up: Int64, down: Int64, peak: UInt64, minimum: UInt64) -> Bool {
+        switch self {
+        case .all: peak >= minimum
+        case .growth: up != 0 && up.magnitude >= minimum
+        case .shrinkage: down != 0 && down.magnitude >= minimum
+        }
+    }
+}
+
+private extension HistoricalChangeTree {
+    func branch(_ id: ID, path: String) -> AnalysisBranch {
+        let row = self[id]
+        let kind: DirectoryAnalysis.Kind = row.flags.contains(.groupedFiles) ? .files : (row.directory ? .folder : .file)
+        return AnalysisBranch(path: path, kind: kind, historyID: id,
+                              up: row.up, down: row.down, unknown: row.unknown,
+                              hasUnknown: row.flags.contains(.hasUnknown), peak: row.peak)
+    }
+
+    func children(of parent: AnalysisBranch, direction: AnalysisOptions.Direction,
+                  minimum: UInt64?) throws -> [AnalysisBranch] {
+        var list = [AnalysisBranch](), net: Int64 = 0
+        var visited = 0
+        try forEachChild(of: parent.historyID) { id, row in
+            visited += 1
+            if visited.isMultiple(of: 1024) { try Task.checkCancellation() }
+            // Include every amount in the residual, but build a path only
+            // for rows that the selected filter can show.
+            net += row.net
+            if let minimum, !direction.includes(up: row.up, down: row.down, peak: row.peak, minimum: minimum) { return }
+            let childPath = row.flags.contains(.groupedFiles) ? parent.path : path(id, under: parent.path)
+            list.append(branch(id, path: childPath))
+        }
+        let row = self[parent.historyID]
+        if row.flags.contains(.ownUnknown) {
+            list.append(AnalysisBranch(path: parent.path, kind: .unknown, unknown: row.net - net, hasUnknown: true))
+        }
+        return list
+    }
+}
+
+private func renderAnalysis(_ history: HistoricalChangeTree, minimum: UInt64, options: AnalysisOptions,
                             coverage: TimelineCoverage?) throws -> DirectoryAnalysis {
+    let root = history.branch(0, path: history.directory)
+    let children = try history.children(of: root, direction: options.direction,
+                                        minimum: options.meetsMinimumOnly == true ? minimum : nil)
+
     func layout(_ depth: Int, _ settings: AnalysisOptions) throws -> AnalysisOutline {
-        var result = AnalysisOutline(minimum: minimum, options: settings, depth: depth)
-        try result.list(root.children, parent: root.path, level: 0,
+        var result = AnalysisOutline(minimum: minimum, options: settings, depth: depth, history: history)
+        try result.list(children, parent: root.path, level: 0,
                         direction: settings.direction, groupSmall: true)
         return result
     }
@@ -228,133 +282,14 @@ private func renderAnalysis(_ root: AnalysisBranch, minimum: UInt64, options: An
                              timeline: coverage)
 }
 
-private func analysisTree(directory: String, buckets: [ActivityBucket],
-                          blocked: Set<String>, timeline: TimelineHistory?) throws -> AnalysisBranch {
-    // A path always has the same parent across buckets. Intern it once,
-    // before its children. Reverse insertion order is then a postorder
-    // without a second path walk or a dictionary of completed subtrees.
-    struct Node {
-        let parent: Int
-        var branch: AnalysisBranch
-        var net: Int64 = 0
-        var directory = false
-        var positive: Int64 = 0
-        var negative: Int64 = 0
-    }
-    let net = buckets.reduce(Int64(0)) { $0 + ($1.amount(directory) ?? 0) }
-    var nodes = [Node(parent: -1, branch: AnalysisBranch(path: directory), net: net, directory: true)]
-    var indices = [String: Int]()
-    var folded = Set<String>()
-    var opaque = false
-    let showFiles = timeline != nil
-    let hidden = blocked.contains { PathRules.contains(directory, under: $0) }
-    for bucket in buckets where !hidden {
-        try Task.checkCancellation()
-        if let timeline, timeline.isOpaque(bucket) ||
-            bucket.hasFoldedTimelineAncestor(of: directory, root: timeline.root) {
-            opaque = true
-            continue
-        }
-        func accumulate(_ path: String, parent: Int, delta: Int64, directory: Bool) -> Int {
-            let id: Int
-            if let existing = indices[path] {
-                id = existing
-            } else {
-                id = nodes.count
-                indices[path] = id
-                nodes.append(Node(parent: parent, branch: AnalysisBranch(path: path)))
-            }
-            nodes[id].net += delta
-            nodes[id].directory = nodes[id].directory || directory
-            return id
-        }
-        if let cold = bucket.cold {
-            let tree = cold.tree()
-            tree.walk(from: directory, cancellable: true, descend: { !blocked.contains($0) }) { _, path, row in
-                if row.flags & 4 != 0 { folded.insert(path) }
-                guard path != directory, row.flags & 8 != 0,
-                      let parent = PathRules.parentOfNormalizedPath(path) else { return }
-                let hasChildren = (row.first..<(row.first + row.count)).contains { tree.nodes[$0].flags & 8 != 0 }
-                _ = accumulate(path, parent: indices[parent] ?? 0, delta: row.bytes,
-                               directory: hasChildren || row.flags & 2 != 0)
-            }
-            try Task.checkCancellation()
-        } else {
-            folded.formUnion(bucket.folded)
-            var stack = [(0, bucket.children(of: directory))]
-            var visited = 0
-            while let (parent, items) = stack.popLast() {
-                for path in items {
-                    visited += 1
-                    if visited.isMultiple(of: 1024) { try Task.checkCancellation() }
-                    let descendants = bucket.children(of: path)
-                    let id = accumulate(path, parent: parent, delta: bucket.paths[path] ?? 0,
-                                        directory: !descendants.isEmpty || bucket.owners.contains(path))
-                    if !descendants.isEmpty && !blocked.contains(path) { stack.append((id, descendants)) }
-                }
-            }
-        }
-    }
-
-    var missingDirectories = Set<String>()
-    if showFiles {
-        for path in blocked where PathRules.contains(path, under: directory) {
-            var ancestor = path
-            while ancestor != directory && indices[ancestor].map({ !nodes[$0].directory }) != false {
-                guard let parent = PathRules.parentOfNormalizedPath(ancestor) else { break }
-                ancestor = parent
-            }
-            missingDirectories.insert(ancestor)
-        }
-        if hidden { missingDirectories.insert(directory) }
-    }
-    // Consume each file's net once, after all minutes and hours have
-    // merged. Folding in any bucket invalidates all direct file details.
-    while var node = nodes.popLast() {
-        if nodes.count.isMultiple(of: 1024) { try Task.checkCancellation() }
-        if !node.directory {
-            if !opaque && !folded.contains(nodes[node.parent].branch.path) {
-                if showFiles, node.net != 0 {
-                    nodes[node.parent].branch.append(AnalysisBranch(path: node.branch.path, kind: .file,
-                        up: max(0, node.net), down: min(0, node.net), peak: node.net.magnitude))
-                } else if node.net > 0 { nodes[node.parent].positive += node.net }
-                else { nodes[node.parent].negative += node.net }
-            }
-            continue
-        }
-        let key = node.branch.path
-        if node.positive > 0 {
-            node.branch.append(AnalysisBranch(path: key, kind: .files, up: node.positive, peak: node.positive.magnitude))
-        }
-        if node.negative < 0 {
-            node.branch.append(AnalysisBranch(path: key, kind: .files, down: node.negative, peak: node.negative.magnitude))
-        }
-        let residual = node.net - node.branch.amount(.all)
-        if residual != 0 || (showFiles && (folded.contains(key) || missingDirectories.contains(key) || opaque)) {
-            node.branch.append(AnalysisBranch(path: key, kind: .unknown, unknown: residual, hasUnknown: true))
-        }
-        node.branch.peak = max(node.branch.peak, node.net.magnitude)
-        if node.parent < 0 { return node.branch }
-        if node.branch.peak > 0 || node.branch.hasUnknown {
-            nodes[node.parent].branch.append(node.branch)
-        }
-    }
-    preconditionFailure("Missing analysis root")
-}
-
 private struct AnalysisOutline {
     typealias Direction = AnalysisOptions.Direction
     let minimum: UInt64
     let options: AnalysisOptions
     let depth: Int
+    let history: HistoricalChangeTree
     var rows = [DirectoryAnalysis.Row]()
     var truncated = false
-
-    private func meetsMinimum(_ branch: AnalysisBranch, direction: Direction) -> Bool {
-        if direction == .all { return branch.peak >= minimum }
-        let amount = branch.amount(direction)
-        return amount != 0 && amount.magnitude >= minimum
-    }
 
     mutating func list(_ children: [AnalysisBranch], parent: String, level: Int,
                        direction: Direction, groupSmall: Bool) throws {
@@ -366,7 +301,8 @@ private struct AnalysisOutline {
         var down = AnalysisBranch(path: parent, kind: .otherShrinkage)
         for child in children {
             if direction != .all && child.amount(direction) == 0 { continue }
-            if options.meetsMinimumOnly == true && !meetsMinimum(child, direction: direction) { continue }
+            if options.meetsMinimumOnly == true &&
+                !direction.includes(up: child.up, down: child.down, peak: child.peak, minimum: minimum) { continue }
             if child.kind == .unknown {
                 unknown += child.unknown
                 hasUnknown = hasUnknown || child.hasUnknown
@@ -394,15 +330,40 @@ private struct AnalysisOutline {
             let amount = item.amount(side)
             let sign = item.kind == .files && amount < 0 ? "-" : ""
             let id = item.kind.rawValue + sign + ":" + side.rawValue + ":" + item.path
-            let hasVisibleChildren = options.meetsMinimumOnly != true ||
-                item.children.contains { meetsMinimum($0, direction: side) }
-            let leaf = !hasVisibleChildren || item.children.isEmpty ||
-                (item.children.count == 1 && item.children[0].kind == .files && !group)
+            let leaf: Bool
+            if item.historyID >= 0 {
+                let row = history[item.historyID]
+                if row.first >= 0, !row.flags.contains(.ownUnknown),
+                   history[row.first].flags.contains(.groupedFiles), history[row.first].next < 0 {
+                    // A single group merely repeats the folder's value.
+                    leaf = true
+                } else if options.meetsMinimumOnly == true {
+                    var found = row.flags.contains(.ownUnknown) && side == .all && minimum == 0
+                    var id = row.first
+                    while id >= 0 && !found {
+                        let child = history[id]
+                        found = side.includes(up: child.up, down: child.down, peak: child.peak, minimum: minimum)
+                        id = child.next
+                    }
+                    leaf = !found
+                } else {
+                    leaf = row.first < 0 && !row.flags.contains(.ownUnknown)
+                }
+            } else {
+                leaf = item.children.isEmpty
+            }
             let open = (!group && groupSmall && level < depth) != options.toggled.contains(id)
             rows.append(.init(id: id, path: item.path, kind: item.kind, level: level,
                               delta: amount, expanded: leaf ? nil : open))
             if !leaf && open {
-                try list(item.children, parent: item.path, level: level + 1, direction: side, groupSmall: !group)
+                let nested: [AnalysisBranch]
+                if item.historyID >= 0 {
+                    nested = try history.children(of: item, direction: side,
+                                                 minimum: options.meetsMinimumOnly == true ? minimum : nil)
+                } else {
+                    nested = item.children
+                }
+                try list(nested, parent: item.path, level: level + 1, direction: side, groupSmall: !group)
                 if truncated { return }
             }
         }
@@ -412,12 +373,14 @@ private struct AnalysisOutline {
 extension HistoricalAnalysisSnapshot {
     package var deepFolders: Set<String> {
         var paths = Set<String>()
-        var stack = root.children.filter { $0.kind == .folder }
-        while let branch = stack.popLast() {
+        var stack = [(HistoricalChangeTree.ID(0), tree.directory)]
+        while let (id, path) = stack.popLast() {
             if Task.isCancelled { break }
-            for child in branch.children where child.kind == .folder {
-                paths.insert(child.path)
-                stack.append(child)
+            tree.forEachChild(of: id) { child, row in
+                guard row.directory else { return }
+                let name = tree.path(child, under: path)
+                if id != 0 { paths.insert(name) }
+                stack.append((child, name))
             }
         }
         return paths
@@ -427,47 +390,72 @@ extension HistoricalAnalysisSnapshot {
         package let delta: Int64
         package let bytes: Int64?
         package let remainder: Bool
+
+        package init(delta: Int64, bytes: Int64?, remainder: Bool) {
+            self.delta = delta
+            self.bytes = bytes
+            self.remainder = remainder
+        }
     }
 
     package func rapid(minimum: UInt64, smart: Bool, maxDepth: Int?, sizes: [String: Int64]) throws -> [String: RapidRow] {
+        try rapid(minimum: minimum, smart: smart, maxDepth: maxDepth) { _ in sizes }
+    }
+
+    package func rapid(minimum: UInt64, smart: Bool, maxDepth: Int?, sizes: HistoricalSizes) throws -> [String: RapidRow] {
+        try rapid(minimum: minimum, smart: smart, maxDepth: maxDepth) { try sizes.resolve($0) }
+    }
+
+    private func rapid(minimum: UInt64, smart: Bool, maxDepth: Int?,
+                       resolve: (Dictionary<String, DirectoryActivityWindow.Entry>.Keys) throws -> [String: Int64]) throws
+        -> [String: RapidRow] {
         var entries = [String: DirectoryActivityWindow.Entry]()
-        var stack = [(root, 0, false, Int64(0))]
-        var branches = [String: RapidBranch]()
-        while let (node, depth, visited, parentDelta) = stack.popLast() {
+        var stack = [(HistoricalChangeTree.ID(0), HistoricalChangeTree.ID(-1), tree.directory, 0, false)]
+        var branches = [HistoricalChangeTree.ID: RapidBranch]()
+        while let (id, parent, path, depth, visited) = stack.popLast() {
             try Task.checkCancellation()
-            let path = node.path
+            let node = tree[id]
             if !visited {
-                stack.append((node, depth, true, parentDelta))
+                stack.append((id, parent, path, depth, true))
                 guard depth < (maxDepth ?? .max) else { continue }
-                for child in node.children {
-                    switch child.kind {
-                    case .folder:
-                        branches[path, default: RapidBranch()].childNet += child.amount(.all)
-                        stack.append((child, depth + 1, false, node.amount(.all)))
-                    case .file: branches[path, default: RapidBranch()].files += child.amount(.all)
-                    default: break
+                var branch = RapidBranch()
+                try tree.forEachChild(of: id) { child, row in
+                    if child.isMultiple(of: 1024) { try Task.checkCancellation() }
+                    guard row.directory else { branch.files += row.net; return }
+                    branch.childNet += row.net
+                    if row.peak == 0 { return }
+                    if row.peak < minimum {
+                        // No descendant can produce a row. This folder still
+                        // counts as a small sibling for smart grouping.
+                        var skipped = RapidBranch()
+                        skipped.finish(path: "", delta: row.net, parentDelta: node.net,
+                                       minimum: minimum, smart: smart, output: &entries, up: &branch)
+                    } else {
+                        stack.append((child, id, tree.path(child, under: path), depth + 1, false))
                     }
                 }
+                branches[id] = branch
                 continue
             }
-            var branch = branches.removeValue(forKey: path) ?? RapidBranch()
+            var branch = branches.removeValue(forKey: id) ?? RapidBranch()
             if depth == 0 {
                 if branch.files != 0, branch.files.magnitude >= minimum {
                     entries[path] = .init(delta: branch.files, remainder: true)
                 }
-            } else if let parent = PathRules.parentOfNormalizedPath(path) {
-                branch.finish(path: path, delta: node.amount(.all), parentDelta: parentDelta,
+            } else {
+                branch.finish(path: path, delta: node.net, parentDelta: tree[parent].net,
                               minimum: minimum, smart: smart, output: &entries, up: &branches[parent, default: RapidBranch()])
             }
         }
         // Exclude only the nearest separately listed subtrees, including those
         // hidden later by the direction filter. Never infer a missing size.
+        let sizes = try resolve(entries.keys)
         var remaining = sizes
-        remaining[root.path] = nil
-        for path in entries.keys where path != root.path {
+        remaining[tree.directory] = nil
+        for path in entries.keys where path != tree.directory {
             try Task.checkCancellation()
             var cursor = PathRules.parentOfNormalizedPath(path)
-            while let parent = cursor, parent != root.path {
+            while let parent = cursor, parent != tree.directory {
                 if entries[parent] != nil {
                     if let whole = remaining[parent], let child = sizes[path], child <= whole {
                         remaining[parent] = whole - child

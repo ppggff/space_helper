@@ -5,6 +5,18 @@ import SpaceHelperCore
 import SpaceHelperProtocol
 
 @MainActor enum DailySmoke {
+    static let deniedPath = qaRoot + "/second/denied"
+
+    // Only this disposable binary accepts the fixture image. Production disk
+    // discovery must not depend on the developer's attached devices during QA.
+    nonisolated static func mounts() -> [MountedDisk] {
+        let path = qaRoot + "/first/external"
+        var root = stat(), disk = stat()
+        guard stat(qaRoot, &root) == 0, stat(path, &disk) == 0, root.st_dev != disk.st_dev,
+              let uuid = RootIdentity.read(path)?.volumeUUID else { return [.startup] }
+        return [.startup, MountedDisk(path: path, name: "External", volumeUUID: uuid.uuidString)]
+    }
+
     static func check(_ ok: Bool, _ name: String) throws {
         guard ok else { throw DailyFailure(message: name) }
     }
@@ -23,6 +35,7 @@ import SpaceHelperProtocol
         let agent = DailyConnection.agent
         if action == "clean" {
             if agent.status == .enabled || agent.status == .requiresApproval { try await agent.unregister() }
+            UserDefaults.standard.removePersistentDomain(forName: DailyConnection.client)
             return
         }
         let root = qaRoot + "/first"
@@ -31,6 +44,28 @@ import SpaceHelperProtocol
             await DailyConnection.connectIfRequested()
             try check(DailyConnection.connected, "service: " + (DailyConnection.launchNote ?? "?"))
             try check(try ApplicationDataLock.acquire(in: settings.deletingLastPathComponent()) == nil, "exclusive writer")
+        }
+        if action == "external" || action == "disconnected" {
+            let registry = try DatasetRegistry.load(from: DatasetRegistry.url(settings: settings))
+            guard let dataset = registry.datasets.first(where: { $0.mountPath == root + "/external" && $0.root == "/" }),
+                  let id = dataset.locationIDs.first else { throw DailyFailure(message: "missing disk dataset") }
+            _ = try await DailyConnection.send(.init(op: .synchronize))
+            if action == "external" {
+                let disk = try await DailyConnection.send(.init(op: .page, id: id, directory: dataset.mountPath))
+                try check(!disk.warming && disk.rows?.contains { $0.id == dataset.mountPath + "/proof.dat" } == true,
+                          "file missing from external disk")
+            } else {
+                do {
+                    _ = try await DailyConnection.send(.init(op: .page, id: id))
+                    throw DailyFailure(message: "disconnected disk still has an open writer")
+                } catch let failure as DailyFailure where failure.message.contains("未启用此位置") {}
+            }
+            let options = try JSONDecoder().decode(StoredMonitoringSettings.self, from: Data(contentsOf: settings))
+            guard let folder = options.locations.first(where: { $0.path == root }) else { throw ServiceFailure.invalid }
+            let page = try await DailyConnection.send(.init(op: .page, id: folder.id, directory: root))
+            try check(page.rootTotals?.fileCount == 3, "parent counted another disk's files")
+            print("DAILY PASS", action)
+            return
         }
         if action == "retry" {
             let options = try JSONDecoder().decode(StoredMonitoringSettings.self, from: Data(contentsOf: settings))
@@ -41,7 +76,7 @@ import SpaceHelperProtocol
             var sawFailure = false
             for _ in 0..<60 {
                 do { _ = try await DailyConnection.send(.init(op: .page, id: location.id)) }
-                catch let failure as DailyFailure where failure.message.contains("启动失败") {
+                catch let failure as DailyFailure where failure.message.contains("未启用此位置") {
                     sawFailure = true
                     break
                 }
@@ -82,30 +117,30 @@ import SpaceHelperProtocol
                 let page = try await DailyConnection.send(.init(op: .page, id: id, interval: 60))
                 if page.rootTotals?.fileCount == files + 1,
                    page.rootTotals?.allocatedSize == 8192 + expectedSize {
-                    let row = page.rows?.first(where: { $0.id == SystemTree.audit.path })
+                    let row = page.rows?.first(where: { $0.id == deniedPath })
                     if partial {
                         try check(page.supplements?.values.first?.partialGeneration == 1, "partial coverage")
                     }
                     if action == "incomplete" {
-                        try check(page.restrictedFailures?.first { $0.key.path == SystemTree.audit.path }?.value == .incomplete, "partial scan reason")
+                        try check(page.restrictedFailures?.first { $0.key.path == deniedPath }?.value == .incomplete, "partial scan reason")
                     } else if action == "disabled" {
                         try check(page.restrictedFailures == nil, "disabled retains a failure")
                     }
                     let delta: Int64 = action == "restricted" ? 0 : 65536
                     try check((page.history?.sources["restricted"] ?? 0) == delta, "restricted source")
-                    try check((page.history?.children[SystemTree.audit.path] ?? 0) == delta, "restricted propagation")
+                    try check((page.history?.children[deniedPath] ?? 0) == delta, "restricted propagation")
                     if action == "growth" {
                         try check(page.history?.trend?.points.last?.netBytes == delta, "restricted trend")
                         try check((page.history?.rootRate ?? 0) > 0, "restricted rate")
                         let result = try await DailyConnection.send(.init(op: .rapid, id: id, directory: qaRoot + "/second",
                                                                           interval: 60, rapidMinimumMB: 0, rapidDirection: .growth))
-                        try check(result.rapid?.changes[SystemTree.audit.path] == delta &&
-                                  result.rapid?.rows.first?.id == SystemTree.audit.path &&
+                        try check(result.rapid?.changes[deniedPath] == delta &&
+                                  result.rapid?.rows.first?.id == deniedPath &&
                                   result.rapid?.rows.first?.totals?.allocatedSize == expectedSize, "restricted rapid changes")
                     }
-                    try check(page.supplements?.first { $0.key.path == SystemTree.audit.path }?.value.files == (enabled ? files : nil), "restricted summary")
+                    try check(page.supplements?.first { $0.key.path == deniedPath }?.value.files == (enabled ? files : nil), "restricted summary")
                     try check(row?.totals?.allocatedSize == expectedSize, "restricted row")
-                    try check(page.uncovered.contains(SystemTree.audit.path), "still restricted")
+                    try check(page.uncovered.contains(deniedPath), "still restricted")
                     let search = try await DailyConnection.send(.init(op: .page, id: id, search: "denied"))
                     try check(search.rows?.first?.totals?.fileCount == files, "restricted search")
                     print("DAILY PASS", action)
@@ -115,14 +150,15 @@ import SpaceHelperProtocol
             }
             throw DailyFailure(message: "restricted totals timeout")
         }
-        let catalog = MonitoringCatalog(settingsURL: settings, migrateLegacyDefaults: false, diskAccessProbe: { .granted })
+        let catalog = MonitoringCatalog(settingsURL: settings, migrateLegacyDefaults: false, diskAccessProbe: { .granted },
+                                        mountedDisks: mounts, allowsDiskImages: true)
         catalog.setWindowSection(.monitoring)
         if action == "seed" {
             let id = try catalog.addLocation(path: root)
             _ = try catalog.addLocation(path: qaRoot + "/second", selectAfterAdding: false)
             catalog.select(id)
             catalog.setExcludedPaths([root + "/ignored"], id: id)
-            try check(catalog.startFolderMonitoring(), "start")
+            try check(await catalog.startFolderMonitoring(), "start")
         } else { catalog.restoreMonitoring() }
         let first = try requireModel(catalog, root)
         let second = try requireModel(catalog, qaRoot + "/second")
@@ -175,7 +211,7 @@ import SpaceHelperProtocol
             try Data(repeating: 1, count: 32768).write(to: URL(fileURLWithPath: leaf + "/file"))
             try await wait("deep change") { first.totals.fileCount == expected + 1 }
             let rapid = try await first.queries.rapidPage(directory: root, interval: 60, threshold: RapidChangeThreshold(rawValue: 0)!,
-                                                  direction: .growth)
+                                                  direction: .growth, depth: .smart)
             // The remote fixture also added while-closed.txt directly at the root.
             let expectedRows: Set<String> = action == "verify" ? [root, leaf] : [leaf]
             try check(Set(rapid.rows.map(\.id)) == expectedRows && rapid.rows.count == expectedRows.count &&
@@ -185,13 +221,13 @@ import SpaceHelperProtocol
             first.select(leafRow.metadata)
             try await wait("rapid navigation") { first.currentDirectoryPath == leaf && !first.isLoading }
             let nested = try await first.queries.rapidPage(directory: first.currentDirectoryPath, interval: 60,
-                                                   threshold: RapidChangeThreshold(rawValue: 0)!, direction: .growth)
+                                                   threshold: RapidChangeThreshold(rawValue: 0)!, direction: .growth, depth: .smart)
             try check(nested.rows.map(\.id) == [leaf] && nested.changes[leaf] == rapid.changes[leaf], "rapid folder scope")
             try check(first.directorySwipeDestination(.back, usingHistory: true) == root &&
                       first.directorySwipeDestination(.back) == branch, "rapid visit vs breadcrumb")
             first.followHistory(.back)
             try await wait("rapid back") { first.currentDirectoryPath == root && !first.isLoading }
-            let large = try await first.queries.rapidPage(directory: root, interval: 60, threshold: .mb500, direction: .all)
+            let large = try await first.queries.rapidPage(directory: root, interval: 60, threshold: .mb500, direction: .all, depth: .smart)
             try check(large.rows.isEmpty, "rapid threshold")
             let previousOrder = first.tableSortField
             let previousInterval = first.changeInterval
@@ -252,7 +288,7 @@ import SpaceHelperProtocol
             try await wait("calibration") { first.lastCalibrationDirectoryCount > 0 }
             catalog.stopFolderMonitoring()
             try await wait("saved results") { !first.isStopping && !second.isStopping && first.canBrowseIndex }
-            try check(catalog.startFolderMonitoring(), "restart")
+            try check(await catalog.startFolderMonitoring(), "restart")
             try await wait("restarted") { !first.isStarting && first.totals.fileCount == 3 && second.totals.fileCount == 1 }
         }
         for save in catalog.beginTermination() { try await save() }

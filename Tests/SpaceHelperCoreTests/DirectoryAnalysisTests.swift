@@ -18,7 +18,7 @@ final class DirectoryAnalysisTests: XCTestCase {
     }
 
     private func read(_ history: SpaceActivity, _ options: AnalysisOptions = .init()) throws -> DirectoryAnalysis {
-        try history.analysis(directory: "/r", interval: nil, now: now, minimum: 50, options: options)
+        try history.analysis(directory: "/r", interval: 604_800, now: now, minimum: 50, options: options)
     }
 
     private func verify(_ page: DirectoryAnalysis, expected: Int64) throws {
@@ -65,7 +65,7 @@ final class DirectoryAnalysisTests: XCTestCase {
         var options = AnalysisOptions()
         options.meetsMinimumOnly = true
         func page(_ minimum: UInt64) throws -> DirectoryAnalysis {
-            try history.analysis(directory: "/r", interval: nil, now: now, minimum: minimum,
+            try history.analysis(directory: "/r", interval: 604_800, now: now, minimum: minimum,
                                  options: options, cache: cache, reuse: true)
         }
 
@@ -104,7 +104,7 @@ final class DirectoryAnalysisTests: XCTestCase {
         let history = SpaceActivity(root: "/r", now: now)
         history.record(["/r/a/old": 100, "/r/b/private/f": 80], source: .live, now: now)
         history.record(["/r/a": -70], source: .recovery, limited: true, now: now, owners: ["/r/a"])
-        let result = try history.analysis(directory: "/r", interval: nil, now: now,
+        let result = try history.analysis(directory: "/r", interval: 604_800, now: now,
             minimum: 50, options: .init(), blocked: ["/r/b"])
         XCTAssertEqual(result.growth, 0)
         XCTAssertEqual(result.unknown, 110)
@@ -118,22 +118,22 @@ final class DirectoryAnalysisTests: XCTestCase {
         let cache = AnalysisCache()
         let small = Dictionary(uniqueKeysWithValues: (0..<1000).map { ("/r/small\($0)", Int64(1)) })
         history.record(small, source: .recovery, limited: true, now: now, owners: Set(small.keys))
-        let page = try history.analysis(directory: "/r", interval: nil, now: now, minimum: 50,
+        let page = try history.analysis(directory: "/r", interval: 604_800, now: now, minimum: 50,
                                         options: .init(), cache: cache)
         try verify(page, expected: 1030)
         XCTAssertLessThan(page.rows.count, 20)
         XCTAssertEqual(page.unknown, 1000)
         history.record(["/r/Caches/Chrome/a": 40], source: .live, now: now)
-        let reused = try history.analysis(directory: "/r", interval: nil, now: now, minimum: 5,
+        let reused = try history.analysis(directory: "/r", interval: 604_800, now: now, minimum: 5,
                                           options: .init(direction: .growth), cache: cache, reuse: true)
         try verify(reused, expected: 340)
-        let update = try history.analysis(directory: "/r", interval: nil, now: now, minimum: 50,
+        let update = try history.analysis(directory: "/r", interval: 604_800, now: now, minimum: 50,
                                           options: .init(), cache: cache)
         try verify(update, expected: 1070)
-        let denied = try history.analysis(directory: "/r", interval: nil, now: now, minimum: 50,
+        let denied = try history.analysis(directory: "/r", interval: 604_800, now: now, minimum: 50,
                                           options: .init(), blocked: ["/r/Caches"], cache: cache, reuse: true)
         XCTAssertFalse(denied.rows.contains { $0.path == "/r/Caches/Chrome" })
-        let other = try history.analysis(directory: "/r/Caches", interval: nil, now: now, minimum: 50,
+        let other = try history.analysis(directory: "/r/Caches", interval: 604_800, now: now, minimum: 50,
                                          options: .init(), cache: cache, reuse: true)
         try verify(other, expected: 20)
     }
@@ -148,7 +148,7 @@ final class DirectoryAnalysisTests: XCTestCase {
         let check = start + Double(387 * 60 + 26)
         let cache = AnalysisCache()
         for date in [check, check + 60, check + 120] {
-            for interval: TimeInterval? in [nil, 60, 3_600, 21_600, 43_200, 86_400] {
+            for interval: TimeInterval in [604_800, 60, 300, 900, 1_800, 3_600, 21_600, 43_200, 86_400] {
                 for directory in ["/r", "/r/a"] {
                     let report = history.report(directory: directory, interval: interval, now: date, includeTrend: false)
                     let window = history.directoryWindow(directory: directory, interval: interval, now: date)
@@ -173,7 +173,7 @@ final class DirectoryAnalysisTests: XCTestCase {
         options.expansion = .top
         let cache = AnalysisCache()
         func page(_ range: ClosedRange<Date>) throws -> DirectoryAnalysis {
-            try history.analysis(directory: "/r", interval: nil, now: start + 280, minimum: 0,
+            try history.analysis(directory: "/r", interval: 604_800, now: start + 280, minimum: 0,
                                  options: options, cache: cache, reuse: true, range: range)
         }
         let range = (start + 58)...(start + 185)
@@ -198,7 +198,7 @@ final class DirectoryAnalysisTests: XCTestCase {
         for (second, size) in [(4, 5), (5, 20), (9, -3), (10, 40), (45, 10)] {
             history.record(["/r/a/file": Int64(size)], source: .live, now: start + Double(second))
         }
-        let page = try history.analysis(directory: "/r", interval: nil, now: start + 45, minimum: 0,
+        let page = try history.analysis(directory: "/r", interval: 604_800, now: start + 45, minimum: 0,
                                         options: .init(), range: (start + 5)...(start + 10))
         XCTAssertEqual(page.net, 17)
         XCTAssertEqual(page.timeline?.from, start + 5)
@@ -230,7 +230,7 @@ final class DirectoryAnalysisTests: XCTestCase {
         let restored = SpaceActivity(root: "/r", now: now)
         XCTAssertEqual(restored.restore(saved, scope: [], eventID: 0, records: 0, allocated: 0), .exact)
 
-        let range = try restored.analysis(directory: "/r", interval: nil, now: now, minimum: 0,
+        let range = try restored.analysis(directory: "/r", interval: 604_800, now: now, minimum: 0,
             options: .init(), range: (start + 2)...(start + 7201))
         XCTAssertEqual(range.timeline?.from, start + 3600)
         XCTAssertEqual(range.timeline?.through, start + 7200)
@@ -260,7 +260,7 @@ final class DirectoryAnalysisTests: XCTestCase {
         history.record(["/r/a/hidden": 20, "/r/b/retained": 10], source: .live, now: start + 10)
         history.record(["/r/a": -20], source: .live, limited: true, now: start + 15, owners: ["/r/a"])
         history.setIssues(["/r/b/private"], now: start + 15)
-        let range = try history.analysis(directory: "/r", interval: nil, now: start + 35, minimum: 0,
+        let range = try history.analysis(directory: "/r", interval: 604_800, now: start + 35, minimum: 0,
             options: .init(), range: start...(start + 30))
         XCTAssertEqual(range.timeline?.incomplete, true)
         XCTAssertEqual(range.rows.filter { $0.kind == .file }.map(\.path), ["/r/b/retained"])
@@ -286,10 +286,113 @@ final class DirectoryAnalysisTests: XCTestCase {
         XCTAssertNotNil(result.at)
         XCTAssertNil(result.directory.estimatedBytes)
         XCTAssertTrue(result.children.allSatisfy(\.detailsMissing))
-        let migrated = try legacy.analysis(directory: "/r", interval: nil, now: start + 7200, minimum: 0,
+        let migrated = try legacy.analysis(directory: "/r", interval: 604_800, now: start + 7200, minimum: 0,
             options: .init(), range: start...(start + 3600))
         XCTAssertFalse(migrated.rows.contains { $0.kind == .file })
         XCTAssertEqual(migrated.timeline?.limited, true)
+    }
+
+    func testMergedRangePreservesReplayTimingAndOtherDisksMissingCoverage() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func page(_ path: String, net: Int64, replayed: Bool = false, missing: Bool = false) -> HistoricalDirectoryPage {
+            var result = HistoricalDirectoryPage(at: start, directory: .init(path: path, estimatedBytes: 100, detailsMissing: false),
+                                                 children: [])
+            let coverage = TimelineCoverage(from: start, through: start + 3600, incomplete: missing, limited: false,
+                                            replayed: replayed ? true : nil)
+            result.change = .init(coverage: coverage, net: net, children: [:], unknownChildren: [], directories: [])
+            return result
+        }
+        let local = page("/", net: 10)
+        let external = DiskPart<HistoricalDirectoryPage?>(path: "/Volumes/A", bytes: 100,
+            page: page("/Volumes/A", net: 15, replayed: true))
+        let other = DiskPart<HistoricalDirectoryPage?>(path: "/Volumes/B", bytes: 100,
+            page: page("/Volumes/B", net: -7, missing: true))
+        let confirmed = try XCTUnwrap(local.adding([external]).change)
+        XCTAssertEqual(confirmed.net, 25)
+        XCTAssertEqual(confirmed.children["/Volumes"], 15)
+        XCTAssertFalse(confirmed.coverage.incomplete)
+        XCTAssertEqual(confirmed.coverage.replayed, true)
+        let mixed = try XCTUnwrap(local.adding([external, other]).change)
+        XCTAssertEqual(mixed.net, 18)
+        XCTAssertTrue(mixed.coverage.incomplete)
+        XCTAssertEqual(mixed.coverage.replayed, true)
+    }
+
+    func testArchiveRetryJoinsOnlyCompleteIntervalsAndKeepsOriginalTimes() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let original = SpaceActivity(root: "/r", now: start)
+        let saved = original.archive(scope: [], eventID: 10, records: 2, allocated: 100, now: start + 60)
+        let resumed = SpaceActivity(root: "/r", now: start + 120)
+        XCTAssertEqual(resumed.restore(saved, scope: [], eventID: 10, records: 2, allocated: 100), .exact)
+        let delay = MonitoringGap(start: start + 122, end: start + 1034)
+        resumed.recordDeferredGap(delay)
+        resumed.record(["/r/d/live": 50], source: .live, now: start + 1032)
+        resumed.record(["/r/d/offline": 40], source: .replay, now: start + 1050,
+                       duplicate: ["/r/d/offline": 10])
+        let now = start + 1200
+        func selection(_ activity: SpaceActivity, _ lower: Double, _ upper: Double, paths: Bool = false) throws -> TimelineDirectoryChange {
+            try activity.timelineRead(now: now).history(from: start + lower, through: start + upper,
+                                                        byPath: paths).changes(in: "/r")
+        }
+        let frozen = resumed.timelineRead(now: now)
+        let raw = resumed.chartHistory(directory: "/r", now: now).gaps
+        XCTAssertTrue(try selection(resumed, 0, 1140).coverage.incomplete)
+        resumed.caughtUp(now: start + 1052)
+        XCTAssertTrue(resumed.verifyRestartReplay(now: start + 1055, deferred: delay))
+        XCTAssertFalse(resumed.verifyRestartReplay(now: start + 1056, deferred: delay))
+        XCTAssertEqual(resumed.chartHistory(directory: "/r", now: now).gaps, raw)
+        XCTAssertTrue(frozen.history(from: start, through: start + 1140).gap)
+        let all = try selection(resumed, 0, 1140)
+        XCTAssertFalse(all.coverage.incomplete)
+        XCTAssertEqual(all.coverage.replayed, true)
+        XCTAssertEqual(all.net, 80)
+        XCTAssertEqual(try selection(resumed, 0, 1140, paths: true).net, 90)
+        for (from, through) in [(0.0, 600.0), (300, 1140), (0, 1040), (1040, 1140), (120, 1140)] {
+            XCTAssertTrue(try selection(resumed, from, through).coverage.incomplete)
+        }
+        XCTAssertFalse(try selection(resumed, 1080, 1140).coverage.incomplete)
+        XCTAssertNil(try selection(resumed, 1080, 1140).coverage.replayed)
+        XCTAssertTrue(resumed.timelineHistory(from: start + 600, through: nil, now: now).rollbackInterrupted == true)
+        let page = try resumed.timelineHistory(from: start, through: nil, now: now)
+            .distribution(directory: "/r", sizes: ["/r": 180, "/r/d": 180], indexIssues: [])
+        XCTAssertEqual(page.directory.estimatedBytes, 100)
+        let early = resumed.timelineRead(now: now)
+        let archive = resumed.archive(scope: [], eventID: 20, records: 4, allocated: 180, now: now, stopped: true)
+        let decoded = try JSONDecoder().decode(ActivityArchive.self, from: JSONEncoder().encode(archive))
+        XCTAssertEqual(decoded.gaps.compactMap(\.replayVerifiedAt), [start + 1055, start + 1055])
+        let reopened = SpaceActivity(root: "/r", now: now, stopped: true)
+        XCTAssertEqual(reopened.restore(decoded, scope: [], eventID: 20, records: 4, allocated: 180, stopped: true), .exact)
+        XCTAssertEqual(try selection(reopened, 0, 1140).net, all.net)
+        XCTAssertFalse(try selection(reopened, 0, 1140).coverage.incomplete)
+        // A later correction in that same retained minute invalidates
+        // the estimate, including when the earlier reader is still cached.
+        resumed.record(["/r/d/late": 5], source: .replay, now: start + 1060)
+        let sizes: [String: Int64] = ["/r": 185, "/r/d": 185]
+        XCTAssertNil(try resumed.timelineHistory(from: start, through: nil, now: now)
+            .distribution(directory: "/r", sizes: sizes, indexIssues: []).directory.estimatedBytes)
+        XCTAssertEqual(try early.history(from: start, through: nil)
+            .distribution(directory: "/r", sizes: ["/r": 180, "/r/d": 180], indexIssues: []).directory.estimatedBytes, 100)
+        reopened.setIssues(["/r/d"], now: now)
+        XCTAssertTrue(try selection(reopened, 0, 1140).coverage.incomplete)
+    }
+
+    func testDelayedReplayCannotCertifyMergedClearedOrUnrelatedGaps() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let archive = SpaceActivity(root: "/r", now: start)
+            .archive(scope: [], eventID: 1, records: 3, allocated: 100, now: start + 60)
+        let delay = MonitoringGap(start: start + 130, end: start + 170)
+        for failure in 0..<5 {
+            let history = SpaceActivity(root: "/r", now: start + 120)
+            history.restore(archive, scope: [], eventID: failure == 0 ? 2 : 1, records: 3, allocated: 100)
+            if failure == 1 { history.recordDeferredGap(.init(start: start + 145, end: start + 150)) }
+            history.recordDeferredGap(delay)
+            if failure == 2 { history.recordDeferredGap(.init(start: start + 171, end: start + 175)) }
+            if failure == 3 { history.clear(now: start + 175) }
+            if failure == 4 { history.markHistoryUnavailable(since: start + 160) }
+            history.caughtUp(now: start + 180)
+            XCTAssertFalse(history.verifyRestartReplay(now: start + 190, deferred: delay))
+            XCTAssertTrue(history.timelineRead(now: start + 200).gaps.allSatisfy { $0.replayVerifiedAt == nil })
+        }
     }
 
     func testVerifiedRestartLetsAnEarlierPointSubtractReplayWithoutGuessingInsideTheGap() throws {

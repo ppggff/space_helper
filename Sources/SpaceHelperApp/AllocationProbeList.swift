@@ -6,6 +6,8 @@ struct AllocationProbeList: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.interfaceLanguage) private var language
     let location: MonitorLocation
+    /// The location whose files are checked. It can cover more than this one.
+    let ownerID: UUID
     let model: IndexViewModel
     @ObservedObject var probes: AllocationProbes
     @State private var filter = ""
@@ -34,7 +36,7 @@ struct AllocationProbeList: View {
     }
 
     var body: some View {
-        let allRows = probes.rows[location.id] ?? []
+        let allRows = probes.rows(of: location, ownerID: ownerID)
         let filtered = filter.isEmpty ? allRows : allRows.filter { $0.path.localizedStandardContains(filter) }
         let rows = Self.ordered(filtered, by: sort)
         let lastPage = max(0, (rows.count - 1) / pageSize)
@@ -50,7 +52,7 @@ struct AllocationProbeList: View {
                     .keyboardShortcut(.cancelAction)
                     .sheetHeaderControl(zoom)
             }
-            if model.isMonitoring && probes.discoveredLocations.contains(location.id) {
+            if model.isMonitoring && probes.discoveredLocations.contains(ownerID) {
                 HStack {
                     Text(language.text("候选文件") + " " + allRows.count.formatted())
                     Spacer()

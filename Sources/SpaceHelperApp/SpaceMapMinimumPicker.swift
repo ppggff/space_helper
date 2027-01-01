@@ -63,8 +63,8 @@ struct MinimumSizePicker: View {
             .accessibilityValue(label(minimumMB))
             .accessibilityIdentifier(purpose == .spaceMap ? "space-map-minimum" : "rapid-change-threshold")
             .popover(isPresented: $editing) {
-                VStack(alignment: .leading, spacing: zoom.points(10)) {
-                    Text(language.text("自定义门槛（MB）")).font(zoom.formTitle)
+                VStack(alignment: .leading, spacing: zoom.points(8)) {
+                    Text(language.text("自定义门槛（MB）")).font(zoom.formDetail.bold())
                     TextField(language.text("自定义门槛（MB）"), text: $draft)
                         .textFieldStyle(.roundedBorder)
                         .focused($focused)
@@ -72,7 +72,7 @@ struct MinimumSizePicker: View {
                         .onSubmit { apply() }
                     if validMinimum == nil {
                         Text(language.text("请输入 0 至 1,000,000,000 之间的整数。"))
-                            .font(zoom.formDetail).foregroundStyle(.secondary)
+                            .font(zoom.caption2).foregroundStyle(.secondary)
                             .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     }
                     HStack {
@@ -83,16 +83,16 @@ struct MinimumSizePicker: View {
                             .disabled(validMinimum == nil)
                     }
                 }
-                .frame(width: zoom.points(188))
-                .padding(zoom.points(12))
-                .scaleAppSheet()
+                .frame(width: zoom.points(168))
+                .padding(zoom.points(10))
+                .scalePanelPopover(zoom)
                 .onAppear { focused = true }
             }
         }
         .fixedSize(horizontal: false, vertical: true)
         .layoutPriority(1)
         .help(language.text(purpose == .spaceMap
-            ? "按文件或文件夹的已分配空间筛选。总占用和占比仍按完整数据计算。"
+            ? "按当前选择的占用统计筛选文件和目录。隐藏小项目不会改变总量和占比。"
             : "按目录净变化筛选。即使上层增减抵消，也会查找下层变化。输入 0 显示所有非零变化。"))
     }
 

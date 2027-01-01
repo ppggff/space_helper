@@ -24,9 +24,9 @@ final class PermissionTests: XCTestCase {
             throw XCTSkip("Unable to change fixture permissions")
         }
 
-        try controller.rebuild()
+        XCTAssertTrue(controller.calibrateFully())
         let status = controller.currentStatus()
-        XCTAssertFalse(status.isCaughtUp)
+        XCTAssertTrue(status.hasIncompleteSubtrees)
         XCTAssertFalse(status.issues.isEmpty)
         XCTAssertNotNil(controller.withStore { $0.record(at: file.path) })
 
@@ -34,8 +34,8 @@ final class PermissionTests: XCTestCase {
             XCTFail("Unable to restore fixture permissions")
             return
         }
-        try controller.rebuild()
-        XCTAssertTrue(controller.currentStatus().isCaughtUp)
+        XCTAssertTrue(controller.calibrateFully())
+        XCTAssertFalse(controller.currentStatus().hasIncompleteSubtrees)
         XCTAssertNotNil(controller.withStore { $0.record(at: file.path) })
     }
 }

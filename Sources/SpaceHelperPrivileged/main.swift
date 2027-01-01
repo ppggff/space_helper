@@ -16,7 +16,6 @@ private func trusted(_ path: String) throws -> stat {
     return status
 }
 
-#if SPACE_HELPER_DAILY_PRIVILEGED
 private final class DailyRestricted: NSObject, ServiceEndpoint, DailyAggregateAPI {
     let queue = DispatchQueue(label: "restricted.aggregate")
     var interface: NSXPCInterface { NSXPCInterface(with: DailyAggregateAPI.self) }
@@ -48,42 +47,6 @@ private final class DailyRestricted: NSObject, ServiceEndpoint, DailyAggregateAP
     func tick() { if reader.idle() { exit(0) } }
     func shutdown() { reader.stop() }
 }
-#else
-private final class Restricted: NSObject, ServiceEndpoint, RestrictedAPI {
-    let queue = DispatchQueue(label: "restricted.lifecycle")
-    var interface: NSXPCInterface { NSXPCInterface(with: RestrictedAPI.self) }
-    let sessions: RestrictedSessions
-
-    init(storage: URL, paths: [String]) {
-        let hub = SharedFSEvents(roots: paths)
-        sessions = RestrictedSessions(storage: storage, sharedEvents: hub) { tree in
-            switch SHCheckTrustedRoot(tree.path) {
-            case 0: break
-            case EFTYPE, ELOOP, EXDEV: throw RestrictedFailure.policy
-            case EMFILE, ENFILE: throw RestrictedFailure.unavailable
-            default: throw RestrictedFailure.unreadable
-            }
-            return tree.path
-        }
-    }
-
-    func measureStatus(_ raw: Int, version: Int, reply: @escaping (Int64, Int64, Int) -> Void) {
-        queue.async { [self] in
-            switch sessions.measurement(raw, version: version) {
-            case .success(let size): reply(size.bytes, size.files, 0)
-            case .failure(let reason): reply(0, 0, reason.rawValue)
-            }
-        }
-    }
-
-    func tick() {
-        if sessions.canExit() { exit(0) }
-    }
-
-    func shutdown() { sessions.shutdown() }
-
-}
-#endif
 
 do {
     guard getuid() == 0, geteuid() == 0, getppid() == 1, CommandLine.arguments.count == 1 else {
@@ -94,31 +57,11 @@ do {
     for parent in ["/private", "/private/var", "/private/var/db"] {
         guard try trusted(parent).st_dev == device else { throw ServiceFailure.invalid }
     }
-    #if !SPACE_HELPER_DAILY_PRIVILEGED
-    var paths: [String] = []
-    for tree in SystemTree.allCases {
-        let owner = tree.serviceOwner
-        if let owner {
-            guard owner.uid != 0, owner.name.hasPrefix("_"),
-                  getpwnam(owner.name)?.pointee.pw_uid == owner.uid else { continue }
-        }
-        guard SHRegisterTrustedTree(tree.path, owner?.uid ?? 0, owner?.components ?? 0) == 0 else {
-            throw ServiceFailure.invalid
-        }
-        paths.append(tree.path)
-    }
-    #endif
-    SHRequireTrustedDirectories(device)
-    #if SPACE_HELPER_DAILY_PRIVILEGED
-    let (service, peer) = (ServiceID.dailyHelper, ServiceID.dailyIndexer)
-    #else
-    let (service, peer) = (ServiceID.helper, ServiceID.monitor)
-    #endif
+    // Measurements verify each directory as they open it. Block the unchecked
+    // path-based readers this binary also links.
+    SHDisablePathReads()
+    let service = ServiceID.dailyHelper
     let storage = try privateDirectory(URL(fileURLWithPath: "/private/var/db/" + service))
     guard try trusted(storage.path).st_dev == device else { throw ServiceFailure.invalid }
-    #if SPACE_HELPER_DAILY_PRIVILEGED
-    try runService(DailyRestricted(storage: storage), name: service, peer: peer)
-    #else
-    try runService(Restricted(storage: storage, paths: paths), name: service, peer: peer)
-    #endif
+    try runService(DailyRestricted(storage: storage), name: service, peer: ServiceID.dailyIndexer)
 } catch { exit(1) }

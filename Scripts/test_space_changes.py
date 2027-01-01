@@ -16,6 +16,15 @@ def run(binary, root):
     original = a / 'old'
     original.write_bytes(os.urandom(131072))
     old_size = original.stat().st_blocks * 512
+    # Directory rows use rolling history across restarts. A pre-existing
+    # leaf has no matching creation in that window, so its deletion must
+    # remain visible as a negative row even after its parent disappears.
+    bundle = a / 'bundle'
+    bundle.mkdir()
+    leaf = bundle / 'leaf'
+    leaf.write_bytes(os.urandom(4096))
+    leaf_size = leaf.stat().st_blocks * 512
+    assert leaf_size > 0
     proc = subprocess.Popen([binary, '--test-api', str(root)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     def ask(op, **fields):
         proc.stdin.write(json.dumps(dict(op=op, **fields)).encode() + b'\n')
@@ -50,7 +59,7 @@ def run(binary, root):
         times = [point['unixSeconds'] for point in trend['points']]
         assert times == sorted(set(times)), trend
         expected = {'A': -old_size, 'B': old_size + size}
-        until(lambda: changes('session'), lambda d: d == expected)
+        until(lambda: changes('fiveMinutes'), lambda d: d == expected)
         for order in (['B', 'A'], ['A', 'B']):
             sorted_rows = ask('sort', field='change')
             assert sorted_rows['sort'] == 'change' and [row['path'] for row in sorted_rows['rows']] == order, sorted_rows
@@ -58,7 +67,7 @@ def run(binary, root):
         restored = ask('search', query='')
         assert restored['sort'] == 'change' and restored['ascending'], restored
         ask('open', path='A')
-        assert changes('session') == {'A/old': -old_size}
+        assert changes('fiveMinutes') == {'A/old': -old_size}
         ask('parent')
         ask('restart')
         assert ask('status')['rootSessionDeltaBytes'] == 0
@@ -67,19 +76,23 @@ def run(binary, root):
             assert ask('changes', interval=interval)['gap']
         ask('open', path='B')
         assert changes('day') == {'B/moved': old_size, 'B/new': size}
-        assert ask('changes', interval='session')['rootNetBytesPerSecond'] == 0
+        assert ask('changes', interval='day')['rootNetBytesPerSecond'] == 0
         ask('parent')
-        bundle = root / 'bundle'
-        bundle.mkdir()
-        leaf = bundle / 'leaf'
-        leaf.write_bytes(os.urandom(4096))
-        until(lambda: changes('session'), lambda d: d.get('bundle', 0) > 0)
+        added = root / 'added'
+        added.mkdir()
+        growth = added / 'leaf'
+        growth.write_bytes(os.urandom(4096))
+        growth_size = growth.stat().st_blocks * 512
+        assert growth_size > 0
+        until(lambda: changes('day'), lambda d: d.get('added') == growth_size)
         ask('restart')
+        assert ask('status')['rootSessionDeltaBytes'] == 0
         leaf.unlink()
         bundle.rmdir()
-        until(lambda: changes('session'), lambda d: d.get('bundle', 0) < 0)
-        lost = ask('changes', path='bundle', interval='session')
-        assert lost['rows'] == [{'path': 'bundle/leaf', 'deltaBytes': -4096}], lost
+        until(lambda: ask('status'), lambda v: v['rootSessionDeltaBytes'] == -leaf_size)
+        until(lambda: changes('day'), lambda d: d == {**expected, 'A': -old_size - leaf_size, 'added': growth_size})
+        lost = ask('changes', path='A/bundle', interval='day')
+        assert lost['rows'] == [{'path': 'A/bundle/leaf', 'deltaBytes': -leaf_size}], lost
         ask('quit')
         assert proc.wait(timeout=10) == 0
     finally:

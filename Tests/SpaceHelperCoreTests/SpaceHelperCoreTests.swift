@@ -169,6 +169,12 @@ final class SpaceHelperCoreTests: XCTestCase {
         guard clonefile(original.path, clone.path, 0) == 0 else {
             throw XCTSkip("APFS clonefile is unavailable in this test environment")
         }
+        let initial = try XCTUnwrap(scanner.metadata(at: original.path))
+        let full = try XCTUnwrap(scanner.metadata(at: clone.path))
+        guard let family = initial.cloneID, full.cloneID == family, initial.cloneReferenceCount >= 2 else {
+            throw XCTSkip("Full-clone metadata is unavailable on this volume")
+        }
+        XCTAssertEqual(initial.cloneReferenceCount, full.cloneReferenceCount)
         let handle = try FileHandle(forUpdating: clone)
         try handle.seek(toOffset: 4096)
         try handle.write(contentsOf: Data(repeating: 1, count: 4096))
@@ -180,9 +186,16 @@ final class SpaceHelperCoreTests: XCTestCase {
         XCTAssertEqual(first.logicalSize, second.logicalSize)
         XCTAssertEqual(first.allocatedSize, 1024 * 1024)
         XCTAssertEqual(second.allocatedSize, 1024 * 1024)
-        guard first.cloneID == second.cloneID, first.cloneReferenceCount >= 2 else {
-            throw XCTSkip("This volume does not expose clone-family mapping; raw per-file accounting remains required")
+        if first.cloneID == second.cloneID {
+            XCTAssertGreaterThanOrEqual(first.cloneReferenceCount, 2)
+        } else {
+            // Current APFS assigns a new clone ID on partial COW even when
+            // extents are still shared. A count of one does not imply exclusive use.
+            XCTAssertEqual(first.cloneReferenceCount, 1)
+            XCTAssertEqual(second.cloneReferenceCount, 1)
+            XCTAssertTrue(second.mayShareAllocation)
         }
+        XCTAssertEqual(DirectoryTotals.file(second).freeableSize, 0)
     }
 
     func testSparseFileKeepsLogicalLargerThanAllocated() throws {

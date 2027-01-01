@@ -44,6 +44,14 @@ final class DirectoryWork: @unchecked Sendable {
         _ = visitedInodes.insert(root.identity.fileID)
     }
 
+    // Called after the root finishes and before the child workers start.
+    // Only directories admitted by add() are eligible for grouped reads.
+    func pendingChildren() -> [ScanDirectory] {
+        condition.lock()
+        defer { condition.unlock() }
+        return pending + priority + local.flatMap { $0 }
+    }
+
     func take(worker: Int) -> ScanDirectory? {
         condition.lock()
         defer { condition.unlock() }

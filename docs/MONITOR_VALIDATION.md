@@ -61,4 +61,4 @@ CPU 为两轮算术平均，内存按第一轮 / 第二轮列出。查询延迟�
 
 Release 回归共执行 244 项核心测试和 6 项引擎测试，249 项通过，1 项因测试卷未提供 APFS 克隆信息而跳过。原应用自检通过。最后一次搜索行修复后重跑了全部 6 项引擎测试、原生搜索和配对测试。试验包解压后通过严格的深度签名校验。
 
-复现命令为 `python3 Scripts/MonitorQA/run.py --seconds 6 --runs 2 --output build/monitor-qa.json`。详见[试验版使用说明](MONITOR_PILOT.md)。
+复现命令为 `python3 Scripts/MonitorQA/run.py --seconds 6 --runs 2 --output build/monitor-qa.json`。试验版源码、说明和这套验收脚本已移除，复现需检出移除前的提交。本文仅作历史记录。

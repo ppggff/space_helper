@@ -177,29 +177,6 @@ package final class SharedXPC: @unchecked Sendable {
 }
 
 package enum Remote {
-    // Reopen on every query so a newly installed client can attach to a live
-    // engine, and an interrupted service can be relaunched by launchd.
-    package static func perform(_ request: Request) async throws -> Report {
-        let data = try JSONEncoder().encode(request)
-        let connection = NSXPCConnection(machServiceName: ServiceID.monitor)
-        connection.setCodeSigningRequirement(try Peers.requirement(for: ServiceID.monitor))
-        connection.remoteObjectInterface = NSXPCInterface(with: MonitorAPI.self)
-        return try await withCheckedThrowingContinuation { continuation in
-            let call = Pending<Report>(connection, timeout: request.action == .read ? 8 : 180) {
-                continuation.resume(with: $0)
-            }
-            connection.resume()
-            guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-                call.finish(.failure(ServiceFailure.disconnected))
-            }) as? MonitorAPI else { call.finish(.failure(ServiceFailure.disconnected)); return }
-            proxy.perform(data) { response in
-                guard let result = try? JSONDecoder().decode(Report.self, from: response),
-                      result.version == ServiceID.version else { call.finish(.failure(ServiceFailure.incompatible)); return }
-                call.finish(.success(result))
-            }
-        }
-    }
-
     private static let aggregateConnection = SharedXPC(service: ServiceID.dailyHelper, options: .privileged) {
         NSXPCInterface(with: DailyAggregateAPI.self)
     }
@@ -223,28 +200,6 @@ package enum Remote {
                 call.finish(.success(TreeSize(bytes: bytes, files: files,
                                               partialGeneration: generation == 0 ? nil : generation)))
             }
-        }
-    }
-
-    package static func measure(_ tree: SystemTree, daily: Bool = false,
-                                completion: @escaping (Result<TreeSize, RestrictedFailure>) -> Void) throws {
-        let service = daily ? ServiceID.dailyHelper : ServiceID.helper
-        let connection = NSXPCConnection(machServiceName: service, options: .privileged)
-        connection.setCodeSigningRequirement(try Peers.requirement(for: service))
-        connection.remoteObjectInterface = NSXPCInterface(with: RestrictedAPI.self)
-        let call = Pending<TreeSize>(connection, timeout: 30) {
-            completion($0.mapError { $0 as? RestrictedFailure ?? .unavailable })
-        }
-        connection.resume()
-        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
-            call.finish(.failure(ServiceFailure.disconnected))
-        }) as? RestrictedAPI else { call.finish(.failure(ServiceFailure.disconnected)); return }
-        proxy.measureStatus(tree.rawValue, version: ServiceID.version) { bytes, files, status in
-            guard status == 0, bytes >= 0, files >= 0 else {
-                call.finish(.failure(RestrictedFailure(rawValue: status) ?? .unavailable))
-                return
-            }
-            call.finish(.success(TreeSize(bytes: bytes, files: files)))
         }
     }
 }

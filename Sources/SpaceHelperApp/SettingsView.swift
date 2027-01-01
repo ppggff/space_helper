@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import SpaceHelperCore
+import SpaceHelperEngine
 import SpaceHelperProtocol
 import ServiceManagement
 
@@ -32,7 +33,13 @@ struct SettingsView: View {
     @State private var targetID: UUID?
     @State private var errorMessage: String.LocalizationValue?
     @State private var selectedExclusion: String?
-    @State private var locationToRemove: MonitorLocation?
+    /// A path that waits for a confirmation.
+    @State private var exclusionChange: (location: MonitorLocation, path: String, isAdded: Bool)?
+    @State private var locationToRemove: LocationRemoval?
+    @State private var locationToDisable: (location: MonitorLocation, users: [MonitorLocation])?
+    @State private var locationToCalibrate: MonitorLocation?
+    @State private var diskExclusion: DiskExclusion?
+    @State private var diskToRemove: IncludedDisk?
     @State private var historyToClear: MonitorLocation?
     @State private var confirmsDiagnosticClear = false
     @State private var clearingDiagnostics = false
@@ -110,36 +117,81 @@ struct SettingsView: View {
             selectedExclusion = nil
             errorMessage = nil
         }
-        .confirmationDialog(language.text("移除这个监控位置及其本地索引？"), isPresented: Binding(
+        .confirmationDialog(locationToRemove?.title(in: language) ?? "", isPresented: Binding(
             get: { locationToRemove != nil },
             set: { if !$0 { locationToRemove = nil } }
-        ), presenting: locationToRemove) { location in
-            Button(language.text("移除"), role: .destructive) {
-                do {
-                    try catalog.removeLocation(location.id)
-                } catch {
-                    errorMessage = InterfaceLanguage.message(for: error)
+        ), titleVisibility: .visible, presenting: locationToRemove) { removal in
+            Button(removal.button(in: language), role: removal.standard.deletesData ? .destructive : nil) {
+                remove(removal, keepsData: true)
+            }
+            if removal.stopping != nil {
+                Button(language.text("移除并停止监控"), role: .destructive) {
+                    remove(removal, keepsData: false)
                 }
             }
+        } message: { removal in
+            Text(verbatim: removal.message(in: language))
+        }
+        .confirmationDialog(language.text("其他位置还在使用这份数据"), isPresented: Binding(
+            get: { locationToDisable != nil },
+            set: { if !$0 { locationToDisable = nil } }
+        ), presenting: locationToDisable) { change in
+            Button(language.text("停用位置，继续监控")) { catalog.setLocationEnabled(false, id: change.location.id) }
+            Button(language.text("停用并停止监控"), role: .destructive) {
+                catalog.setLocationEnabled(false, id: change.location.id, keepsData: false)
+            }
+        } message: { change in
+            Text(usersMessage(change.users))
+        }
+        .confirmationDialog(language.text("完整校准这份数据？"), isPresented: Binding(
+            get: { locationToCalibrate != nil },
+            set: { if !$0 { locationToCalibrate = nil } }
+        ), presenting: locationToCalibrate) { location in
+            Button(language.text("完整校准")) { catalog.model(for: location.id)?.calibrate() }
         } message: { location in
-            Text(location.displayName(in: language))
+            Text(sharingMessage(location))
+        }
+        .diskExclusionDialog($diskExclusion, language: language) { change in
+            errorMessage = nil
+            do { try catalog.excludeDisks(change) }
+            catch { errorMessage = InterfaceLanguage.message(for: error) }
+        }
+        .confirmationDialog(language.text("移除这块磁盘的索引和变化历史？"), isPresented: Binding(
+            get: { diskToRemove != nil },
+            set: { if !$0 { diskToRemove = nil } }
+        ), presenting: diskToRemove) { disk in
+            Button(language.text("移除数据"), role: .destructive) { catalog.removeData(of: disk) }
+        } message: { disk in
+            let name = language.text("「\(disk.path)」")
+            Text(language.text("将永久删除\(name)的本地索引和变化历史。") + "\n\n" + language.text("磁盘上的文件不受影响。"))
+        }
+        .confirmationDialog(language.text("更改跳过路径？"), isPresented: Binding(
+            get: { exclusionChange != nil },
+            set: { if !$0 { exclusionChange = nil } }
+        ), presenting: exclusionChange) { change in
+            Button(language.text("更改跳过路径")) {
+                catalog.setExcludedPaths(skippedPaths(after: change), id: change.location.id)
+                selectedExclusion = nil
+            }
+        } message: { change in
+            Text(verbatim: skippedPathMessage(change))
         }
         .confirmationDialog(language.text("清空这个位置的全部变化历史？"), isPresented: Binding(
             get: { historyToClear != nil },
             set: { if !$0 { historyToClear = nil } }
         ), presenting: historyToClear) { location in
             Button(language.text("清空历史"), role: .destructive) {
-                catalog.model(for: location.id)?.clearChangeHistory()
+                catalog.clearHistory(of: location)
             }
         } message: { location in
-            Text(locationLabel(location))
+            Text(sharingMessage(location))
         }
         .confirmationDialog(language.text("清理所有本地诊断记录？"), isPresented: $confirmsDiagnosticClear) {
             Button(language.text("清理诊断记录"), role: .destructive, action: clearDiagnostics)
         }
         .sheet(item: $probeLocation) { location in
             if let model = catalog.model(for: location.id) {
-                AllocationProbeList(location: location, model: model, probes: catalog.allocationProbes).scaleAppSheet()
+                AllocationProbeList(location: location, ownerID: catalog.dataOwner(of: location)?.id ?? location.id, model: model, probes: catalog.allocationProbes).scaleAppSheet()
             }
         }
     }
@@ -405,7 +457,7 @@ struct SettingsView: View {
 
     @ViewBuilder private var diskAccessActions: some View {
         Button(language.text("打开完全磁盘访问设置"), action: DiskAccessSettings.openFullDiskAccess)
-        Button(language.text("重新验证完全磁盘访问")) { _ = catalog.verifyDiskAccess() }
+        Button(language.text("重新验证完全磁盘访问")) { Task { await catalog.verifyDiskAccess() } }
     }
 
     private var locationsPage: some View {
@@ -428,6 +480,7 @@ struct SettingsView: View {
                 .padding(.bottom, zoom.points(12))
                 if let location, let model = catalog.model(for: location.id) {
                     settingsScroll(leading: 0) {
+                        ScopeConfirmationNotice(catalog: catalog, language: language)
                         locationDetails(for: location, model: model)
                         if let errorMessage {
                             Text(language.text(errorMessage)).font(zoom.formDetail).foregroundStyle(.red)
@@ -484,9 +537,17 @@ struct SettingsView: View {
             } else {
                 Text(language.text(model.statusMessage)).font(zoom.formDetail).foregroundStyle(.secondary)
             }
-            LocationSettingsActions(location: location, catalog: catalog) { locationToRemove = location }
+            LocalDatasetSize(snapshot: catalog.snapshotURL(for: location.storageID), shared: !location.ownsData)
+            LocationSettingsActions(location: location, setEnabled: { enabled in
+                let users = enabled ? [] : catalog.locations(usingDataOf: location)
+                if users.isEmpty { catalog.setLocationEnabled(enabled, id: location.id) } else { locationToDisable = (location, users) }
+            }) {
+                locationToRemove = catalog.removal(of: location)
+            }
             Divider()
             exclusionsSettings(for: location)
+            Divider()
+            includedDisksSettings(for: location)
             Divider()
             calibrationSettings(for: location, model: model)
         }
@@ -527,19 +588,43 @@ struct SettingsView: View {
     }
 
     private func locationLabel(_ location: MonitorLocation) -> String {
-        if location.kind == .startupVolume { return location.displayName(in: language) }
         if let name = location.name { return "\(name) · \(location.path)" }
         return location.path
     }
 
+    private func labels(_ locations: [MonitorLocation]) -> String { locations.map(locationLabel).joined(separator: "\n") }
+
+    /// What an action on the whole data applies to.
+    private func sharingMessage(_ location: MonitorLocation) -> String {
+        let sharing = catalog.locations(sharingDataWith: location)
+        let whole = catalog.dataOwner(of: location)?.path ?? location.dataPath
+        guard sharing.count > 1 || whole != location.path else { return locationLabel(location) }
+        return language.text("这份数据覆盖 \(whole)，以下位置共用它：") + "\n" + labels(sharing)
+    }
+
+    private func usersMessage(_ users: [MonitorLocation]) -> String {
+        let folders = Set(users.map(\.dataPath)).sorted().joined(separator: language.text("、"))
+        return language.text("以下位置在使用 \(folders) 的数据：") + "\n" + labels(users) + "\n\n"
+            + language.text("继续监控：保留全部数据，仍监控整个 \(folders)。停止监控：这些位置改用其他数据，没有时从现在起重新扫描和记录。")
+    }
+
+    private func remove(_ removal: LocationRemoval, keepsData: Bool) {
+        do {
+            try catalog.removeLocation(removal, keepsData: keepsData)
+        } catch {
+            errorMessage = InterfaceLanguage.message(for: error)
+        }
+    }
+
     private func exclusionsSettings(for location: MonitorLocation) -> some View {
-        VStack(alignment: .leading, spacing: zoom.points(8)) {
+        let paths = catalog.skippedPaths(of: location)
+        return VStack(alignment: .leading, spacing: zoom.points(8)) {
             Text(language.text("跳过路径")).font(zoom.formDetail.weight(.semibold))
-            if location.excludedPaths.isEmpty {
+            if paths.isEmpty {
                 Text(language.text("没有自定义跳过路径"))
                     .foregroundStyle(.secondary)
             } else {
-                List(location.excludedPaths, id: \.self, selection: $selectedExclusion) { path in
+                List(paths, id: \.self, selection: $selectedExclusion) { path in
                     Text(path).lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
@@ -551,16 +636,69 @@ struct SettingsView: View {
                 Button(language.text("添加跳过路径")) { addExclusion(to: location) }
                 Button(language.text("移除跳过路径")) {
                     guard let selectedExclusion else { return }
-                    catalog.setExcludedPaths(
-                        location.excludedPaths.filter { $0 != selectedExclusion },
-                        id: location.id
-                    )
-                    self.selectedExclusion = nil
+                    exclusionChange = (location, selectedExclusion, false)
                 }
-                .disabled(!location.excludedPaths.contains { $0 == selectedExclusion })
+                .disabled(!paths.contains { $0 == selectedExclusion })
             }
             Text(language.text("路径会连同整个子树跳过。修改规则时，正在运行的位置会自动重启索引。"))
                 .font(zoom.formDetail)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func includedDiskStatus(_ disk: IncludedDisk) -> String {
+        guard disk.state == .monitored else { return language.text(disk.stateText) }
+        guard let location = catalog.wholeDiskLocation(volumeUUID: disk.volumeUUID),
+              let model = catalog.model(for: location.id) else { return language.text("已停止") }
+        return language.text(model.statusMessage)
+    }
+
+    private func changeMonitoring(_ enabled: Bool, of disk: IncludedDisk, in location: MonitorLocation) {
+        errorMessage = nil
+        if !enabled {
+            var options = LocationDiskOptions(location)
+            options.set(false, for: disk.volumeUUID)
+            if let change = catalog.diskExclusion(for: location, options: options) {
+                diskExclusion = change
+            } else {
+                errorMessage = MonitorLocationError.diskExclusionChanged.message
+            }
+            return
+        }
+        do { try catalog.setIncludesDisk(true, volumeUUID: disk.volumeUUID, id: location.id) }
+        catch { errorMessage = InterfaceLanguage.message(for: error) }
+    }
+
+    private func includedDisksSettings(for location: MonitorLocation) -> some View {
+        VStack(alignment: .leading, spacing: zoom.points(8)) {
+            Text(language.text("其他磁盘")).font(zoom.formDetail.weight(.semibold))
+            ForEach(catalog.includedDisks(of: location)) { disk in
+                HStack(spacing: zoom.points(8)) {
+                    VStack(alignment: .leading, spacing: zoom.points(2)) {
+                        Text(disk.name).lineLimit(1).truncationMode(.middle)
+                        Text(includedDiskStatus(disk)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if let snapshot = catalog.localSnapshot(of: disk) {
+                            LocalDatasetSize(snapshot: snapshot, shared: false)
+                        }
+                    }
+                    .help(disk.path)
+                    Spacer(minLength: 0)
+                    if catalog.canRemoveData(of: disk) {
+                        Button(language.text("移除数据")) { diskToRemove = disk }.fixedSize()
+                    }
+                    if disk.canBeSwitched {
+                        Toggle(language.text("监控 \(disk.name)"), isOn: Binding(
+                            get: { disk.exception == nil },
+                            set: { changeMonitoring($0, of: disk, in: location) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                    }
+                }
+            }
+            Text(language.text("新接入的磁盘默认只记容量。打开对应开关后才监控文件。关闭开关不影响独立监控位置。"))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -930,8 +1068,8 @@ struct SettingsView: View {
                     .pathContextMenu(model.currentDirectoryPath, detail: .folder(model))
             }
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: zoom.points(8)) { calibrationActions(for: model) }
-                VStack(alignment: .leading, spacing: zoom.points(6)) { calibrationActions(for: model) }
+                HStack(spacing: zoom.points(8)) { calibrationActions(for: location, model: model) }
+                VStack(alignment: .leading, spacing: zoom.points(6)) { calibrationActions(for: location, model: model) }
             }
             if model.isCalibrating {
                 Text(language.text(model.statusMessage)).font(zoom.formDetail).foregroundStyle(.secondary)
@@ -947,11 +1085,13 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private func calibrationActions(for model: IndexViewModel) -> some View {
+    @ViewBuilder private func calibrationActions(for location: MonitorLocation, model: IndexViewModel) -> some View {
         Button(language.text("重新核对当前目录"), action: model.calibrateCurrentDirectory)
-            .disabled(!model.canCalibrate)
+            .disabled(!model.directorySource.canCalibrate)
             .help(language.text("重新核对：\(model.currentDirectoryPath)"))
-        Button(language.text("完整校准"), action: model.calibrate)
+        Button(language.text("完整校准")) {
+            if !location.ownsData || catalog.locations(sharingDataWith: location).count > 1 { locationToCalibrate = location } else { model.calibrate() }
+        }
             .disabled(!model.canCalibrate)
     }
 
@@ -1003,6 +1143,27 @@ struct SettingsView: View {
         .controlSize(zoom.smallControl)
     }
 
+    /// The disk can be mounted elsewhere while the dialog is open.
+    private func skippedPaths(after change: (location: MonitorLocation, path: String, isAdded: Bool)) -> [String] {
+        let location = catalog.locations.first { $0.id == change.location.id } ?? change.location
+        return catalog.skippedPaths(of: location).filter { $0 != change.path } + (change.isAdded ? [change.path] : [])
+    }
+
+    private func skippedPathMessage(_ change: (location: MonitorLocation, path: String, isAdded: Bool)) -> String {
+        let paths = skippedPaths(after: change)
+        let cleared = catalog.locationsCleared(byExcluding: paths, of: change.location)
+        let separated = catalog.locationsSeparated(byExcluding: paths, of: change.location)
+        var parts = [language.text("确认是同一磁盘和事件日志后，原有历史会保留。新规则从本次变更起生效，跨越变更的统计可能不完整。无法确认身份时将重新开始记录。涉及以下位置：") + "\n" + labels(cleared)]
+        if !separated.isEmpty {
+            parts.append(language.text("以下位置不能再共用这份数据，会改用其他数据或重新扫描：") + "\n" + labels(separated))
+        }
+        if let notice = DiskExclusion.skippedPathNotice(change.path, adding: change.isAdded,
+                                                        disks: catalog.includedDisks(of: change.location), in: language) {
+            parts.append(notice)
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
     private func addExclusion(to location: MonitorLocation) {
         let panel = directoryPanel(prompt: language.text("添加跳过路径"), allowsFiles: true)
         panel.directoryURL = URL(fileURLWithPath: location.path)
@@ -1012,7 +1173,8 @@ struct SettingsView: View {
             return
         }
         guard let current = catalog.locations.first(where: { $0.id == location.id }) else { return }
-        catalog.setExcludedPaths(current.excludedPaths + [url.path], id: current.id)
+        guard !catalog.skippedPaths(of: current).contains(PathRules.normalize(url.path)) else { return }
+        exclusionChange = (current, PathRules.normalize(url.path), true)
     }
 
     private func directoryPanel(prompt: String, allowsFiles: Bool) -> NSOpenPanel {
@@ -1066,14 +1228,14 @@ private struct LocationSettingsActions: View {
     @Environment(\.interfaceScale) private var zoom
     @Environment(\.interfaceLanguage) private var language
     let location: MonitorLocation
-    let catalog: MonitoringCatalog
+    let setEnabled: (Bool) -> Void
     let remove: () -> Void
 
     var body: some View {
         HStack(spacing: zoom.points(8)) {
             Toggle(language.text("启用"), isOn: Binding(
                 get: { location.isEnabled },
-                set: { catalog.setLocationEnabled($0, id: location.id) }
+                set: setEnabled
             ))
             .toggleStyle(.switch)
             .font(zoom.formDetail)
@@ -1081,6 +1243,34 @@ private struct LocationSettingsActions: View {
             Spacer(minLength: zoom.points(8))
             Button(language.text("移除位置"), role: .destructive, action: remove)
                 .accessibilityLabel(language.text("移除 \(location.displayName(in: language))"))
+        }
+    }
+}
+
+/// On-demand only. Do not enumerate a monitored directory to show the size
+/// of the checkpoint, even when the corresponding drive is offline.
+private struct LocalDatasetSize: View {
+    @Environment(\.interfaceLanguage) private var language
+    @Environment(\.interfaceScale) private var zoom
+    let snapshot: URL
+    let shared: Bool
+    @State private var size: Int64?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let size, size > 0 {
+                Text(language.text(shared ? "共用索引和历史" : "本地索引和历史") + " · " + language.bytes(size))
+                    .font(zoom.formDetail).foregroundStyle(.secondary)
+                    .help(language.text("本地数据文件的大小，不含容量历史和诊断日志。共用同一索引的位置只保存一份。"))
+            }
+        }
+        .task(id: snapshot) {
+            size = nil
+            let work = Task.detached(priority: .utility) { [snapshot] in
+                try? MonitoringFiles(snapshot: snapshot).storedBytes()
+            }
+            let bytes = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            if !Task.isCancelled { size = bytes }
         }
     }
 }

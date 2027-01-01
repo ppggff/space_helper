@@ -17,6 +17,12 @@ enum DiskAccessStatus: Equatable, Sendable {
     }
 }
 
+struct DiskAccessReading: Sendable {
+    var status: DiskAccessStatus
+    /// The error for each probed file that could not be opened, by file name.
+    var errors: [String: Int32] = [:]
+}
+
 enum DiskAccessSettings {
     static func openFullDiskAccess() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") else { return }
@@ -31,22 +37,53 @@ enum DiskAccessSettings {
         "~/Library/Messages/chat.db",
     ]
 
-    static func probe() -> DiskAccessStatus {
-        probe(paths: probePaths, check: openProtectedFile)
-    }
+    static func probe() -> DiskAccessStatus { read().status }
 
-    static func probe(paths: [String], check: (String) -> Int32) -> DiskAccessStatus {
+    static func read() -> DiskAccessReading { read(paths: probePaths, check: openProtectedFile) }
+
+    static func read(paths: [String], check: (String) -> Int32) -> DiskAccessReading {
+        var reading = DiskAccessReading(status: .inconclusive)
         var readable = false
         var indeterminate = false
         for path in paths {
-            switch check((path as NSString).expandingTildeInPath) {
+            let error = check((path as NSString).expandingTildeInPath)
+            if error != 0 { reading.errors[(path as NSString).lastPathComponent] = error }
+            switch error {
             case 0: readable = true
             case ENOENT: continue
-            case EPERM, EACCES: return .denied
+            case EPERM, EACCES:
+                reading.status = .denied
+                return reading
             default: indeterminate = true
             }
         }
-        return readable && !indeterminate ? .granted : .inconclusive
+        if readable && !indeterminate { reading.status = .granted }
+        return reading
+    }
+
+    /// Opening the protected files can take seconds under load, and may fail
+    /// although the permission still holds. A failure is therefore checked
+    /// again, and counts as denied only when every attempt is denied. An
+    /// unclear result leaves access that was granted as it is.
+    /// Returns nil if the check was cancelled before it had an answer.
+    @MainActor
+    static func verify(granted: Bool, attempts: Int = 3, delay: Duration, cancelled: () -> Bool,
+                       probe: @escaping @Sendable () -> DiskAccessReading,
+                       report: (DiskAccessReading, _ attempt: Int, _ seconds: TimeInterval) -> Void = { _, _, _ in })
+        async -> DiskAccessStatus? {
+        var status = DiskAccessStatus.denied
+        for attempt in 1...attempts {
+            if attempt > 1 { try? await Task.sleep(for: delay) }
+            if cancelled() { return nil }
+            let (reading, seconds) = await Task.detached(priority: .userInitiated) {
+                let started = ProcessInfo.processInfo.systemUptime
+                return (probe(), ProcessInfo.processInfo.systemUptime - started)
+            }.value
+            report(reading, attempt, seconds)
+            if reading.status == .granted || granted && reading.status == .inconclusive { return .granted }
+            if reading.status == .inconclusive { status = .inconclusive }
+        }
+        return status
     }
 
     static func openProtectedFile(_ path: String) -> Int32 {

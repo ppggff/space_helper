@@ -24,6 +24,19 @@ public final class IndexSnapshot {
     }
 }
 
+/// A complete index and the checkpoints written after it, not replayed yet.
+package struct OpenedSnapshot {
+    package let store: IndexStore
+    fileprivate let base: MappedBinaryBase
+    /// nil without a log that belongs to this base.
+    fileprivate let log: Result<SnapshotDeltaLog?, Error>
+
+    package var fsEventsUUID: String? { base.fsEventsUUID }
+    package var excludedPaths: Set<String> {
+        ((try? log.get())?.last.coverage ?? store.coverage).excludedPaths
+    }
+}
+
 public enum SnapshotError: Error, LocalizedError {
     case invalidRoot(expected: String, actual: String)
     case unsupportedVersion(UInt32)
@@ -44,7 +57,9 @@ struct SnapshotWriteResult {
 }
 
 public struct SnapshotStore {
-    public init() {}
+    let space: CheckpointSpace
+    public init() { space = .system }
+    init(space: CheckpointSpace) { self.space = space }
 
     public func makeSnapshot(from store: IndexStore, fsEventsUUID: String?) -> IndexSnapshot {
         IndexSnapshot(store: store, savedAt: Date(), fsEventsUUID: fsEventsUUID)
@@ -59,13 +74,50 @@ public struct SnapshotStore {
         snapshot.store.installSavedBase(IndexStore(mappedBase: result.base))
     }
 
-    func write(_ snapshot: IndexSnapshot, to url: URL, background: Bool = false) throws -> SnapshotWriteResult {
+    /// The same disk can be mounted under another device number or at another
+    /// path later. Writes the index again with the current ones, as its records
+    /// would otherwise differ from everything that is read from the disk. The
+    /// file is replaced when it is complete. Returns nil if both are the same.
+    package func relocating(_ opened: OpenedSnapshot, to root: String, at url: URL,
+                            diagnostics: DiagnosticsRecorder? = nil) throws -> OpenedSnapshot? {
+        let previous = opened.store.rootPath
+        guard let saved = opened.store.record(at: previous), let current = try DirectoryScanner().metadata(at: root) else { return nil }
+        let devices = saved.identity.deviceID == current.identity.deviceID ? nil : DeviceRenumbering(
+            saved: saved.identity.deviceID, current: current.identity.deviceID,
+            savedPhysical: saved.physicalDeviceID, currentPhysical: current.physicalDeviceID)
+        guard devices != nil || previous != root else { return nil }
+        let started = ProcessInfo.processInfo.systemUptime
+        _ = try write(restore(opened, diagnostics: diagnostics), to: url, changes: SnapshotRelocation(
+            devices: devices, move: PathMove(from: previous, to: root)))
+        diagnostics?.recordStage("snapshot_relocate", since: started)
+        return try open(url, expectedRoot: root, diagnostics: diagnostics)
+    }
+
+    /// Reads an index that was saved under another path. The file stays as it is.
+    package func load(from url: URL, movedTo root: String, diagnostics: DiagnosticsRecorder? = nil) throws -> IndexSnapshot {
+        let opened = try open(url, diagnostics: diagnostics)
+        let previous = opened.store.rootPath
+        let saved = restore(opened, diagnostics: diagnostics)
+        guard previous != root else { return saved }
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        try space.checkReplacement(url)
+        // The index stays mapped without the name.
+        defer { _ = unlink(temporary.path) }
+        try writeBinary(saved, to: temporary, changes: SnapshotRelocation(devices: nil, move: PathMove(from: previous, to: root)))
+        let moved = try load(from: temporary, expectedRoot: root)
+        return IndexSnapshot(store: moved.store, savedAt: saved.savedAt, fsEventsUUID: saved.fsEventsUUID,
+                             checkpointID: saved.checkpointID, baseCheckpointID: saved.baseCheckpointID)
+    }
+
+    func write(_ snapshot: IndexSnapshot, to url: URL, background: Bool = false,
+               changes: SnapshotRelocation? = nil) throws -> SnapshotWriteResult {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try space.checkReplacement(url)
         let temporary = directory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         do {
             let writeStarted = Date()
-            let previous = try writeBinary(snapshot, to: temporary)
+            let previous = try writeBinary(snapshot, to: temporary, changes: changes)
             let mapStarted = Date()
             let base = try MappedBinaryBase(url: temporary, reusingValidationFrom: previous, background: background)
             let mapMilliseconds = Date().timeIntervalSince(mapStarted) * 1000
@@ -85,7 +137,7 @@ public struct SnapshotStore {
                 mapMilliseconds: mapMilliseconds
             )
         } catch {
-            try? FileManager.default.removeItem(at: temporary)
+            _ = unlink(temporary.path)
             throw error
         }
     }
@@ -93,6 +145,13 @@ public struct SnapshotStore {
     public static func deltaURL(for url: URL) -> URL { url.appendingPathExtension("delta") }
 
     public func load(from url: URL, expectedRoot: String? = nil, diagnostics: DiagnosticsRecorder? = nil) throws -> IndexSnapshot {
+        let opened = try open(url, expectedRoot: expectedRoot, diagnostics: diagnostics)
+        return restore(opened, diagnostics: diagnostics)
+    }
+
+    /// Reads the last complete index. Replaying the later checkpoints can take
+    /// much longer, so the index can be shown before `restore`.
+    package func open(_ url: URL, expectedRoot: String? = nil, diagnostics: DiagnosticsRecorder? = nil) throws -> OpenedSnapshot {
         let started = ProcessInfo.processInfo.systemUptime
         let base: MappedBinaryBase
         do {
@@ -113,15 +172,26 @@ public struct SnapshotStore {
         let deriveStarted = ProcessInfo.processInfo.systemUptime
         let store = IndexStore(mappedBase: base)
         diagnostics?.recordStage("snapshot_derived_indexes", since: deriveStarted)
-        let deltaStarted = ProcessInfo.processInfo.systemUptime
-        defer { diagnostics?.recordStage("snapshot_delta_restore", since: deltaStarted) }
-        var checkpoint: SnapshotDelta?
+        let log = Result { try SnapshotDeltaLog.read(beside: url) }.map { $0?.baseHeader == base.header ? $0 : nil }
+        return OpenedSnapshot(store: store, base: base, log: log)
+    }
+
+    /// Reads of an index that is already shown are admitted through `queue`.
+    func restore(_ opened: OpenedSnapshot, diagnostics: DiagnosticsRecorder? = nil, on queue: IndexQueue? = nil) -> IndexSnapshot {
+        let store = opened.store, base = opened.base
+        let started = ProcessInfo.processInfo.systemUptime
+        defer { diagnostics?.recordStage("snapshot_delta_restore", since: started) }
         do {
-            checkpoint = try SnapshotDelta.read(beside: url)
-            if let delta = checkpoint, delta.baseHeader == base.header {
-                try store.restore(delta)
-                return IndexSnapshot(store: store, savedAt: delta.savedAt, fsEventsUUID: base.fsEventsUUID,
-                                     checkpointID: delta.checkpointID, baseCheckpointID: base.checkpointID)
+            if let log = try opened.log.get() {
+                try store.restore(log, on: queue)
+                if log.discardedBytes > 0, let diagnostics {
+                    var event = DiagnosticsEvent(category: "snapshot_delta_tail_discarded")
+                    event.eventID = log.last.eventID
+                    event.details = ["bytes": String(log.discardedBytes), "frames": String(log.frameCount)]
+                    diagnostics.record(event, preserve: true)
+                }
+                return IndexSnapshot(store: store, savedAt: log.last.savedAt, fsEventsUUID: base.fsEventsUUID,
+                                     checkpointID: log.last.checkpointID, baseCheckpointID: base.checkpointID)
             }
         } catch {
             if let diagnostics {
@@ -129,19 +199,17 @@ public struct SnapshotStore {
                 event.eventID = base.lastEventID
                 event.records = base.recordCount
                 event.details["fallback"] = "baseAndRescan"
-                if let checkpoint {
-                    event.details["deltaEventID"] = String(checkpoint.eventID)
-                    event.details["mutationCount"] = String(checkpoint.mutations.count)
-                    event.details["expectedRecords"] = String(checkpoint.recordCount)
+                if let log = try? opened.log.get() {
+                    event.details["deltaEventID"] = String(log.last.eventID)
+                    var mutations = 0
+                    try? log.forEachFrame { mutations += $0.mutations.count }
+                    event.details["mutationCount"] = String(mutations)
+                    event.details["expectedRecords"] = String(log.last.recordCount)
                     event.details["replayedRecords"] = String(store.recordCount)
                 }
                 diagnostics.record(event)
             }
-            // Replay may have applied a prefix. Reopen the validated base in
-            // memory and force reconciliation before trusting any new cursor.
-            let previous = IndexStore(mappedBase: base)
-            previous.requireRecoveryAfterInvalidDelta()
-            return IndexSnapshot(store: previous, savedAt: base.savedAt, fsEventsUUID: base.fsEventsUUID, checkpointID: base.checkpointID)
+            store.discardInvalidDelta(returningTo: base)
         }
         return IndexSnapshot(store: store, savedAt: base.savedAt, fsEventsUUID: base.fsEventsUUID, checkpointID: base.checkpointID)
     }
@@ -179,6 +247,18 @@ public struct SnapshotStore {
     }
 }
 
+struct DeviceRenumbering {
+    let saved: Int32
+    let current: Int32
+    let savedPhysical: UInt64
+    let currentPhysical: UInt64
+}
+
+struct SnapshotRelocation {
+    let devices: DeviceRenumbering?
+    let move: PathMove
+}
+
 private final class BinaryOutput {
     private let descriptor: Int32
     private let encoder = SnapshotBlockEncoder()
@@ -190,7 +270,7 @@ private final class BinaryOutput {
 
     init(url: URL, previous: MappedBinaryBase?) throws {
         self.previous = previous
-        descriptor = open(url.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        descriptor = open(url.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_EXLOCK | O_NONBLOCK, 0o600)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         buffer.reserveCapacity(SnapshotBlock.byteLimit)
     }
@@ -272,7 +352,19 @@ private final class BinaryOutput {
         }
     }
 
+    private var nextSpaceCheck = 8 * 1024 * 1024
+
     private func writeToDescriptor(_ bytes: UnsafeRawBufferPointer) throws {
+        // The first snapshot can be much larger than expected. Stop a
+        // growing staging file before it consumes the remaining headroom.
+        if offset >= nextSpaceCheck {
+            var fs = statfs()
+            if fstatfs(descriptor, &fs) == 0, fs.f_bsize > 0,
+               fs.f_bavail <= UInt64(CheckpointSpace.reserve) / UInt64(fs.f_bsize) {
+                throw POSIXError(.ENOSPC)
+            }
+            nextSpaceCheck = offset + 8 * 1024 * 1024
+        }
         try writeAll(bytes) { address, count, _ in Darwin.write(descriptor, address, count) }
         offset += bytes.count
     }
@@ -421,21 +513,22 @@ private struct SnapshotLiveRows: Sequence {
 }
 
 @discardableResult
-func writeBinary(_ snapshot: IndexSnapshot, to url: URL) throws -> MappedBinaryBase? {
+func writeBinary(_ snapshot: IndexSnapshot, to url: URL, changes: SnapshotRelocation? = nil) throws -> MappedBinaryBase? {
     let store = snapshot.store
     if store.recordCount == store.count {
-        return try writeBinary(snapshot, to: url, liveIDs: 0..<store.count, liveCount: store.count)
+        return try writeBinary(snapshot, to: url, liveIDs: 0..<store.count, liveCount: store.count, changes: changes)
     } else {
         let rows = SnapshotLiveRows(store: store)
         guard rows.count == store.recordCount else {
             throw BinaryFormatError.invalid("Snapshot live row count does not match the index")
         }
-        return try writeBinary(snapshot, to: url, liveIDs: rows, liveCount: rows.count, remap: rows)
+        return try writeBinary(snapshot, to: url, liveIDs: rows, liveCount: rows.count, remap: rows, changes: changes)
     }
 }
 
 private func writeBinary<Rows: Sequence>(
-    _ snapshot: IndexSnapshot, to url: URL, liveIDs: Rows, liveCount: Int, remap: SnapshotLiveRows? = nil
+    _ snapshot: IndexSnapshot, to url: URL, liveIDs: Rows, liveCount: Int, remap: SnapshotLiveRows? = nil,
+    changes: SnapshotRelocation?
 ) throws -> MappedBinaryBase? where Rows.Element == Int {
     let store = snapshot.store
     guard liveCount > 0, store.rootID < store.count else {
@@ -469,7 +562,8 @@ private func writeBinary<Rows: Sequence>(
     appendScalar(UInt64(liveCount), to: &header)
     appendScalar(UInt64(nameByteCount), to: &header)
     appendScalar(UInt32(mappedRootID), to: &header)
-    let rootPath = Data(store.rootPath.utf8)
+    let devices = changes?.devices, move = changes?.move
+    let rootPath = Data((move?(store.rootPath) ?? store.rootPath).utf8)
     let uuid = snapshot.fsEventsUUID.map { Data($0.utf8) } ?? Data()
     appendScalar(UInt32(rootPath.count), to: &header)
     appendScalar(store.lastEventID, to: &header)
@@ -480,7 +574,8 @@ private func writeBinary<Rows: Sequence>(
     appendScalar(UInt64(directoryCount), to: &header)
     appendScalar(Int64((store.lastCalibrationDate ?? snapshot.savedAt).timeIntervalSince1970), to: &header)
     let coverage = try JSONEncoder().encode(StoredCoverage(
-        excludedPaths: store.coverage.excludedPaths, retryPaths: store.coverage.retryPaths, generation: snapshot.checkpointID ?? UUID()
+        excludedPaths: move?.paths(store.coverage.excludedPaths) ?? store.coverage.excludedPaths,
+        retryPaths: move?.keys(store.coverage.retryPaths) ?? store.coverage.retryPaths, generation: snapshot.checkpointID ?? UUID()
     ))
     appendScalar(UInt32(coverage.count), to: &header)
     header.count = MappedBinaryBase.headerSize
@@ -493,6 +588,18 @@ private func writeBinary<Rows: Sequence>(
 
     for kind in columns {
         try output.writeColumn(kind) { emit in
+            if let devices, kind == .deviceIDs {
+                return try streamColumn(liveIDs, to: emit) { row -> Int32 in
+                    let device = store.value(.deviceIDs, UInt32(row), as: Int32.self)
+                    return device == devices.saved ? devices.current : device
+                }
+            }
+            if let devices, kind == .physicalDeviceIDs {
+                return try streamColumn(liveIDs, to: emit) { row -> UInt64 in
+                    let device = store.value(.physicalDeviceIDs, UInt32(row), as: UInt64.self)
+                    return device == devices.savedPhysical ? devices.currentPhysical : device
+                }
+            }
             if let dense, try store.withDenseSnapshotColumn(kind, layout: dense, emit) { return }
 
             func writeRows<Scalar: FixedWidthInteger>(_ value: (UInt32) -> Scalar) throws {

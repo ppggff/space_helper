@@ -38,6 +38,17 @@ def run(*args, cwd=ROOT, env=None, capture=False):
                           stdout=subprocess.PIPE if capture else None).stdout
 
 
+def run_app_tests(source, env):
+    """SwiftPM exits with 0 when a filter matches nothing or every test is skipped, so require one that ran."""
+    result = subprocess.run(["swift", "test", "-c", "release", "--filter", "SpaceHelperAppTests"], cwd=source,
+                            env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    print(result.stdout, end="")
+    result.check_returncode()
+    summaries = re.findall(r"Executed (\d+) tests?, with (?:(\d+) tests? skipped)?", result.stdout)
+    if not any(int(total) > int(skipped or 0) for total, skipped in summaries):
+        raise ValueError("No application tests ran.")
+
+
 def git(*args, cwd=ROOT):
     return run("git", *args, cwd=cwd, capture=True).strip()
 
@@ -129,6 +140,9 @@ def verify_bundle(app, version, build):
     with (app / "Contents/Info.plist").open("rb") as source:
         values = plistlib.load(source)
     verify_components(app, values)
+    resources = app / "Contents/Resources/SpaceHelper_SpaceHelperApp.bundle/Contents/Resources"
+    if not (resources / "en.lproj").is_dir():
+        raise ValueError("The application is missing its localized resources.")
     expected = {"CFBundleIdentifier": BUNDLE_ID, "CFBundleVersion": str(build),
                 "CFBundleShortVersionString": version, "SUFeedURL": FEED, "SUPublicEDKey": PUBLIC_KEY}
     if any(values.get(key) != value for key, value in expected.items()):
@@ -193,7 +207,9 @@ def prepared_artifacts(args, commit, notes):
                    SIGN_KEYCHAIN=str(Path.home() / "Library/Keychains/login.keychain-db"))
         run("bash", "Scripts/package_app.sh", cwd=source, env=env)
         verify_bundle(product / APP, args.version, args.build)
-        run(product / APP / "Contents/MacOS/space-helper-app", "--self-test")
+        # Runs after packaging so a testable rebuild cannot end up in the product.
+        run_app_tests(source, env)
+        run(sys.executable, "-B", "Scripts/test_api_smoke.py", product / APP / "Contents/MacOS/space-helper-app", cwd=source)
         ready = work / "ready"
         ready.mkdir()
         archive = ready / artifacts[0]

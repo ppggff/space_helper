@@ -19,7 +19,7 @@ struct FileColumn {
 }
 
 struct FileColumnWidths: Equatable {
-    fileprivate var values = [String: CGFloat]()
+    private(set) var values = [String: CGFloat]()
 
     func width(_ id: String, fallback: CGFloat) -> CGFloat { values[id] ?? fallback }
 
@@ -36,20 +36,6 @@ struct FileColumnWidths: Equatable {
             widths = preferred.map { 28 + ($0 - 28) * scale }
         }
         return Self(values: Dictionary(uniqueKeysWithValues: zip(columns.map(\.id), widths)))
-    }
-
-    static func verify() throws {
-        let columns = [FileColumn("allocated", 72), FileColumn("change", 68)]
-        let preferred: [String: CGFloat] = ["allocated": 140]
-        let normal = fit(columns, preferences: preferred, available: 300)
-        let narrow = fit(columns, preferences: preferred, available: 100)
-        let compact = fit(columns, preferences: preferred, available: 40)
-        guard normal.values == ["allocated": 140, "change": 68],
-              narrow.values.values.allSatisfy({ $0 >= 28 }),
-              abs(narrow.values.values.reduce(0, +) - 100) < 0.01,
-              compact.values == ["allocated": 20, "change": 20]
-        else { throw SelfTest.Failure("Invalid resizable table column layout") }
-        print("FILE_COLUMN_WIDTHS PASS (saved widths, narrow panels and minimums)")
     }
 }
 

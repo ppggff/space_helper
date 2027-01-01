@@ -15,6 +15,7 @@ struct DirectoryAnalysisView: View {
     var historicalPath: String?
     var openHistorical: ((String) -> Void)?
     @Binding var settings: AnalysisOptions
+    var counting: DiskScope?
     @State private var page: LoadedPage?
     @State private var livePage: LoadedPage?
     @State private var failedQuery: Query?
@@ -24,7 +25,7 @@ struct DirectoryAnalysisView: View {
 
     private struct Source: Equatable {
         let path: String
-        let interval: TimeInterval?
+        let interval: TimeInterval
         let snapshotID: UUID?
         let historical: Bool
     }
@@ -51,7 +52,7 @@ struct DirectoryAnalysisView: View {
         let source = Source(path: historicalPath ?? model.currentDirectoryPath, interval: model.changeInterval.seconds,
                             snapshotID: historicalID, historical: historicalPath != nil)
         let filters = DirectoryAnalysisFilters(settings: settings, threshold: threshold, direction: direction)
-        let query = Query(source: source, filters: filters, identity: model.trendIdentity)
+        let query = Query(source: source, filters: filters, identity: model.trendIdentity + (counting?.identity ?? []))
         let initial = historicalAnalysis.map {
             LoadedPage(query: Query(source: source, filters: $0.filters, identity: query.identity), value: $0.value)
         }
@@ -81,7 +82,8 @@ struct DirectoryAnalysisView: View {
                     settings.toggled.removeAll()
                     settings.pinnedDepth = nil
                     settings.limit = 600
-                }, historical: displayed.query.source.historical)
+                }, historical: displayed.query.source.historical,
+                   allocation: displayed.query.source.historical ? .byPath : model.allocationMeasure)
                     .allowsHitTesting(displayed.query.source == source && applied == filters)
             } else if failed {
                 Text(language.text(source.historical ? "暂时无法读取所选时段" : "暂时无法读取快速变化"))
@@ -108,7 +110,7 @@ struct DirectoryAnalysisView: View {
             var options = filters.options(historical: source.historical)
             while !Task.isCancelled {
                 do {
-                    let value = try await model.queries.analysisPage(directory: source.path, interval: source.interval,
+                    let value = try await (counting?.queries ?? model.queries).analysisPage(directory: source.path, interval: source.interval,
                                                              threshold: threshold, options: options, snapshotID: source.snapshotID)
                     guard !Task.isCancelled else { return }
                     if page?.query != query || page?.value != value {
@@ -122,6 +124,10 @@ struct DirectoryAnalysisView: View {
                     }
                     failedQuery = nil
                     options.reuse = false
+                } catch is IndexOpening {
+                    failedQuery = nil
+                    do { try await Task.sleep(for: IndexOpening.retryDelay) } catch { return }
+                    continue
                 } catch {
                     guard !Task.isCancelled else { return }
                     failedQuery = query
@@ -129,7 +135,7 @@ struct DirectoryAnalysisView: View {
                 if source.historical { return }
                 // A day of directory history may contain hundreds of thousands
                 // of postings. Do not rebuild it on the rapid list's cadence.
-                let delay = source.interval.map { $0 <= 60 ? 4 : ($0 <= 3600 ? 12 : 30) } ?? 20
+                let delay = source.interval <= 60 ? 4 : (source.interval <= 3600 ? 12 : 30)
                 do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             }
         }
@@ -152,6 +158,7 @@ struct AnalysisTable: View {
     let expansion: AnalysisOptions.Expansion
     let changeExpansion: (AnalysisOptions.Expansion) -> Void
     var historical = false
+    var allocation = AllocationMeasure.estimated
     @Environment(\.interfaceLanguage) private var language
     @Environment(\.interfaceScale) private var zoom
     @State private var projection: Projection?
@@ -201,9 +208,13 @@ struct AnalysisTable: View {
         return Button(title + arrow) { sort.select(field) }.buttonStyle(.plain)
     }
 
-    private func line(_ row: DirectoryAnalysis.Row, layout: FileColumnLayout) -> some View {
+    private func needsReview(_ row: DirectoryAnalysis.Row) -> Bool {
+        !historical && direction == .all && row.allocated.map { row.delta > $0 } == true
+    }
+
+    private func line(_ row: DirectoryAnalysis.Row, layout: FileColumnLayout, changeScale: UInt64) -> some View {
         let folder = row.kind == .folder
-        let review = !historical && direction == .all && row.allocated.map { row.delta > $0 } == true
+        let review = needsReview(row)
         let canOpen = folder && (historical || row.allocated != nil)
         let files = row.kind == .files
         return VStack(spacing: zoom.points(2)) {
@@ -234,12 +245,12 @@ struct AnalysisTable: View {
                     .padding(.leading, zoom.points(CGFloat(min(row.level, 6)) * 10))
                     if review {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                            .accessibilityLabel(language.text("待核对"))
+                            .accessibilityLabel(language.text("核对增长"))
                             .help(language.text("增长超过当前占用。请核对所选时段的记录是否完整，或等待索引更新。"))
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Text(row.allocated.map { historical ? language.text("约 \(language.bytes($0))") : language.bytes($0) } ?? (folder ? "—" : ""))
+                Text(allocation.bytes(row).map { historical ? language.text("约 \(language.bytes($0))") : language.bytes($0) } ?? (folder ? "—" : ""))
                     .foregroundStyle(.secondary).frame(width: zoom.points(layout.width(allocatedColumn)), alignment: .trailing)
                 Text(historical && row.kind == .unknown && row.delta == 0 ? "—" : amount(row.delta))
                     .foregroundStyle(MetricView.changeTint(row.delta))
@@ -251,21 +262,8 @@ struct AnalysisTable: View {
                 .disabled(!canOpen).accessibilityHidden(!canOpen)
                 .help(language.text("进入目录"))
             }
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 2).fill(.quaternary.opacity(0.2))
-                    if let allocated = row.allocated, let total {
-                        RoundedRectangle(cornerRadius: 2).fill(.blue.opacity(0.65))
-                            .frame(width: geometry.size.width * min(1, Double(allocated) / Double(total)))
-                        if row.delta != 0 && !review {
-                            RoundedRectangle(cornerRadius: 2).fill(MetricView.changeTint(row.delta))
-                                .frame(width: geometry.size.width * min(0.2, Double(row.delta.magnitude) / Double(max(1, allocated))))
-                                .frame(maxWidth: .infinity, alignment: .trailing)
-                        }
-                    }
-                }
-            }
-            .frame(height: zoom.points(3))
+            RowBars(share: allocation.bytes(row).flatMap { allocated in total.map { Double(allocated) / Double($0) } },
+                    delta: review ? 0 : row.delta, changeScale: changeScale)
         }
         .padding(.vertical, zoom.points(4))
         .contextMenu {
@@ -277,10 +275,11 @@ struct AnalysisTable: View {
     }
 
     var body: some View {
-        let order = AnalysisTableQuery(rows: page.rows, sort: sort, language: language)
+        let order = AnalysisTableQuery(rows: page.rows, sort: sort, language: language, allocation: allocation)
         let current = projection?.order == order ? projection : nil
         let visibleRows = current?.rows ?? page.rows
         let ids = current?.ids ?? page.rows.map(\.id)
+        let changeScale = page.rows.reduce(UInt64(0)) { needsReview($1) ? $0 : max($0, $1.delta.magnitude) }
         return VStack(spacing: zoom.points(4)) {
             HStack(spacing: zoom.points(8)) {
                 metric("增长", page.growth)
@@ -322,7 +321,7 @@ struct AnalysisTable: View {
                                 .accessibilityLabel(language.text("返回顶部"))
                             }
                             heading(.name, language.text("名称")).frame(maxWidth: .infinity, alignment: .leading)
-                            layout.heading(allocatedColumn, zoom: zoom) { heading(.allocated, language.text(historical ? "目录占用" : "当前占用")) }
+                            layout.heading(allocatedColumn, zoom: zoom) { heading(.allocated, language.text(historical ? "目录占用" : allocation.column)) }
                             layout.heading(changeColumn, zoom: zoom) {
                                 heading(.change, language.text(direction == .all ? "净变化" : direction.label))
                             }
@@ -333,7 +332,7 @@ struct AnalysisTable: View {
                         .foregroundStyle(.secondary)
                         ScrollView {
                             LazyVStack(spacing: 0) {
-                                ForEach(visibleRows) { row in line(row, layout: layout) }
+                                ForEach(visibleRows) { row in line(row, layout: layout, changeScale: changeScale) }
                                 if page.truncated {
                                     if atLimit { Text(language.text("请进入子目录继续查看")).foregroundStyle(.secondary) }
                                     else { Button(language.text("显示更多"), action: more).buttonStyle(.borderless) }
@@ -343,16 +342,16 @@ struct AnalysisTable: View {
                                                           rows: ids, proxy: proxy,
                                                           directory: directory, pending: $pending))
                         }
-                        .overlay {
-                            if page.rows.isEmpty {
-                                Text(language.text(!historical ? "没有达到门槛的变化" : page.timeline?.from == nil ?
-                                    "所选时段没有可用于统计的完整记录。" : "所选时段暂无可显示的变化"))
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
                         .id(expansion)
                     }
                 }
+            }
+        }
+        .overlay {
+            if page.rows.isEmpty {
+                Text(language.text(!historical ? "没有达到门槛的变化" : page.timeline?.from == nil ?
+                    "所选时段没有可用于统计的完整记录。" : "所选时段暂无可显示的变化"))
+                    .font(zoom.caption).foregroundStyle(.secondary)
             }
         }
         .font(zoom.caption2.monospacedDigit())

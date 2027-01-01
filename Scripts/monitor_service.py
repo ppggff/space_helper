@@ -1,4 +1,4 @@
-"""Shared launch configuration for the signed app and the isolated upgrade test."""
+"""Shared launch configuration for the signed app."""
 import hashlib
 from pathlib import Path
 import plistlib
@@ -11,7 +11,7 @@ def write_job(bundle, identifier, role):
     directory = "Contents/MacOS" if role == "indexer" else "Contents/Library/Helpers"
     executable = bundle / directory / ("space-helper-" + role)
     job = dict(Label=mach, MachServices={mach: True}, AssociatedBundleIdentifiers=[identifier], ExitTimeOut=60)
-    if role in ("monitor", "indexer"):
+    if role == "indexer":
         # A changed launch executable needs its own system job registration.
         # Keep the signed identifier, XPC address and plist filename stable.
         revision = hashlib.sha256(executable.read_bytes()).hexdigest()[:16]
@@ -27,11 +27,6 @@ def write_job(bundle, identifier, role):
     plist.parent.mkdir(parents=True, exist_ok=True)
     plist.write_bytes(plistlib.dumps(job))
     return job
-
-
-def read_agent(bundle, identifier):
-    plist = bundle / "Contents/Library/LaunchAgents" / (identifier + ".monitor.plist")
-    return plistlib.loads(plist.read_bytes())
 
 
 if __name__ == "__main__":

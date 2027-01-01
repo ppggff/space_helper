@@ -11,18 +11,21 @@ struct TrendView<Summary: View>: View {
     var presentedInspection: TimelineSelection?
     var historicalDirectory: String? = nil
     var historicalTrend: ActivityTrendHistory?
+    var counting: DiskScope?
     @ViewBuilder var summary: () -> Summary
     private var viewport: TrendViewport { inspection.viewport }
     @State private var history: ActivityTrendHistory?
+    @State private var loadedKey: [String]?
     var body: some View {
         let now = model.changeReferenceDate ?? Date()
-        let current = model.directoryTrend
+        let current = counting.map { $0.trend } ?? model.directoryTrend
         let browsing = viewport.historical != nil
         let requested = presentedInspection == nil ? nil : historicalDirectory
-        let snapshot = requested != nil ? historicalTrend : browsing ? history : nil
-        let earliest = snapshot?.earliest ?? model.trendHistoryStart(now: now) ?? now
+        let key = browsing ? model.trendIdentity + (counting?.identity ?? []) : nil
+        let snapshot = requested != nil ? historicalTrend : browsing && loadedKey == key ? history : nil
+        let earliest = snapshot?.earliest ?? model.directorySource.trendHistoryStart(now: now) ?? now
         let end = snapshot?.through ?? current?.through ?? now
-        let start = current?.from ?? max(earliest, end - (model.changeInterval.seconds ?? 3600))
+        let start = current?.from ?? max(earliest, end - model.changeInterval.seconds)
         let live = min(start, end - 1)...end
         let limits = inspection.limits(live: live, earliest: earliest)
         let window = viewport.window(live: limits, earliest: limits.lowerBound)
@@ -30,7 +33,11 @@ struct TrendView<Summary: View>: View {
         let visible = displayWindow.flatMap { range in
             snapshot?.window(range) ?? (requested == nil ? current?.preview(in: range) : nil)
         }
-        let trend = requested == nil ? visible?.trend ?? current ?? ActivityTrend.empty(in: window ?? live) : visible?.trend
+        let failed = browsing && loadedKey == key && history == nil
+        let reading = requested != nil ? visible?.trend : failed ? nil : visible?.trend ?? current
+        // Keep the shared time axis and range gesture when the directory
+        // reading is missing. The placeholder has no line or observation.
+        let trend = reading ?? (requested == nil ? ActivityTrend.empty(in: window ?? live) : nil)
         let range = visible?.scale ?? trend?.points.reduce(0.0...0.0) { range, point in
             let value = Double(point.netBytes)
             return min(range.lowerBound, value)...max(range.upperBound, value)
@@ -38,38 +45,50 @@ struct TrendView<Summary: View>: View {
         TrendChartFrame(inspection: $inspection, live: live, earliest: earliest, height: plotHeight,
                         values: range ?? 0...0, kind: .folder, initialMB: initialMB,
                         canSelect: trend != nil, summary: summary) { axis in
-            chart(trend, scale: range, axis: axis, limits: limits)
+            chart(trend, missing: reading == nil, scale: range, axis: axis, limits: limits)
                 .accessibilityIdentifier("file-activity-trend")
         }
-        .task(id: browsing) {
-            guard browsing else {
+        .task(id: key) {
+            guard let key else {
+                loadedKey = nil
                 history = nil
                 return
             }
-            let result = await model.queries.chartHistory(now: now, directory: model.currentDirectoryPath)
-            if !Task.isCancelled { history = result }
+            let result = await (counting?.queries ?? model.queries).chartHistory(now: now, directory: model.currentDirectoryPath)
+            if !Task.isCancelled { history = result; loadedKey = key }
         }
     }
 
-    @ViewBuilder private func chart(_ trend: ActivityTrend?, scale: ClosedRange<Double>?, axis: TrendAxis?, limits: ClosedRange<Date>) -> some View {
+    @ViewBuilder private func chart(_ trend: ActivityTrend?, missing: Bool, scale: ClosedRange<Double>?, axis: TrendAxis?, limits: ClosedRange<Date>) -> some View {
         if let trend, let scale {
             TrendPlotArea(domain: trend.from...trend.through, axis: axis, historical: viewport.historical != nil,
                           precise: trend.resolution == 1) { size, time in
-                plot(trend, scale: scale, axis: axis, size: size, time: time, limits: limits)
+                plot(trend, missing: missing, scale: scale, axis: axis, size: size, time: time, limits: limits)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(trend.points.last.map {
                 language.text("净变化趋势，\(trend.points.count) 条变化，\(time($0.date, in: trend))，\(language.signedBytes($0.deltaBytes))")
-            } ?? language.text(trend.gaps.isEmpty ? "此时段暂无净变化" : "区间含监控中断"))
+            } ?? language.text(emptyNote(missing ? nil : trend)))
         } else {
-            Text(language.text("此时段暂无净变化"))
+            Text(language.text(emptyNote(nil)))
                 .font(zoom.caption2)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private func plot(_ source: ActivityTrend, scale: ClosedRange<Double>, axis: TrendAxis?, size: CGSize,
+    private func emptyNote(_ trend: ActivityTrend?) -> String.LocalizationValue {
+        if model.directorySource.isRestoringHistory || (viewport.historical != nil && historicalDirectory == nil && loadedKey == nil) {
+            return "正在载入历史"
+        }
+        if presentedInspection == nil && viewport.historical == nil && !model.intervalAvailable {
+            return "变化数据未就绪"
+        }
+        guard let trend else { return "暂时无法读取" }
+        return trend.gaps.isEmpty ? "此时段暂无净变化" : "区间含监控中断"
+    }
+
+    private func plot(_ source: ActivityTrend, missing: Bool, scale: ClosedRange<Double>, axis: TrendAxis?, size: CGSize,
                       time: TrendTimeScale, limits: ClosedRange<Date>) -> some View {
         let trend = source.sampled(width: size.width)
         let inset = time.inset
@@ -110,7 +129,20 @@ struct TrendView<Summary: View>: View {
                 }
                 .stroke(.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
-            Canvas { context, _ in
+            Canvas { context, canvas in
+                guard !missing else { return }
+                let zero = y(0)
+                var area = Path()
+                area.addLines(stepCurve())
+                area.addLine(to: CGPoint(x: inset + plotWidth, y: zero))
+                area.closeSubpath()
+                for sign in [Int64(-1), 1] {
+                    context.drawLayer { layer in
+                        layer.clip(to: Path(CGRect(x: 0, y: sign > 0 ? min(0, zero) : zero, width: canvas.width,
+                                                   height: max(0, sign > 0 ? zero : canvas.height - zero))))
+                        layer.fill(area, with: .color(MetricView.changeTint(sign).opacity(0.18)))
+                    }
+                }
                 let paths = Self.stepPaths(trend.points, from: inset, through: inset + plotWidth, x: x, y: y)
                 for sign in [Int64(0), -1, 1] {
                     guard let path = paths[sign] else { continue }
@@ -119,7 +151,7 @@ struct TrendView<Summary: View>: View {
                 }
             }
             if trend.points.isEmpty {
-                Text(language.text(trend.gaps.isEmpty ? "此时段暂无净变化" : "区间含监控中断"))
+                Text(language.text(emptyNote(missing ? nil : trend)))
                     .font(zoom.caption2)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, zoom.points(4))

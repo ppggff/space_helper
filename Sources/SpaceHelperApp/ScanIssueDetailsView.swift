@@ -45,26 +45,6 @@ enum RestrictedGuidance {
         return enabled ? .active : .enable
     }
 
-    static func verifyRouting() throws {
-        let cases: [(DiskAccessStatus, Bool, Bool, Bool, Bool, Bool, Self, MonitoringSettingsTarget?)] = [
-            (.denied, true, true, true, false, false, .diskAccess, .diskAccess),
-            (.granted, false, false, false, false, false, .background, .background),
-            (.granted, true, false, false, false, false, .relaunch, .background),
-            (.granted, true, true, true, true, false, .approval, nil),
-            (.granted, true, true, false, false, false, .enable, .restricted),
-            (.granted, true, true, true, false, true, .restore, .restricted),
-            (.granted, true, true, true, false, false, .active, .restricted)
-        ]
-        for (access, requested, connected, enabled, pending, failed, expected, destination) in cases {
-            let advice = resolve(access: access, requested: requested, connected: connected,
-                                 enabled: enabled, pending: pending, failed: failed)
-            guard advice == expected, advice.target == destination,
-                  InterfaceLanguage.english.text(advice.message) != InterfaceLanguage.simplifiedChinese.text(advice.message)
-            else { throw SelfTest.Failure("Unexpected restricted guidance for \(expected)") }
-        }
-        print("RESTRICTED_GUIDANCE PASS (settings destinations, approval and active service)")
-    }
-
     var message: String.LocalizationValue {
         switch self {
         case .diskAccess: "请先检查 Space Helper 的完全磁盘访问权限，然后重新验证。"

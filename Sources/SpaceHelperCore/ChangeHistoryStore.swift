@@ -123,10 +123,10 @@ package enum ChangeHistoryStore {
         var issue: ReadIssue?
     }
 
-    private static func open(_ url: URL) -> Opened {
+    private static func open(_ url: URL, temporaryDirectory: URL? = nil) -> Opened {
         var result = Opened(destination: url)
         func inspect(_ candidate: URL) -> Bool {
-            let parts = HistoryParts(candidate)
+            let parts = HistoryParts(candidate, temporaryDirectory: temporaryDirectory)
             switch read(candidate, parts: parts) {
             case .missing:
                 // A leftover recent file is also evidence to preserve.
@@ -216,7 +216,13 @@ package enum ChangeHistoryStore {
 
     // Only accessed on writeQueue. A new session always establishes its own base.
     package final class Writer: @unchecked Sendable {
-        package init() {}
+        private let space: CheckpointSpace
+        private let temporaryDirectory: URL?
+
+        package init(space: CheckpointSpace = .system, temporaryDirectory: URL? = FileManager.default.temporaryDirectory) {
+            self.space = space
+            self.temporaryDirectory = temporaryDirectory
+        }
         private var base: (url: URL, inode: ino_t, id: UUID, state: ActivityArchive.ClosedState, ids: Set<String>)?
         private var tail = Set<String>()
         private var route: (source: URL, destination: URL?)?
@@ -229,7 +235,7 @@ package enum ChangeHistoryStore {
 
         package func prepare(_ url: URL) -> (history: StoredChangeHistory?, issue: ReadIssue?) {
             writeQueue.sync {
-                let result = open(url)
+                let result = open(url, temporaryDirectory: temporaryDirectory)
                 route = (url, result.destination)
                 return (result.history, result.issue)
             }
@@ -271,7 +277,7 @@ package enum ChangeHistoryStore {
                     route = (source, open(source).destination)
                 }
                 guard let url = route?.destination else { throw HistoryFormatError.unsafeDirectory }
-                let parts = HistoryParts(url)
+                let parts = HistoryParts(url, space: space, temporaryDirectory: temporaryDirectory)
                 let recent = recentURL(for: url)
                 var info = stat()
                 if periodic, let base, base.url == url, archive.closedState == base.state,
@@ -295,6 +301,7 @@ package enum ChangeHistoryStore {
                 // A crash before cleanup is safe. The new base cannot match the old sidecar.
                 _ = unlink(recent.path)
                 parts.discardObsolete(keeping: parts.used)
+                if periodic { parts.releaseClosedBytes(in: archive) }
                 lastSavedOrder = archive.writeOrder
                 if requiredForIndex, !belongsToCurrentHistory(archive, expectedGeneration: expectedGeneration) {
                     throw CancellationError()
@@ -311,6 +318,10 @@ package enum ChangeHistoryStore {
             _ = unlink(recentURL(for: url).path)
             parts.discardObsolete(keeping: parts.used)
         }
+    }
+
+    package static func removeOwnedHistory(at url: URL) throws {
+        try writeQueue.sync { try Inventory(url).remove() }
     }
 
     package static func delete(at url: URL) {
@@ -349,12 +360,14 @@ package enum ChangeHistoryStore {
         } else {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         }
+        try parts.space.check(url)
         var document = history
         document.version = 2
         let encoder = JSONEncoder()
         encoder.userInfo[.activityParts] = parts
         let data = try encoder.encode(document)
         try parts.synchronizeParts()
+        try parts.space.check(url, bytes: Int64(data.count))
         try data.write(to: url, options: .atomic)
         try HistoryParts.synchronizeFile(url)
         try HistoryParts.synchronizeDirectory(parent)

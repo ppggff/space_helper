@@ -117,11 +117,24 @@ final class PersistenceTests: XCTestCase {
         }
         let scanner = DirectoryScanner()
         let store = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
-        let controller = IndexController(rootPath: temporaryDirectory.path, store: store)
+        // A 50 ms poll can miss the entire save. Hold just the first
+        // staging write after the owner has frozen its checkpoint.
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let first = OSAllocatedUnfairLock(initialState: true)
+        let space = CheckpointSpace { directory in
+            if first.withLock({ pending in defer { pending = false }; return pending }) {
+                entered.signal()
+                if release.wait(timeout: .now() + 15) == .timedOut { return 0 }
+            }
+            return nil
+        }
+        defer { release.signal() }
+        let controller = IndexController(rootPath: temporaryDirectory.path, store: store, snapshotStore: SnapshotStore(space: space))
         let snapshotURL = temporaryDirectory.deletingLastPathComponent().appendingPathComponent("concurrent-\(UUID().uuidString).shidx")
         defer { try? FileManager.default.removeItem(at: snapshotURL) }
         controller.configurePersistence(at: snapshotURL, options: PersistenceOptions(interval: 0.1))
-        XCTAssertTrue(waitUntil { controller.currentStatus().isSaving })
+        XCTAssertEqual(entered.wait(timeout: .now() + 10), .success)
+        XCTAssertTrue(controller.currentStatus().isSaving)
 
         let results = controller.withStore { $0.search("initial-1") }
         XCTAssertFalse(results.isEmpty)
@@ -138,6 +151,7 @@ final class PersistenceTests: XCTestCase {
         ])
         try FileManager.default.removeItem(at: temporaryDirectory.appendingPathComponent("initial-3.txt"))
         controller.process([FileSystemEvent(path: temporaryDirectory.appendingPathComponent("initial-3.txt").path, flags: 0x200, eventID: 1004)])
+        release.signal()
         for index in 0..<100 {
             let file = temporaryDirectory.appendingPathComponent("during-save-\(index).txt")
             try Data(repeating: 2, count: 128).write(to: file)
@@ -217,31 +231,24 @@ final class PersistenceTests: XCTestCase {
         let stopped = expectation(description: "stopped scan returned")
         DispatchQueue.global(qos: .utility).async {
             defer { stopped.fulfill() }
-            do {
-                let installed = try controller.rebuild()
-                XCTAssertFalse(installed)
-            } catch { XCTFail("Stopping calibration reported an error: \(error)") }
+            guard case .segment(let result) = controller.calibrateSegment() else { return XCTFail("The scan did not run") }
+            XCTAssertFalse(result.installed)
+            XCTAssertNil(result.error)
         }
         XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
         controller.stop()
-        XCTAssertFalse(controller.currentStatus().isRebuilding)
 
         let completed = expectation(description: "successor installed")
         DispatchQueue.global(qos: .utility).async {
             defer { completed.fulfill() }
-            do {
-                let installed = try controller.rebuild()
-                XCTAssertTrue(installed)
-            } catch { XCTFail("Second calibration failed: \(error)") }
+            XCTAssertTrue(controller.calibrateFully())
         }
         XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
         releaseFirst.signal()
         wait(for: [stopped], timeout: 5)
-        XCTAssertTrue(controller.currentStatus().isRebuilding)
         XCTAssertEqual(controller.withStore { $0.records }, original)
         releaseNext.signal()
         wait(for: [completed], timeout: 5)
-        XCTAssertFalse(controller.currentStatus().isRebuilding)
         XCTAssertEqual(store.record(at: file.path), try DirectoryScanner().metadata(at: file.path))
     }
 
@@ -267,17 +274,12 @@ final class PersistenceTests: XCTestCase {
 
         let rebuildGroup = DispatchGroup()
         rebuildGroup.enter()
-        var rebuildError: Error?
         DispatchQueue.global(qos: .utility).async {
-            do {
-                try controller.rebuild()
-            } catch {
-                rebuildError = error
-            }
+            XCTAssertTrue(controller.calibrateFully())
             rebuildGroup.leave()
         }
         XCTAssertEqual(started.wait(timeout: .now() + 10), .success)
-        XCTAssertTrue(controller.currentStatus().isRebuilding)
+        XCTAssertFalse(controller.currentStatus().isRebuilding)
         let results = controller.withStore { $0.search("initial-1") }
         XCTAssertFalse(results.isEmpty)
         XCTAssertLessThan(controller.currentStatus().lastReadQueueWaitMilliseconds, 500)
@@ -287,7 +289,6 @@ final class PersistenceTests: XCTestCase {
         controller.process([FileSystemEvent(path: added.path, flags: 0x100, eventID: 2001)])
         resume.signal()
         XCTAssertEqual(rebuildGroup.wait(timeout: .now() + 15), .success)
-        XCTAssertNil(rebuildError)
         let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
         XCTAssertEqual(store.records, fresh.records)
         XCTAssertEqual(store.totals, fresh.totals)
@@ -315,23 +316,17 @@ final class PersistenceTests: XCTestCase {
         let controller = IndexController(rootPath: temporaryDirectory.path, store: store, scanner: paused)
         let rebuildGroup = DispatchGroup()
         rebuildGroup.enter()
-        var rebuildError: Error?
         DispatchQueue.global(qos: .utility).async {
-            do {
-                try controller.rebuild(at: target.path, directoryDelay: 0.0002)
-            } catch {
-                rebuildError = error
-            }
+            XCTAssertTrue(controller.calibrateFully(at: target.path))
             rebuildGroup.leave()
         }
         XCTAssertEqual(readComplete.wait(timeout: .now() + 10), .success)
-        XCTAssertTrue(controller.currentStatus().isRebuilding)
+        XCTAssertFalse(controller.currentStatus().isRebuilding)
         let added = target.appendingPathComponent("added-during-partial-rebuild.txt")
         try Data("current".utf8).write(to: added)
         controller.process([FileSystemEvent(path: added.path, flags: 0x100, eventID: 3001)])
         resume.signal()
         XCTAssertEqual(rebuildGroup.wait(timeout: .now() + 60), .success)
-        XCTAssertNil(rebuildError)
         let fresh = IndexStore(rootPath: temporaryDirectory.path, records: try scanner.scan(root: temporaryDirectory.path).records)
         let currentRecords = store.records
         let freshRecords = fresh.records
@@ -420,5 +415,97 @@ final class PersistenceTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.05)
         }
         return condition()
+    }
+}
+
+extension PersistenceTests {
+    func testStorageClassificationAndBackoff() throws {
+        let quota = NSError(domain: NSPOSIXErrorDomain, code: Int(EDQUOT))
+        XCTAssertEqual(CheckpointIssue(NSError(domain: NSCocoaErrorDomain, code: 512,
+                                              userInfo: [NSUnderlyingErrorKey: quota])), .lowSpace)
+        XCTAssertEqual(CheckpointIssue(CocoaError(.fileWriteOutOfSpace)), .lowSpace)
+        XCTAssertEqual(CheckpointIssue(POSIXError(.EIO)), .writeFailed)
+        var retry = CheckpointRetry()
+        let now = Date()
+        for delay in [5, 10, 20, 40, 80, 160, 300, 300] {
+            retry.failed(at: now)
+            XCTAssertEqual(retry.after, now + TimeInterval(delay))
+        }
+        let space = CheckpointSpace { _ in CheckpointSpace.reserve + 1024 }
+        XCTAssertNoThrow(try space.check(temporaryDirectory, bytes: 1024))
+        XCTAssertThrowsError(try space.check(temporaryDirectory, bytes: 1025))
+        XCTAssertThrowsError(try space.check(temporaryDirectory, optional: true))
+    }
+
+    func testLowSpaceRetainsCheckpointAndRetriesWithNoFurtherEvents() throws {
+        let state = OSAllocatedUnfairLock(initialState: (low: false, refusals: 0))
+        let space = CheckpointSpace { _ in
+            state.withLock {
+                if $0.low { $0.refusals += 1; return 0 }
+                return Int64.max
+            }
+        }
+        let root = temporaryDirectory.appendingPathComponent("tree")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let file = temporaryDirectory.appendingPathComponent("copy.shidx")
+        let store = IndexStore(rootPath: root.path, records: try DirectoryScanner().scan(root: root.path).records)
+        let controller = IndexController(rootPath: root.path, store: store, snapshotStore: SnapshotStore(space: space))
+        defer { controller.stop() }
+        controller.configurePersistence(at: file, options: PersistenceOptions(interval: 0.1))
+        XCTAssertTrue(waitUntil { controller.currentStatus().completedSaveCount == 1 })
+        let original = try Data(contentsOf: file)
+        let oldCursor = controller.currentStatus().checkpointEventID
+        state.withLock { $0.low = true }
+        func change(_ number: UInt64) throws -> URL {
+            let item = root.appendingPathComponent("new-\(number)")
+            try Data("item".utf8).write(to: item)
+            controller.process([.init(path: item.path, flags: 0x100, eventID: number)])
+            return item
+        }
+        let first = try change(1)
+        XCTAssertTrue(waitUntil { controller.currentStatus().indexWriteIssue == .lowSpace })
+        let last = try change(2)
+        let status = controller.currentStatus()
+        XCTAssertTrue(status.isSavePending)
+        XCTAssertEqual(status.checkpointEventID, oldCursor)
+        XCTAssertEqual(status.completedSaveCount, 1)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertFalse(snapshotContains(first.path, at: file))
+        XCTAssertNotNil(controller.withStore { $0.record(at: last.path) })
+        Thread.sleep(forTimeInterval: 0.25)
+        XCTAssertEqual(state.withLock { $0.refusals }, 1)
+        state.withLock { $0.low = false }
+        XCTAssertTrue(waitUntil(timeout: 10) { controller.currentStatus().completedSaveCount == 2 })
+        XCTAssertNil(controller.currentStatus().indexWriteIssue)
+        XCTAssertNil(controller.currentStatus().lastError)
+        XCTAssertTrue(snapshotContains(first.path, at: file))
+        XCTAssertTrue(snapshotContains(last.path, at: file))
+        XCTAssertEqual(try snapshots.load(from: file).store.lastEventID, 2)
+    }
+
+    func testFailedHistoryPublicationKeepsOldManifestAndAllowsSameArchiveToRetry() throws {
+        let url = temporaryDirectory.appendingPathComponent("copy.activity.json")
+        let remaining = OSAllocatedUnfairLock(initialState: Int64.max)
+        let writer = ChangeHistoryStore.Writer(space: CheckpointSpace { _ in remaining.withLock { $0 } })
+        let now = Date(), activity = SpaceActivity(root: "/fixture", now: now - 7200)
+        activity.record(["/fixture/old": 12], source: .live, now: now - 7000)
+        func freeze(_ id: UInt64) -> ActivityArchive {
+            activity.archive(scope: ["test"], eventID: id, records: 2, allocated: 12, now: now + Double(id))
+        }
+        try writer.save(freeze(1), to: url, periodic: true)
+        let old = try Data(contentsOf: url)
+        activity.record(["/fixture/new": 6], source: .live, now: now + 2)
+        let new = freeze(2)
+        remaining.withLock { $0 = CheckpointSpace.reserve }
+        XCTAssertThrowsError(try writer.save(new, to: url, periodic: true, requiredForIndex: true)) {
+            XCTAssertEqual(CheckpointIssue($0), .lowSpace)
+        }
+        XCTAssertEqual(try Data(contentsOf: url), old)
+        XCTAssertEqual(ChangeHistoryStore.load(from: url)?.activity?.eventID, 1)
+        remaining.withLock { $0 = .max }
+        try writer.save(new, to: url, periodic: true, requiredForIndex: true)
+        let reopened = ChangeHistoryStore.Writer().prepare(url)
+        XCTAssertNil(reopened.issue)
+        XCTAssertEqual(reopened.history?.activity?.eventID, 2)
     }
 }

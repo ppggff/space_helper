@@ -18,6 +18,47 @@ final class SiblingLinkTests: XCTestCase {
         }
     }
 
+    func testInterleavedBackwardLinksAndSparseExceptionsAcrossPromotions() {
+        let size = 140_007
+        var expected = (0..<size).map { $0 < 13 ? Int32(-1) : Int32($0 - 13) }
+        expected[100_000] = 34_466
+        expected[100_001] = 34_466
+        expected[100_002] = 34_466
+        expected[17] = 120_000
+        var links = SiblingLinks()
+        links.rebuild(rowCount: size) { expected[$0] }
+        XCTAssertLessThan(links.payloadBytes, size * 3)
+        let initial = links
+        let original = expected
+        func check(_ table: SiblingLinks, _ rows: [Int32]) {
+            XCTAssertEqual(table.count, rows.count)
+            for i in rows.indices where table[i] != rows[i] {
+                XCTFail("Unexpected link at row \(i)")
+                return
+            }
+        }
+        check(links, expected)
+        for (row, target) in [(100_001, 99_995), (100_002, -1), (18, 139_999), (19, 19), (20, -1)] {
+            links[row] = Int32(target)
+            expected[row] = Int32(target)
+        }
+        for sibling: Int32 in [0, 140_006, -1] {
+            links.append(sibling)
+            expected.append(sibling)
+        }
+        check(links, expected)
+        let intermediate = links
+        let midway = expected
+        for row in 0..<12_000 {
+            links[row] = Int32(row + 40_000)
+            expected[row] = Int32(row + 40_000)
+        }
+        XCTAssertEqual(links.payloadBytes, expected.count * 4)
+        check(links, expected)
+        check(intermediate, midway)
+        check(initial, original)
+    }
+
     func testPackedLinksPreserveFrozenRowsAcrossWordBoundaries() {
         var links = SiblingLinks()
         links.reserveCapacity(72)

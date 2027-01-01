@@ -24,10 +24,10 @@ final class AttributionTests: XCTestCase {
             XCTAssertTrue(store.apply(item(branch + "/f\(n)", UInt64(n + 10), bytes: 4096)))
         }
         store.finishActivityBatch(owner)
-        XCTAssertEqual(tracker.report(directory: branch, interval: nil).net, 8300 * 4096)
+        XCTAssertEqual(tracker.report(directory: branch, interval: 604_800).net, 8300 * 4096)
         XCTAssertTrue(store.remove(at: branch))
         for path in ["/", "/Users", "/Users/example", "/Users/example/Library", branch] {
-            XCTAssertEqual(tracker.report(directory: path, interval: nil).net, 0, path)
+            XCTAssertEqual(tracker.report(directory: path, interval: 604_800).net, 0, path)
         }
         let window = tracker.directoryWindow(directory: "/", interval: 3600, now: Date())
         XCTAssertTrue(window.locate(in: store, minimum: 1).isEmpty)
@@ -67,10 +67,10 @@ extension AttributionTests {
         }
         store.finishActivityBatch(owner)
         XCTAssertTrue(store.move(from: src, to: dst, metadata: item(dst, 4)))
-        XCTAssertEqual(history.report(directory: "/r/a", interval: nil).net, 0)
-        XCTAssertEqual(history.report(directory: "/r/b", interval: nil).net, 8500 * 1024)
+        XCTAssertEqual(history.report(directory: "/r/a", interval: 604_800).net, 0)
+        XCTAssertEqual(history.report(directory: "/r/b", interval: 604_800).net, 8500 * 1024)
         XCTAssertTrue(store.remove(at: dst))
-        XCTAssertEqual(history.report(directory: "/r", interval: nil).children, [:])
+        XCTAssertEqual(history.report(directory: "/r", interval: 604_800).children, [:])
     }
 
     func testBoundarySurvivesSidecarAndPreservesPeaks() throws {
@@ -174,8 +174,8 @@ extension AttributionTests {
         }
         store.finishActivityBatch(batch)
         XCTAssertTrue(store.remove(at: "/Users/example/temp"))
-        XCTAssertEqual(history.report(directory: "/Users/example/temp", interval: nil).net, 0)
-        XCTAssertEqual(history.report(directory: "/Users/example", interval: nil).net, 8452 * 4096)
+        XCTAssertEqual(history.report(directory: "/Users/example/temp", interval: 604_800).net, 0)
+        XCTAssertEqual(history.report(directory: "/Users/example", interval: 604_800).net, 8452 * 4096)
     }
 }
 
@@ -197,11 +197,11 @@ extension AttributionTests {
             let owner = old.beginActivityBatch(source: source)
             old.takeContents(from: new, discardingSource: true, comparison: prepared)
             old.finishActivityBatch(owner)
-            let report = h.report(directory: "/r/u", interval: nil)
+            let report = h.report(directory: "/r/u", interval: 604_800)
             let extra: Int64 = source == .calibration ? 1 : 0
             XCTAssertEqual(report.net, extra)
             XCTAssertEqual(report.children, ["/r/u/a": -10084352, "/r/u/b": 10084352 + extra])
-            XCTAssertEqual(h.report(directory: "/r/u/a", interval: nil).sources[source.rawValue], -10084352)
+            XCTAssertEqual(h.report(directory: "/r/u/a", interval: 604_800).sources[source.rawValue], -10084352)
         }
     }
 
@@ -213,14 +213,14 @@ extension AttributionTests {
         let old = [item(root, 1), item("/r/a", 2), item(path, 3)] +
             (0..<7082).map { item(path + "/f\($0)", UInt64($0 + 10), bytes: $0 == 0 ? 1126817792 : 4096) }
         store.takeContents(from: IndexStore(rootPath: root, records: old))
-        XCTAssertEqual(h.report(directory: root, interval: nil).net, 0)
+        XCTAssertEqual(h.report(directory: root, interval: 604_800).net, 0)
         let before = store.totals(at: path)!.allocatedSize
         let new = [item(root, 1), item("/r/a", 8000), item(path, 8001)] +
             (0..<4).map { item(path + "/f\($0)", UInt64($0 + 9000), bytes: 4096) }
         store.takeContents(from: IndexStore(rootPath: root, records: new))
-        XCTAssertEqual(h.report(directory: path, interval: nil).net, 16384 - before)
+        XCTAssertEqual(h.report(directory: path, interval: 604_800).net, 16384 - before)
         store.takeContents(from: IndexStore(rootPath: root, records: [item(root, 1)]))
-        XCTAssertEqual(h.report(directory: path, interval: nil).net, -before)
+        XCTAssertEqual(h.report(directory: path, interval: 604_800).net, -before)
     }
 
     func testRestartDiscountsOnlyAlreadyRecordedOwnerChanges() throws {
@@ -237,10 +237,10 @@ extension AttributionTests {
             resumed.record(["/u/a/f": Int64(delta), "/u/c/new": 15], source: .replay)
             resumed.caughtUp()
             resumed.caughtUp()
-            let r = resumed.report(directory: "/u", interval: nil)
-            XCTAssertEqual(r.children["/u/a"], 10)
+            let r = resumed.report(directory: "/u", interval: 604_800)
+            XCTAssertEqual(r.children["/u/a"], 110 + 10)
             XCTAssertEqual(r.children["/u/c"], 15)
-            XCTAssertEqual(r.net, id == 10 ? 35 : 25)
+            XCTAssertEqual(r.net, 100 + (id == 10 ? 35 : 25))
             XCTAssertEqual(resumed.report(directory: "/u/a", interval: 3600).net, 120)
         }
     }
@@ -294,7 +294,7 @@ extension AttributionTests {
         next.restore(saved, scope: ["volume"], eventID: 7, records: 5, allocated: 100, indexSavedAt: date)
         next.markIndexFreeze(savedAt: date, eventID: 7, records: 5, allocated: 100)
         next.record(["/u/b/f": 100], source: .replay)
-        XCTAssertEqual(next.report(directory: "/u/b", interval: nil).net, 0)
+        XCTAssertEqual(next.report(directory: "/u/b", interval: 604_800).net, 100)
         let interrupted = next.archive(scope: ["volume"], eventID: 9, records: 6, allocated: 200)
         let copy = try JSONDecoder().decode(ActivityArchive.self, from: JSONEncoder().encode(interrupted))
         for (cursor, records, allocated) in [(7,5,100),(9,6,200)] {
@@ -304,7 +304,6 @@ extension AttributionTests {
             if cursor == 7 { again.record(["/u/b/f": 100], source: .replay) }
             again.record(["/u/a/f": -100], source: .replay)
             again.caughtUp()
-            XCTAssertEqual(again.report(directory: "/u", interval: nil).children, [:])
             XCTAssertEqual(again.report(directory: "/u", interval: 3600).children, ["/u/a": -100, "/u/b": 100])
         }
     }
@@ -317,7 +316,7 @@ extension AttributionTests {
         live.record(["/app/chrome": -10], source: .replay)
         live.caughtUp()
         live.record(["/app/chrome": -20], source: .allocationProbe)
-        let report = live.report(directory: "/app", interval: nil)
+        let report = live.report(directory: "/app", interval: 604_800)
         XCTAssertEqual(report.net, -30)
         XCTAssertEqual(report.sources, ["replay": -10, "allocationProbe": -20])
         XCTAssertEqual(report.directoryRate, 0)
@@ -338,13 +337,13 @@ extension AttributionTests {
         live.record(["/u/other": 4096, "/app/versions/159": -10084352], source: .recovery,
                     owners: ["/u/other", "/app/versions/159"])
         live.caughtUp()
-        XCTAssertEqual(live.report(directory: "/app/versions/159", interval: nil).net, -10084352)
-        XCTAssertEqual(live.report(directory: "/u/other", interval: nil).net, 0)
-        XCTAssertEqual(live.report(directory: "/", interval: nil).net, -10084352)
+        XCTAssertEqual(live.report(directory: "/app/versions/159", interval: 604_800).net, -10084352)
+        XCTAssertEqual(live.report(directory: "/u/other", interval: 604_800).net, 4096)
+        XCTAssertEqual(live.report(directory: "/", interval: 604_800).net, 4096 - 10084352)
         let wrong = SpaceActivity(root: "/")
         wrong.restore(saved, scope: ["disk"], eventID: 0, records: 316, allocated: 794742784,
                       indexSavedAt: base - 1)
         wrong.record(["/u/other/file": 4096], source: .recovery)
-        XCTAssertEqual(wrong.report(directory: "/", interval: nil).net, 0)
+        XCTAssertEqual(wrong.report(directory: "/", interval: 604_800).net, 4096)
     }
 }

@@ -31,19 +31,55 @@ public struct ActivityBucket: Codable, Sendable {
         var children: [(path: String, amount: Int64, directory: Bool)] = []
     }
 
-    func reading(_ path: String) -> Reading {
-        if let cold { return cold.reading(path) }
+    func reading(_ path: String, byPath: Bool = false) -> Reading {
+        if let cold { return cold.reading(path, byPath: byPath) }
+        if byPath { return self.byPath.reading(path) }
         var result = Reading(amount: paths[path], owner: owners.contains(path), folded: folded.contains(path))
-        result.sources = sources.mapValues { $0[path] ?? 0 }
+        for (source, values) in sources where !Self.isSourceDuplicate(source) { result.sources[source] = values[path] ?? 0 }
         for child in children(of: path) {
             result.children.append((child, paths[child] ?? 0, owners.contains(child) || !children(of: child).isEmpty))
         }
         return result
     }
 
+    /// The same changes with every path counted at its full size.
+    var byPath: ActivityBucket {
+        if let cold {
+            guard cold.hasDuplicateAllocation else { return self }
+            return expanded().byPath
+        }
+        guard let duplicate = sources[Self.duplicateAllocationKey], !duplicate.isEmpty else { return self }
+        var copy = self
+        for (path, bytes) in duplicate {
+            if copy.paths[path] == nil, copy.childrenByParent[path] == nil { copy.linkPath(path) }
+            copy.paths[path, default: 0] += bytes
+            copy.detail?.paths[path] = nil
+        }
+        for (key, values) in sources where Self.isSourceDuplicate(key) {
+            let source = String(key.dropFirst(Self.sourceDuplicatePrefix.count))
+            copy.sources[source, default: [:]].merge(values) { $0 + $1 }
+        }
+        return copy
+    }
+
     func amount(_ path: String) -> Int64? {
         if let cold { return cold.amount(path) }
         return paths[path]
+    }
+
+    /// The same amount as `byPath` has, without converting the other paths.
+    func amount(_ path: String, byPath: Bool) -> Int64? {
+        guard byPath, let duplicate = duplicate(path) else { return amount(path) }
+        return (amount(path) ?? 0) + duplicate
+    }
+
+    func samples(_ path: String, byPath: Bool) -> [HourDetail.Sample]? {
+        byPath && duplicate(path) != nil ? nil : detail?.paths[path]
+    }
+
+    func duplicate(_ path: String) -> Int64? {
+        if let cold { return cold.duplicate(path) }
+        return sources[Self.duplicateAllocationKey]?[path]
     }
 
     func owns(_ path: String) -> Bool {
@@ -55,17 +91,7 @@ public struct ActivityBucket: Codable, Sendable {
     // ownership markers produced by the current ledger.
     var hasOpaqueTimelineTotals: Bool {
         guard limited else { return false }
-        if let cold {
-            let nodes = cold.tree().nodes
-            var hasOwner = false
-            for node in nodes where node.flags & 2 != 0 {
-                hasOwner = true
-                guard node.flags & 4 == 0 else { continue }
-                let childNet = (node.first..<(node.first + node.count)).reduce(Int64(0)) { $0 &+ nodes[$1].bytes }
-                if node.bytes != childNet { return true }
-            }
-            return !hasOwner
-        }
+        if let cold { return cold.hasOpaqueTimelineTotals }
         if owners.isEmpty { return true }
         return owners.contains { owner in
             !folded.contains(owner) && (paths[owner] ?? 0) != children(of: owner).reduce(Int64(0)) {
@@ -86,15 +112,15 @@ public struct ActivityBucket: Codable, Sendable {
         return false
     }
 
-    func directTimelineFolds(at path: String) -> [String] {
+    func directTimelineFolds(at path: String, table: ActivitySegment.Tree? = nil) -> [String] {
         guard limited else { return [] }
         if let cold {
-            let tree = cold.tree()
+            let tree = table ?? cold.tree()
             guard let index = tree.find(path) else { return [] }
             let node = tree.nodes[index]
             return (node.first..<(node.first + node.count)).compactMap { child in
                 guard tree.nodes[child].flags & 4 != 0 else { return nil }
-                return tree.spellings[child] ?? PathRules.join(path, tree.nodes[child].name)
+                return tree.spellings[child] ?? PathRules.join(path, tree.component(child))
             }
         }
         return folded.compactMap { PathRules.parentOfNormalizedPath($0) == path ? $0 : nil }
@@ -116,6 +142,8 @@ public struct ActivityBucket: Codable, Sendable {
         folded = []
         sources = [:]
         childrenByParent = [:]
+        added = []
+        keepsOnlyOwners = false
     }
 
     func expanded() -> ActivityBucket {
@@ -139,6 +167,10 @@ public struct ActivityBucket: Codable, Sendable {
     private(set) var folded: Set<String> = []
     private var compactAfter = 0
     private var compactLimit = 0
+    // Once the directories alone fill the limit, a compaction drops every
+    // file. The paths added since the last one are then all it has to visit.
+    private var keepsOnlyOwners = false
+    private var added: Set<String> = []
     var detail: HourDetail?
     private enum CodingKeys: CodingKey { case paths, sources, limited, detail, owners, folded, segment, rootDelta }
 
@@ -212,10 +244,17 @@ public struct ActivityBucket: Codable, Sendable {
     func children(of path: String) -> [String] { childrenByParent[path] ?? [] }
 
     static let sharedAllocationKey = "sharedAllocation"
+    static let duplicateAllocationKey = "duplicateAllocation"
 
     static func isCorrection(_ key: String) -> Bool {
-        key != ActivitySource.restricted.rawValue && key != sharedAllocationKey
+        key != ActivitySource.restricted.rawValue && key != sharedAllocationKey && key != duplicateAllocationKey
+            && !isSourceDuplicate(key)
     }
+
+    // The part of the duplicate allocation from one source other than live
+    // events, so that counting by path also restores the source.
+    static let sourceDuplicatePrefix = duplicateAllocationKey + "."
+    static func isSourceDuplicate(_ key: String) -> Bool { key.hasPrefix(sourceDuplicatePrefix) }
 
     // Continuous restricted samples are live observations with a source label.
     // Replay, reconciliation and sparse-file probes remain outside live rates.
@@ -240,6 +279,7 @@ public struct ActivityBucket: Codable, Sendable {
             if childrenByParent[path] == nil { linkPath(path) }
             level = bytes
             paths[path] = level
+            if keepsOnlyOwners { added.insert(path) }
         }
         if let chartOffset {
             if detail == nil { detail = HourDetail() }
@@ -252,21 +292,28 @@ public struct ActivityBucket: Codable, Sendable {
         prepareMutation()
         if !posting.folded.isEmpty { folded.formUnion(posting.folded) }
         self.limited = self.limited || limited
-        for (path, delta) in posting.totals where delta != 0 {
+        for (path, delta) in posting.totals where delta != 0 || posting.duplicate[path] != nil {
             let directory = posting.directories.contains(path)
             if directory { owners.insert(path) }
             else if !folded.isEmpty, let parent = PathRules.parentOfNormalizedPath(path), folded.contains(parent) { continue }
             addPrepared(path, bytes: delta, source: source, chartOffset: directory ? offset : nil)
         }
-        // This is a subset of the path delta, independent of its event source.
-        for (path, delta) in posting.possiblyShared where delta != 0 {
-            guard paths[path] != nil || posting.directories.contains(path) else { continue }
-            sources[Self.sharedAllocationKey, default: [:]][path, default: 0] += delta
+        // These describe the path delta, independent of its event source.
+        var details = [(Self.sharedAllocationKey, posting.possiblyShared), (Self.duplicateAllocationKey, posting.duplicate)]
+        if source != .live { details.append((Self.sourceDuplicatePrefix + source.rawValue, posting.duplicate)) }
+        for (key, values) in details {
+            for (path, delta) in values where delta != 0 {
+                guard paths[path] != nil || posting.directories.contains(path) else { continue }
+                sources[key, default: [:]][path, default: 0] += delta
+                if keepsOnlyOwners, paths[path] == nil { added.insert(path) }
+            }
         }
     }
 
     mutating func merge(_ slice: ActivityBucket) {
         prepareMutation()
+        keepsOnlyOwners = false
+        added = []
         if let cold = slice.cold {
             let tree = cold.tree()
             tree.walk(from: "/") { id, path, row in
@@ -289,37 +336,106 @@ public struct ActivityBucket: Codable, Sendable {
         limited = limited || slice.limited
     }
 
-    mutating func compact(root: String, limit: Int) {
+    /// A single wide directory can overflow all three windows. When
+    /// every file is new to all of them and its parent is mandatory, each
+    /// file costs exactly one slot. The highest-ranked limit siblings
+    /// already exceed the available slots (the root takes at least one).
+    /// Thus every window drops a sibling and marks the same parent folded.
+    static func rankedSiblings(_ posting: ActivityPosting, root: String, limit: Int,
+                               buckets: [ActivityBucket?]) -> ActivityPosting? {
+        guard posting.duplicate.isEmpty, posting.possiblyShared.isEmpty, posting.folded.isEmpty,
+              posting.totals.count > limit * 2 + posting.directories.count else { return nil }
+        let existing = buckets.compactMap { $0 }
+        guard existing.allSatisfy({ $0.cold == nil && !$0.keepsOnlyOwners &&
+            $0.compactAfter <= limit * 2 && $0.sources[duplicateAllocationKey] == nil }) else { return nil }
+        var parent: String?
+        var files: [(path: String, bytes: Int64)] = []
+        var reduced = posting
+        reduced.totals = [:]
+        for (path, bytes) in posting.totals {
+            if posting.directories.contains(path) {
+                reduced.totals[path] = bytes
+                continue
+            }
+            guard bytes != 0, let folder = PathRules.parentOfNormalizedPath(path),
+                  parent == nil || parent == folder,
+                  existing.allSatisfy({ $0.paths[path] == nil && $0.childrenByParent[path] == nil &&
+                      !$0.owners.contains(path) }) else { return nil }
+            parent = folder
+            files.append((path, bytes))
+        }
+        guard let parent, parent == root || (reduced.totals[parent] ?? 0) != 0,
+              existing.allSatisfy({ !$0.folded.contains(parent) }) else { return nil }
+        // Siblings have the same root priority. The large-change threshold
+        // is monotonic in magnitude, so the regular tie-break is sufficient.
+        files.sort {
+            $0.bytes.magnitude == $1.bytes.magnitude ? $0.path < $1.path : $0.bytes.magnitude > $1.bytes.magnitude
+        }
+        for file in files.prefix(limit) { reduced.totals[file.path] = file.bytes }
+        return reduced
+    }
+
+    mutating func compact(root: String, limit: Int, preselected: Bool = false) {
         if cold != nil { self = expanded() }
-        guard paths.count > limit * 2, compactLimit != limit || paths.count > compactAfter else { return }
-        compactLimit = limit
+        guard preselected || (paths.count > limit * 2 && (compactLimit != limit || paths.count > compactAfter)) else { return }
         version = Version()
-        // Rank once per entry. Sorting must not derive parents or look up
-        // dictionary values on every comparison.
-        let direct = Set(children(of: root))
-        var ranked = paths.map { path, bytes in
-            // A wide root must not crowd a large nested branch out of the
-            // history. Rank changes at the smallest preset ahead of tiny peers.
-            (path: path, top: path == root || direct.contains(path) || bytes.magnitude >= 100_000_000,
-             magnitude: bytes.magnitude)
+        // Directory balances are mandatory. Once they fill the budget,
+        // ranking files cannot change the survivors. A minute rolling into
+        // a smaller boundary bucket can reuse its incremental index too.
+        let ownerCount = owners.count + (owners.contains(root) ? 0 : 1)
+        if ownerCount >= limit, keepsOnlyOwners, added.count <= owners.count {
+            dropAddedFiles(root: root)
+            compactLimit = limit
+            compactAfter = ownerCount + limit
+            return
         }
-        ranked.sort {
-            if $0.top != $1.top { return $0.top }
-            return $0.magnitude == $1.magnitude ? $0.path < $1.path : $0.magnitude > $1.magnitude
-        }
+        compactLimit = limit
         var kept = owners
         kept.insert(root)
-        var parents: [String] = []
-        for entry in ranked {
-            if kept.count >= limit { break }
-            parents.removeAll(keepingCapacity: true)
-            var item = entry.path
-            while !kept.contains(item) {
-                parents.append(item)
-                guard kept.count + parents.count <= limit, item != root, let parent = PathRules.parentOfNormalizedPath(item) else { break }
-                item = parent
+        keepsOnlyOwners = kept.count >= limit
+        added = []
+        if keepsOnlyOwners {
+            // A decoded bucket has no incremental state. Recreate only
+            // the sparse removals, including source-only balances. For
+            // dense removals rebuild below to release excess capacity.
+            if paths.count - owners.count <= paths.count / 4 {
+                added = Set(paths.keys.filter { !kept.contains($0) })
+                for values in sources.values {
+                    for key in values.keys where !kept.contains(key) { added.insert(key) }
+                }
+                dropAddedFiles(root: root)
+                compactAfter = kept.count + limit
+                return
             }
-            if kept.count + parents.count <= limit { kept.formUnion(parents) }
+        } else {
+            // Rank once per entry. Sorting must not derive parents or look up
+            // dictionary values on every comparison.
+            let direct = Set(children(of: root))
+            let duplicate = sources[Self.duplicateAllocationKey] ?? [:]
+            var ranked = paths.map { path, bytes in
+                // A path can matter by either measure.
+                let magnitude = max(bytes.magnitude, (bytes + (duplicate[path] ?? 0)).magnitude)
+                // A wide root must not crowd a large nested branch out of the
+                // history. Rank changes at the smallest preset ahead of tiny peers.
+                return (path: path, top: path == root || direct.contains(path) || magnitude >= 100_000_000,
+                        magnitude: magnitude)
+            }
+            ranked.sort {
+                if $0.top != $1.top { return $0.top }
+                return $0.magnitude == $1.magnitude ? $0.path < $1.path : $0.magnitude > $1.magnitude
+            }
+            var parents: [String] = []
+            for entry in ranked {
+                if kept.count >= limit { break }
+                parents.removeAll(keepingCapacity: true)
+                var item = entry.path
+                while !kept.contains(item) {
+                    parents.append(item)
+                    guard kept.count + parents.count <= limit, item != root, let parent = PathRules.parentOfNormalizedPath(item) else { break }
+                    item = parent
+                }
+                if kept.count + parents.count <= limit { kept.formUnion(parents) }
+            }
         }
         var discarded = false
         for path in paths.keys where !kept.contains(path) {
@@ -327,11 +443,72 @@ public struct ActivityBucket: Codable, Sendable {
             if let parent = PathRules.parentOfNormalizedPath(path) { folded.insert(parent) }
         }
         compactAfter = kept.count + limit
-        guard discarded else { return }
+        guard discarded else {
+            if keepsOnlyOwners { added = Set(sources.values.flatMap { $0.keys.filter { !kept.contains($0) } }) }
+            return
+        }
         paths = paths.filter { kept.contains($0.key) }
         sources = sources.mapValues { values in values.filter { kept.contains($0.key) } }
         rebuildChildIndex()
         limited = true
+    }
+
+    private mutating func dropAddedFiles(root: String) {
+        // A path whose changes cancel out can have a source without a total.
+        added.subtract(owners)
+        added.remove(root)
+        let dropped = added.filter { paths.removeValue(forKey: $0) != nil }
+        guard !dropped.isEmpty else { return }
+        limited = true
+        for source in Array(sources.keys) {
+            for path in added { sources[source]?.removeValue(forKey: path) }
+        }
+        added.removeAll(keepingCapacity: true)
+        var unlinked: [String: Set<String>] = [:]
+        for path in dropped {
+            guard let parent = PathRules.parentOfNormalizedPath(path) else { continue }
+            folded.insert(parent)
+            if childrenByParent[path] == nil { unlinked[parent, default: []].insert(path) }
+        }
+        // Intermediate nodes without a change of their own go with their last child.
+        while !unlinked.isEmpty {
+            var next: [String: Set<String>] = [:]
+            for (parent, gone) in unlinked {
+                childrenByParent[parent]?.removeAll { gone.contains($0) }
+                guard childrenByParent[parent]?.isEmpty == true else { continue }
+                childrenByParent[parent] = nil
+                if paths[parent] == nil, let above = PathRules.parentOfNormalizedPath(parent) {
+                    next[above, default: []].insert(parent)
+                }
+            }
+            unlinked = next
+        }
+    }
+}
+
+extension ActivityBucket {
+    func moved(by move: PathMove) -> ActivityBucket {
+        if let cold, let segment = try? cold.moved(by: move) {
+            var result = ActivityBucket()
+            result.version.publish(segment)
+            result.adoptSegment()
+            result.limited = limited
+            result.detail = detail
+            result.detail?.paths = move.keys(detail?.paths ?? [:])
+            return result
+        }
+        let raw = expanded()
+        var result = ActivityBucket(paths: move.keys(raw.paths), owners: move.paths(raw.owners),
+                                    folded: move.paths(raw.folded), sources: raw.sources.mapValues(move.keys))
+        result.limited = raw.limited
+        result.detail = raw.detail
+        result.detail?.paths = move.keys(raw.detail?.paths ?? [:])
+        // A stored history is much larger with every bucket expanded.
+        if cold != nil, let segment = try? ActivitySegment(bucket: result) {
+            result.version.publish(segment)
+            result.adoptSegment()
+        }
+        return result
     }
 }
 
@@ -343,11 +520,30 @@ struct MonitoringGap: Codable, Sendable {
     var replayVerifiedAt: Date?
 }
 
+private extension Array where Element == MonitoringGap {
+    // The exact times within a replay remain unknown. Only a selection
+    // spanning both the gap and all of its corrections has a known net.
+    func netCoverage(from: Date, through: Date, requestedFrom: Date) -> (missing: Bool, replayed: Bool) {
+        var replayed = false
+        for gap in self where gap.start < through {
+            guard let verified = gap.replayVerifiedAt, verified >= gap.end else {
+                if gap.end > from { return (true, false) }
+                continue
+            }
+            if verified <= Swift.min(from, requestedFrom) { continue }
+            guard Swift.max(from, requestedFrom) <= gap.start, through >= verified else { return (true, false) }
+            replayed = true
+        }
+        return (false, replayed)
+    }
+}
+
 private struct StoppedActivity: Codable, Sendable {
     var started: Date
     var seconds: [Int: ActivityBucket]
+    // Holds the root total only. Versions that kept every path here still
+    // require the key.
     var session: ActivityBucket
-    var startMinute: ActivityBucket?
 }
 
 public struct ActivityArchive: Codable, Sendable {
@@ -366,6 +562,7 @@ public struct ActivityArchive: Codable, Sendable {
     var boundaries: ActivityBoundaries?
     var anchors: [ActivityAnchor]?
     var pendingOverlap: [String: Int64]?
+    var pendingDuplicate: [String: Int64]?
     var writeOrder: UInt64?
     fileprivate var stopped: StoppedActivity?
 
@@ -406,6 +603,35 @@ public struct ActivityArchive: Codable, Sendable {
         merged.boundaries = base.boundaries
         for (key, value) in base.hours where key < hour { merged.hours[key] = value }
         return merged
+    }
+}
+
+extension ActivityArchive {
+    /// The history of the same folder under another path.
+    package func moved(to path: String) -> ActivityArchive {
+        guard path != root else { return self }
+        let move = PathMove(from: root, to: path)
+        var result = self
+        result.root = path
+        // The first entry identifies the journal. The rest are sorted exclusions.
+        result.scope = scope.prefix(1) + scope.dropFirst().map(move.callAsFunction).sorted()
+        result.hours = hours.mapValues { $0.moved(by: move) }
+        result.minutes = minutes.mapValues { $0.moved(by: move) }
+        result.unavailable = unavailable.mapValues(move.paths)
+        result.boundaries = boundaries?.moved(by: move)
+        result.anchors = anchors?.map { anchor in
+            var anchor = anchor
+            anchor.direct = move.keys(anchor.direct)
+            anchor.duplicate = move.keys(anchor.duplicate)
+            return anchor
+        }
+        result.pendingOverlap = pendingOverlap.map(move.keys)
+        result.pendingDuplicate = pendingDuplicate.map(move.keys)
+        if let stopped {
+            result.stopped = StoppedActivity(started: stopped.started, seconds: stopped.seconds.mapValues { $0.moved(by: move) },
+                                             session: stopped.session.moved(by: move))
+        }
+        return result
     }
 }
 
@@ -508,7 +734,13 @@ public struct ActivityReport: Codable, Sendable {
     /// Path delta on files with possible block sharing. This is not a
     /// measurement of unique, shared, or physically released blocks.
     public var possiblySharedAllocationDelta: Int64 { sources[ActivityBucket.sharedAllocationKey] ?? 0 }
+    /// What the sizes of the paths changed by beyond the space used on disk,
+    /// because several paths share the same blocks.
+    public var duplicateAllocationDelta: Int64 { sources[ActivityBucket.duplicateAllocationKey] ?? 0 }
     package static var sharedAllocationKey: String { ActivityBucket.sharedAllocationKey }
+    package static var duplicateAllocationKey: String { ActivityBucket.duplicateAllocationKey }
+    /// Set when the amounts count every path at its full size.
+    public var byPath: Bool?
     public var correction: Int64 = 0
     public var rootSession: Int64 = 0
     public var rootRate: Double = 0
@@ -520,6 +752,7 @@ public struct ActivityReport: Codable, Sendable {
     public var resolution = 1
     public var from = Date.distantPast
     public var gap = false
+    public var replayed: Bool?
     public var incompleteCoverage = false
 }
 
@@ -529,6 +762,31 @@ package struct DirectoryActivityWindow: Sendable {
     private let coverageRoot: String
     package var net: Int64 { totals[directory] ?? 0 }
     fileprivate var pathCount: Int { totals.count }
+
+    // A path count alone penalizes short names and retains very long names.
+    // Bound the retained projections by both rows and estimated key storage.
+    fileprivate var cacheCost: Int? {
+        guard totals.count <= 131_072 else { return nil }
+        var bytes = folded.reduce(0) { $0 + $1.utf8.count + 64 }
+        for path in totals.keys {
+            bytes += path.utf8.count + 160
+            if bytes > 32 * 1024 * 1024 { return nil }
+        }
+        return bytes
+    }
+
+    func needsSnapshot(minimum: UInt64) -> Bool {
+        // Above the result-cache budget even a single refresh can be costly.
+        guard pathCount > 4096 else { return false }
+        if minimum == 0 || pathCount > 131_072 { return true }
+        var count = 0
+        for delta in totals.values where delta.magnitude >= minimum {
+            count += 1
+            if count > 4096 { return true }
+        }
+        return false
+    }
+
     fileprivate var identity = UUID()
     private var totals: [String: Int64] = [:]
     private var children: [String: [String]] = [:]
@@ -537,6 +795,66 @@ package struct DirectoryActivityWindow: Sendable {
     fileprivate init(directory: String) {
         self.directory = directory
         coverageRoot = directory
+    }
+
+    // If the latest bucket contributes less than the floor, the closed prefix must
+    // supply the rest. Keep that smaller set plus the latest bucket's candidates.
+    fileprivate func narrowed(latest: ActivityBucket?, byPath: Bool, minimum: UInt64, selection: inout RapidProjection) -> Self {
+        let cutoff = max(minimum, 1) - (selection.floor - 1)
+        selection.parents = [directory]
+        if let latest { selection.consider(latest, byPath: byPath) }
+        for (path, value) in totals where path != directory && value.magnitude >= cutoff {
+            if Task.isCancelled { return self }
+            var cursor = PathRules.parentOfNormalizedPath(path)
+            while let parent = cursor, selection.parents.insert(parent).inserted {
+                cursor = PathRules.parentOfNormalizedPath(parent)
+            }
+        }
+        var result = DirectoryActivityWindow(directory: directory)
+        result.folded = folded
+        result.totals[directory] = net
+        for parent in selection.parents {
+            guard let list = children[parent] else { continue }
+            if Task.isCancelled { return self }
+            for path in list {
+                let amount = totals[path] ?? 0
+                guard amount != 0 || selection.parents.contains(path) else { continue }
+                result.children[parent, default: []].append(path)
+                result.totals[path] = amount
+            }
+        }
+        return result
+    }
+
+    fileprivate mutating func project(_ buckets: ArraySlice<ActivityBucket>, _ selection: RapidProjection, byPath: Bool) {
+        guard !buckets.isEmpty else { return }
+        identity = UUID()
+        for raw in buckets {
+            if Task.isCancelled { return }
+            if let cold = raw.cold {
+                cold.tree().project(selection, byPath: byPath) { path, parent, amount, collapsed in
+                    if collapsed { folded.insert(path) }
+                    if let parent, totals[path] == nil { children[parent, default: []].append(path) }
+                    totals[path, default: 0] += amount
+                }
+                continue
+            }
+            let b = byPath ? raw.byPath : raw
+            if b.folded.contains(directory) { folded.insert(directory) }
+            totals[directory, default: 0] += b.paths[directory] ?? 0
+            var pending = [directory]
+            while let parent = pending.popLast() {
+                if Task.isCancelled { return }
+                for child in b.children(of: parent) {
+                    let delta = b.paths[child] ?? 0
+                    let descend = !b.children(of: child).isEmpty && selection.parents.contains(child)
+                    guard delta != 0 || descend else { continue }
+                    if totals[child] == nil { children[parent, default: []].append(child) }
+                    totals[child, default: 0] += delta
+                    if descend { pending.append(child) }
+                }
+            }
+        }
     }
 
     fileprivate mutating func merge(_ buckets: ArraySlice<ActivityBucket>) {
@@ -596,9 +914,12 @@ package struct DirectoryActivityWindow: Sendable {
     package func resolvedRows(in store: IndexStore, minimum: UInt64, smart: Bool = true,
                               maxDepth: Int? = nil, adjust: ([SearchResult]) -> [SearchResult] = { $0 })
         -> (entries: [String: Entry], rows: [SearchResult]) {
-        var entries = locatePaths(in: store, minimum: minimum, smart: smart, maxDepth: maxDepth)
+        var located = [(path: String, node: IndexStore.ActivityNode)]()
+        var entries = locatePaths(in: store, minimum: minimum, smart: smart, maxDepth: maxDepth, located: &located)
         guard !entries.isEmpty else { return ([:], []) }
-        var rows = adjust(store.activityDirectoryRows(entries.keys))
+        let current = located.isEmpty ? store.activityDirectoryRows(entries.keys)
+            : store.activityDirectoryRows(located: located, matching: entries)
+        var rows = adjust(current)
         let parents = Set(entries.compactMap { $0.value.remainder && $0.key != directory ? $0.key : nil })
         var excluded = [String: DirectoryTotals]()
         var missing = Set<String>()
@@ -637,7 +958,7 @@ package struct DirectoryActivityWindow: Sendable {
     }
 
     private func locatePaths(in store: IndexStore, minimum: UInt64, smart: Bool,
-                             maxDepth: Int?) -> [String: Entry] {
+                             maxDepth: Int?, located: inout [(path: String, node: IndexStore.ActivityNode)]) -> [String: Entry] {
         guard PathRules.contains(directory, under: store.rootPath) else { return [:] }
         var cursor = directory
         while true {
@@ -689,7 +1010,11 @@ package struct DirectoryActivityWindow: Sendable {
                 stack.append((path, node, depth, true))
                 guard depth < limit, !store.accessDenied(at: path) else { continue }
                 if depth > 0, minimum > 0, !ancestors.contains(path) { continue }
-                for child in children[path] ?? [] {
+                let siblings = children[path] ?? []
+                for (index, child) in siblings.enumerated() {
+                    if index.isMultiple(of: 8192) {
+                        store.prepareActivityChildren(siblings[index...].prefix(8192), of: node)
+                    }
                     let change = totals[child] ?? 0
                     if change == 0 && children[child] == nil { continue }
                     guard let next = store.activityChild(child, of: node) else { continue }
@@ -711,6 +1036,7 @@ package struct DirectoryActivityWindow: Sendable {
             if depth == 0 {
                 if !folded.contains(path), qualifies(branch.files) {
                     output[path] = Entry(delta: branch.files, remainder: true, remainingTotals: store.activityFileTotals(directFiles[...]))
+                    located.append((path, node))
                 }
                 continue
             }
@@ -718,6 +1044,7 @@ package struct DirectoryActivityWindow: Sendable {
             var up = branches[parent] ?? RapidBranch()
             branch.finish(path: path, delta: delta, parentDelta: totals[parent] ?? 0,
                           minimum: minimum, smart: smart, output: &output, up: &up)
+            if output[path] != nil { located.append((path, node)) }
             branches[parent] = up
         }
         if !Task.isCancelled, output.count <= 4096 {
@@ -731,13 +1058,12 @@ package struct DirectoryActivityWindow: Sendable {
 
 public final class SpaceActivity: @unchecked Sendable {
     private let lock = NSLock()
-    private let root: String
+    let root: String
     private var started: Date
-    private var session = ActivityBucket()
+    private var sessionBytes: Int64 = 0
     private var seconds: [Int: ActivityBucket] = [:]
     private var minutes: [Int: ActivityBucket] = [:]
     private var boundaries = ActivityBoundaries()
-    private var archivedStartMinute: ActivityBucket?
     private var lastSecond = Int.min
     private var hours: [Int: ActivityBucket] = [:]
     private var gaps: [MonitoringGap] = []
@@ -747,19 +1073,31 @@ public final class SpaceActivity: @unchecked Sendable {
     private var began: Date
     private var retentionDays = 7
     private var skipStartupCorrections = false
+    private var changingScope = false
     private var anchors: [ActivityAnchor] = []
     private var durableCheckpoint: UUID?
     private var durableBase: UUID?
-    private var startupOverlap: [String: Int64] = [:]
-    private var uncertainRecoveryStart: Date?
+    private var startupOverlap = ActivityOverlap()
+    private var recoveryStart: Date?
+    private var deliveryStart: Date?
+    private var uncertainRecoveryStart: Date? {
+        guard let deliveryStart else { return recoveryStart }
+        return min(deliveryStart, recoveryStart ?? deliveryStart)
+    }
     private var pendingRestartGap: MonitoringGap?
+    // The last minute (or second) can straddle HistoryDone. Only this
+    // writer can attest that it contains no later replay postings. Frozen
+    // readers keep the proof with their buckets; a reload starts without it.
+    private var lastReplayPosting: Date?
+    private var verifiedReplayTail: Date?
 
     func markIndexFreeze(savedAt: Date? = nil, fallbackDate: Date? = nil, eventID: UInt64, records: Int,
                          allocated: Int64, checkpointID: UUID? = nil, alternate: (Date, UUID)? = nil) {
         lock.withLock {
             guard records > 0 else { return }
             let anchor = ActivityAnchor(savedAt: savedAt, fallbackDate: fallbackDate, eventID: eventID, records: records,
-                                        allocated: allocated, direct: startupOverlap, checkpointID: checkpointID)
+                                        allocated: allocated, direct: startupOverlap.direct,
+                                        duplicate: startupOverlap.duplicate, checkpointID: checkpointID)
             if checkpointID != nil {
                 anchors = anchors.filter { $0.checkpointID != nil &&
                     ($0.checkpointID == durableCheckpoint || $0.checkpointID == durableBase) }
@@ -795,7 +1133,8 @@ public final class SpaceActivity: @unchecked Sendable {
             durableBase = baseID
             guard records > 0 else { return }
             let anchor = ActivityAnchor(savedAt: savedAt, eventID: eventID, records: records,
-                                        allocated: allocated, direct: startupOverlap, checkpointID: checkpointID)
+                                        allocated: allocated, direct: startupOverlap.direct,
+                                        duplicate: startupOverlap.duplicate, checkpointID: checkpointID)
             anchors.removeAll { checkpointID != nil && $0.checkpointID == checkpointID }
             anchors.append(anchor)
         }
@@ -804,13 +1143,50 @@ public final class SpaceActivity: @unchecked Sendable {
     package func markHistoryUnavailable(since: Date?) {
         lock.withLock {
             let start = since ?? started.addingTimeInterval(-Double(retentionDays * 86400))
-            uncertainRecoveryStart = min(start, uncertainRecoveryStart ?? start)
+            recoveryStart = min(start, recoveryStart ?? start)
+            pendingRestartGap = nil
+            revision &+= 1
+        }
+    }
+
+    // A dropped callback has a closed interval of its own. Do not end an
+    // outstanding probe or startup gap. A marker can outlive cleared history.
+    func recordDeferredGap(_ gap: MonitoringGap) {
+        lock.withLock {
+            let start = max(began, gap.start)
+            guard start < gap.end, !gaps.contains(where: { $0.start <= start && $0.end >= gap.end }) else { return }
+            // Merging another loss into this interval destroys its provenance.
+            if gaps.contains(where: { $0.end >= start && $0.start <= gap.end }) { pendingRestartGap = nil }
+            gaps = Self.visibleGaps(gaps, start, through: gap.end)
+            revision &+= 1
+        }
+    }
+
+    // A quiet volume may not send another ordinary event for hours. Close
+    // only the probe interval on confirmation. A concurrent replay keeps
+    // its own open interval, cursor and startup accounting.
+    func noteDeliveryGap(since start: Date, confirmedAt end: Date?) {
+        lock.withLock {
+            let since = min(start, deliveryStart ?? start)
+            if let end, since < end {
+                gaps = Self.visibleGaps(gaps, since, through: end)
+                deliveryStart = nil
+            } else {
+                deliveryStart = since
+            }
             pendingRestartGap = nil
             revision &+= 1
         }
     }
 
     private func visibleGaps(through now: Date) -> [MonitoringGap] {
+        Self.visibleGaps(gaps, uncertainRecoveryStart, through: now)
+    }
+
+    // Readers freeze both fields together, then sort and merge on their
+    // snapshot so a gap during recovery cannot extend the writer's wait.
+    private static func visibleGaps(_ gaps: [MonitoringGap], _ uncertainRecoveryStart: Date?,
+                                    through now: Date) -> [MonitoringGap] {
         guard let uncertainRecoveryStart, uncertainRecoveryStart < now else { return gaps }
         let ranges = (gaps + [MonitoringGap(start: uncertainRecoveryStart, end: now)]).sorted { $0.start < $1.start }
         var merged = [MonitoringGap]()
@@ -835,7 +1211,6 @@ public final class SpaceActivity: @unchecked Sendable {
             liveCache = nil
             if began == started { began = now }
             started = now
-            archivedStartMinute = minutes[Int(now.timeIntervalSince1970) / 60]
         }
     }
 
@@ -894,13 +1269,15 @@ public final class SpaceActivity: @unchecked Sendable {
             retainIssues(through: second / 3600)
             prune(at: second)
             archiveSequence &+= 1
+            var session = ActivityBucket()
+            if stopped, sessionBytes != 0 { session.add(root, bytes: sessionBytes, source: .live) }
             return ActivityArchive(root: root, scope: scope, fileSystemVolumeUUID: fileSystemVolumeUUID, began: began, saved: now,
                                    hours: hours, minutes: minutes, gaps: visibleGaps(through: now), unavailable: unavailable,
                                    eventID: eventID, records: records, allocated: allocated,
                                    boundaries: boundaries, anchors: anchors.isEmpty ? nil : anchors,
-                                   pendingOverlap: startupOverlap.isEmpty ? nil : startupOverlap,
-                                   writeOrder: archiveSequence, stopped: stopped ? StoppedActivity(started: started, seconds: seconds,
-                                                                      session: session, startMinute: archivedStartMinute) : nil)
+                                   pendingOverlap: startupOverlap.isEmpty ? nil : startupOverlap.direct,
+                                   pendingDuplicate: startupOverlap.duplicate.isEmpty ? nil : startupOverlap.duplicate,
+                                   writeOrder: archiveSequence, stopped: stopped ? StoppedActivity(started: started, seconds: seconds, session: session) : nil)
         }
     }
 
@@ -911,15 +1288,20 @@ public final class SpaceActivity: @unchecked Sendable {
     @discardableResult
     public func restore(_ archive: ActivityArchive, scope: [String], fileSystemVolumeUUID: String? = nil,
                         eventID: UInt64, records: Int, allocated: Int64, stopped: Bool = false, indexSavedAt: Date? = nil,
-                        checkpointID: UUID? = nil) -> Restoration {
+                        checkpointID: UUID? = nil, preserveScopeHistory: Bool = false) -> Restoration {
         lock.withLock {
             hasShortHistory = !stopped
             guard archive.root == root, archive.began <= archive.saved else { return .incompatible }
             let sameJournalScope = archive.scope == scope
+            let changed = archive.scope.dropFirst() != scope.dropFirst()
             if let savedVolumeUUID = archive.fileSystemVolumeUUID, let fileSystemVolumeUUID {
                 // The first scope entry identifies the FSEvents journal. The rest are exclusions.
-                guard savedVolumeUUID == fileSystemVolumeUUID,
-                      archive.scope.dropFirst() == scope.dropFirst() else { return .incompatible }
+                guard savedVolumeUUID == fileSystemVolumeUUID else { return .incompatible }
+                if changed {
+                    guard preserveScopeHistory, !savedVolumeUUID.isEmpty,
+                          let journal = scope.first, !journal.isEmpty, journal != "unknown",
+                          archive.scope.first == journal else { return .incompatible }
+                }
             } else {
                 guard sameJournalScope else { return .incompatible }
             }
@@ -930,8 +1312,9 @@ public final class SpaceActivity: @unchecked Sendable {
             boundaries.resume(at: archive.hour)
             hours = archive.hours
             minutes = archive.minutes
-            archivedStartMinute = minutes[Int(started.timeIntervalSince1970) / 60]
             gaps = archive.gaps
+            lastReplayPosting = nil
+            verifiedReplayTail = nil
             pendingRestartGap = nil
             unavailable = archive.unavailable
             if archive.saved < started {
@@ -941,9 +1324,13 @@ public final class SpaceActivity: @unchecked Sendable {
                     gaps.replaceSubrange(0..<2, with: [combined])
                 }
             }
-            anchors = (archive.anchors ?? []).filter { $0.checkpointID != nil }
-            startupOverlap.removeAll()
-            uncertainRecoveryStart = nil
+            // The prior time buckets keep their original scope. A saved
+            // checkpoint from that scope cannot bridge the new baseline.
+            changingScope = changed
+            anchors = changed ? [] : (archive.anchors ?? []).filter { $0.checkpointID != nil }
+            startupOverlap = ActivityOverlap()
+            recoveryStart = nil
+            deliveryStart = nil
             let anchor = records > 0 ? archive.anchors?.last {
                 (sameJournalScope || ($0.checkpointID != nil && $0.checkpointID == checkpointID)) &&
                     $0.matches(savedAt: indexSavedAt, checkpointID: checkpointID,
@@ -959,13 +1346,13 @@ public final class SpaceActivity: @unchecked Sendable {
             // Identical counts, cursor and net bytes can still conceal a
             // balanced move. A time-matched freeze distinguishes that case.
             if skipStartupCorrections {
-                uncertainRecoveryStart = min(archive.saved, indexSavedAt ?? archive.saved)
+                recoveryStart = min(archive.saved, indexSavedAt ?? archive.saved)
             }
             if let anchor, !exact || indexSavedAt != nil || checkpointID != nil {
-                startupOverlap = anchor.direct
+                startupOverlap = anchor.overlap
             } else if exact, let pending = archive.pendingOverlap,
                       pending.allSatisfy({ PathRules.contains($0.key, under: root) && $0.value != Int64.min }) {
-                startupOverlap = pending
+                startupOverlap = ActivityOverlap(direct: pending, duplicate: archive.pendingDuplicate ?? [:])
             }
             prune(at: Int(started.timeIntervalSince1970))
             // A normal launch starts a new live session. Only a matching, frozen
@@ -974,8 +1361,7 @@ public final class SpaceActivity: @unchecked Sendable {
                archive.saved == started, frozen.started <= archive.saved {
                 started = frozen.started
                 seconds = frozen.seconds
-                session = frozen.session
-                archivedStartMinute = frozen.startMinute
+                sessionBytes = frozen.session.amount(root) ?? 0
                 hasShortHistory = true
             }
             if skipStartupCorrections { return .unverified }
@@ -1009,30 +1395,43 @@ public final class SpaceActivity: @unchecked Sendable {
     func caughtUp(now: Date = Date()) {
         lock.withLock {
             skipStartupCorrections = false
+            changingScope = false
             if uncertainRecoveryStart != nil {
                 gaps = visibleGaps(through: now)
-                uncertainRecoveryStart = nil
+                recoveryStart = nil
+                deliveryStart = nil
                 revision &+= 1
             }
             // A path can return to its checkpoint size while offline. In that
             // case replay produces no mutation for it; settle its prior delta.
             guard !startupOverlap.isEmpty else { return }
-            let remaining = startupOverlap.mapValues { -$0 }
-            startupOverlap.removeAll()
-            commitLocked(remaining, source: .recovery, limited: true, now: now, owners: Set(remaining.keys))
+            let copies = startupOverlap.duplicate.mapValues { -$0 }
+            let remaining = startupOverlap.direct.mapValues { -$0 }.merging(copies.mapValues { _ in 0 }) { bytes, _ in bytes }
+            startupOverlap = ActivityOverlap()
+            commitLocked(remaining, source: .recovery, limited: true, now: now, owners: Set(remaining.keys),
+                         possiblyShared: copies, duplicate: copies)
         }
     }
 
     @discardableResult
-    func verifyRestartReplay(now: Date = Date()) -> Bool {
+    func verifyRestartReplay(now: Date = Date(), deferred: MonitoringGap? = nil) -> Bool {
         lock.withLock {
             guard let pendingRestartGap, uncertainRecoveryStart == nil, !skipStartupCorrections,
-                  startupOverlap.isEmpty, now >= pendingRestartGap.end,
-                  let index = gaps.lastIndex(where: {
-                      $0.start == pendingRestartGap.start && $0.end == pendingRestartGap.end
-                  }) else { return false }
+                  startupOverlap.isEmpty, now >= pendingRestartGap.end else { return false }
+            // Only the original checkpoint of this session can establish the
+            // baseline. Never resolve an older, merged or intervening gap.
+            let index = gaps.count - (deferred == nil ? 1 : 2)
+            guard index >= 0, gaps[index].start == pendingRestartGap.start,
+                  gaps[index].end == pendingRestartGap.end, gaps[index].replayVerifiedAt == nil else { return false }
+            if let deferred {
+                guard deferred.start >= pendingRestartGap.end, deferred.end <= now,
+                      deferred.start < deferred.end, gaps[index + 1].start == deferred.start,
+                      gaps[index + 1].end == deferred.end, gaps[index + 1].replayVerifiedAt == nil else { return false }
+                gaps[index + 1].replayVerifiedAt = now
+            }
             gaps[index].replayVerifiedAt = now
             self.pendingRestartGap = nil
+            if let lastReplayPosting, lastReplayPosting <= now { verifiedReplayTail = now }
             revision &+= 1
             return true
         }
@@ -1041,19 +1440,22 @@ public final class SpaceActivity: @unchecked Sendable {
     public func clear(now: Date = Date()) {
         lock.withLock {
             restrictedBaselines.removeAll()
-            startupOverlap.removeAll()
+            startupOverlap = ActivityOverlap()
             anchors.removeAll()
-            uncertainRecoveryStart = nil
+            recoveryStart = nil
+            deliveryStart = nil
             pendingRestartGap = nil
             lastSecond = Int.min
             skipStartupCorrections = false
+            changingScope = false
             revision &+= 1
             began = now
             started = now
-            session = ActivityBucket()
-            archivedStartMinute = nil
+            sessionBytes = 0
             boundaries = ActivityBoundaries()
             minutes = [:]; seconds = [:]; hours = [:]; gaps = []; unavailable = [:]
+            lastReplayPosting = nil
+            verifiedReplayTail = nil
             issuesSince = Int(now.timeIntervalSince1970) / 3600
         }
     }
@@ -1126,45 +1528,63 @@ public final class SpaceActivity: @unchecked Sendable {
 
     /// One observation time and one set of inclusive amounts for every view.
     func record(_ changes: [String: Int64], source: ActivitySource, limited: Bool = false,
-                now: Date = Date(), owners: Set<String> = [], possiblyShared: [String: Int64] = [:]) {
+                now: Date = Date(), owners: Set<String> = [], possiblyShared: [String: Int64] = [:],
+                duplicate: [String: Int64] = [:], timing: EventTailTiming? = nil) {
         guard !changes.isEmpty else { return }
+        timing?.historyRequested = DispatchTime.now().uptimeNanoseconds
         lock.withLock {
+            timing?.historyAcquired = DispatchTime.now().uptimeNanoseconds
+            if changingScope && source == .coverage { return }
             if skipStartupCorrections && (source == .replay || source == .recovery) { return }
             guard !startupOverlap.isEmpty, source != .restricted else {
-                commitLocked(changes, source: source, limited: limited, now: now, owners: owners, possiblyShared: possiblyShared)
+                commitLocked(changes, source: source, limited: limited, now: now, owners: owners,
+                             possiblyShared: possiblyShared, duplicate: duplicate)
                 return
             }
             var adjusted = changes
             var folded = owners
             var comparableSharing = possiblyShared
-            for (path, bytes) in changes where bytes != 0 {
+            var comparableDuplicate = duplicate
+            var settled = Set<String>()
+            for (path, bytes) in changes where bytes != 0 || duplicate[path] != nil {
                 let owner = path == root || owners.contains(path) ? path : PathRules.parentOfNormalizedPath(path) ?? root
-                if let overlap = startupOverlap.removeValue(forKey: owner) {
-                    adjusted[owner, default: 0] -= overlap
-                    if !comparableSharing.isEmpty {
-                        comparableSharing = comparableSharing.filter {
-                            $0.key != owner && PathRules.parentOfNormalizedPath($0.key) != owner
-                        }
-                    }
+                if let overlap = startupOverlap.take(owner) {
+                    adjusted[owner, default: 0] -= overlap.bytes
+                    if overlap.duplicate != 0 { comparableDuplicate[owner, default: 0] -= overlap.duplicate }
                     folded.insert(owner)
+                    settled.insert(owner)
                 }
             }
+            if !settled.isEmpty {
+                // Part of these changes is in the history already, without what
+                // may be shared. Only the known duplicates stay comparable.
+                func isSettled(_ path: String) -> Bool {
+                    settled.contains(path) || PathRules.parentOfNormalizedPath(path).map(settled.contains) == true
+                }
+                comparableSharing = comparableSharing.filter { !isSettled($0.key) }
+                for (path, copies) in comparableDuplicate where isSettled(path) { comparableSharing[path] = copies }
+            }
             commitLocked(adjusted, source: source, limited: limited || !folded.isEmpty, now: now,
-                         owners: folded, possiblyShared: comparableSharing)
+                         owners: folded, possiblyShared: comparableSharing, duplicate: comparableDuplicate)
         }
     }
 
     private func commitLocked(_ changes: [String: Int64], source: ActivitySource, limited: Bool,
-                              now: Date, owners: Set<String>, possiblyShared: [String: Int64] = [:]) {
-        let posting = ActivityPosting(changes, root: root, owners: owners, possiblyShared: possiblyShared)
-        guard posting.totals.values.contains(where: { $0 != 0 }) else { return }
+                              now: Date, owners: Set<String>, possiblyShared: [String: Int64] = [:],
+                              duplicate: [String: Int64] = [:]) {
+        let posting = ActivityPosting(changes, root: root, owners: owners, possiblyShared: possiblyShared, duplicate: duplicate)
+        guard !posting.duplicate.isEmpty || posting.totals.values.contains(where: { $0 != 0 }) else { return }
         if source != .restricted {
-            for i in anchors.indices { anchors[i].add(changes, owners: owners, root: root) }
+            for i in anchors.indices { anchors[i].add(changes, duplicate: duplicate, owners: owners, root: root) }
         }
         recordLocked(posting, source: source, limited: limited, now: now)
     }
 
     private func recordLocked(_ posting: ActivityPosting, source: ActivitySource, limited: Bool, now: Date) {
+        if source == .replay {
+            lastReplayPosting = max(lastReplayPosting ?? now, now)
+            verifiedReplayTail = nil
+        }
         let second = Int(now.timeIntervalSince1970)
         revision &+= 1
         if second < lastSecond {
@@ -1175,10 +1595,7 @@ public final class SpaceActivity: @unchecked Sendable {
                 hours[hour]?.detail = nil
                 hours[hour]?.compact(root: root, limit: 1024)
             }
-            if second >= Int(started.timeIntervalSince1970) {
-                session.post(posting, source: source, limited: limited)
-                session.compact(root: root, limit: 8192)
-            }
+            if second >= Int(started.timeIntervalSince1970) { sessionBytes &+= posting.totals[root] ?? 0 }
             if second > lastSecond - 60 {
                 seconds[second, default: ActivityBucket()].post(posting, source: source, limited: limited)
                 seconds[second]?.compact(root: root, limit: 1024)
@@ -1209,20 +1626,42 @@ public final class SpaceActivity: @unchecked Sendable {
             }
             lastSecond = second
         }
-        let hour = second / 3600
-        hours[hour, default: ActivityBucket()].post(posting, source: source, limited: limited, offset: second % 3600)
-        session.post(posting, source: source, limited: limited)
-        seconds[second, default: ActivityBucket()].post(posting, source: source, limited: limited)
-        minutes[second / 60, default: ActivityBucket()].post(posting, source: source, limited: limited)
-        hours[second / 3600]?.compact(root: root, limit: 1024)
-        minutes[second / 60]?.compact(root: root, limit: 1024)
-        if boundaries.closed[hour] != nil {
-            boundaries.postLate(posting, minute: second / 60, currentHour: hour, source: source,
-                                limited: limited, root: root, minuteBucket: minutes[second / 60])
+        let hour = second / 3600, minute = second / 60
+        // Large live bursts and corrections can otherwise sort the same
+        // siblings three times. Share only identical inputs. Later writes
+        // detach through prepareMutation and Swift COW.
+        let share = (source == .live || source == .calibration) && posting.totals.count > 2048
+        let reuseHour = share && Self.sameInput(hours[hour], minutes[minute])
+        let reuseMinute = share && Self.sameInput(minutes[minute], seconds[second])
+        let reduced = share && !(reuseHour && reuseMinute)
+            ? ActivityBucket.rankedSiblings(posting, root: root, limit: 1024,
+                                            buckets: [hours[hour], minutes[minute], seconds[second]]) : nil
+        let input = reduced ?? posting
+        hours[hour, default: ActivityBucket()].post(input, source: source, limited: limited, offset: second % 3600)
+        sessionBytes &+= posting.totals[root] ?? 0
+        hours[hour]?.compact(root: root, limit: 1024, preselected: reduced != nil)
+        if reuseHour {
+            minutes[minute] = hours[hour]
+            minutes[minute]?.detail = nil
+        } else {
+            minutes[minute, default: ActivityBucket()].post(input, source: source, limited: limited)
+            minutes[minute]?.compact(root: root, limit: 1024, preselected: reduced != nil)
         }
-        seconds[second]?.compact(root: root, limit: 1024)
-        session.compact(root: root, limit: 8192)
+        if reuseMinute {
+            seconds[second] = minutes[minute]
+        } else {
+            seconds[second, default: ActivityBucket()].post(input, source: source, limited: limited)
+            seconds[second]?.compact(root: root, limit: 1024, preselected: reduced != nil)
+        }
+        if boundaries.closed[hour] != nil {
+            boundaries.postLate(posting, minute: minute, currentHour: hour, source: source,
+                                limited: limited, root: root, minuteBucket: minutes[minute])
+        }
+    }
 
+    private static func sameInput(_ lhs: ActivityBucket?, _ rhs: ActivityBucket?) -> Bool {
+        guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+        return lhs.cold == nil && rhs.cold == nil && lhs.version === rhs.version && lhs.limited == rhs.limited
     }
 
     public func trendHistoryStart(now: Date = Date()) -> Date {
@@ -1233,18 +1672,19 @@ public final class SpaceActivity: @unchecked Sendable {
         max(began, Date(timeIntervalSince1970: Double((hour - retentionDays * 24) * 3600)))
     }
 
-    public func chartHistory(directory: String, now: Date = Date()) -> ActivityTrendHistory {
+    public func chartHistory(directory: String, now: Date = Date(), byPath: Bool = false) -> ActivityTrendHistory {
         let second = Int(now.timeIntervalSince1970)
-        let (hours, minutes, seconds, gaps, earliest, started, closed) = lock.withLock {
-            (self.hours, self.minutes, self.seconds, self.visibleGaps(through: now), trendHistoryStart(atHour: second / 3600), self.started, boundaries.closed)
+        let (hours, minutes, seconds, rawGaps, pendingGap, earliest, started, closed) = lock.withLock {
+            (self.hours, self.minutes, self.seconds, self.gaps, self.uncertainRecoveryStart, trendHistoryStart(atHour: second / 3600), self.started, boundaries.closed)
         }
+        let gaps = Self.visibleGaps(rawGaps, pendingGap, through: now)
         return Self.timeline(directory, hours: hours, minutes: minutes, seconds: seconds, gaps: gaps,
-                             earliest: earliest, started: started, now: now, closed: closed)
+                             earliest: earliest, started: started, now: now, byPath: byPath, closed: closed)
     }
 
     private static func timeline(_ directory: String, hours: [Int: ActivityBucket], minutes: [Int: ActivityBucket],
                                  seconds: [Int: ActivityBucket], gaps: [MonitoringGap],
-                                 earliest: Date, started: Date, now: Date,
+                                 earliest: Date, started: Date, now: Date, byPath: Bool,
                                  closed: [Int: [Int: ActivityBucket]] = [:]) -> ActivityTrendHistory {
         let second = Int(now.timeIntervalSince1970)
         let lower = Int(earliest.timeIntervalSince1970)
@@ -1264,12 +1704,12 @@ public final class SpaceActivity: @unchecked Sendable {
             : hours.keys.filter { $0 >= firstHour && $0 <= lastHour }.sorted()
         for hour in keys {
             let base = hour * 3600
-            guard let bucket = hours[hour], let total = bucket.amount(directory) else { continue }
+            guard let bucket = hours[hour], let total = bucket.amount(directory, byPath: byPath) else { continue }
             // Downsampling can remove the last point before a rolling
             // boundary. Restore only missing minute-end levels, keeping
             // the original extrema and their timestamps.
             if let slices = closed[hour], bucket.owns(directory) {
-                let samples = bucket.detail?.paths[directory] ?? []
+                let samples = bucket.samples(directory, byPath: byPath) ?? []
                 var index = 0
                 var previous: Int64 = 0, expected: Int64 = 0
                 for offset in 0..<60 {
@@ -1280,15 +1720,22 @@ public final class SpaceActivity: @unchecked Sendable {
                         previous = sample.level
                         index += 1
                     }
-                    expected += slices[hour * 60 + offset]?.amount(directory) ?? 0
+                    expected += slices[hour * 60 + offset]?.amount(directory, byPath: byPath) ?? 0
                     append(base + end - 1, expected - previous)
                     previous = expected
                 }
                 continue
             }
-            if let samples = bucket.detail?.paths[directory], samples.last?.level == total {
+            if let samples = bucket.samples(directory, byPath: byPath), samples.last?.level == total {
                 var previous: Int64 = 0
-                for sample in samples {
+                // A thinned series can skip the level at the window's start.
+                let rebased = base < lower && lower >= minuteStart
+                if rebased {
+                    previous = minutes.reduce(total) { left, minute in
+                        minute.key / 60 == hour && minute.key >= lower / 60 ? left - (minute.value.amount(directory, byPath: byPath) ?? 0) : left
+                    }
+                }
+                for sample in samples where !rebased || base + sample.offset >= lower {
                     if base + sample.offset >= lower { append(base + sample.offset, sample.level - previous) }
                     previous = sample.level
                 }
@@ -1299,16 +1746,16 @@ public final class SpaceActivity: @unchecked Sendable {
             if base + 3600 <= minuteStart { append(base, total); continue }
             let keys = minutes.keys.filter { $0 / 60 == hour && $0 * 60 >= minuteStart }.sorted()
             if base < minuteStart && lower < minuteStart {
-                append(base, total - keys.reduce(0) { $0 + (minutes[$1]?.amount(directory) ?? 0) })
+                append(base, total - keys.reduce(0) { $0 + (minutes[$1]?.amount(directory, byPath: byPath) ?? 0) })
             }
             for key in keys where key * 60 >= lower / 60 * 60 {
-                let delta = minutes[key]?.amount(directory) ?? 0
+                let delta = minutes[key]?.amount(directory, byPath: byPath) ?? 0
                 if key * 60 + 60 <= secondStart { append(key * 60, delta); continue }
                 let recent = seconds.keys.filter { $0 / 60 == key && $0 >= secondStart }.sorted()
                 if key * 60 < secondStart {
-                    append(key * 60, delta - recent.reduce(0) { $0 + (seconds[$1]?.amount(directory) ?? 0) })
+                    append(key * 60, delta - recent.reduce(0) { $0 + (seconds[$1]?.amount(directory, byPath: byPath) ?? 0) })
                 }
-                for time in recent { append(time, seconds[time]?.amount(directory) ?? 0) }
+                for time in recent { append(time, seconds[time]?.amount(directory, byPath: byPath) ?? 0) }
             }
         }
         return ActivityTrendHistory(earliest: earliest, through: now,
@@ -1321,15 +1768,33 @@ public final class SpaceActivity: @unchecked Sendable {
         chartHistory(directory: directory, now: now).window(range).trend
     }
 
+    /// Admission hint only. Inspect stored counts and compressed-segment
+    /// estimates, never decode a bucket or wait for a writer on the UI thread.
+    /// Include later hours because a point-in-time read can roll them back.
+    package func historyWork(since start: Date) -> WorkBudget.Work {
+        guard lock.try() else { return .history }
+        defer { lock.unlock() }
+        let first = (start.timeIntervalSince1970 / 3600).rounded(.down)
+        var remaining = 8 * 1024 * 1024
+        for (hour, bucket) in hours where Double(hour) >= first {
+            remaining -= bucket.cold?.cost ?? bucket.paths.count * 192
+            if remaining < 0 { return .history }
+        }
+        return .smallHistory
+    }
+
     package func timelineRead(now: Date) -> TimelineRead {
         let last = Int(now.timeIntervalSince1970)
-        return lock.withLock {
-            TimelineRead(root: root, now: now, hours: hours, minutes: minutes, seconds: seconds,
+        let (snapshot, pendingGap) = lock.withLock {
+            (TimelineRead(root: root, now: now, hours: hours, minutes: minutes, seconds: seconds,
                          edges: boundaries.closed, invalidated: boundaries.invalidatedHours,
-                         gaps: visibleGaps(through: now), unavailable: unavailable,
+                         gaps: gaps, verifiedReplayTail: verifiedReplayTail, unavailable: unavailable,
                          issues: currentIssues, issuesSince: issuesSince, earliest: trendHistoryStart(atHour: last / 3600),
-                         secondStart: hasShortHistory ? max(last - 59, Int(started.timeIntervalSince1970.rounded(.up))) : last + 1)
+                         secondStart: hasShortHistory ? max(last - 59, Int(started.timeIntervalSince1970.rounded(.up))) : last + 1), uncertainRecoveryStart)
         }
+        var read = snapshot
+        read.gaps = Self.visibleGaps(snapshot.gaps, pendingGap, through: now)
+        return read
     }
 
     package func timelineHistory(from: Date, through: Date?, now: Date) -> TimelineHistory {
@@ -1344,14 +1809,15 @@ public final class SpaceActivity: @unchecked Sendable {
         let seconds: [Int: ActivityBucket]
         let edges: [Int: [Int: ActivityBucket]]
         let invalidated: Set<Int>
-        let gaps: [MonitoringGap]
+        fileprivate(set) var gaps: [MonitoringGap]
+        let verifiedReplayTail: Date?
         let unavailable: [Int: Set<String>]
         let issues: Set<String>
         let issuesSince: Int?
         let earliest: Date
         let secondStart: Int
 
-        package func history(from: Date, through: Date?) -> TimelineHistory {
+        package func history(from: Date, through: Date?, byPath: Bool = false) -> TimelineHistory {
             let last = Int(now.timeIntervalSince1970)
             let lastHour = last / 3600
             let empty = TimelineHistory(from: nil, through: nil, buckets: [], gap: false, unavailable: [], root: root)
@@ -1398,10 +1864,15 @@ public final class SpaceActivity: @unchecked Sendable {
                 coveredFrom = coveredFrom ?? start
                 coveredThrough = end
                 if let bucket {
+                    // Each cold table is projected only while visiting that
+                    // bucket, never expanded into a week of path dictionaries.
                     buckets.append(bucket)
-                    // Do not bless .replay from a coarse bucket that can also
-                    // contain observations outside the verified startup.
-                    if replayWindows.contains(where: { Double(start) >= $0.lowerBound && Double(end) <= $0.upperBound }) {
+                    // Never trust an edge bucket that can include unrelated
+                    // replay. The live tail proof applies only to its right edge.
+                    if replayWindows.contains(where: { window in
+                        Double(start) >= window.lowerBound && Double(start) < window.upperBound &&
+                            (Double(end) <= window.upperBound || verifiedReplayTail?.timeIntervalSince1970 == window.upperBound)
+                    }) {
                         bridgedReplayBuckets.insert(ObjectIdentifier(bucket.version))
                     }
                 }
@@ -1410,9 +1881,9 @@ public final class SpaceActivity: @unchecked Sendable {
                 if Task.isCancelled { return empty }
                 let start = hour * 3600, end = start + 3600
                 let containsVerifiedReplay = replayWindows.contains { Double(start) < $0.upperBound && Double(end) > $0.lowerBound }
-                let canSplitHour = !hasCoarseOnlyTotals(hour) && (edges[hour] != nil || start / 60 >= recentMinute)
-                if start >= lower && (end <= upper || isPoint) && !(containsVerifiedReplay && canSplitHour) {
-                    if let whole = hours[hour], whole.limited, invalidated.contains(hour) || whole.hasOpaqueTimelineTotals {
+                if start >= lower && (end <= upper || isPoint) &&
+                    !(containsVerifiedReplay && (edges[hour] != nil || start / 60 >= recentMinute) && !hasCoarseOnlyTotals(hour)) {
+                    if let whole = hours[hour], whole.limited, invalidated.contains(hour) {
                         opaqueBuckets.insert(ObjectIdentifier(whole.version))
                     }
                     add(start, min(end, upper), hours[hour])
@@ -1454,15 +1925,7 @@ public final class SpaceActivity: @unchecked Sendable {
             }
             let startDate = Date(timeIntervalSince1970: Double(start))
             let endDate = isPoint ? now : Date(timeIntervalSince1970: Double(end))
-            let interrupted = gaps.contains { $0.start < endDate && $0.end > startDate }
-            let rollbackInterrupted = isPoint && gaps.contains { gap in
-                guard let verified = gap.replayVerifiedAt, verified >= gap.end else {
-                    return gap.start < endDate && gap.end > startDate
-                }
-                // A raw click inside the restart can round to a bucket before
-                // the checkpoint. It still cannot identify a point in the gap.
-                return (gap.start < from && from < verified) || (gap.start < startDate && startDate < verified)
-            }
+            let coverageOfNet = gaps.netCoverage(from: startDate, through: endDate, requestedFrom: from)
             let finalHour = (end - 1) / 3600
             let activeIssues = issuesSince.map { $0 <= finalHour } == true ? issues : []
             var coverage = activeIssues
@@ -1475,11 +1938,12 @@ public final class SpaceActivity: @unchecked Sendable {
                 coverage.formUnion(paths.lazy.filter { $0 != root })
             }
             return TimelineHistory(from: start, through: isPoint ? last : end, buckets: buckets,
-                                   gap: interrupted || missingSlice, unavailable: coverage, root: root,
+                                   gap: coverageOfNet.missing || missingSlice, unavailable: coverage, root: root,
                                    pointResolution: pointResolution, opaqueBuckets: opaqueBuckets,
                                    coverageSummarized: coverageSummarized,
-                                   rollbackInterrupted: isPoint ? rollbackInterrupted || missingSlice : nil,
-                                   bridgedReplayBuckets: bridgedReplayBuckets)
+                                   rollbackInterrupted: isPoint ? coverageOfNet.missing || missingSlice : nil,
+                                   replayed: coverageOfNet.replayed,
+                                   bridgedReplayBuckets: bridgedReplayBuckets, byPath: byPath)
         }
     }
 
@@ -1487,28 +1951,90 @@ public final class SpaceActivity: @unchecked Sendable {
     // normally changes. Compare the exact selected buckets so expiration,
     // compaction, restore and out-of-order writes cannot reuse stale totals.
     private struct WindowCache {
+        let byPath: Bool
         let versions: [ActivityBucket.Version]
+        let projection: RapidProjection?
         let prefix: DirectoryActivityWindow
         let full: DirectoryActivityWindow
     }
-    private let windowLock = NSLock()
-    private var windowCache: WindowCache?
+    private let windowCache = QueryResultCache.Slot<WindowCache>()
 
     private struct LiveKey: Equatable {
         let directory: String
         let from: Date
         let minute: Int
         let revision: UInt64
-        let interval: TimeInterval?
+        let interval: TimeInterval
+        let byPath: Bool
     }
     private var liveCache: (key: LiveKey, trend: ActivityTrend)?
 
-    package func directoryWindow(directory: String, interval: TimeInterval?, now: Date) -> DirectoryActivityWindow {
-        let buckets = directoryBuckets(interval: interval, now: now)
+    // A projected window only covers the requested scope and minimum.
+    // Never use it for a drill-down or after lowering the threshold.
+    private func projectedWindow(_ raw: [ActivityBucket], directory: String, byPath: Bool, minimum: UInt64) -> DirectoryActivityWindow {
+        let versions = raw.map(\.version)
+        let cache = windowCache.value
+        var plan = RapidProjection(directory, minimum: minimum, count: raw.count)
+        var prepared: DirectoryActivityWindow?
+        if let cache, let previous = cache.projection,
+           cache.byPath == byPath, previous.minimum == minimum, previous.directory == directory,
+           cache.versions.count == versions.count,
+           cache.versions.dropLast().elementsEqual(versions.dropLast(), by: { $0 === $1 }) {
+            if cache.versions.last === versions.last { return cache.full }
+            if let latest = raw.last { plan.consider(latest, byPath: byPath) }
+            // A newly important branch needs the old, small contributions
+            // from every closed bucket too. Rebuild if it was not covered.
+            if plan.parents.isSubset(of: previous.parents) {
+                plan = previous
+                prepared = cache.prefix
+            }
+        }
+        var prefix = prepared ?? DirectoryActivityWindow(directory: directory)
+        if prepared == nil {
+            for bucket in raw {
+                if Task.isCancelled { return prefix }
+                plan.consider(bucket, byPath: byPath)
+            }
+            prefix.project(raw.dropLast(), plan, byPath: byPath)
+            if minimum > 1, prefix.pathCount > 16_384 {
+                prefix = prefix.narrowed(latest: raw.last, byPath: byPath, minimum: minimum, selection: &plan)
+            }
+        }
+        // If the closed prefix will not be kept, append in place rather
+        // than copying both dictionaries just to discard them afterwards.
+        guard !Task.isCancelled, windowCache.limit > 0, let prefixCost = prefix.cacheCost,
+              prefixCost <= windowCache.limit else {
+            if !Task.isCancelled { prefix.project(raw.suffix(1), plan, byPath: byPath) }
+            return prefix
+        }
+        var full = prefix
+        full.project(raw.suffix(1), plan, byPath: byPath)
+        if !Task.isCancelled, let fullCost = full.cacheCost {
+            let cost = prefixCost + fullCost + versions.count * 64 + plan.parents.reduce(0) { $0 + $1.utf8.count + 64 }
+            windowCache.store(WindowCache(byPath: byPath, versions: versions, projection: plan, prefix: prefix, full: full),
+                              cost: cost)
+        }
+        return full
+    }
+
+    /// The net is exact. Pass the smallest threshold which will be used to
+    /// resolve rows from this window. The default supports every threshold.
+    package func directoryWindow(directory: String, interval: TimeInterval, now: Date, byPath: Bool = false,
+                                 minimum: UInt64 = 0) -> DirectoryActivityWindow {
+        let raw = directoryBuckets(interval: interval, now: now, splitEdge: true)
+        let pathCount = raw.reduce(0) { count, bucket in
+            if let cold = bucket.cold { return count + cold.nodeCount }
+            let corrections = byPath ? bucket.sources[ActivityBucket.duplicateAllocationKey]?.count ?? 0 : 0
+            return count + bucket.paths.count + corrections
+        }
+        if pathCount > 65_536 {
+            return projectedWindow(raw, directory: directory, byPath: byPath, minimum: minimum)
+        }
+        let buckets = byPath ? raw.map(\.byPath) : raw
         let versions = buckets.map(\.version)
-        let cached = windowLock.withLock { windowCache }
+        let cached = windowCache.value
         var prefix = DirectoryActivityWindow(directory: directory)
-        if let cached, PathRules.contains(directory, under: cached.full.directory),
+        if let cached, cached.projection == nil, cached.byPath == byPath, PathRules.contains(directory, under: cached.full.directory),
            cached.versions.dropLast().elementsEqual(versions.dropLast(), by: { $0 === $1 }) {
             if cached.versions.last === versions.last {
                 var result = cached.full
@@ -1522,47 +2048,67 @@ public final class SpaceActivity: @unchecked Sendable {
         var full = prefix
         full.merge(buckets.suffix(1))
         if !Task.isCancelled {
-            windowLock.withLock {
-                windowCache = full.pathCount <= 65_536 ? WindowCache(versions: versions, prefix: prefix, full: full) : nil
+            if full.pathCount <= 65_536, windowCache.limit > 0, let first = prefix.cacheCost, let last = full.cacheCost {
+                windowCache.store(WindowCache(byPath: byPath, versions: versions, projection: nil, prefix: prefix, full: full),
+                                  cost: first + last + versions.count * 64)
+            } else {
+                windowCache.clear()
             }
         }
         full.directory = directory
         return full
     }
 
-    public func report(directory: String, interval: TimeInterval?, summaryOnly: Bool = false, now: Date = Date(), includeTrend: Bool = true) -> ActivityReport {
-        readReport(directory: directory, interval: interval, summaryOnly: summaryOnly, now: now, includeTrend: includeTrend) { _ in }
+    /// `root` names a part of the index to use for the root amounts. The change of the session is only known for the whole.
+    public func report(directory: String, interval: TimeInterval, summaryOnly: Bool = false, now: Date = Date(), includeTrend: Bool = true,
+                       byPath: Bool = false, root: String? = nil) -> ActivityReport {
+        readReport(directory: directory, interval: interval, summaryOnly: summaryOnly, now: now, includeTrend: includeTrend,
+                   byPath: byPath, root: root)
     }
 
     // Work on a snapshot outside the activity lock:
     // different readers can request different intervals at the same time.
-    private static func reportHours(_ hours: [Int: ActivityBucket], boundaries: ActivityBoundaries, interval: TimeInterval?, now: Date) -> ([Int: ActivityBucket], Bool) {
-        guard let span = interval, span > 3600, span <= 86400 else { return (hours, false) }
-        let minute = (Int(now.timeIntervalSince1970) - Int(span)) / 60
-        guard minute % 60 != 0, let whole = hours[minute / 60] else { return (hours, true) }
-        guard let edge = boundaries.suffix(from: minute, whole: whole) else { return (hours, false) }
+    private static func reportHours(_ hours: [Int: ActivityBucket], boundaries: ActivityBoundaries, interval: TimeInterval,
+                                    now: Date, directory: String? = nil) -> ([Int: ActivityBucket], Bool, [ActivityBucket]?) {
+        guard interval > 3600, interval <= 86400 else { return (hours, false, nil) }
+        let minute = (Int(now.timeIntervalSince1970) - Int(interval)) / 60
+        guard minute % 60 != 0, let whole = hours[minute / 60] else { return (hours, true, nil) }
         var selected = hours
+        if let directory, let slices = boundaries.slices(from: minute) {
+            selected[minute / 60] = boundaries.trendSuffix(slices, from: minute, whole: whole, directory: directory)
+            return (selected, true, slices)
+        }
+        guard let edge = boundaries.suffix(from: minute, whole: whole) else { return (hours, false, nil) }
         selected[minute / 60] = edge
-        return (selected, true)
+        return (selected, true, nil)
     }
 
     // Both change views need the exact report window, without materializing
     // the immediate-child summary, trend, rates or coverage for each query.
-    func directoryBuckets(interval: TimeInterval?, now: Date) -> [ActivityBucket] {
+    func directoryBuckets(interval: TimeInterval, now: Date, byPath: Bool = false) -> [ActivityBucket] {
+        let buckets = directoryBuckets(interval: interval, now: now, splitEdge: false)
+        return byPath ? buckets.map(\.byPath) : buckets
+    }
+
+    private func directoryBuckets(interval: TimeInterval, now: Date, splitEdge: Bool) -> [ActivityBucket] {
         let second = Int(now.timeIntervalSince1970)
+        let cutoff = second - Int(interval)
         switch interval {
-        case nil:
-            return [lock.withLock { session }]
-        case .some(let span) where span <= 60:
+        case ...60:
             let values = lock.withLock { seconds }
-            return Self.buckets(values, from: second - Int(span) + 1, through: second)
-        case .some(let span) where span <= 3600:
+            return Self.buckets(values, from: cutoff + 1, through: second)
+        case ...3600:
             let values = lock.withLock { minutes }
-            return Self.buckets(values, from: (second - Int(span)) / 60, through: second / 60)
-        case .some(let span):
+            return Self.buckets(values, from: cutoff / 60, through: second / 60)
+        default:
             let (values, edges) = lock.withLock { (hours, boundaries) }
-            let (aligned, _) = Self.reportHours(values, boundaries: edges, interval: span, now: now)
-            return Self.buckets(aligned, from: (second - Int(span)) / 3_600, through: second / 3_600)
+            let minute = cutoff / 60
+            if splitEdge, interval <= 86400, minute % 60 != 0, values[minute / 60] != nil,
+               let slices = edges.slices(from: minute) {
+                return slices + Self.buckets(values, from: minute / 60 + 1, through: second / 3600)
+            }
+            let (aligned, _, _) = Self.reportHours(values, boundaries: edges, interval: interval, now: now)
+            return Self.buckets(aligned, from: cutoff / 3_600, through: second / 3_600)
         }
     }
 
@@ -1570,70 +2116,64 @@ public final class SpaceActivity: @unchecked Sendable {
         source.keys.filter { $0 >= first && $0 <= last }.sorted().compactMap { source[$0] }
     }
 
-    func readReport(directory: String, interval: TimeInterval?, summaryOnly: Bool, now: Date, includeTrend: Bool,
-                            includeBucket: (ActivityBucket) -> Void) -> ActivityReport {
-        let (seconds, minutes, archivedHours, edges, session, gaps, unavailable, currentIssues,
+    func readReport(directory: String, interval: TimeInterval, summaryOnly: Bool, now: Date, includeTrend: Bool, byPath: Bool = false,
+                            root part: String? = nil, includeBucket: ((ActivityBucket) -> Void)? = nil) -> ActivityReport {
+        let (rawSeconds, minutes, archivedHours, edges, sessionBytes, rawGaps, pendingGap, unavailable, currentIssues,
              started, began, retentionDays, revision, cached) =
             lock.withLock { (self.seconds, self.minutes, self.hours, self.boundaries,
-                             self.session, self.visibleGaps(through: now), self.unavailable,
+                             self.sessionBytes, self.gaps, self.uncertainRecoveryStart, self.unavailable,
                              self.currentIssues, self.started, self.began, self.retentionDays, self.revision, self.liveCache) }
+        let gaps = Self.visibleGaps(rawGaps, pendingGap, through: now)
         // Decoding a rolling edge can touch 60 minute segments. Do that
         // on the reader's snapshot, outside the event ingestion lock.
-        let (hours, aligned) = Self.reportHours(archivedHours, boundaries: edges,
-                                                interval: summaryOnly ? nil : interval, now: now)
+        let (hours, aligned, leadingMinutes) = Self.reportHours(archivedHours, boundaries: edges,
+            interval: summaryOnly ? 0 : interval, now: now, directory: includeBucket == nil ? directory : nil)
+        let seconds = byPath ? rawSeconds.mapValues(\.byPath) : rawSeconds
         var result = ActivityReport()
+        if byPath { result.byPath = true }
         let second = Int(now.timeIntervalSince1970)
         var recent: Int64 = 0, directoryRecent: Int64 = 0
         for (key, b) in seconds where key > second - 60 && key <= second {
-            recent += (b.amount(root) ?? 0) - b.correction(root)
+            recent += (b.amount(part ?? root) ?? 0) - b.correction(part ?? root)
             directoryRecent += (b.amount(directory) ?? 0) - b.correction(directory)
         }
         let observedSeconds = max(1, min(60, now.timeIntervalSince(started)))
         result.rootRate = Double(recent) / observedSeconds
         result.directoryRate = Double(directoryRecent) / observedSeconds
-        result.rootSession = session.amount(root) ?? 0
+        result.rootSession = part == nil || part == root ? sessionBytes : 0
         if summaryOnly { return result }
-        result.complete = interval.map { now.timeIntervalSince(started) >= $0 } ?? true
+        result.complete = now.timeIntervalSince(started) >= interval
         var foldedHere = false
         var knownDirectories = Set<String>()
-        func include(_ bucket: ActivityBucket) {
-            let reading = bucket.reading(directory)
+        func include(_ stored: ActivityBucket) {
+            let reading = stored.reading(directory, byPath: byPath)
             foldedHere = foldedHere || reading.folded
-            includeBucket(bucket)
+            includeBucket?(byPath ? stored.byPath : stored)
             result.net += reading.amount ?? 0
             for (source, bytes) in reading.sources {
                 result.sources[source, default: 0] += bytes
                 if ActivityBucket.isCorrection(source) { result.correction += bytes }
             }
-            result.limited = result.limited || bucket.limited
+            result.limited = result.limited || stored.limited
             for child in reading.children {
                 if child.directory { knownDirectories.insert(child.path) }
                 result.children[child.path, default: 0] += child.amount
             }
         }
         let hour = second / 3600
-        let sessionStart = Int(started.timeIntervalSince1970)
-        let cutoff = interval.map { second - Int($0) } ?? sessionStart
+        let cutoff = second - Int(interval)
         let firstHour = cutoff / 3600
         result.from = Date(timeIntervalSince1970: Double(cutoff))
         result.incompleteCoverage = currentIssues.contains { PathRules.contains($0, under: directory) || PathRules.contains(directory, under: $0) }
-        // A loss within this session remains a timing gap after the net
-        // balance is reconciled. A restart gap ending at startup is outside it.
-        let gapStart = interval == nil ? started : result.from
-        result.gap = gaps.contains { $0.end > gapStart && $0.start <= now }
-        if interval != nil {
-            if !result.incompleteCoverage {
-                result.incompleteCoverage = unavailable.contains { key, paths in key >= firstHour && key <= hour &&
-                    paths.contains { PathRules.contains($0, under: directory) || PathRules.contains(directory, under: $0) }
-                }
+        if !result.incompleteCoverage {
+            result.incompleteCoverage = unavailable.contains { key, paths in key >= firstHour && key <= hour &&
+                paths.contains { PathRules.contains($0, under: directory) || PathRules.contains(directory, under: $0) }
             }
         }
         switch interval {
-        case nil:
-            include(session)
-        case .some(let span) where span <= 60:
-            Self.buckets(seconds, from: cutoff + 1, through: second).forEach(include)
-        case .some(let span) where span <= 3600:
+        case ...60:
+            Self.buckets(rawSeconds, from: cutoff + 1, through: second).forEach(include)
+        case ...3600:
             result.resolution = 60
             result.from = Date(timeIntervalSince1970: Double(cutoff / 60 * 60))
             Self.buckets(minutes, from: cutoff / 60, through: second / 60).forEach(include)
@@ -1641,9 +2181,11 @@ public final class SpaceActivity: @unchecked Sendable {
             result.resolution = 3600
             let start = aligned ? cutoff / 60 * 60 : firstHour * 3600
             result.from = Date(timeIntervalSince1970: Double(start))
-            result.complete = Int(began.timeIntervalSince1970) <= cutoff && (interval ?? 0) <= Double(retentionDays * 86400)
-            if !aligned && (interval ?? .infinity) <= 86400 { result.limited = true }
-            Self.buckets(hours, from: firstHour, through: hour).forEach(include)
+            result.complete = Int(began.timeIntervalSince1970) <= cutoff && interval <= Double(retentionDays * 86400)
+            if !aligned && interval <= 86400 { result.limited = true }
+            leadingMinutes?.forEach(include)
+            let firstWhole = leadingMinutes == nil ? firstHour : firstHour + 1
+            Self.buckets(hours, from: firstWhole, through: hour).forEach(include)
         }
         // A file name can be present on only one side of a compacted
         // move or deletion. Keep the owner balance and intact subdirectories.
@@ -1651,18 +2193,33 @@ public final class SpaceActivity: @unchecked Sendable {
             result.children = result.children.filter { knownDirectories.contains($0.key) }
             result.limited = true
         }
-        result.from = max(result.from, interval == nil ? started : began)
+        result.from = max(result.from, began)
+        let coverageOfNet = gaps.netCoverage(from: result.from, through: now,
+                                             requestedFrom: Date(timeIntervalSince1970: Double(cutoff)))
+        result.gap = coverageOfNet.missing
+        if coverageOfNet.replayed {
+            // Minutes survive a normal restart. Second buckets do not.
+            // Coverage, retention and compaction limits still apply below.
+            if interval <= 60 && !result.complete {
+                result.gap = true
+            } else {
+                result.replayed = true
+                if interval > 60, interval <= 3600, began.timeIntervalSince1970 <= Double(cutoff),
+                   (firstHour...hour).allSatisfy({ !edges.invalidatedHours.contains($0) && archivedHours[$0]?.limited != true }) {
+                    result.complete = true
+                }
+            }
+        }
         if includeTrend {
-            let retained = Date(timeIntervalSince1970: Double((hour - retentionDays * 24) * 3600))
-            let from = interval == nil ? max(started, retained) : result.from
-            let short = (interval ?? now.timeIntervalSince(started)) <= 60
-            let key = LiveKey(directory: directory, from: from, minute: second / 60, revision: revision, interval: interval)
+            let from = result.from
+            let short = interval <= 60
+            let key = LiveKey(directory: directory, from: from, minute: second / 60, revision: revision, interval: interval, byPath: byPath)
             if !short, let cached, cached.key == key, cached.trend.through <= now {
                 result.trend = cached.trend
             } else if short {
                 var level: Int64 = 0
                 let points = seconds.keys.sorted().compactMap { key -> ActivityTrendPoint? in
-                    guard (interval == nil ? key >= sessionStart : key > cutoff), key <= second,
+                    guard key > cutoff, key <= second,
                           let delta = seconds[key]?.amount(directory), delta != 0 else { return nil }
                     level += delta
                     return ActivityTrendPoint(date: Date(timeIntervalSince1970: Double(key)), deltaBytes: delta, netBytes: level)
@@ -1672,24 +2229,12 @@ public final class SpaceActivity: @unchecked Sendable {
                                                  resolution: 1, points: points, gaps: [])
                 }
             } else {
-                let history = Self.timeline(directory, hours: hours, minutes: minutes, seconds: seconds, gaps: gaps,
-                                            earliest: from, started: started, now: now)
-                var points = history.points
-                if interval == nil, started >= retained, let last = points.last,
-                   last.netBytes != result.net {
-                    // A coarse bucket crossing a restart may include the old
-                    // session. Anchor it to the exact session counter.
-                    let excess = last.netBytes - result.net
-                    points = points.enumerated().map { index, point in
-                        ActivityTrendPoint(date: point.date,
-                                           deltaBytes: index == 0 ? point.deltaBytes - excess : point.deltaBytes,
-                                           netBytes: point.netBytes - excess)
-                    }.filter { $0.deltaBytes != 0 }
-                }
+                let history = Self.timeline(directory, hours: hours, minutes: minutes, seconds: rawSeconds, gaps: gaps,
+                                            earliest: from, started: started, now: now, byPath: byPath)
+                let points = history.points
                 if let last = points.last {
                     let end = max(last.date, from, Date(timeIntervalSince1970: Double(second / 60 * 60)))
-                    let resolution = interval == nil ? 60 : result.resolution
-                    result.trend = ActivityTrend(from: from, through: end, resolution: resolution,
+                    result.trend = ActivityTrend(from: from, through: end, resolution: result.resolution,
                                                  points: points, gaps: []).sampled(width: 1440)
                     if let trend = result.trend {
                         lock.withLock { if self.revision == revision { liveCache = (key, trend) } }

@@ -46,7 +46,11 @@ struct CapacityMinute: Sendable {
         event.details["limited"] = String(minute.limited)
         event.details["incompleteCoverage"] = String(minute.incompleteCoverage)
         event.details["status"] = caughtUp == true ? "sampled" : "unverified"
-        for (source, bytes) in minute.sources where source != ActivityReport.sharedAllocationKey {
+        if minute.duplicateAllocationDelta != 0 {
+            event.details["directoryPathDeltaBytes"] = String(minute.net + minute.duplicateAllocationDelta)
+        }
+        for (source, bytes) in minute.sources
+        where source != ActivityReport.sharedAllocationKey && source != ActivityReport.duplicateAllocationKey {
             event.details["source." + source] = String(bytes)
         }
         return event
@@ -85,39 +89,6 @@ struct CapacityReconciliation {
         let jump = last.available - sample.available
         if jump.magnitude > largestJump.magnitude { largestJump = jump }
         return result
-    }
-}
-
-extension CapacityReconciliation {
-    static func verify() throws {
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
-        let activity = SpaceActivity(root: "/", now: start - 30)
-        let path = "/restricted"
-        activity.observeRestricted(path: path, measured: 10, indexed: 0, now: start + 2)
-        activity.observeRestricted(path: path, measured: 110, indexed: 0, now: start + 4)
-        var ledger = Self()
-        var closed: CapacityMinute?
-        func sample(_ time: Int) -> VolumeCapacitySample {
-            let step: Int64 = time < 0 ? 0 : 1
-            return VolumeCapacitySample(date: start + Double(time),
-                                        available: 3_000_000_000 - step * 400_000_100,
-                                        used: [VolumeCapacitySample.dataMount: 1_000_000_000 + step * 500_000_100,
-                                               "/System/Volumes/VM": 200_000_000 - step * 100_000_000],
-                                        capacity: 5_000_000_000)
-        }
-        for time in stride(from: -2, through: 60, by: 2) {
-            if let minute = ledger.observe(sample(time)) { closed = minute }
-        }
-        guard let closed else { throw SelfTest.Failure("Missing capacity reconciliation") }
-        let details = closed.event(activity: activity, caughtUp: true).details
-        guard details["status"] == "sampled", details["unexplainedBytes"] == "500000000",
-              details["largeResidual"] == "true", details["source.restricted"] == "100",
-              details["vmDeltaBytes"] == "-100000000", details["outsideDataBytes"] == "-100000000",
-              details["largestStepBytes"] == "400000100",
-              closed.event(activity: activity, caughtUp: false).details["status"] == "unverified",
-              ledger.observe(sample(180))?.event(activity: activity, caughtUp: true).details["status"] == "missingCapacity"
-        else { throw SelfTest.Failure("Capacity sample gap, volume split or threshold mismatch") }
-        print("CAPACITY_RECONCILIATION PASS (minute boundary, VM, sources, threshold and interruption)")
     }
 }
 

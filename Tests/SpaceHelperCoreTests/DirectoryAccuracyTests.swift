@@ -35,7 +35,7 @@ extension DirectoryAccuracyTests {
         XCTAssertTrue(store.apply(item("/r/a/add", 7, 100)))
         XCTAssertTrue(store.apply(item("/r/a/b/f", 6, 100)))
         XCTAssertTrue(store.apply(item("/r/a/b/c/f", 8, 200)))
-        let window = history.directoryWindow(directory: "/r", interval: nil, now: Date())
+        let window = history.directoryWindow(directory: "/r", interval: 604_800, now: Date())
         let incomplete = window.resolvedRows(in: store, minimum: 50) { rows in
             rows.filter { $0.id != "/r/a/b" }
         }
@@ -74,11 +74,11 @@ extension DirectoryAccuracyTests {
         }
         XCTAssertTrue(store.apply(item("/r/a/late", 7, 4 * gb)))
         store.finishActivityBatch(batch)
-        let window = history.directoryWindow(directory: "/r", interval: nil, now: Date())
+        let window = history.directoryWindow(directory: "/r", interval: 604_800, now: Date())
         let rows = window.locate(in: store, minimum: 500_000_000)
         let row = try XCTUnwrap(rows["/r/a"])
         XCTAssertTrue(row.remainder)
-        XCTAssertEqual(history.report(directory: "/r/a", interval: nil).net, 14 * gb)
+        XCTAssertEqual(history.report(directory: "/r/a", interval: 604_800).net, 14 * gb)
         XCTAssertEqual(store.totals(at: "/r/a")?.allocatedSize, 14 * gb)
         XCTAssertEqual(rows["/r/a/big"]?.delta, 6 * gb)
         XCTAssertEqual(row.delta, 8 * gb)
@@ -96,14 +96,14 @@ extension DirectoryAccuracyTests {
         XCTAssertTrue(store.apply(item("/r/a/big/f", 7, 6 * gb)))
         XCTAssertTrue(store.apply(item("/r/a/x/f", 8, 2 * gb)))
         XCTAssertTrue(store.apply(item("/r/a/y/f", 9, 2 * gb)))
-        let window = history.directoryWindow(directory: "/r", interval: nil, now: Date())
+        let window = history.directoryWindow(directory: "/r", interval: 604_800, now: Date())
         let threshold = UInt64(3 * gb)
         let limited = window.locate(in: store, minimum: threshold, maxDepth: 2)
         let row = try XCTUnwrap(limited["/r/a"])
         XCTAssertTrue(row.remainder)
         XCTAssertEqual(row.delta, 8 * gb)
         XCTAssertEqual(limited["/r/a/big"]?.delta, 6 * gb)
-        XCTAssertEqual(history.report(directory: "/r/a", interval: nil).net, 14 * gb)
+        XCTAssertEqual(history.report(directory: "/r/a", interval: 604_800).net, 14 * gb)
         XCTAssertEqual(store.totals(at: "/r/a")?.allocatedSize, 14 * gb)
         let full = window.locate(in: store, minimum: threshold)
         XCTAssertEqual(full["/r/a"]?.remainingTotals?.allocatedSize, 8 * gb)
@@ -162,7 +162,7 @@ final class DirectoryAccuracyTests: XCTestCase {
     }
 
     private func check(_ store: IndexStore, _ history: SpaceActivity, since before: Endpoint,
-                       interval: TimeInterval? = nil, now: Date = Date()) {
+                       interval: TimeInterval = 604_800, now: Date = Date()) {
         let after = Endpoint(store)
         let all = before.directories.union(after.directories)
         for path in all {
@@ -217,8 +217,8 @@ final class DirectoryAccuracyTests: XCTestCase {
         check(store, history, since: baseline)
         XCTAssertTrue(store.apply(item("/r/a/cache/f", 7, 4 * gb)))
         XCTAssertTrue(store.remove(at: "/r/b/old"))
-        XCTAssertEqual(history.report(directory: "/r", interval: nil).net, 0)
-        let window = history.directoryWindow(directory: "/r", interval: nil, now: Date())
+        XCTAssertEqual(history.report(directory: "/r", interval: 604_800).net, 0)
+        let window = history.directoryWindow(directory: "/r", interval: 604_800, now: Date())
         let rows = window.locate(in: store, minimum: UInt64(gb))
         XCTAssertEqual(rows["/r/a/cache"]?.delta, 4 * gb)
         XCTAssertEqual(rows["/r/b"]?.delta, -4 * gb)
@@ -244,7 +244,7 @@ final class DirectoryAccuracyTests: XCTestCase {
         }
         XCTAssertTrue(store.apply(item("/r/a/sub/file", 4, gb)))
         store.finishActivityBatch(owner)
-        let rows = history.directoryWindow(directory: "/r", interval: nil, now: Date()).locate(in: store, minimum: 1)
+        let rows = history.directoryWindow(directory: "/r", interval: 604_800, now: Date()).locate(in: store, minimum: 1)
         XCTAssertEqual(rows["/r/a"]?.delta, 8300 * 4096)
         XCTAssertEqual(rows["/r/a/sub"]?.delta, gb)
         check(store, history, since: baseline)

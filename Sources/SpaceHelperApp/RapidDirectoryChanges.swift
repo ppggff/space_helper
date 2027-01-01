@@ -99,8 +99,8 @@ struct RapidChangePage: Codable, Sendable, Equatable {
 
     var listed: Int64 { rows.reduce(0) { $0 + (changes[$1.id] ?? 0) } }
 
-    func ordered(by sort: RapidChangeSort) -> Self {
-        let comparator = sort.field.comparator(ascending: sort.ascending)
+    func ordered(by sort: RapidChangeSort, allocation: AllocationMeasure = .estimated) -> Self {
+        let comparator = sort.field.comparator(ascending: sort.ascending, allocation: allocation)
         let sorted = rows.sorted { lhs, rhs in
             if sort.field == .change {
                 return sort.changePrecedes(changes[lhs.id] ?? 0, changes[rhs.id] ?? 0, lhs.id, rhs.id)
@@ -122,6 +122,18 @@ struct RapidChangePage: Codable, Sendable, Equatable {
     }
 }
 
+struct RapidChangeTotals: Equatable {
+    let growth, shrinkage, net: Int64
+
+    init(_ page: RapidChangePage) {
+        growth = page.growth
+        shrinkage = page.shrinkage
+        net = page.net
+    }
+
+    var listed: Int64 { growth + shrinkage }
+}
+
 struct RapidChangeList<Content: View>: View {
     @Environment(\.interfaceLanguage) private var language
     @Environment(\.interfaceScale) private var zoom
@@ -130,16 +142,15 @@ struct RapidChangeList<Content: View>: View {
     let direction: RapidChangeDirection
     let depth: RapidDepth
     @Binding var sort: RapidChangeSort
+    @Binding var totals: RapidChangeTotals?
     var historical = false
+    var counting: DiskScope?
     @ViewBuilder let content: (RapidChangePage?) -> Content
-
-    private func amount(_ value: Int64) -> String {
-        value == 0 ? language.bytes(0) : language.signedBytes(value)
-    }
 
     private struct Ordering: Equatable, Sendable {
         let page: RapidChangePage
         let sort: RapidChangeSort
+        let allocation: AllocationMeasure
     }
 
     @State private var rawPage: RapidChangePage?
@@ -156,29 +167,10 @@ struct RapidChangeList<Content: View>: View {
     }
 
     var body: some View {
-        let ordering = rawPage.map { Ordering(page: $0, sort: sort) }
+        let ordering = rawPage.map { Ordering(page: $0, sort: sort, allocation: model.allocationMeasure) }
         Group {
             if historical || page != nil {
-                VStack(alignment: .leading, spacing: zoom.points(3)) {
-                    content(historical ? nil : page)
-                    if !historical, let page {
-                        let up = page.growth
-                        let down = page.shrinkage
-                        let listed = up + down
-                        let totals = language.text("已列增长 \(amount(up)) · 缩小 \(amount(down))")
-                        let balance = language.text("已列净额 \(amount(listed)) · 未列净额 \(amount(page.net - listed))")
-                        ViewThatFits(in: .horizontal) {
-                            Text(totals + " · " + balance).fixedSize()
-                            VStack(alignment: .leading, spacing: zoom.points(1)) {
-                                Text(totals)
-                                Text(balance)
-                            }
-                            .lineLimit(1).minimumScaleFactor(0.8)
-                        }
-                        .font(zoom.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                        .help(language.text("未列净额包括未通过筛选的变化和无法单独定位的记录。"))
-                    }
-                }
+                content(historical ? nil : page)
             } else if failed {
                 Text(language.text("暂时无法读取快速变化")).font(zoom.caption).foregroundStyle(.secondary)
             } else {
@@ -186,9 +178,10 @@ struct RapidChangeList<Content: View>: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: page.map(RapidChangeTotals.init), initial: true) { _, value in totals = value }
         .task(id: ordering) {
             guard let ordering else { return }
-            let work = Task.detached(priority: .userInitiated) { ordering.page.ordered(by: ordering.sort) }
+            let work = Task.detached(priority: .userInitiated) { ordering.page.ordered(by: ordering.sort, allocation: ordering.allocation) }
             let ordered = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
             if !Task.isCancelled { page = ordered }
         }
@@ -208,11 +201,15 @@ struct RapidChangeList<Content: View>: View {
             let interval = model.changeInterval.seconds
             while !Task.isCancelled && model.windowVisible && exposed {
                 do {
-                    let result = try await model.queries.rapidPage(directory: directory, interval: interval,
+                    let result = try await (counting?.queries ?? model.queries).rapidPage(directory: directory, interval: interval,
                                                            threshold: threshold, direction: direction, depth: depth)
                     guard !Task.isCancelled else { return }
                     if rawPage != result { rawPage = result }
                     failed = false
+                } catch is IndexOpening {
+                    failed = false
+                    do { try await Task.sleep(for: IndexOpening.retryDelay) } catch { return }
+                    continue
                 } catch {
                     guard !Task.isCancelled else { return }
                     rawPage = nil
@@ -231,9 +228,47 @@ struct RapidChangeFilters: View {
     let model: IndexViewModel
     @Binding var threshold: RapidChangeThreshold
     @Binding var direction: RapidChangeDirection
+    var totals: RapidChangeTotals?
+    var compact = false
     var partialHistory: Bool?
+    var counting: DiskScope?
+
+    private func amount(_ value: Int64) -> String {
+        value == 0 ? language.bytes(0) : language.signedBytes(value)
+    }
+
+    private func summary(_ totals: RapidChangeTotals) -> some View {
+        let changes = language.text("已列增长 \(amount(totals.growth)) · 缩小 \(amount(totals.shrinkage))")
+        let balance = language.text("已列净额 \(amount(totals.listed)) · 未列净额 \(amount(totals.net - totals.listed))")
+        return ViewThatFits(in: .horizontal) {
+            Text(changes + " · " + balance).fixedSize()
+            VStack(alignment: compact ? .leading : .trailing, spacing: zoom.points(1)) {
+                Text(changes)
+                Text(balance)
+            }
+            .minimumScaleFactor(0.8)
+        }
+        .monospacedDigit()
+        .help(language.text("未列净额包括未通过筛选的变化和无法单独定位的记录。"))
+    }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: zoom.points(3)) {
+            if compact, let totals { summary(totals) }
+            controls
+        }
+        .font(zoom.caption2)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .padding(.vertical, zoom.points(2))
+    }
+
+    private var partialRecords: Bool {
+        let sum = counting ?? DiskScope(model: model, others: [])
+        return sum.isIncomplete || !model.uncoveredPaths.isEmpty || sum.hasGap || sum.isLimited
+    }
+
+    private var controls: some View {
         HStack(spacing: zoom.points(6)) {
             MinimumSizePicker(purpose: .rapidChanges, minimumMB: Binding(
                 get: { threshold.rawValue },
@@ -270,16 +305,13 @@ struct RapidChangeFilters: View {
             }
             .layoutPriority(1)
             Spacer(minLength: 0)
-            if partialHistory ?? (model.pastCoverageIncomplete || !model.uncoveredPaths.isEmpty || model.activityGap || model.activityLimited) {
+            if partialHistory ?? (partialRecords) {
                 ViewThatFits(in: .horizontal) {
                     Text(language.text("部分记录")).fixedSize()
                     Image(systemName: "info.circle").help(language.text("部分记录"))
                 }
             }
+            if !compact, let totals { summary(totals) }
         }
-        .font(zoom.caption2)
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
-        .padding(.vertical, zoom.points(2))
     }
 }

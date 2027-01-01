@@ -4,7 +4,6 @@
 For comparison with builds through 131 only. New daily builds use runtime
 discovery, so a static directory list cannot constrain the daily service.
 """
-import base64
 import errno
 import hashlib
 import json
@@ -14,7 +13,6 @@ import re
 from pathlib import Path
 import stat
 
-PROJECT = Path(__file__).resolve().parents[1]
 DEFAULTS = {"/private/var/audit", "/private/var/db/diagnostics"}
 SYSTEM_PREFIXES = ("/private/var/", "/Library/", "/System/Library/", "/usr/")
 STORAGE = "/private/var/db/com.spacehelper."
@@ -124,29 +122,6 @@ def policy(snapshot, *, service_owners=None):
     if len(paths) > 256:
         raise ValueError("review the unusually large set of restricted locations")
     return sorted(paths - DEFAULTS)
-
-
-def extend_protocol(target, paths, service_owners=None):
-    # A stable ID cannot be reassigned just because the next build adds a path.
-    declarations, cases, accounts = [], [], []
-    for path in paths:
-        key = hashlib.sha256(path.encode()).hexdigest()[:15]
-        if service_owners and path in service_owners:
-            name, uid, depth = service_owners[path]
-            accounts.append(f'        case .local{key}: return ("{name}", {uid}, {depth})')
-        encoded = base64.b64encode(path.encode()).decode()
-        declarations.append(f"    case local{key} = 0x1{key}")
-        cases.append(f'        case .local{key}: String(decoding: Data(base64Encoded: "{encoded}")!, as: UTF8.self)')
-    source = target.read_text()
-    for anchor, lines in [("    case audit = 1, diagnostics = 2", declarations),
-                          ('        case .diagnostics: "/private/var/db/diagnostics"', cases)]:
-        if source.count(anchor) != 1:
-            raise ValueError("unexpected protocol layout")
-        source = source.replace(anchor, "\n".join([anchor, *lines]))
-    marker = "        // LOCAL_SERVICE_OWNERS"
-    if source.count(marker) != 1:
-        raise ValueError("missing ownership rules")
-    target.write_text(source.replace(marker, "\n".join(accounts)))
 
 
 def main():

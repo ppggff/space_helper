@@ -84,21 +84,6 @@ class PolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid coverage snapshot"):
                     builder.policy(f)
 
-    def test_local_names_are_data_and_ids_do_not_depend_on_order(self):
-        with tempfile.TemporaryDirectory() as folder:
-            f = Path(folder) / "MonitorProtocol.swift"
-            src = (scripts.parent / "Sources/SpaceHelperProtocol/MonitorProtocol.swift").read_text()
-            path = '/private/var/test"quoted'
-            def generate(paths):
-                f.write_text(src)
-                builder.extend_protocol(f, paths)
-                result = f.read_text()
-                self.assertNotIn(path, result)
-                return {line for line in result.splitlines() if "case local" in line}
-            first = generate([path])
-            self.assertEqual(len(first), 1)
-            self.assertLess(first, generate(["/private/var/a", path]))
-
 
 if __name__ == "__main__":
     unittest.main()

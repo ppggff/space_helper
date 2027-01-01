@@ -94,7 +94,7 @@ package final class DailyAggregate {
         guard !cache.isEmpty || !jobs.isEmpty else { return }
         let paths = Set(cache.keys.map(\.path)).union(jobs.keys.map(\.path))
         // Different monitored locations can have overlapping candidates.
-        let changed = SharedFSEvents.route(batch, roots: paths, includeAncestors: true)
+        let changed = FileEventRouter.route(batch, roots: paths)
         for key in cache.keys where jobs[key] == nil {
             guard let events = changed[key.path] else { continue }
             if cache[key]?.index == nil { cache[key]?.changes.requireRebuild() }

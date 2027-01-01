@@ -1,10 +1,13 @@
 #include "include/CSpaceHelper.h"
 
 #include <sys/attr.h>
+#include <dirent.h>
+#include <dispatch/dispatch.h>
 #include <limits.h>
 #include <sys/unistd.h>
 #include <sys/acl.h>
 #include <sys/mount.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/vnode.h>
 #include <errno.h>
@@ -160,10 +163,13 @@ int SHReadDirectory(const char *path, SHEntryCallback callback, void *context) {
 
 enum { SHDirectoryBufferSize = 256 * 1024 };
 
-// This process-wide restriction is only enabled by the dedicated daemon,
-// before it starts any threads. Never relax it for a per-request operation.
-static int trustedOnly;
-static int32_t trustedDevice;
+// Process-wide and irreversible. Enabled by the privileged daemon before it
+// starts any threads, so no path-based read can run with its permissions.
+static int pathReadsDisabled;
+void SHDisablePathReads(void) {
+    pathReadsDisabled = 1;
+}
+
 // A mode check alone misses additional write grants in extended ACLs.
 // A protected directory with an unfamiliar ACL is deliberately skipped.
 int SHHasNoExtendedACL(int fd) {
@@ -172,102 +178,11 @@ int SHHasNoExtendedACL(int fd) {
     acl_free(acl);
     return 0;
 }
-void SHRequireTrustedDirectories(int32_t device) {
-    trustedDevice = device;
-    trustedOnly = 1;
-}
-
-// Installed once from the signed program before it starts its worker threads.
-// No path, uid or ownership rule can be supplied by an XPC request.
-typedef struct {
-    char path[PATH_MAX];
-    size_t length;
-    uid_t owner;
-    unsigned ownedComponents;
-} SHTrustedTree;
-static SHTrustedTree trustedTrees[256];
-static size_t treeCount;
-
-static const SHTrustedTree *SHTreeForPath(const char *path) {
-    for (size_t i = 0; i < treeCount; ++i) {
-        const SHTrustedTree *tree = &trustedTrees[i];
-        if (!strncmp(path, tree->path, tree->length) &&
-            (path[tree->length] == 0 || path[tree->length] == '/')) return tree;
-    }
-    return NULL;
-}
-
-int SHRegisterTrustedTree(const char *path, uint32_t owner, unsigned ownedComponents) {
-    if (trustedOnly || treeCount >= 256 || !path || path[0] != '/' || !path[1] ||
-        strlen(path) >= PATH_MAX || strstr(path, "//") || path[strlen(path)-1] == '/' ||
-        ((owner == 0) != (ownedComponents == 0)) || ownedComponents > 2 ||
-        SHTreeForPath(path)) return EINVAL;
-    size_t length = strlen(path);
-    for (size_t i = 0; i < treeCount; ++i)
-        if (!strncmp(path, trustedTrees[i].path, length) && trustedTrees[i].path[length] == '/') return EINVAL;
-    SHTrustedTree *tree = &trustedTrees[treeCount++];
-    memcpy(tree->path, path, length + 1);
-    tree->length = length;
-    tree->owner = owner;
-    tree->ownedComponents = ownedComponents;
-    return 0;
-}
-
-// Open each component relative to the verified parent. Never first resolve
-// links and then reopen a path chosen by an account that owns a cache.
-static int SHOpenChecked(const char *path, int parentOnly) {
-    const SHTrustedTree *tree = SHTreeForPath(path);
-    if (!tree || strlen(path) >= PATH_MAX) { errno = EFTYPE; return -1; }
-    const char *end = parentOnly ? strrchr(path, '/') : path + strlen(path);
-    const char *owned = path + tree->length;
-    for (unsigned i = 0; i < tree->ownedComponents; ++i) {
-        while (owned > path && owned[-1] != '/') --owned;
-        if (owned <= path + 1) { errno = EFTYPE; return -1; }
-        --owned;
-    }
-    int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    for (const char *p = path; p < end;) {
-        const char *next = strchr(p + 1, '/');
-        if (!next) next = end;
-        size_t count = next - p - 1;
-        if (!count || count > NAME_MAX || (count == 1 && p[1] == '.') ||
-            (count == 2 && p[1] == '.' && p[2] == '.')) {
-            close(fd); errno = EFTYPE; return -1;
-        }
-        char name[NAME_MAX + 1];
-        memcpy(name, p + 1, count);
-        name[count] = 0;
-        int child = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        int error = errno;
-        close(fd);
-        if (child < 0) { errno = error; return -1; }
-        fd = child;
-        struct stat st;
-        if (fstat(fd, &st) != 0) { error = errno; close(fd); errno = error; return -1; }
-        uid_t expected = p < owned ? 0 : tree->owner;
-        int rootChild = p >= path + tree->length && st.st_uid == 0;
-        if (st.st_dev != trustedDevice || (st.st_uid != expected && !rootChild) ||
-            (st.st_mode & (S_IWGRP | S_IWOTH)) || !SHHasNoExtendedACL(fd)) {
-            close(fd); errno = EFTYPE; return -1;
-        }
-        p = next;
-    }
-    return fd;
-}
-
-int SHCheckTrustedRoot(const char *path) {
-    const SHTrustedTree *tree = SHTreeForPath(path);
-    if (!trustedOnly || !tree || strcmp(tree->path, path) != 0) return EFTYPE;
-    int fd = SHOpenChecked(path, 0);
-    if (fd < 0) return errno;
-    close(fd);
-    return 0;
-}
 
 static int SHReadDirectoryUsingBuffer(const char *path, SHEntryCallback callback, void *context,
                                       const SHDirectoryReadOptions *options, uint8_t *buffer, int useMountStatus) {
-    int fd = trustedOnly ? SHOpenChecked(path, 0) : open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (pathReadsDisabled) return EACCES;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return errno;
     size_t remaining = options ? options->limit : SIZE_MAX;
     if (options) {
@@ -377,7 +292,7 @@ int SHReadDirectoryWithOptions(const char *path, SHEntryCallback callback, void 
 // Read a single coherent metadata record. Never follow the selected entry to a replacement.
 int SHReadPrivateAllocation(const char *path, int32_t expectedDevice, uint64_t expectedInode,
                             uint64_t *allocated, uint64_t *privateBytes, uint32_t *links) {
-    if (trustedOnly) return EACCES;
+    if (pathReadsDisabled) return EACCES;
     struct attrlist request = { .bitmapcount = ATTR_BIT_MAP_COUNT,
         .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID,
         .fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE, .forkattr = ATTR_CMNEXT_PRIVATESIZE };
@@ -403,33 +318,54 @@ int SHReadPrivateAllocation(const char *path, int32_t expectedDevice, uint64_t e
     return 0;
 }
 
+int SHReadVolumeUUID(const char *path, uint8_t *uuid) {
+    struct attrlist request = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .volattr = ATTR_VOL_INFO | ATTR_VOL_UUID,
+    };
+    struct __attribute__((packed, aligned(4))) {
+        uint32_t length;
+        uint8_t uuid[16];
+    } reply;
+    if (getattrlist(path, &request, &reply, sizeof(reply), FSOPT_NOFOLLOW)) return errno;
+    if (reply.length < sizeof(reply)) return ENOTSUP;
+    memcpy(uuid, reply.uuid, sizeof(reply.uuid));
+    return 0;
+}
+
+int SHInspectFile(int directory, const char *name, SHEntry *entry) {
+    if (pathReadsDisabled) return EACCES;
+    if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) return EINVAL;
+    struct attrlist attributes = SHAttributes(0);
+    uint8_t buffer[512];
+    if (getattrlistat(directory, name, &attributes, buffer, sizeof(buffer),
+                      FSOPT_NOFOLLOW | FSOPT_PACK_INVAL_ATTRS | FSOPT_ATTR_CMN_EXTENDED) < 0) return errno;
+    uint32_t length;
+    memcpy(&length, buffer, sizeof(length));
+    if (length < 4 + sizeof(attribute_set_t) || length > sizeof(buffer)) return EIO;
+    attribute_set_t returned;
+    memcpy(&returned, buffer + 4, sizeof(returned));
+    uint32_t fields = attributes.commonattr & ~(ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR);
+    if ((returned.commonattr & fields) != fields || returned.fileattr != attributes.fileattr ||
+        returned.forkattr != attributes.forkattr) return ENOTSUP;
+    memset(entry, 0, sizeof(*entry));
+    if (SHParseRecord(buffer, length, 0, entry, NULL) != 0) return EIO;
+    if (entry->error) return (int)entry->error;
+    return entry->objectType == VREG ? 0 : ESTALE;
+}
+
 int SHReadMetadata(const char *path, SHEntry *entry) {
     memset(entry, 0, sizeof(*entry));
     entry->linkCount = 1;
     struct stat status;
-    int parent = AT_FDCWD;
-    const char *name = path;
-    if (trustedOnly) {
-        const SHTrustedTree *tree = SHTreeForPath(path);
-        if (!tree) return EFTYPE;
-        int isRoot = path[tree->length] == 0;
-        name = isRoot ? "." : strrchr(path, '/') + 1;
-        if (!isRoot && (!*name || !strcmp(name, ".") || !strcmp(name, ".."))) return EFTYPE;
-        parent = SHOpenChecked(path, !isRoot);
-        if (parent < 0) return errno;
-        if (fstatat(parent, name, &status, AT_SYMLINK_NOFOLLOW) != 0) {
-            int error = errno; close(parent); return error;
-        }
-        if (status.st_dev != trustedDevice) { close(parent); return EXDEV; }
-    } else if (lstat(path, &status) != 0) return errno;
+    if (pathReadsDisabled) return EACCES;
+    if (lstat(path, &status) != 0) return errno;
     SHFillFromStat(entry, &status);
 
     struct attrlist attributes = SHAttributes(0);
     uint8_t buffer[512];
     unsigned int flags = FSOPT_NOFOLLOW | FSOPT_PACK_INVAL_ATTRS | FSOPT_ATTR_CMN_EXTENDED;
-    int result = trustedOnly ? getattrlistat(parent, name, &attributes, buffer, sizeof(buffer), flags)
-                             : getattrlist(path, &attributes, buffer, sizeof(buffer), flags);
-    if (trustedOnly) close(parent);
+    int result = getattrlist(path, &attributes, buffer, sizeof(buffer), flags);
     if (result != 0) return 0;
     uint32_t length = 0;
     memcpy(&length, buffer, sizeof(length));
@@ -552,7 +488,190 @@ static int SHStreamCancelled(void *context) {
         (builder->cancelled && builder->cancelled(builder->context));
 }
 
+// Read only the current calibration segment. Directory order and attribute
+// lookup order are independent. Nothing is delivered until every lookup has
+// succeeded, so an unsupported entry can always use the normal bulk reader.
+enum { SHMaxParents = 12, SHMaxRows = 100000, SHMaxNames = 8 * 1024 * 1024 };
+
+typedef struct {
+    int fd;
+    struct stat stamp;
+    size_t first, end;
+    int relisted;
+    int consumed;
+} SHParent;
+
+typedef struct {
+    uint64_t inode;
+    uint32_t row;
+    uint16_t parent;
+    uint8_t directory;
+} SHLookup;
+
+struct SHCalibrationGroup {
+    const SHScanCancellation *cancel;
+    size_t count, used, parents, workers;
+    int failed, started;
+    SHParent parent[SHMaxParents];
+    SHLookup order[SHMaxRows];
+    SHEntry entries[SHMaxRows];
+    char names[SHMaxNames];
+};
+
+SHCalibrationGroup *SHCalibrationGroupCreate(const SHScanCancellation *cancel) {
+    if (pathReadsDisabled || !cancel) return NULL;
+    // A short-lived, demand-paged mapping keeps the large scratch area out
+    // of the allocator cache when the private index starts its comparison.
+    SHCalibrationGroup *g = mmap(NULL, sizeof(*g), PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (g == MAP_FAILED) return NULL;
+    g->cancel = cancel;
+    return g;
+}
+
+void SHCalibrationGroupDestroy(SHCalibrationGroup *g) {
+    if (!g) return;
+    for (size_t i = 0; i < g->parents; ++i) close(g->parent[i].fd);
+    munmap(g, sizeof(*g));
+}
+
+// Only discard pages wholly inside the consumed range. Adjacent workers
+// may still be reading the boundary pages. This is an optional VM hint.
+static void SHDiscardPages(const void *first, const void *end) {
+    uintptr_t mask = (uintptr_t)getpagesize() - 1;
+    uintptr_t lower = ((uintptr_t)first + mask) & ~mask;
+    uintptr_t upper = (uintptr_t)end & ~mask;
+    if (upper > lower) madvise((void *)lower, upper - lower, MADV_FREE_REUSABLE);
+}
+
+int SHCalibrationGroupAdd(SHCalibrationGroup *g, const char *path, int32_t device, uint64_t inode) {
+    if (pathReadsDisabled || g->started || g->parents >= SHMaxParents || SHIsScanCancelled(g->cancel)) return 0;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    size_t parent = g->parents++;
+    SHParent *p = &g->parent[parent];
+    p->fd = fd;
+    struct statfs fs;
+    if (fstat(fd, &p->stamp) || p->stamp.st_dev != device || p->stamp.st_ino != inode ||
+        (p->stamp.st_flags & (SF_DATALESS | SF_FIRMLINK)) ||
+        fstatfs(fd, &fs) || !(fs.f_flags & MNT_LOCAL) || strcmp(fs.f_fstypename, "apfs")) return 0;
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return 0;
+    DIR *dir = fdopendir(copy);
+    if (!dir) { close(copy); return 0; }
+    p->first = g->count;
+    int complete = 0;
+    while (!SHIsScanCancelled(g->cancel)) {
+        errno = 0;
+        struct dirent *e = readdir(dir);
+        if (!e) { complete = errno == 0; break; }
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        size_t n = e->d_namlen;
+        if (!e->d_ino || !n || n != strlen(e->d_name) || strchr(e->d_name, '/') ||
+            (e->d_type != DT_REG && e->d_type != DT_DIR) ||
+            g->count == SHMaxRows || n + 1 > SHMaxNames - g->used) break;
+        char *name = g->names + g->used;
+        memcpy(name, e->d_name, n + 1);
+        g->used += n + 1;
+        g->entries[g->count].name = name;
+        g->order[g->count] = (SHLookup){ e->d_ino, (uint32_t)g->count, (uint16_t)parent, e->d_type == DT_DIR };
+        g->count++;
+    }
+    closedir(dir);
+    p->end = g->count;
+    return complete && p->end - p->first >= 1024;
+}
+
+static int SHCompareInode(const void *a, const void *b) {
+    uint64_t x = ((const SHLookup *)a)->inode, y = ((const SHLookup *)b)->inode;
+    return (x > y) - (x < y);
+}
+
+static int SHInspectChildDirectory(int fd, const char *name, SHEntry *entry) {
+    // Match the unpacked APFS stream. Leave mount points and firmlinks to
+    // the bulk reader, which knows how to resolve their target identities.
+    struct attrlist attributes = SHAttributes(0);
+    attributes.dirattr = ATTR_DIR_MOUNTSTATUS;
+    uint8_t buffer[512];
+    if (getattrlistat(fd, name, &attributes, buffer, sizeof(buffer),
+                      FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED)) return errno;
+    uint32_t length;
+    memcpy(&length, buffer, sizeof(length));
+    int ordinary = 0;
+    memset(entry, 0, sizeof(*entry));
+    entry->linkCount = 1;
+    if (length < 4 + sizeof(attribute_set_t) || length > sizeof(buffer) ||
+        SHParseRecord(buffer, length, 0, entry, &ordinary) || !ordinary || entry->error ||
+        entry->objectType != VDIR) return ESTALE;
+    return 0;
+}
+
+static void SHLookupSlice(void *context, size_t worker) {
+    SHCalibrationGroup *g = context;
+    size_t end = g->count * (worker + 1) / g->workers;
+    for (size_t i = g->count * worker / g->workers; i < end; ++i) {
+        if (SHIsScanCancelled(g->cancel) || __atomic_load_n(&g->failed, __ATOMIC_RELAXED)) return;
+        SHLookup lookup = g->order[i];
+        SHParent *p = &g->parent[lookup.parent];
+        SHEntry *entry = &g->entries[lookup.row];
+        const char *name = entry->name;
+        int error = lookup.directory ? SHInspectChildDirectory(p->fd, name, entry) :
+                                        SHInspectFile(p->fd, name, entry);
+        if (error || entry->fileID != lookup.inode || entry->deviceID != p->stamp.st_dev) {
+            __atomic_store_n(&g->failed, 1, __ATOMIC_RELAXED);
+            return;
+        }
+        entry->name = name;
+        entry->nameLength = (uint32_t)strlen(name);
+    }
+}
+
+int SHCalibrationGroupRead(SHCalibrationGroup *g, size_t workers) {
+    if (pathReadsDisabled || g->parents < 4 || !workers || SHIsScanCancelled(g->cancel)) return 0;
+    if (g->started) return 0;
+    g->started = 1;
+    qsort(g->order, g->count, sizeof(SHLookup), SHCompareInode);
+    // Contiguous files in one directory already have good locality in bulk.
+    size_t nearby = 0;
+    for (size_t i = 1; i < g->count; ++i) {
+        SHLookup a = g->order[i - 1], b = g->order[i];
+        if (b.parent != a.parent && b.inode - a.inode <= 16) ++nearby;
+    }
+    if (nearby * 5 < g->count) return 0;
+    g->workers = workers;
+    dispatch_apply_f(workers, DISPATCH_APPLY_AUTO, g, SHLookupSlice);
+    SHDiscardPages(g->order, g->order + g->count);
+    return !g->failed && !SHIsScanCancelled(g->cancel);
+}
+
+int SHCalibrationGroupRelisted(const SHCalibrationGroup *g, size_t index) {
+    return index < g->parents && g->parent[index].relisted;
+}
+
+static const SHParent *SHPreparedParent(SHCalibrationGroup *g, const char *path, int32_t device, uint64_t inode) {
+    if (!g || pathReadsDisabled) return NULL;
+    for (size_t i = 0; i < g->parents; ++i) {
+        SHParent *p = &g->parent[i];
+        const struct stat *a = &p->stamp;
+        if (a->st_dev != device || a->st_ino != inode) continue;
+        if (p->consumed) return NULL;
+        p->consumed = 1;
+        struct stat b;
+        if (lstat(path, &b) || b.st_dev != device || b.st_ino != inode || !S_ISDIR(b.st_mode) ||
+            b.st_mtimespec.tv_sec != a->st_mtimespec.tv_sec || b.st_mtimespec.tv_nsec != a->st_mtimespec.tv_nsec ||
+            b.st_ctimespec.tv_sec != a->st_ctimespec.tv_sec || b.st_ctimespec.tv_nsec != a->st_ctimespec.tv_nsec) {
+            // Each admitted inode has exactly one consumer. The owner checks
+            // this flag only after all workers have returned.
+            p->relisted = 1;
+            return NULL;
+        }
+        return p;
+    }
+    return NULL;
+}
+
 struct SHDirectoryReader {
+    SHCalibrationGroup *group;
     SHBatchBuilder builder;
     int useMountStatus;
     uint16_t directoryRows[SHStreamBatchLimit];
@@ -563,16 +682,18 @@ SHDirectoryReader *SHDirectoryReaderCreate(const char *root) {
     SHDirectoryReader *reader = calloc(1, sizeof(SHDirectoryReader));
     if (!reader) return NULL;
     struct statfs fs;
-    int fd = trustedOnly ? SHOpenChecked(root, 0) : -1;
-    int result = trustedOnly ? (fd < 0 ? -1 : fstatfs(fd, &fs)) : statfs(root, &fs);
-    if (fd >= 0) close(fd);
-    if (result == 0) reader->useMountStatus = strcmp(fs.f_fstypename, "apfs") == 0;
+    if (!pathReadsDisabled && statfs(root, &fs) == 0)
+        reader->useMountStatus = strcmp(fs.f_fstypename, "apfs") == 0;
     reader->builder.batch.directoryRows = reader->directoryRows;
     return reader;
 }
 
 void SHDirectoryReaderSetCancellation(SHDirectoryReader *reader, const SHScanCancellation *state) {
     reader->builder.cancellation = state;
+}
+
+void SHDirectoryReaderSetGroup(SHDirectoryReader *reader, SHCalibrationGroup *group) {
+    reader->group = group;
 }
 
 void SHDirectoryReaderDestroy(SHDirectoryReader *reader) {
@@ -592,7 +713,22 @@ int SHStreamDirectory(SHDirectoryReader *reader, const char *path, int32_t devic
     builder->context = context;
     SHDirectoryReadOptions options = { .limit = SIZE_MAX, .deviceID = device, .fileID = inode,
                                        .isCancelled = SHStreamCancelled };
-    int result = SHReadDirectoryUsingBuffer(path, SHStreamEntry, builder, &options, reader->buffer, reader->useMountStatus);
+    int result = 0;
+    const SHParent *parent = SHPreparedParent(reader->group, path, device, inode);
+    if (parent) {
+        for (size_t i = parent->first; i < parent->end; i++) {
+            if (SHStreamCancelled(builder)) { result = ECANCELED; break; }
+            SHStreamEntry(&reader->group->entries[i], builder);
+        }
+        // SHStreamEntry copies the names as well as the attributes. Only
+        // this worker can consume this parent's rows.
+        const SHEntry *entries = reader->group->entries;
+        const SHEntry *last = &entries[parent->end - 1];
+        SHDiscardPages(entries[parent->first].name, last->name + last->nameLength + 1);
+        SHDiscardPages(entries + parent->first, entries + parent->end);
+    } else {
+        result = SHReadDirectoryUsingBuffer(path, SHStreamEntry, builder, &options, reader->buffer, reader->useMountStatus);
+    }
     if (builder->error) result = builder->error;
     if (!result) {
         const SHRecordBatch *finalBatch = builder->batch.count || !builder->delivered ? &builder->batch : NULL;

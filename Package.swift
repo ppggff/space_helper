@@ -14,9 +14,7 @@ let package = Package(
     products: [
         .library(name: "SpaceHelperCore", targets: ["SpaceHelperCore"]),
         .executable(name: "space-helper", targets: ["space-helper"]),
-        .executable(name: "space-helper-monitor", targets: ["SpaceHelperMonitor"]),
         .executable(name: "space-helper-privileged", targets: ["SpaceHelperPrivileged"]),
-        .executable(name: "space-helper-pilot", targets: ["SpaceHelperPilot"]),
         .executable(name: desktopProduct, targets: [desktopTarget]),
     ],
     dependencies: [
@@ -54,20 +52,21 @@ let package = Package(
                 swiftSettings: [.swiftLanguageMode(.v5)]),
         .target(name: "SpaceHelperEngine", dependencies: ["SpaceHelperCore", "SpaceHelperProtocol", "CSpaceHelper"],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
-        .executableTarget(name: "SpaceHelperMonitor", dependencies: ["SpaceHelperEngine", "SpaceHelperProtocol"],
-                swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "SpaceHelperPrivileged", dependencies: ["SpaceHelperCore", "SpaceHelperEngine", "SpaceHelperProtocol", "CSpaceHelper"],
-                swiftSettings: [.swiftLanguageMode(.v5)] + (Context.environment["SPACE_HELPER_RESTRICTED_MONITOR"] == "1"
-                    ? [.define("SPACE_HELPER_DAILY_PRIVILEGED")] : [])),
-        .executableTarget(name: "SpaceHelperPilot", dependencies: ["SpaceHelperProtocol"],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
-        .testTarget(name: "SpaceHelperEngineTests", dependencies: ["SpaceHelperCore", "SpaceHelperEngine", "SpaceHelperProtocol"],
+        .target(name: "DiskImageFixtures", path: "Tests/DiskImageFixtures",
+                swiftSettings: [.swiftLanguageMode(.v5)]),
+        .testTarget(name: "SpaceHelperEngineTests", dependencies: ["SpaceHelperCore", "SpaceHelperEngine", "SpaceHelperProtocol", "DiskImageFixtures"],
                 swiftSettings: [.swiftLanguageMode(.v5)]),
         .testTarget(
             name: "SpaceHelperCoreTests",
-            dependencies: ["SpaceHelperCore"],
+            dependencies: ["SpaceHelperCore", "DiskImageFixtures"],
             path: "Tests/SpaceHelperCoreTests",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
-    ]
+    ] + (indexerOnly ? [] : [
+        .testTarget(name: "SpaceHelperAppTests",
+                    dependencies: ["SpaceHelperApp", "SpaceHelperCore", "SpaceHelperEngine", "SpaceHelperProtocol", "DiskImageFixtures"],
+                    swiftSettings: [.swiftLanguageMode(.v5)]),
+    ])
 )

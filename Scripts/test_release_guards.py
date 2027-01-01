@@ -3,6 +3,8 @@ import importlib.util
 import os
 import plistlib
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -62,6 +64,53 @@ class ReleaseTests(unittest.TestCase):
                     release.verify_components(app, flags)
                 plist.write_bytes(plistlib.dumps(job))
             release.verify_components(app, flags)
+
+    def test_application_tests_must_run(self):
+        for code, output, error in [(0, "Executed 29 tests, with 0 failures", None),
+                                    (0, "Executed 29 tests, with 3 tests skipped and 0 failures", None),
+                                    (0, "Executed 1 test, with 0 failures", None),
+                                    (0, "Executed 0 tests, with 0 failures", ValueError),
+                                    (0, "Executed 1 test, with 1 test skipped and 0 failures", ValueError),
+                                    (0, "Executed 29 tests, with 29 tests skipped and 0 failures", ValueError),
+                                    (0, "warning: No matching test cases were run", ValueError),
+                                    (1, "Executed 29 tests, with 1 failure", subprocess.CalledProcessError)]:
+            result = subprocess.CompletedProcess([], code, output)
+            with patch.object(release.subprocess, "run", return_value=result), patch("builtins.print"):
+                if error is None:
+                    release.run_app_tests(Path("."), {})
+                else:
+                    with self.assertRaises(error):
+                        release.run_app_tests(Path("."), {})
+
+    def test_privileged_service_disables_path_reads(self):
+        source = (release.ROOT / "Sources/SpaceHelperPrivileged/main.swift").read_text()
+        started, disabled, service = source.partition("\n    SHDisablePathReads()\n")
+        self.assertTrue(disabled)
+        for later in ["privateDirectory(", "DailyRestricted(storage", "runService("]:
+            self.assertNotIn(later, started)
+            self.assertIn(later, service)
+
+        # The switch cannot be reset, so load the library in another process.
+        check = """
+import ctypes, errno, os, sys
+library = ctypes.CDLL(sys.argv[1])
+folder, file = (os.fsencode(path) for path in sys.argv[2:])
+entry = ctypes.create_string_buffer(4096)
+visit = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(lambda entry, context: None)
+sizes = [ctypes.byref(ctypes.c_uint64()) for _ in range(3)]
+status = os.stat(file)
+reads = [lambda: library.SHReadMetadata(folder, entry),
+         lambda: library.SHReadDirectory(folder, visit, None),
+         lambda: library.SHReadPrivateAllocation(file, ctypes.c_int32(status.st_dev), ctypes.c_uint64(status.st_ino), *sizes)]
+assert [read() for read in reads] == [0, 0, 0]
+library.SHDisablePathReads()
+assert [read() for read in reads] == [errno.EACCES] * 3
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            library, file = Path(folder) / "reads.dylib", Path(folder) / "file"
+            file.write_bytes(b"x")
+            subprocess.run(["clang", "-dynamiclib", "-o", library, release.ROOT / "Sources/CSpaceHelper/CSpaceHelper.c"], check=True)
+            subprocess.run([sys.executable, "-c", check, library, folder, file], check=True)
 
     def test_only_reviewed_test_versions_ignore_two_fictional_usernames(self):
         path = "Tests/SpaceHelperCoreTests/ValidationTests.swift"

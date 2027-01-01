@@ -20,7 +20,8 @@ public struct DiagnosticsEvent: Codable, Sendable {
 }
 
 public final class DiagnosticsRecorder: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.spacehelper.diagnostics")
+    private let queue: DispatchQueue
+    private let budget: WorkBudget?
     private let lock = NSLock()
     public let url: URL
     public var previousURL: URL { url.deletingPathExtension().appendingPathExtension("previous.jsonl") }
@@ -32,11 +33,21 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
     private var handle: FileHandle?
     private var writeOffset: UInt64 = 0
     private let encoder = JSONEncoder()
+    private var buffer = Data()
+    private var summaries = [String: ReconciliationSummary]()
+    private var windowStart: Date?
+    private var flushScheduled = false
+    // Back off only this optional sink. Required checkpoints use their own
+    // retry protocol, independent of diagnostics.
+    private var retryAfter: TimeInterval = 0
+    private var retryDelay: TimeInterval = 1
 
     public var isEnabled: Bool { lock.withLock { enabled } }
 
     public init(url: URL) throws {
         self.url = url
+        queue = DispatchQueue(label: "com.spacehelper.diagnostics")
+        budget = nil
         limitBytes = nil
         minimumHistory = 0
         incidents = nil
@@ -49,7 +60,9 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
 
     /// Opens the file on the writer queue only when the first event is recorded.
     public init(rotatingAt url: URL, limitBytes: UInt64, enabled: Bool, minimumHistory: TimeInterval = 0,
-                preserveIncidents: Bool = false) {
+                preserveIncidents: Bool = false, summarizeReconciliations: Bool = false) {
+        budget = summarizeReconciliations ? .shared : nil
+        queue = budget?.logWriter ?? DispatchQueue(label: "com.spacehelper.diagnostics")
         self.minimumHistory = minimumHistory
         self.url = url
         self.limitBytes = limitBytes
@@ -59,6 +72,9 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
             limitBytes: 4 * 1024 * 1024, enabled: enabled
         ) : nil
         encoder.dateEncodingStrategy = .iso8601
+        budget?.observeLimits(self) { recorder in
+            recorder.queue.async { recorder.drain() }
+        }
     }
 
     public func setEnabled(_ enabled: Bool) {
@@ -66,34 +82,108 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
             guard self.enabled != enabled else { return }
             self.enabled = enabled
             incidents?.setEnabled(enabled)
-            if !enabled { queue.async { self.close() } }
+            if !enabled { queue.async { self.drain(); self.close() } }
         }
     }
 
     public func record(_ event: DiagnosticsEvent, preserve: Bool = false) {
         lock.withLock {
             guard enabled else { return }
-            queue.async { self.append(event) }
+            queue.async { self.receive(event, preserve: preserve) }
             if preserve { incidents?.record(event) }
         }
     }
 
-    private func append(_ event: DiagnosticsEvent) {
+    private func receive(_ event: DiagnosticsEvent, preserve: Bool) {
+        guard budget != nil else { return append(event) }
+        if let start = windowStart, event.date.timeIntervalSince(start) >= 1 || event.date < start {
+            drain()
+        }
+        if !preserve && ReconciliationSummary.includes(event) {
+            summaries[event.category, default: ReconciliationSummary()].add(event)
+        } else if !preserve && event.category == "events" && event.details["failed"] == "false"
+                    && event.details["fullRebuild"] == "false" && (event.durationMilliseconds ?? 0) < 50 {
+            // Retain each batch, including the queue age and event cursor.
+            append(event, buffered: true)
+        } else {
+            drain()
+            append(event)
+            return
+        }
+        if windowStart == nil { windowStart = event.date }
+        if !flushScheduled {
+            flushScheduled = true
+            queue.asyncAfter(deadline: .now() + 1) {
+                self.flushScheduled = false
+                self.drain()
+            }
+        }
+    }
+
+    private func drain() {
+        windowStart = nil
+        for summary in summaries.values { append(summary.event, buffered: true) }
+        summaries.removeAll(keepingCapacity: true)
+        do { try writeBuffer() } catch { failedWrite() }
+    }
+
+    private func discardBuffer() {
+        if !buffer.isEmpty {
+            budget?.returnLogBytes(buffer.count)
+            buffer = Data()
+        }
+    }
+
+    private func writeBuffer() throws {
+        guard !buffer.isEmpty else { return }
+        defer { discardBuffer() }
+        try handle?.write(contentsOf: buffer)
+        writeOffset += UInt64(buffer.count)
+        retryAfter = 0
+        retryDelay = 1
+    }
+
+    private func failedWrite() {
+        discardBuffer()
+        close()
+        retryAfter = ProcessInfo.processInfo.systemUptime + retryDelay
+        retryDelay = min(60, retryDelay * 2)
+    }
+
+    private var checkSpaceAfter: TimeInterval = 0
+
+    private func append(_ event: DiagnosticsEvent, buffered: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now >= retryAfter else { return }
         do {
+            // No timer. Optional logging yields before the checkpoints do.
+            if now >= checkSpaceAfter {
+                try CheckpointSpace.system.check(url, optional: true)
+                checkSpaceAfter = now + 30
+            }
             var data = try encoder.encode(event)
             data.append(0x0a)
             if handle == nil { try openForAppend() }
-            if let limitBytes, writeOffset > 0, writeOffset + UInt64(data.count) > limitBytes, canRotate() {
+            let offset = writeOffset + UInt64(buffer.count)
+            if let limitBytes, offset > 0, offset + UInt64(data.count) > limitBytes, canRotate() {
+                try writeBuffer()
                 close()
                 try removeIfPresent(previousURL)
                 try FileManager.default.moveItem(at: url, to: previousURL)
                 nextRotation = nil
                 try openForAppend()
             }
-            try handle?.write(contentsOf: data)
-            writeOffset += UInt64(data.count)
+            if buffered, buffer.count + data.count <= 16 * 1024, budget?.reserveLogBytes(data.count) == true {
+                buffer.append(data)
+            } else {
+                try writeBuffer()
+                try handle?.write(contentsOf: data)
+                writeOffset += UInt64(data.count)
+                retryAfter = 0
+                retryDelay = 1
+            }
         } catch {
-            close()
+            failedWrite()
         }
     }
 
@@ -157,6 +247,9 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
 
     public func clear() throws {
         try queue.sync {
+            windowStart = nil
+            summaries.removeAll()
+            discardBuffer()
             close()
             nextRotation = nil
             try removeIfPresent(url)
@@ -175,8 +268,106 @@ public final class DiagnosticsRecorder: @unchecked Sendable {
 
     public func flush() {
         queue.sync {
+            drain()
             try? handle?.synchronize()
         }
         incidents?.flush()
+    }
+}
+
+/// Only successful, short, ordinary directory work can be summarized. Keep
+/// the original record for a single observation and all exceptional routes.
+private struct ReconciliationSummary {
+    private var first: DiagnosticsEvent?
+    private var count = 0
+    private var rows = 0
+    private var directories = 0
+    private var total = 0.0
+    private var maximum = 0.0
+
+    static func includes(_ event: DiagnosticsEvent) -> Bool {
+        guard let records = event.records, (0..<4096).contains(records),
+              (event.durationMilliseconds ?? 0) < 50,
+              (event.issueCount ?? 0) == 0 else { return false }
+        let details = event.details
+        switch event.category {
+        case "deep_start": return true
+        case "shallow_reconcile": return event.revision == 0
+        case "deep_reconcile":
+            return event.revision == 0 && details["installRoute"] == "direct"
+                && details["unreadableBranches"] == "0" && details["replayedEvents"] == "0"
+                && details["compactedReplay"] == "false" && details["receivedRootScanHint"] == "false"
+                && details["promotedRootToDeepScan"] == "false"
+                && (Int(details["knownRecords"] ?? "") ?? .max) < 4096
+        default: return false
+        }
+    }
+
+    mutating func add(_ event: DiagnosticsEvent) {
+        if first == nil { first = event }
+        count += 1
+        rows += event.records ?? 0
+        directories += event.directories ?? 0
+        let elapsed = event.durationMilliseconds ?? 0
+        total += elapsed
+        maximum = max(maximum, elapsed)
+    }
+
+    var event: DiagnosticsEvent {
+        let first = first!
+        if count == 1 { return first }
+        var result = DiagnosticsEvent(category: first.category + "_summary")
+        result.date = first.date
+        result.records = rows
+        result.directories = directories
+        result.durationMilliseconds = total
+        result.details = ["samples": String(count), "maxMilliseconds": String(maximum)]
+        return result
+    }
+}
+
+/// Confined to one synchronous pass on the index queue. Keep the existing
+/// events clock intact and report slow work that continues past that clock.
+final class EventTailTiming {
+    private let start = DispatchTime.now().uptimeNanoseconds
+    private let cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+    var recorded: UInt64 = 0
+    var scheduled: UInt64 = 0
+    var accountingStarted: UInt64 = 0
+    var clonesFinished: UInt64?
+    var historyRequested: UInt64?
+    var historyAcquired: UInt64?
+    var historyFinished: UInt64 = 0
+
+    func finish(to recorder: DiagnosticsRecorder, count: Int, cursor: UInt64, source: ActivitySource) {
+        let end = DispatchTime.now().uptimeNanoseconds
+        guard end - start >= 50_000_000 else { return }
+        let thread = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu
+        var event = DiagnosticsEvent(category: "event_batch_tail")
+        event.events = count
+        event.eventID = cursor
+        event.durationMilliseconds = Double(end - start) / 1e6
+        event.details["source"] = source.rawValue
+        event.details["startUptime"] = String(Double(start) / 1e9)
+        event.details["endUptime"] = String(Double(end) / 1e9)
+        event.details["threadCPUMilliseconds"] = String(Double(thread) / 1e6)
+        var previous = start
+        func stage(_ key: String, _ stamp: UInt64) {
+            event.details[key] = String(Double(stamp - previous) / 1e6)
+            previous = stamp
+        }
+        stage("diagnosticsMilliseconds", recorded)
+        stage("scheduleSaveMilliseconds", scheduled)
+        stage("cleanupMilliseconds", accountingStarted)
+        if let clonesFinished { stage("cloneMilliseconds", clonesFinished) }
+        if let historyRequested, let historyAcquired {
+            stage("prepareHistoryMilliseconds", historyRequested)
+            stage("historyLockWaitMilliseconds", historyAcquired)
+            stage("historyCommitMilliseconds", historyFinished)
+        } else {
+            stage("finishBatchMilliseconds", historyFinished)
+        }
+        stage("caughtUpMilliseconds", end)
+        recorder.record(event, preserve: end - start >= 1_000_000_000)
     }
 }

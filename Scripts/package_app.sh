@@ -22,7 +22,6 @@ if [[ "${SPACE_HELPER_RESTRICTED_MONITOR:-0}" == 1 ]]; then
         echo '受限目录统计仅支持带普通后台服务的日用包。' >&2
         exit 1
     fi
-    export SPACE_HELPER_RESTRICTED_MONITOR=1
 fi
 # Swift Build can use the deployment target as the linked SDK version.
 # macOS uses the linked SDK version to select SwiftUI compatibility behavior.

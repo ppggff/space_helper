@@ -9,6 +9,7 @@ struct SpaceMapDetailsView: View {
     @State private var selected: SearchResult?
     let model: IndexViewModel
     var isSheet = false
+    var counting: DiskScope?
     var hasFilteredItems = false
     let close: () -> Void
 
@@ -25,7 +26,9 @@ struct SpaceMapDetailsView: View {
     }
 
     var body: some View {
-        let current = selected.flatMap { item in model.results.first { $0.id == item.id } }
+        let current = selected.flatMap { item in
+            (counting?.rows(model.results) ?? model.results).first { $0.id == item.id }
+        }
         return VStack(alignment: .leading, spacing: zoom.points(10)) {
             HStack {
                 if selected != nil && !rows.isEmpty {
@@ -51,11 +54,17 @@ struct SpaceMapDetailsView: View {
                             Text(path).font(zoom.formDetail).foregroundStyle(.secondary).textSelection(.enabled)
                                 .pathContextMenu(for: selected.metadata, model: model)
                         }
-                        LabeledContent(language.text("按路径分配量"), value: language.bytes(selected.displayAllocatedSize))
-                        let total = max(1, model.currentDirectoryTotals?.allocatedSize ?? 0)
-                        LabeledContent(language.text("占当前目录"), value: UIFormat.percent(Double(selected.displayAllocatedSize) / Double(total)))
-                        let delta = model.directoryChanges[selected.id] ?? 0
-                        LabeledContent(language.text("\(language.text(model.changeInterval.label))净变化"), value: language.signedBytes(delta))
+                        let measure = model.allocationMeasure
+                        LabeledContent(language.text(measure == .estimated ? "去重估算" : "按路径分配量"),
+                                       value: language.bytes(measure.bytes(selected)))
+                        let total = measure.denominator(counting?.totals(model.currentDirectoryTotals) ?? model.currentDirectoryTotals)
+                        LabeledContent(language.text("占当前目录"), value: UIFormat.percent(Double(measure.bytes(selected)) / Double(total)))
+                        LabeledContent(language.text(measure == .estimated ? "按路径分配量" : "去重估算"),
+                                       value: language.bytes(measure == .estimated ? selected.displayAllocatedSize : selected.displayUniqueAllocatedSize))
+                            .foregroundStyle(.secondary)
+                        let delta = (counting?.changes ?? model.directoryChanges)[selected.id] ?? 0
+                        LabeledContent(language.text("\(language.text(model.changeInterval.label))净变化"),
+                                       value: model.directorySource.isRestoringHistory ? "—" : language.signedBytes(delta))
                             .foregroundStyle(MetricView.changeTint(delta))
                         HStack {
                             Spacer()
@@ -78,7 +87,7 @@ struct SpaceMapDetailsView: View {
                     FileListHeading(label: "名称", field: .name, sort: $sort, ascendingFirst: true,
                                     identifier: "space-map-sort-name")
                 }, columns: { layout in
-                    FileListHeading(label: "已分配", field: .allocated, sort: $sort,
+                    FileListHeading(label: model.allocationMeasure.column, field: .allocated, sort: $sort,
                                     identifier: "space-map-sort-allocated", resize: (layout, allocated))
                 }) { layout in
                     ForEach(ordered) { item in
@@ -88,7 +97,7 @@ struct SpaceMapDetailsView: View {
                             model.select(item.metadata)
                         } label: {
                             FileListRow(name: item.metadata.name, symbol: item.metadata.kind == .directory ? "folder" : "doc") {
-                                FileListCell(value: language.bytes(item.displayAllocatedSize), width: layout.width(allocated))
+                                FileListCell(value: language.bytes(model.allocationMeasure.bytes(item)), width: layout.width(allocated))
                             }
                         }
                         .buttonStyle(BrowseButtonStyle(selected: model.locatedPath == item.id))

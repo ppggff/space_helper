@@ -67,11 +67,12 @@ def smoke(binary, root):
             process.stdin.flush()
             assert not read_reply(process)["ok"]
             assert not request("unknown")["ok"]
+            assert not request("changes", interval="session")["ok"]
 
             src, dst = folder / "live.dat", folder / "renamed.dat"
             src.write_bytes(os.urandom(8192))
             assert "folder/live.dat" in paths(run("waitForRow", path="folder/live.dat"))
-            changes = run("changes", interval="session")
+            changes = run("changes", interval="fiveMinutes")
             assert changes["rootSessionDeltaBytes"] > 0 and changes["rootNetBytesPerSecond"] > 0, changes
             assert any(row["path"] == "folder/live.dat" and row["deltaBytes"] > 0 for row in changes["rows"])
             src.rename(dst)
@@ -82,7 +83,7 @@ def smoke(binary, root):
             dst.unlink()
             assert run("window", visible=True)["windowVisible"]
             run("waitForRow", path="folder/renamed.dat", present=False)
-            assert run("changes", interval="session")["rootSessionDeltaBytes"] == 0
+            assert run("changes", interval="fiveMinutes")["rootSessionDeltaBytes"] == 0
             assert not request("restart", historyPollMaxSeconds=0)["ok"]
             assert run("status")["historyPollMaxSeconds"] == 15
             assert run("restart", historyPollMaxSeconds=3)["historyPollMaxSeconds"] == 3

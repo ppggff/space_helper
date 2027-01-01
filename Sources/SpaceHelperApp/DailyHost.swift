@@ -12,11 +12,14 @@ final class DailyHost {
         let root: String
         let exclusions: Set<String>
         let latency: TimeInterval
+        let attachment: PassiveMounts.Key?
         let model: DailyMonitor
         let recorder: DiagnosticsRecorder
         var session = UUID()
         var retryAt = Date.distantPast
         var delay: TimeInterval = 2
+        var closeRetry: Date?
+        var closeDelay: TimeInterval = 5
 
         @MainActor mutating func start(at now: Date) {
             session = UUID()
@@ -28,8 +31,11 @@ final class DailyHost {
 
     private let settingsURL: URL
     private let volumes: DailyVolumes
-    private let probe: () -> DiskAccessStatus
+    private let probe: @Sendable () -> DiskAccessReading
+    private let recheckDelay: Duration
+    /// Keyed by dataset, so that locations with the same one share its writer.
     private var entries = [UUID: Location]()
+    private let datasets: DatasetRegistryFile
     private var previous: Task<Void, Never>?
     private let probes = AllocationProbes()
     private let restricted = RestrictedSampler()
@@ -43,11 +49,23 @@ final class DailyHost {
     private var nextProbe = Date.distantPast
     private var lastSettings: Data?
     private var configuration: StoredMonitoringSettings?
+    private var included: [MonitorLocation] = []
+    private let mountedDisks: @Sendable () -> [MountedDisk]
+    private let allowsDiskImages: Bool
+    private let presence = FolderPresence()
+    private var availability = [UUID: LocationAvailability]()
     private var previousFree: Int64?
 
-    init(settingsURL: URL, probe: @escaping () -> DiskAccessStatus = DiskAccessSettings.probe) {
+    init(settingsURL: URL, recheckDelay: Duration = .seconds(1),
+         probe: @escaping @Sendable () -> DiskAccessReading = { DiskAccessSettings.read() },
+         mountedDisks: @escaping @Sendable () -> [MountedDisk] = { MountedDisk.localVolumes() },
+         allowsDiskImages: Bool = false) {
         self.settingsURL = settingsURL
+        self.recheckDelay = recheckDelay
+        datasets = DatasetRegistryFile(settings: settingsURL)
         volumes = DailyVolumes(base: settingsURL.deletingLastPathComponent())
+        self.mountedDisks = mountedDisks
+        self.allowsDiskImages = allowsDiskImages
         self.probe = probe
         volumes.onMinute = { [weak self] minute in
             await self?.entries.values.first { $0.root == "/" }?.model.reconcileCapacity(minute)
@@ -64,61 +82,132 @@ final class DailyHost {
     }
 
     private func synchronize(force: Bool = false, drain: Bool = false) async throws {
+        // An access check in progress then ends without another attempt.
+        if drain { draining = true }
         let earlier = previous
         let operation = Task {
             await earlier?.value
-            if drain { self.draining = true }
             try await self.reconcile(force: force)
         }
         previous = Task { _ = try? await operation.value }
         try await operation.value
     }
 
+    private func checkAccess() async {
+        let status = await DiskAccessSettings.verify(granted: access, delay: recheckDelay,
+                                                     cancelled: { draining }, probe: probe, report: recordAccess)
+        if let status { access = status.isGranted }
+    }
+
+    private func recordAccess(_ reading: DiskAccessReading, _ attempt: Int, _ seconds: TimeInterval) {
+        guard reading.status != .granted || seconds >= 1 else { return }
+        var event = DiagnosticsEvent(category: "disk_access_check")
+        event.durationMilliseconds = seconds * 1000
+        event.details = reading.errors.mapValues(String.init)
+        event.details["status"] = String(describing: reading.status)
+        event.details["attempt"] = String(attempt)
+        for entry in entries.values { entry.recorder.record(event, preserve: true) }
+    }
+
     private func reconcile(force: Bool) async throws {
-        let now = Date()
-        if force || now >= nextProbe {
-            access = probe().isGranted
-            nextProbe = now.addingTimeInterval(30)
+        if !draining && (force || Date() >= nextProbe) {
+            await checkAccess()
+            nextProbe = Date().addingTimeInterval(30)
         }
+        let now = Date()
+        var mounted: [MountedDisk] = []
         if !draining && access {
             let raw: Data?
             do { raw = try Data(contentsOf: settingsURL) }
             catch CocoaError.fileReadNoSuchFile { raw = nil }
             if raw != lastSettings {
-                configuration = try raw.map { try JSONDecoder().decode(StoredMonitoringSettings.self, from: $0) }
+                var stored = try raw.map { try JSONDecoder().decode(StoredMonitoringSettings.self, from: $0) }
+                if let locations = stored?.locations { stored?.locations = datasets.resolving(locations) }
+                configuration = stored
                 lastSettings = raw
             }
+            // A failing disk can block this for a long time. Requests for others are still answered.
+            let checked = configuration?.locations.filter { !$0.isDisk } ?? []
+            let (found, disks) = await Task.detached(priority: .utility) { [mountedDisks, allowsDiskImages, presence] in
+                let disks = mountedDisks()
+                let states = checked.map { ($0.id, presence.state($0, mounted: disks, allowsDiskImages: allowsDiskImages)) }
+                return (Dictionary(states) { first, _ in first }, disks)
+            }.value
+            mounted = disks
+            availability = found.mapValues(\.availability)
+            // The window may not be open to record the new path.
+            for index in configuration?.locations.indices ?? 0..<0 {
+                guard let mountPath = found[configuration!.locations[index].id]?.mountPath else { continue }
+                configuration!.locations[index].follow(to: mountPath)
+            }
+            included = []
+            if var configuration, datasets.isReadable {
+                let removing = configuration.pendingRemovalIDs ?? []
+                let inclusion = DiskInclusion(mounted: mounted, datasets: datasets.registry.datasets,
+                                              rules: configuration.diskRules ?? [:])
+                configuration.locations = inclusion.limitingWholeDiskShares(configuration.locations, removing: removing)
+                self.configuration = configuration
+                included = inclusion.locations(for: configuration.locations, removing: removing)
+                    .filter { location in mounted.contains { $0.volumeUUID == location.volumeUUID } }
+                let kept = included
+                let states = await Task.detached(priority: .utility) { [allowsDiskImages, presence] in
+                    kept.map { ($0.id, presence.state($0, mounted: disks, allowsDiskImages: allowsDiskImages).availability) }
+                }.value
+                for (id, state) in states { availability[id] = state }
+                try? datasets.update(configuration.locations + datasets.registered(
+                    included, monitoring: configuration.fileMonitoringRequested == true), removing: removing)
+            }
         }
+        var closeError: Error?
         if draining {
             probes.stop()
-            try volumes.drain()
+            do { try volumes.drain() } catch { closeError = error }
         } else if access && settingsURL.deletingLastPathComponent().lastPathComponent != "access-probe" {
-            volumes.reconcile(configuration, force: force)
+            volumes.reconcile(configuration, mounted: mounted, force: force)
+        }
+        presence.retain(Set(monitoredLocations.map(\.id)))
+        func attachment(_ spec: MonitorLocation) -> PassiveMounts.Key? {
+            mounted.first { $0.volumeUUID == spec.volumeUUID && $0.path == spec.mountPath }?.attachment
         }
         let options = configuration
         if !restrictedEnabled { resetRestricted() }
         let requested = !draining && access && options?.fileMonitoringRequested == true
             && options?.fullDiskAccessAcknowledged != false
-        let active = requested ? (options?.locations ?? []).filter {
-            !$0.isDisk && $0.isEnabled && $0.groupedPaths?.isEmpty != false && $0.path.hasPrefix("/")
-                && PathRules.normalize($0.path) == $0.path && $0.isMounted
+        // Locations that only show a part of the data read it from its owner.
+        let active = requested ? monitoredLocations.filter {
+            $0.ownsData && !$0.isDisk && $0.isEnabled && $0.groupedPaths?.isEmpty != false && $0.path.hasPrefix("/")
+                && PathRules.normalize($0.path) == $0.path && availability[$0.id] == .connected
         } : []
         let latency = options?.fileEventLatencyMS.flatMap(FileEventLatency.init(rawValue:))?.seconds
             ?? FileEventLatency.standard.seconds
-        for (id, current) in entries {
-            if let spec = active.first(where: { $0.id == id }), current.root == spec.path,
-               current.latency == latency, current.exclusions == spec.exclusions(settings: settingsURL) {
+        for (id, var current) in entries {
+            // A failed close still owns its data. Finish closing even if
+            // settings revert or the identical mount comes back meanwhile.
+            if let retry = current.closeRetry, !force, !draining, now < retry { continue }
+            if current.closeRetry == nil, let spec = active.first(where: { $0.storageID == id }), current.root == spec.path, !current.model.needsReopening,
+               current.attachment == attachment(spec), current.latency == latency, current.exclusions == spec.exclusions(settings: settingsURL) {
                 continue
             }
-            try await current.model.close()
-            entries[id] = nil
+            do {
+                try await current.model.close()
+                entries[id] = nil
+            } catch {
+                current.closeRetry = now + current.closeDelay
+                current.closeDelay = min(300, current.closeDelay * 2)
+                entries[id] = current
+                closeError = closeError ?? error
+            }
         }
+        // Never acknowledge an explicit drain/removal before the checkpoint.
+        // A background tick must still maintain every other healthy dataset.
+        if let closeError, force || draining { throw closeError }
         guard requested, let options else { probes.stop(); return }
         let base = settingsURL.deletingLastPathComponent()
         var slots = MonitoringPhase.startupSlots(inUse: entries.values.filter { $0.model.isStarting }.count)
         for spec in active {
-            let id = spec.id
+            let id = spec.storageID
             if var current = entries[id] {
+                guard current.closeRetry == nil else { continue }
                 current.model.updateSettings(calibrationMinutes: options.calibrationMinutes,
                                              historyRetentionDays: options.historyRetentionDays,
                                              lowIOCalibration: options.lowIOCalibration ?? true)
@@ -126,7 +215,8 @@ final class DailyHost {
                 if current.model.isMonitoring && !current.model.isStarting {
                     current.delay = 2
                     current.model.maintain(now: now)
-                } else if current.model.canStartMonitoring, slots > 0, force || now >= current.retryAt {
+                } else if current.model.canStartMonitoring, slots > 0, force || now >= current.retryAt,
+                          now >= current.model.retryTime ?? now {
                     current.start(at: now)
                     slots -= 1
                 }
@@ -138,16 +228,25 @@ final class DailyHost {
             let url = base.appendingPathComponent("locations/\(id.uuidString).shidx")
             let recorder = DiagnosticsRecorder(rotatingAt: base.appendingPathComponent("Diagnostics/monitor-\(id.uuidString).jsonl"),
                                                limitBytes: 8 * 1024 * 1024, enabled: options.diagnosticsEnabled ?? false,
-                                               minimumHistory: 3600, preserveIncidents: true)
-            let model = DailyMonitor(root: spec.path, snapshotURL: url, calibrationInterval: max(1440, options.calibrationMinutes) * 60,
+                                               minimumHistory: 3600, preserveIncidents: true, summarizeReconciliations: true)
+            let model = DailyMonitor(root: spec.path, volumeUUID: spec.volumeUUID, snapshotURL: url, calibrationInterval: max(1440, options.calibrationMinutes) * 60,
                                        historyRetentionDays: options.historyRetentionDays,
                                        lowIOCalibration: options.lowIOCalibration ?? true,
                                        fseventsLatency: latency, excludedPaths: exclusions, diagnosticRecorder: recorder)
-            var location = Location(root: spec.path, exclusions: exclusions, latency: latency, model: model, recorder: recorder)
+            var location = Location(root: spec.path, exclusions: exclusions, latency: latency, attachment: attachment(spec), model: model, recorder: recorder)
             location.start(at: now)
             entries[id] = location
             slots -= 1
         }
+    }
+
+    private var monitoredLocations: [MonitorLocation] { (configuration?.locations ?? []) + included }
+
+    /// Takes the ID of a location.
+    private func entry(for id: UUID) -> Location? {
+        guard let spec = monitoredLocations.first(where: { $0.id == id && $0.isEnabled }),
+              let value = entries[spec.storageID], value.closeRetry == nil else { return nil }
+        return value
     }
 
     func tick() async {
@@ -155,7 +254,8 @@ final class DailyHost {
         var candidates = Set<RestrictedRoot>()
         if restrictedEnabled {
             for entry in entries.values {
-                candidates.formUnion(entry.model.restrictedCandidates())
+                entry.model.refreshRestrictedCandidates()
+                candidates.formUnion(entry.model.restrictedCandidates)
             }
         }
         restricted.poll(candidates)
@@ -163,7 +263,15 @@ final class DailyHost {
         let free = (try? FileManager.default.attributesOfFileSystem(forPath: "/")[.systemFreeSize] as? NSNumber)?.int64Value
         let urgent = free.map { ($0 - (previousFree ?? $0)).magnitude > 32 * 1024 * 1024 } ?? false
         previousFree = free
-        probes.tick(controllers: entries.compactMapValues { $0.model.allocationProbeController },
+        let controllers = monitoredLocations.filter(\.ownsData).compactMap { location in
+            entry(for: location.id)?.model.allocationProbeController.map { (location.id, $0) }
+        }
+        let owners = monitoredLocations.compactMap { location -> (String, IndexController)? in
+            guard location.ownsData, location.volumeUUID != nil, let controller = entry(for: location.id)?.model.allocationProbeController else { return nil }
+            return (location.mountPath, controller)
+        }
+        volumes.observeActivity(Dictionary(owners) { VolumeDiagnostics.olderActivity($0, $1) ? $1 : $0 })
+        probes.tick(controllers: Dictionary(controllers) { first, _ in first },
                     settings: configuration.allocationProbes ?? .init(), urgent: urgent)
     }
 
@@ -187,7 +295,12 @@ final class DailyHost {
             for recorder in recorders { try recorder.clear() }
             return DailyResponse()
         }
-        if request.op == .probe || request.op == .synchronize || request.id.map({ entries[$0] == nil }) == true {
+        // Releasing a stale query after eject or stop must not reopen an index.
+        if request.op == .releaseHistoricalPage, let id = request.id, entry(for: id) == nil {
+            return DailyResponse()
+        }
+        // A client gives up on a slow probe. Access that was granted is checked in the background anyway.
+        if request.op == .probe && !access || request.op == .synchronize || request.id.map({ entry(for: $0) == nil }) == true {
             try await synchronize(force: request.op == .probe || request.op == .synchronize)
         }
         var response = DailyResponse()
@@ -197,6 +310,8 @@ final class DailyHost {
             response.supportsQueryCancellation = true
             response.supportsTimelineSnapshots = true
             response.supportsHistoricalRapid = true
+            response.supportsMinuteRanges = true
+            response.supportsDiskOptIn = true
         }
         if request.op == .probe || request.op == .synchronize { return response }
         guard access else { throw DailyFailure(message: "后台进程的磁盘访问验证失败，请在设置中重新验证。") }
@@ -206,66 +321,27 @@ final class DailyHost {
             return response
         }
         guard let id = request.id else { throw ServiceFailure.invalid }
-        guard let location = entries[id] else {
+        guard let location = entry(for: id), let view = monitoredLocations.first(where: { $0.id == id }) else {
             if configuration?.fileMonitoringRequested == true,
-               configuration?.locations.contains(where: { $0.id == id && $0.isEnabled && $0.isMounted }) == true {
+               monitoredLocations.contains(where: { $0.id == id && $0.isEnabled && availability[$0.id] == .connected }) == true {
                 response.warming = true
                 return response
             }
             throw DailyFailure(message: "后台未启用此位置，请检查监控位置和磁盘连接。")
         }
         response.session = location.session
-        response.root = location.root
+        response.root = view.path
         let model = location.model
         guard model.isMonitoring else { throw DailyFailure(message: "后台索引启动失败，请检查监控位置。") }
-        guard !model.isStarting else { response.warming = true; return response }
-        let path = request.directory ?? location.root
-        guard path.hasPrefix("/"), path == PathRules.normalize(path), !path.utf8.contains(0),
-              PathRules.contains(path, under: location.root),
-              request.paths.allSatisfy({ $0.hasPrefix("/") && $0 == PathRules.normalize($0) &&
-                  !$0.utf8.contains(0) && PathRules.contains($0, under: location.root) }),
-              request.search.utf8.count <= 16384 else { throw ServiceFailure.invalid }
-        switch request.op {
-        case .directoryCount: response.directEntryCount = try await model.queries.directEntryCount(at: path)
-        case .coverage: response.issues = await model.queries.coverageIssues()
-        case .calibrate: model.calibrateFromClient(at: request.directory)
-        case .clear: model.clearChangeHistory()
-        case .paths: response.pathStates = await model.queries.activityPaths(request.paths, includeHistory: request.includeHistory,
-                                                                    interval: request.interval)
-        case .rapid:
-            guard request.paths.isEmpty,
-                  let minimum = request.rapidMinimumMB.flatMap(RapidChangeThreshold.init(rawValue:)),
-                  let direction = request.rapidDirection,
-                  ChangeInterval.allCases.contains(where: { $0.seconds == request.interval })
-            else { throw ServiceFailure.invalid }
-            if let options = request.analysisOptions {
-                guard (1...50_000).contains(options.limit), options.toggled.count <= 50_000 else {
-                    throw ServiceFailure.invalid
-                }
-                guard request.from == nil, request.through == nil else { throw ServiceFailure.invalid }
-                response.analysis = try await model.queries.analysisPage(directory: path, interval: request.interval,
-                    threshold: minimum, options: options, samples: restrictedEnabled ? restricted.samples : nil,
-                    snapshotID: request.analysisSnapshot)
-                return response
-            }
-            if let snapshot = request.analysisSnapshot {
-                response.historicalRapid = try await model.queries.historicalRapid(directory: path, snapshotID: snapshot,
-                    interval: request.interval, threshold: minimum, direction: direction, depth: request.rapidDepth ?? .smart)
-                return response
-            }
-            response.rapid = try await model.queries.rapidPage(directory: path, interval: request.interval,
-                                                       threshold: minimum, direction: direction, depth: request.rapidDepth ?? .smart,
-                                                       samples: restrictedEnabled ? restricted.samples : nil)
-        case .historicalDirectory:
-            guard let at = request.from, request.through.map({ at < $0 }) ?? true else { throw ServiceFailure.invalid }
-            response.historicalDirectory = try await model.queries.historicalDirectory(directory: path, at: at, through: request.through)
-        case .page, .chart, .activity:
-            return try await model.readForClient(request, directory: path, response: response,
-                                                 samples: restrictedEnabled ? restricted.samples : nil,
-                                                 failures: restricted.failed)
-        default: throw ServiceFailure.invalid
+        if model.isStarting {
+            response.warming = true
+            guard model.canRead, [.page, .directoryCount, .paths, .activity, .chart].contains(request.op) else { return response }
         }
-        return response
+        var queries = model.queries
+        queries.rootPath = view.path
+        queries.samples = restrictedEnabled ? restricted.samples : nil
+        return try await queries.answer(request, response: response, failures: restricted.failed, diagnostics: location.recorder,
+                                        maintenance: model.maintenance, calibrate: model.calibrateFromClient(at:), clear: model.clearChangeHistory)
     }
 
     static func run(settings: URL) throws {
@@ -346,7 +422,10 @@ private final class DailyClient: NSObject, DailyAPI {
                 do {
                     try Task.checkCancellation()
                     output = try await host.handle(value)
-                    try Task.checkCancellation()
+                    if Task.isCancelled {
+                        if let release = value.discardedPage(in: output) { _ = try? await host.handle(release) }
+                        throw CancellationError()
+                    }
                     if value.op == .page, value.search.isEmpty, value.acceptsDirectoryBatchV1 == true,
                        let rows = output.rows, rows.count >= DailyDirectoryBatch.minimumCount {
                         output.directoryBatchV1 = DailyDirectoryBatch(rows)

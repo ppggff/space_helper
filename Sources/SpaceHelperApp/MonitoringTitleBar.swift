@@ -96,7 +96,8 @@ struct MonitoringTitleActions: View {
                 searchBar.frame(width: searchWidth)
             } else if !catalog.selectedLocation.isDisk {
                 TitleBarButton(symbol: "magnifyingglass", title: language.text("搜索"),
-                               help: language.text("搜索 · ⌘F 或 /"), action: expandSearch)
+                               help: language.text(model.canBrowseIndex ? "搜索 · ⌘F 或 /" : "监控未启动，暂时不能搜索"),
+                               action: expandSearch)
                     .disabled(!model.canBrowseIndex)
                     .accessibilityIdentifier("show-search")
             }
@@ -123,11 +124,13 @@ struct MonitoringTitleActions: View {
             ProgressView().controlSize(.small)
                 .frame(width: 28, height: 28)
                 .accessibilityLabel(language.text("正在停止…"))
-                .help(language.text("正在停止…"))
+                .toolbarHelp(language.text("正在停止…"))
         } else if catalog.fileMonitoringRequested {
-            if let warning = catalog.diskAccessStatus.failureMessage {
+            if let warning = catalog.accessWarning {
                 TitleBarButton(symbol: "exclamationmark.triangle", title: language.text("重新验证"),
-                               help: language.text(warning)) { _ = catalog.verifyDiskAccess() }
+                               help: language.text(warning), rise: 1) {
+                    Task { if await !catalog.verifyDiskAccess().isGranted { needsDiskAccess = true } }
+                }
                     .foregroundStyle(.orange)
             }
             TitleBarButton(symbol: "stop.fill", title: language.text("停止"),
@@ -142,7 +145,10 @@ struct MonitoringTitleActions: View {
     }
 
     private func startFolders() {
-        if !catalog.startFolderMonitoring() { needsDiskAccess = true }
+        Task {
+            // Monitoring also does not start when every location was disabled during the check.
+            if await !catalog.startFolderMonitoring(), !catalog.diskAccessStatus.isGranted { needsDiskAccess = true }
+        }
     }
 
     private var searchBar: some View {
@@ -173,7 +179,7 @@ struct MonitoringTitleActions: View {
                 .buttonStyle(BrowseButtonStyle(tint: .primary))
                 .accessibilityLabel(language.text("清空搜索"))
                 .accessibilityIdentifier("clear-search")
-                .help(language.text("清空搜索"))
+                .toolbarHelp(language.text("清空搜索"))
             }
             searchHistoryMenu
             searchScopeMenu
@@ -186,12 +192,12 @@ struct MonitoringTitleActions: View {
             .accessibilityLabel(language.text("模糊匹配"))
             .accessibilityAddTraits(model.fuzzySearch ? .isSelected : [])
             .accessibilityIdentifier("fuzzy-search")
-            .help(language.text("模糊匹配：字符按顺序出现即可。词前加 = 要求连续匹配，例如 =config bak。"))
+            .toolbarHelp(language.text("模糊匹配：字符按顺序出现即可。词前加 = 要求连续匹配，例如 =config bak。"))
             Button(action: dismissSearch) { searchIcon("chevron.up") }
                 .buttonStyle(BrowseButtonStyle(tint: .primary))
                 .accessibilityLabel(language.text("收起搜索"))
                 .accessibilityIdentifier("hide-search")
-                .help(language.text("收起搜索 · Esc"))
+                .toolbarHelp(language.text("收起搜索 · Esc"))
         }
         .padding(.horizontal, zoom.points(8))
         .frame(height: 28)
@@ -221,7 +227,7 @@ struct MonitoringTitleActions: View {
         .modifier(SearchMenuAppearance())
         .accessibilityLabel(title)
         .accessibilityIdentifier("search-history")
-        .help(title)
+        .toolbarHelp(title)
     }
 
     private var searchScopeMenu: some View {
@@ -238,7 +244,7 @@ struct MonitoringTitleActions: View {
         .accessibilityLabel(language.text("搜索范围"))
         .accessibilityValue(scopeName)
         .accessibilityIdentifier("search-scope")
-        .help(language.text("搜索范围：\(scopeName)"))
+        .toolbarHelp(language.text("搜索范围：\(scopeName)"))
     }
 
     private func searchIcon(_ symbol: String) -> some View {

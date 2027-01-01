@@ -4,6 +4,80 @@ import XCTest
 @testable import SpaceHelperCore
 
 final class ActivityTests: XCTestCase {
+    func testVerifiedScopeTransitionKeepsBucketsWithoutADeletion() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let original = SpaceActivity(root: "/r", now: start)
+        original.record(["/r/keep/a": 3000, "/r/skip/b": 1000], source: .live, now: start + 10)
+        let archive = original.archive(scope: ["journal"], fileSystemVolumeUUID: "volume",
+                                       eventID: 5, records: 4, allocated: 4000, now: start + 90)
+        let next = SpaceActivity(root: "/r", now: start + 150)
+        let mode = next.restore(archive, scope: ["journal", "/r/skip"], fileSystemVolumeUUID: "volume",
+                                eventID: 5, records: 4, allocated: 4000, preserveScopeHistory: true)
+        XCTAssertEqual(mode, .unverified)
+        next.record(["/r/skip/b": -1000], source: .replay, now: start + 151)
+        next.caughtUp(now: start + 152)
+        next.record(["/r/keep/b": 20], source: .live, now: start + 154)
+        let report = next.report(directory: "/r", interval: 3600, now: start + 180)
+        XCTAssertEqual(report.net, 4020)
+        XCTAssertTrue(report.gap)
+        XCTAssertEqual(next.report(directory: "/r/keep", interval: 3600, now: start + 180).net, 3020)
+        let other = SpaceActivity(root: "/r", now: start + 150)
+        XCTAssertEqual(other.restore(archive, scope: ["journal", "/r/skip"], fileSystemVolumeUUID: "another",
+                                     eventID: 5, records: 4, allocated: 4000, preserveScopeHistory: true), .incompatible)
+    }
+
+    func testHistoryReaderDoesNotHoldWriterAndKeepsItsSnapshot() {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let h = SpaceActivity(root: "/r", now: start)
+        h.record(["/r/a": 5], source: .live, now: start + 1)
+        let finished = DispatchSemaphore(value: 0)
+        var launched = false
+        let report = h.readReport(directory: "/r", interval: 7200, summaryOnly: false,
+                                  now: start + 2, includeTrend: false) { _ in
+            guard !launched else { return }
+            launched = true
+            DispatchQueue.global().async {
+                h.record(["/r/a": 7], source: .live, now: start + 2)
+                finished.signal()
+            }
+            XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
+        }
+        XCTAssertTrue(launched)
+        XCTAssertEqual(report.net, 5)
+        XCTAssertEqual(h.report(directory: "/r", interval: 7200, now: start + 2).net, 12)
+    }
+
+    func testConfirmedDeliveryClosesOnlyTheProbeInterval() {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let h = SpaceActivity(root: "/r", now: start)
+        h.noteDeliveryGap(since: start + 1, confirmedAt: nil)
+        h.noteDeliveryGap(since: start + 2, confirmedAt: nil)
+        h.markHistoryUnavailable(since: start + 7)
+        h.noteDeliveryGap(since: start + 3, confirmedAt: start + 5)
+        let read = h.timelineRead(now: start + 10)
+        XCTAssertEqual(read.gaps.map(\.start), [start + 1, start + 7])
+        XCTAssertEqual(read.gaps.map(\.end), [start + 5, start + 10])
+        h.caughtUp(now: start + 12)
+        let archive = h.archive(scope: [], eventID: 1, records: 1, allocated: 0, now: start + 20)
+        let restored = SpaceActivity(root: "/r", now: start + 20)
+        XCTAssertEqual(restored.restore(archive, scope: [], eventID: 1, records: 1, allocated: 0), .exact)
+        XCTAssertEqual(restored.timelineRead(now: start + 40).gaps.map(\.end), [start + 5, start + 12])
+    }
+
+    func testPendingGapSnapshotMergesOnlyThroughReadTime() {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let h = SpaceActivity(root: "/r", now: start)
+        h.markHistoryUnavailable(since: start + 1)
+        h.caughtUp(now: start + 4)
+        h.markHistoryUnavailable(since: start + 3)
+        let snapshot = h.timelineRead(now: start + 5)
+        h.caughtUp(now: start + 8)
+        XCTAssertEqual(snapshot.gaps.count, 1)
+        XCTAssertEqual(snapshot.gaps.first?.start, start + 1)
+        XCTAssertEqual(snapshot.gaps.first?.end, start + 5)
+        XCTAssertEqual(h.timelineRead(now: start + 9).gaps.first?.end, start + 8)
+    }
+
     func testRestrictedActivityBaselineGrowthShrinkAndRestore() throws {
         let start = Date(timeIntervalSince1970: 360_000)
         let h = SpaceActivity(root: "/r", now: start)
@@ -42,10 +116,10 @@ final class ActivityTests: XCTestCase {
         h.observeRestricted(path: path, measured: 800, indexed: 150, now: start + 4)
         h.observeRestricted(path: path, measured: 1200, indexed: 150, now: start + 90)
         h.observeRestricted(path: "/other", measured: 100, indexed: 0, now: start + 91)
-        XCTAssertEqual(h.report(directory: "/r", interval: nil, now: start + 92).net, 50)
+        XCTAssertEqual(h.report(directory: "/r", interval: 604_800, now: start + 92).net, 50)
         h.clear(now: start + 93)
         h.observeRestricted(path: path, measured: 2000, indexed: 150, now: start + 94)
-        XCTAssertEqual(h.report(directory: "/r", interval: nil, now: start + 95).net, 0)
+        XCTAssertEqual(h.report(directory: "/r", interval: 604_800, now: start + 95).net, 0)
     }
 
     func testStoppedReadingsAreBoundToCheckpointAndNeverBecomeNewLiveSession() throws {
@@ -156,7 +230,7 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(spaced.points.map(\.netBytes), [4096, 3072, 3584])
     }
 
-    func testSessionTrendExcludesPreviousRecordsFromSharedMinute() throws {
+    func testTrendKeepsBothRunsInASharedMinuteAndMarksTheRestart() throws {
         let start = Date(timeIntervalSince1970: 3_600)
         let first = SpaceActivity(root: "/r", now: start)
         first.record(["/r/file": 4096], source: .live, now: start + 5)
@@ -164,12 +238,7 @@ final class ActivityTests: XCTestCase {
         let resumed = SpaceActivity(root: "/r", now: start + 15)
         resumed.restore(archive, scope: ["volume"], eventID: 3, records: 2, allocated: 4096)
         resumed.record(["/r/file": 512], source: .live, now: start + 22)
-        let report = resumed.report(directory: "/r", interval: nil, now: start + 90)
-        let chart = try XCTUnwrap(report.trend)
-        XCTAssertEqual(report.net, 512)
-        XCTAssertEqual(chart.from, start + 15)
-        XCTAssertEqual(chart.resolution, 60)
-        XCTAssertEqual(chart.points.map(\.netBytes), [512])
+        XCTAssertEqual(resumed.report(directory: "/r", interval: 60, now: start + 60).rootSession, 512)
         let week = try XCTUnwrap(resumed.report(directory: "/r", interval: 7 * 86400, now: start + 90).trend)
         XCTAssertEqual(week.points.map(\.netBytes), [4096, 4608])
         XCTAssertEqual(week.gaps, [(start + 8)..<(start + 15)])
@@ -186,7 +255,7 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(r.sources, ["coverage": 1200])
         XCTAssertEqual(r.rootRate, 5)
         XCTAssertEqual(h.report(directory: "/r/A", interval: 60, now: start + 60).directoryRate, -10)
-        XCTAssertEqual(h.report(directory: "/r/A", interval: nil, now: start + 100).children["/r/A/x"], -600)
+        XCTAssertEqual(h.report(directory: "/r/A", interval: 604_800, now: start + 100).children["/r/A/x"], -600)
         XCTAssertEqual(h.report(directory: "/r", interval: 60, now: start + 100).rootRate, 0)
     }
 
@@ -400,14 +469,14 @@ final class ActivityTests: XCTestCase {
         let history = SpaceActivity(root: root)
         store.activity = history
         XCTAssertTrue(store.remove(at: folder))
-        let report = history.report(directory: root, interval: nil)
+        let report = history.report(directory: root, interval: 604_800)
         XCTAssertEqual(report.net, -260 * 4096)
         XCTAssertEqual(report.children[folder], report.net)
         XCTAssertEqual(report.possiblySharedAllocationDelta, -8192)
-        XCTAssertEqual(history.report(directory: folder, interval: nil).possiblySharedAllocationDelta, -8192)
+        XCTAssertEqual(history.report(directory: folder, interval: 604_800).possiblySharedAllocationDelta, -8192)
     }
 
-    func testAPFSCloneRemovalKeepsPathDeltaAndMarksSharedFiles() throws {
+    func testAPFSCloneRemovalFreesNothingWhileTheOriginalExists() throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("activity-clone-" + UUID().uuidString)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -429,9 +498,11 @@ final class ActivityTests: XCTestCase {
         store.activity = history
         try fm.removeItem(at: parent)
         XCTAssertTrue(store.remove(at: PathRules.normalize(parent.path)))
-        let report = history.report(directory: store.rootPath, interval: nil)
-        XCTAssertEqual(report.net, -Int64(clone.allocatedSize))
-        XCTAssertEqual(report.possiblySharedAllocationDelta, report.net)
+        let report = history.report(directory: store.rootPath, interval: 604_800)
+        XCTAssertEqual(report.net, 0)
+        let byPath = history.report(directory: store.rootPath, interval: 604_800, byPath: true)
+        XCTAssertEqual(byPath.net, -Int64(clone.allocatedSize))
+        XCTAssertEqual(report.possiblySharedAllocationDelta, byPath.net)
         XCTAssertEqual(report.correction, 0)
         let surviving = try XCTUnwrap(scanner.metadata(at: original.path))
         XCTAssertEqual(surviving.allocatedSize, clone.allocatedSize)
@@ -502,7 +573,7 @@ extension ActivityTests {
         sample(4, 300, 2)
         sample(5, 7000, nil)
         sample(6, 1, nil, 12)
-        XCTAssertEqual(h.report(directory: "/r", interval: nil, now: start + 7).net, 25)
+        XCTAssertEqual(h.report(directory: "/r", interval: 604_800, now: start + 7).net, 25)
     }
 }
 
@@ -531,7 +602,7 @@ extension ActivityTests {
             else { XCTAssertTrue(store.reconcileSubtree(from: replacement, at: folder.path)) }
             store.recordScanCoverage(excludedPaths: [], issues: [], since: 2)
             store.finishActivityBatch(batch)
-            let report = activity.report(directory: root.path, interval: nil)
+            let report = activity.report(directory: root.path, interval: 604_800)
             XCTAssertEqual(report.net, Int64(expected))
             XCTAssertEqual(report.correction, Int64(expected))
             XCTAssertEqual(store.totals(at: folder.path)?.allocatedSize, 131072)
@@ -565,7 +636,7 @@ extension ActivityTests {
                                          "/r/a/offset/up": 991, "/r/a/offset/down": -991,
                                          "/r/b/plus": 300, "/r/b/minus": -300,
                                          "/r/small/up": 555, "/r/small/down": -456]
-        for interval: TimeInterval? in [60, 3600, 43200, nil] {
+        for interval: TimeInterval in [60, 300, 900, 1800, 3600, 43200, 604_800] {
             let window = history.directoryWindow(directory: "/r", interval: interval, now: start + 70)
             let rows = window.locate(in: store, minimum: 100)
             XCTAssertEqual(rows.mapValues(\.delta), expected)
@@ -583,7 +654,7 @@ extension ActivityTests {
         }
         let inside = history.directoryWindow(directory: "/r/b", interval: 60, now: start + 70)
         XCTAssertEqual(inside.locate(in: store, minimum: 0).mapValues(\.delta), ["/r/b/plus": 300, "/r/b/minus": -300])
-        let denied = history.directoryWindow(directory: "/r/protected", interval: nil, now: start + 70)
+        let denied = history.directoryWindow(directory: "/r/protected", interval: 604_800, now: start + 70)
         XCTAssertTrue(denied.locate(in: store, minimum: 0).isEmpty)
         let later = history.directoryWindow(directory: "/r", interval: 60, now: start + 120)
         XCTAssertEqual(later.locate(in: store, minimum: 100)["/r/b/minus"]?.delta, -300)
@@ -751,7 +822,7 @@ extension ActivityTests {
 }
 
 extension ActivityTests {
-    func testTransientPeakSurvivesArchiveAndFullSession() throws {
+    func testTransientPeakSurvivesArchiveAndRestart() throws {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let activity = SpaceActivity(root: "/r", now: start)
         let end = start + 7 * 86400
@@ -762,11 +833,10 @@ extension ActivityTests {
         let restored = SpaceActivity(root: "/r", now: end)
         restored.restore(try JSONDecoder().decode(ActivityArchive.self, from: JSONEncoder().encode(snapshot)),
                          scope: [], eventID: 1, records: 1, allocated: 5, stopped: true)
-        let session = try XCTUnwrap(restored.report(directory: "/r/d", interval: nil, now: end).trend)
-        XCTAssertEqual(session.from, start)
-        XCTAssertEqual(session.points.map(\.netBytes), [20, 30, 0, 5])
-        XCTAssertEqual(session.points, restored.chartHistory(directory: "/r/d", now: end).window(start...end).trend.points)
-        XCTAssertEqual(session.points, restored.report(directory: "/r/d", interval: 604800, now: end).trend?.points)
+        let week = try XCTUnwrap(restored.report(directory: "/r/d", interval: 604800, now: end).trend)
+        XCTAssertEqual(week.from, start)
+        XCTAssertEqual(week.points.map(\.netBytes), [20, 30, 0, 5])
+        XCTAssertEqual(week.points, restored.chartHistory(directory: "/r/d", now: end).window(start...end).trend.points)
         XCTAssertNil(restored.report(directory: "/r/d", interval: 604800, now: end, includeTrend: false).trend)
     }
 
@@ -803,5 +873,304 @@ extension ActivityTests {
         let report = restored.report(directory: "/r", interval: 3600, now: end)
         XCTAssertEqual(report.net, 30)
         XCTAssertEqual(report.trend?.points.map(\.netBytes), [30])
+    }
+}
+
+extension ActivityTests {
+    func testShortRangesCountWholeMinutesFromTheirStart() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let activity = SpaceActivity(root: "/r", now: start)
+        for minute in 0..<45 {
+            activity.record(["/r/d/f": 1 << 12], source: .live, now: start + Double(minute * 60 + 20))
+        }
+        let now = start + 44 * 60 + 40
+        for (span, minutes) in [(300, 6), (900, 16), (1_800, 31)] {
+            let report = activity.report(directory: "/r/d", interval: TimeInterval(span), now: now)
+            XCTAssertEqual(report.from, start + Double((44 - span / 60) * 60))
+            XCTAssertEqual(report.net, Int64(minutes) << 12)
+            XCTAssertEqual(report.trend?.points.last?.netBytes, report.net)
+            XCTAssertEqual(activity.directoryWindow(directory: "/r/d", interval: TimeInterval(span), now: now).net, report.net)
+            XCTAssertTrue(report.complete)
+        }
+        XCTAssertFalse(activity.report(directory: "/r/d", interval: 3600, now: now).complete)
+    }
+
+    /// Busy hours thin their samples to ten seconds or more, so a sample can
+    /// hold changes from both sides of the start of a window.
+    func testShortRangeTrendEndsAtItsNetChangeInABusyHour() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let activity = SpaceActivity(root: "/r", now: start)
+        var checks = 0
+        for second in 0..<5_400 {
+            for write in 0..<5 {
+                let id = second * 5 + write
+                activity.record(["/r/\(id % 60)/f": Int64((id * 7919) % 4001 - 1500) << 12], source: .live,
+                                now: start + Double(second))
+            }
+            guard second > 2_000, second % 397 == 0 else { continue }
+            for interval in [300.0, 900, 1_800, 3_600] {
+                for directory in ["/r", "/r/7"] {
+                    let report = activity.report(directory: directory, interval: interval, now: start + Double(second))
+                    XCTAssertEqual(report.trend?.points.last?.netBytes ?? 0, report.net, "\(directory) \(interval) at \(second)")
+                    checks += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(checks, 60)
+    }
+
+    /// Nothing that lives as long as the monitor may grow with the paths it sees.
+    func testStoppedHistoryKeepsOnlyTheRootTotalSinceStart() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let activity = SpaceActivity(root: "/r", now: start)
+        for i in 0..<200 {
+            activity.record(["/r/\(i)/f": 4096], source: .live, now: start + Double(i * 60))
+        }
+        let end = start + 3 * 3600
+        let saved = activity.archive(scope: [], eventID: 1, records: 1, allocated: 5, now: end, stopped: true)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(saved)) as? [String: Any])
+        var stopped = try XCTUnwrap(json["stopped"] as? [String: Any])
+        var session = try XCTUnwrap(stopped["session"] as? [String: Any])
+        XCTAssertEqual(session["paths"] as? [String: Int], ["/r": 200 * 4096])
+        func restored(_ data: Data) throws -> ActivityReport {
+            let copy = SpaceActivity(root: "/r", now: end)
+            copy.restore(try JSONDecoder().decode(ActivityArchive.self, from: data),
+                         scope: [], eventID: 1, records: 1, allocated: 5, stopped: true)
+            return copy.report(directory: "/r", interval: 60, now: end)
+        }
+        XCTAssertEqual(try restored(JSONEncoder().encode(saved)).rootSession, 200 * 4096)
+        // Earlier versions saved every path and the minute they started in.
+        session["paths"] = ["/r": 7, "/r/a": 7, "/r/a/f": 7]
+        session["owners"] = ["/r", "/r/a"]
+        stopped["session"] = session
+        stopped["startMinute"] = session
+        json["stopped"] = stopped
+        XCTAssertEqual(try restored(JSONSerialization.data(withJSONObject: json)).rootSession, 7)
+        activity.clear(now: end)
+        XCTAssertEqual(activity.report(directory: "/r", interval: 60, now: end).rootSession, 0)
+    }
+}
+
+extension ActivityTests {
+    /// Dropping only the files added since the last compaction must leave
+    /// exactly what a compaction of the whole table leaves.
+    func testCompactingAddedFilesMatchesCompactingTheWholeTable() throws {
+        DispatchQueue.concurrentPerform(iterations: 40) { seed in
+            var state = UInt64(seed + 1) &* 0x9E37_79B9_7F4A_7C15
+            func next(_ bound: Int) -> Int {
+                state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                return Int(state >> 33) % bound
+            }
+            func path() -> String { "/r" + (0..<(1 + next(5))).map { _ in "/\(next(9))" }.joined() }
+            var fast = ActivityBucket(), whole = ActivityBucket()
+            var dropped = 0
+            for step in 0..<220 {
+                var changes: [String: Int64] = [:], shared: [String: Int64] = [:]
+                for _ in 0..<(1 + next(12)) {
+                    let from = path(), bytes = Int64(next(2_000) - 900)
+                    changes[from] = bytes
+                    if next(3) == 0 { changes[path()] = -bytes }
+                    // A move inside one directory leaves only a shared amount there.
+                    if next(3) == 0 {
+                        let moved = path()
+                        changes[moved + "/from"] = bytes
+                        changes[moved + "/to"] = -bytes
+                        shared[moved + "/to"] = bytes
+                    }
+                    if next(4) == 0 { shared[from] = bytes }
+                }
+                let owners = next(6) == 0 ? [path()] : Set<String>()
+                let posting = ActivityPosting(changes, root: "/r", owners: owners, possiblyShared: shared)
+                let source: ActivitySource = next(3) == 0 ? .calibration : .live
+                // Merging nothing makes the next compaction visit everything.
+                whole.merge(ActivityBucket())
+                fast.post(posting, source: source, limited: false)
+                whole.post(posting, source: source, limited: false)
+                if next(20) == 0 {
+                    var slice = ActivityBucket()
+                    slice.post(ActivityPosting([path(): 7], root: "/r", owners: []), source: .live, limited: false)
+                    fast.merge(slice)
+                    whole.merge(slice)
+                }
+                if step == 150 { fast.compact(root: "/r", limit: 8); whole.compact(root: "/r", limit: 8) }
+                let before = fast.paths.count
+                fast.compact(root: "/r", limit: 24)
+                whole.compact(root: "/r", limit: 24)
+                if fast.paths.count < before { dropped += 1 }
+                guard fast.paths == whole.paths, fast.owners == whole.owners, fast.folded == whole.folded,
+                      fast.sources == whole.sources, fast.limited == whole.limited else {
+                    return XCTFail("Contents differ for seed \(seed) at step \(step)")
+                }
+                var parents = Set(["/", "/r"])
+                for path in fast.paths.keys {
+                    var parent = PathRules.parentOfNormalizedPath(path)
+                    while let item = parent, parents.insert(item).inserted { parent = PathRules.parentOfNormalizedPath(item) }
+                }
+                for parent in parents.union(fast.folded) where fast.children(of: parent).sorted() != whole.children(of: parent).sorted() {
+                    return XCTFail("Children of \(parent) differ for seed \(seed) at step \(step)")
+                }
+            }
+            XCTAssertGreaterThan(dropped, 5, "seed \(seed)")
+        }
+    }
+
+    func testCompactionForgetsSharedAmountsThatHadNoTotalOfTheirOwn() {
+        var bucket = ActivityBucket()
+        func post(_ changes: [String: Int64], shared: [String: Int64] = [:]) {
+            bucket.post(ActivityPosting(changes, root: "/r", owners: [], possiblyShared: shared), source: .live, limited: false)
+        }
+        // The first compaction finds nothing to drop, so it has to note /r/moved.
+        post(["/r/moved/a": 5, "/r/moved/b": -5], shared: ["/r/moved/b": 5])
+        bucket = ActivityBucket(paths: [:], owners: [], folded: [], sources: bucket.sources.mapValues { $0.filter { $0.key == "/r/moved" } })
+        for id in 0..<20 { bucket.post(ActivityPosting(["/r/\(id)/x": 1], root: "/r", owners: []), source: .live, limited: false) }
+        for id in 0..<20 { bucket.post(ActivityPosting(["/r/\(id)/x": -1], root: "/r", owners: ["/r/\(id)/x"]), source: .live, limited: false) }
+        bucket.compact(root: "/r", limit: 8)
+        XCTAssertFalse(bucket.limited)
+        XCTAssertEqual(bucket.sources[ActivityBucket.sharedAllocationKey], ["/r/moved": 5])
+        for id in 0..<20 { post(["/r/\(id)/y": 1]) }
+        bucket.compact(root: "/r", limit: 8)
+        XCTAssertTrue(bucket.limited)
+        XCTAssertEqual(bucket.sources[ActivityBucket.sharedAllocationKey], [:])
+    }
+
+    func testCompactionForgetsSharedAmountsMergedWithoutATotal() {
+        var bucket = ActivityBucket()
+        for id in 0..<20 { bucket.post(ActivityPosting(["/r/\(id)/x": 1], root: "/r", owners: []), source: .live, limited: false) }
+        bucket.compact(root: "/r", limit: 8)
+        let shared = [ActivityBucket.sharedAllocationKey: ["/r/moved": Int64(5)]]
+        bucket.merge(ActivityBucket(paths: [:], owners: [], folded: [], sources: shared))
+        for id in 0..<20 { bucket.post(ActivityPosting(["/r/later-\(id)/y": 1], root: "/r", owners: []), source: .live, limited: false) }
+        bucket.compact(root: "/r", limit: 8)
+        XCTAssertEqual(bucket.sources[ActivityBucket.sharedAllocationKey], [:])
+    }
+}
+
+extension ActivityTests {
+    func testDirectoryOnlyCompactionAfterDecodePreservesImplicitAncestorsAndSources() throws {
+        let root = "/r"
+        var paths = [root: Int64(300)]
+        var directories: Set<String> = [root]
+        for i in 0..<300 {
+            let path = "/r/implicit/group/dir\(i)"
+            paths[path] = 1
+            directories.insert(path)
+        }
+        paths["/r/discard/leaf"] = 10
+        paths["/r/implicit/group/leaf"] = -10
+        let source = ActivityBucket.duplicateAllocationKey
+        let original = ActivityBucket(paths: paths, owners: directories, folded: ["/r/old"],
+                                      sources: [source: ["/r/missing": 7, "/r/discard/leaf": 2, "/r/implicit/group/dir0": 1]])
+        var bucket = try ActivitySegment(bucket: original).tree().expand()
+        let reader = bucket
+        bucket.compact(root: root, limit: 128)
+        XCTAssertEqual(reader.paths, paths)
+        XCTAssertEqual(bucket.paths, paths.filter { directories.contains($0.key) })
+        XCTAssertEqual(bucket.folded, ["/r/old", "/r/discard", "/r/implicit/group"])
+        XCTAssertEqual(bucket.sources[source], ["/r/implicit/group/dir0": 1])
+        XCTAssertTrue(bucket.limited)
+        XCTAssertEqual(Set(bucket.children(of: root)), ["/r/implicit"])
+        XCTAssertEqual(Set(bucket.children(of: "/r/implicit/group")), directories.subtracting([root]))
+        bucket.compact(root: root, limit: 64)
+        let reopened = try ActivitySegment(bucket: bucket).tree().expand()
+        XCTAssertEqual(reopened.paths, bucket.paths)
+        XCTAssertEqual(reopened.folded, bucket.folded)
+        XCTAssertEqual(reopened.sources, bucket.sources)
+    }
+}
+
+extension ActivityTests {
+    func testGroupedAncestorsKeepCancelledAndNestedDirectoryBalances() {
+        var changes = ["/r/a": Int64(42), "/r": -9, "/elsewhere": 100]
+        for i in 0..<300 {
+            changes["/r/a/b/f\(i)"] = i.isMultiple(of: 2) ? 10 : -10
+            changes["/r/a/c/f\(i)"] = 2
+        }
+        let posting = ActivityPosting(changes, root: "/r", owners: ["/r/a"])
+        XCTAssertEqual(posting.totals["/r/a/b"], 0)
+        XCTAssertEqual(posting.totals["/r/a/c"], 600)
+        XCTAssertEqual(posting.totals["/r/a"], 642)
+        XCTAssertEqual(posting.totals["/r"], 633)
+        XCTAssertEqual(posting.directories, ["/r", "/r/a", "/r/a/b", "/r/a/c"])
+        XCTAssertNil(posting.totals["/elsewhere"])
+    }
+
+    func testLargeCalibrationMatchesIndependentBucketsAcrossTimeBoundaries() throws {
+        try verifyLargePostings(source: .calibration)
+    }
+
+    func testLargeLiveBurstsMatchIndependentBucketsAcrossTimeBoundaries() throws {
+        try verifyLargePostings(source: .live)
+    }
+
+    private func verifyLargePostings(source largeSource: ActivitySource) throws {
+        let start = Date(timeIntervalSince1970: 360000)
+        let history = SpaceActivity(root: "/r", now: start)
+        var hours = [Int: ActivityBucket](), minutes = hours, seconds = hours
+        func verify(_ actual: ActivityBucket?, _ expected: ActivityBucket?, hour: Bool) throws {
+            let a = try XCTUnwrap(actual).expanded(), b = try XCTUnwrap(expected)
+            XCTAssertEqual(a.paths, b.paths)
+            XCTAssertEqual(a.owners, b.owners)
+            XCTAssertEqual(a.folded, b.folded)
+            XCTAssertEqual(a.sources, b.sources)
+            XCTAssertEqual(a.limited, b.limited)
+            XCTAssertEqual(a.byPath.paths, b.byPath.paths)
+            if hour {
+                XCTAssertEqual(a.samples("/r", byPath: false)?.map(\.offset), b.samples("/r", byPath: false)?.map(\.offset))
+            } else { XCTAssertNil(a.detail) }
+        }
+        for (i, offset) in [1, 1, 2, 3, 61, 61, 3601].enumerated() {
+            let date = start + Double(offset)
+            let time = Int(date.timeIntervalSince1970), minute = time / 60, hour = time / 3600
+            let source: ActivitySource = i == 2 ? .live : largeSource
+            var changes = [String: Int64](), duplicates = changes
+            for j in 0..<(i == 2 ? 1 : 2300) {
+                let key = "/r/d\(i)/f\(j)"
+                changes[key] = j.isMultiple(of: 3) ? -4096 : 8192
+                if (largeSource == .calibration || i >= 3) && j.isMultiple(of: 5) { duplicates[key] = changes[key] }
+            }
+            let posting = ActivityPosting(changes, root: "/r", owners: [], possiblyShared: duplicates, duplicate: duplicates)
+            history.record(changes, source: source, now: date, possiblyShared: duplicates, duplicate: duplicates)
+            hours[hour, default: .init()].post(posting, source: source, limited: false, offset: offset % 3600)
+            minutes[minute, default: .init()].post(posting, source: source, limited: false)
+            seconds[time, default: .init()].post(posting, source: source, limited: false)
+            hours[hour]?.compact(root: "/r", limit: 1024)
+            minutes[minute]?.compact(root: "/r", limit: 1024)
+            seconds[time]?.compact(root: "/r", limit: 1024)
+            let read = history.timelineRead(now: date)
+            try verify(read.hours[hour], hours[hour], hour: true)
+            try verify(read.minutes[minute], minutes[minute], hour: false)
+            try verify(read.seconds[time], seconds[time], hour: false)
+        }
+    }
+}
+
+extension ActivityTests {
+    func testWideCalibrationPreselectionMatchesFullRankingAndRejectsOverlap() throws {
+        let root = "/r"
+        for parent in [root, "/r/a/b"] {
+            let changes = Dictionary(uniqueKeysWithValues: (0..<3200).map { i in
+                (parent + "/f\(i)", Int64(i.isMultiple(of: 5) ? -100_000_000 : 8192))
+            })
+            let posting = ActivityPosting(changes, root: root, owners: [])
+            var existing = ActivityBucket()
+            existing.post(ActivityPosting(["/r/other": 1000, "/r/d/old": 800_000_000],
+                                          root: root, owners: []), source: .live, limited: false)
+            let reduced = try XCTUnwrap(ActivityBucket.rankedSiblings(posting, root: root, limit: 1024,
+                                                                     buckets: [existing, nil, nil]))
+            var full = existing, fast = existing
+            full.post(posting, source: .calibration, limited: false, offset: 25)
+            fast.post(reduced, source: .calibration, limited: false, offset: 25)
+            full.compact(root: root, limit: 1024)
+            fast.compact(root: root, limit: 1024, preselected: true)
+            XCTAssertEqual(fast.paths, full.paths)
+            XCTAssertEqual(fast.folded, full.folded)
+            XCTAssertEqual(fast.owners, full.owners)
+            XCTAssertEqual(fast.sources, full.sources)
+            XCTAssertEqual(fast.limited, full.limited)
+            XCTAssertEqual(fast.samples(root, byPath: false)?.map(\.level), full.samples(root, byPath: false)?.map(\.level))
+            XCTAssertNil(ActivityBucket.rankedSiblings(posting, root: root, limit: 1024, buckets: [fast]))
+            existing.add(parent + "/f1", bytes: 1, source: .live)
+            XCTAssertNil(ActivityBucket.rankedSiblings(posting, root: root, limit: 1024, buckets: [existing]))
+        }
     }
 }

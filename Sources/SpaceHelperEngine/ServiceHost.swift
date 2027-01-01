@@ -53,3 +53,16 @@ package func runService(_ service: ServiceEndpoint, name: String, peer: String) 
     listener.resume()
     withExtendedLifetime((delegate, timer, termination, listener)) { dispatchMain() }
 }
+
+package func privateDirectory(_ url: URL) throws -> URL {
+    let path = url.path
+    guard mkdir(path, 0o700) == 0 || errno == EEXIST else { throw POSIXError(.EACCES) }
+    let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+    guard fd >= 0 else { throw ServiceFailure.invalid }
+    defer { close(fd) }
+    var st = stat()
+    guard fstat(fd, &st) == 0, st.st_uid == geteuid(), st.st_mode & 0o077 == 0 else {
+        throw ServiceFailure.invalid
+    }
+    return url
+}

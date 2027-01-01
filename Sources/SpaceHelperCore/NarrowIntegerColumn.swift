@@ -4,6 +4,11 @@ struct NarrowIntegerColumn<Value: FixedWidthInteger, Storage: FixedWidthInteger 
     private var packed = ColumnBuffer<Storage>()
     private var overflow: [Int: Value] = [:]
 
+    var payloadBytes: Int {
+        packed.count * MemoryLayout<Storage>.stride
+            + overflow.count * (MemoryLayout<Int>.stride + MemoryLayout<Value>.stride)
+    }
+
     mutating func reserveCapacity(_ count: Int) { packed.reserveCapacity(count) }
 
     subscript(index: Int) -> Value {

@@ -12,6 +12,11 @@ struct DeviceColumn {
     private var lastPair: Pair?
     private var lastID = 0
 
+    var payloadBytes: Int {
+        slots.payloadBytes + pairs.count * MemoryLayout<Pair>.stride
+            + pairIDs.count * (MemoryLayout<Pair>.stride + MemoryLayout<Int>.stride)
+    }
+
     subscript(index: Int) -> Pair { pairs[slots[index]] }
 
     func writeValues<Value: FixedWidthInteger>(

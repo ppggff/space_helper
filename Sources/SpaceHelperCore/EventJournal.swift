@@ -10,6 +10,11 @@ struct EventJournal {
         // Filtered events advance the stream without triggering path reconciliation.
         var filteredThrough: UInt64 = 0
         var earlierSliceFailed = false
+        var oldestEventDate: Date?
+        var isUpdateSlice = false
+        // File observations are valid for this queue turn only. A stored
+        // nil denotes an observed absence, not an unchecked path.
+        var fileReads: [String: FileMetadata?]?
     }
 
     private let rootPath: String
@@ -17,7 +22,34 @@ struct EventJournal {
     private let limit: Int
     private let prefersDescendantScopes: Bool
     private var eventsByPath: [String: FileSystemEvent] = [:]
-    private(set) var slicingRemovals = false
+
+    private enum Slice {
+        case removals, updates, independentFiles
+
+        func accepts(_ event: FileSystemEvent) -> Bool {
+            let file = UInt32(kFSEventStreamEventFlagItemIsFile)
+            let own = UInt32(kFSEventStreamEventFlagOwnEvent)
+            switch self {
+            case .independentFiles:
+                // New input can invalidate a move pair. Recheck the journal.
+                return false
+            case .removals:
+                let removed = UInt32(kFSEventStreamEventFlagItemRemoved)
+                let allowed = removed | file | own |
+                    UInt32(kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemIsSymlink)
+                return event.flags & removed != 0 && event.flags & ~allowed == 0
+            case .updates:
+                let changed = UInt32(kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagItemInodeMetaMod |
+                                     kFSEventStreamEventFlagItemChangeOwner | kFSEventStreamEventFlagItemXattrMod |
+                                     kFSEventStreamEventFlagItemFinderInfoMod)
+                return event.flags & file != 0 && event.flags & changed != 0 && event.flags & ~(file | own | changed) == 0
+            }
+        }
+    }
+
+    private var slice: Slice?
+    private var orderedPaths: [String] = []
+    var slicingLive: Bool { slice != nil }
     var earlierSliceFailed = false
     private var uncertaintyEvent: FileSystemEvent?
     private var historyDoneEvent: FileSystemEvent?
@@ -85,6 +117,20 @@ struct EventJournal {
     @discardableResult
     mutating func append(contentsOf incoming: [FileSystemEvent], filteredThrough: UInt64 = 0) -> Bool {
         merge(incoming, filteredThrough: filteredThrough)
+        return compactIfNeeded()
+    }
+
+    /// A live overflow normally drains at once. While the restored checkpoint
+    /// is still being prepared the writer cannot drain yet. Allow the same
+    /// bounded backlog as a background subtree replay before folding paths
+    /// into scan hints. The normal live limit applies again after handoff.
+    mutating func appendDuringStartup(_ incoming: Batch) -> Bool {
+        merge(incoming.events, filteredThrough: incoming.filteredThrough)
+        guard eventsByPath.count > Self.deepReplayLimit else { return false }
+        return compactIfNeeded()
+    }
+
+    private mutating func compactIfNeeded() -> Bool {
         guard eventsByPath.count > limit else { return false }
         if containsUncertainty {
             eventsByPath.removeAll(keepingCapacity: true)
@@ -95,30 +141,80 @@ struct EventJournal {
         return true
     }
 
-    // Keep mixed callbacks, stream loss and history fences atomic. Only pure
-    // removals can yield between slices without separating the two sides of a move.
+    // Keep mixed callbacks, moves, stream loss and history fences atomic.
+    // A second overflow must drain the backlog instead of growing it indefinitely.
     mutating func appendLive(contentsOf incoming: [FileSystemEvent], filteredThrough: UInt64,
-                             allowRemovalSlices: Bool = false) -> Batch? {
+                             liveAfter: UInt64? = nil, retryPaths: [String: Int32] = [:]) -> Batch? {
+        let wasSlicing = slicingLive
+        if let slice, !incoming.allSatisfy({ event in
+            slice.accepts(event) && event.firstEventID > (liveAfter ?? .max) && retryPaths[event.path] == nil
+        }) {
+            // A rename, loss or fence arriving between turns must travel
+            // with the entire remainder, even without another overflow.
+            self.slice = nil
+            orderedPaths = []
+        }
         merge(incoming, filteredThrough: filteredThrough)
         guard eventsByPath.count > limit else { return nil }
         if containsUncertainty { eventsByPath.removeAll(keepingCapacity: true) }
-        let removed = UInt32(kFSEventStreamEventFlagItemRemoved)
-        let allowed = removed | UInt32(kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemIsFile |
-                                        kFSEventStreamEventFlagItemIsSymlink | kFSEventStreamEventFlagOwnEvent)
-        // Under sustained pressure drain the backlog before accepting a second
-        // oversized callback, rather than growing an unbounded queue.
-        slicingRemovals = allowRemovalSlices && !slicingRemovals && historyDoneEvent == nil && !containsUncertainty
-            && eventsByPath.values.allSatisfy { $0.flags & removed != 0 && $0.flags & ~allowed == 0 }
-        return drainLive()
+        guard !wasSlicing else { return drain() }
+        return drainLive(liveAfter: liveAfter, retryPaths: retryPaths)
     }
 
-    mutating func drainLive() -> Batch {
-        guard slicingRemovals, eventsByPath.count > 512 else { return drain() }
-        // Retaining work in this journal keeps the existing cursor, save and
-        // recovery fences active. Only the final drain carries filteredThrough.
-        let slice = Array(eventsByPath.values.prefix(512))
-        for event in slice { eventsByPath.removeValue(forKey: event.path) }
-        return Batch(events: slice, earlierSliceFailed: earlierSliceFailed)
+    typealias FileSelection = ([String: FileSystemEvent], Int) -> [String: FileMetadata?]?
+
+    mutating func drainLive(liveAfter: UInt64? = nil, retryPaths: [String: Int32] = [:],
+                            selectFiles: FileSelection? = nil) -> Batch {
+        let width = 512
+        guard let liveAfter, eventsByPath.count > width, !didPrune,
+              historyDoneEvent == nil, !containsUncertainty else { return drain() }
+        if slice == nil || slice == .independentFiles {
+            guard let first = eventsByPath.values.first else { return drain() }
+            let kind: Slice = Slice.removals.accepts(first) ? .removals : .updates
+            // A replay or coverage repair changes the source for the whole
+            // batch. Splitting it could report a correction as live activity.
+            guard eventsByPath.values.allSatisfy({
+                $0.firstEventID > liveAfter && retryPaths[$0.path] == nil
+            }) else { return drain() }
+            if eventsByPath.values.allSatisfy(kind.accepts) {
+                slice = kind
+            } else {
+                // Only the ordinary live queue can inspect the current
+                // names. An overflow, replay or uncertain move stays atomic.
+                let rename = UInt32(kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemIsFile)
+                let own = UInt32(kFSEventStreamEventFlagOwnEvent)
+                guard eventsByPath.count <= Self.defaultLimit, let selectFiles,
+                      eventsByPath.values.allSatisfy({ event in
+                          event.flags & UInt32(kFSEventStreamEventFlagItemIsFile) != 0 &&
+                          (event.flags & ~own == rename || Slice.updates.accepts(event) || Slice.removals.accepts(event))
+                      }),
+                      let reads = selectFiles(eventsByPath, width), !reads.isEmpty,
+                      reads.count <= width, reads.keys.allSatisfy({ eventsByPath[$0] != nil }) else { return drain() }
+                slice = .independentFiles
+                let selected = reads.keys.sorted().compactMap { eventsByPath.removeValue(forKey: $0) }
+                return Batch(events: selected, earlierSliceFailed: earlierSliceFailed,
+                             oldestEventDate: oldestEventDate, fileReads: reads)
+            }
+        }
+        // Keep siblings together for bounded batches. Only store keys; a
+        // subsequent callback may replace the value or invalidate slicing.
+        let part: [FileSystemEvent]
+        if eventsByPath.count <= Self.defaultLimit {
+            if orderedPaths.count < width { orderedPaths = eventsByPath.keys.sorted(by: >) }
+            var selected = [FileSystemEvent]()
+            selected.reserveCapacity(width)
+            for _ in 0..<width {
+                if let event = eventsByPath.removeValue(forKey: orderedPaths.removeLast()) { selected.append(event) }
+            }
+            part = selected
+        } else {
+            part = Array(eventsByPath.values.prefix(width))
+            for event in part { eventsByPath.removeValue(forKey: event.path) }
+        }
+        // The remaining journal fences saves and cursor advancement. Carry
+        // the filtered watermark only on the final drain.
+        return Batch(events: part, earlierSliceFailed: earlierSliceFailed, oldestEventDate: oldestEventDate,
+                     isUpdateSlice: slice == .updates)
     }
 
     private mutating func merge(_ incoming: [FileSystemEvent], filteredThrough: UInt64) {
@@ -241,7 +337,9 @@ struct EventJournal {
     }
 
     mutating func drain() -> Batch {
-        let result = Batch(events: events, filteredThrough: filteredThrough, earlierSliceFailed: earlierSliceFailed)
+        let result = Batch(events: events, filteredThrough: filteredThrough, earlierSliceFailed: earlierSliceFailed,
+                           oldestEventDate: oldestEventDate, isUpdateSlice: slice == .updates,
+                           fileReads: slice == .independentFiles ? [:] : nil)
         removeAll()
         return result
     }
@@ -257,7 +355,8 @@ struct EventJournal {
         peakPathCount = 0
         receivedRootScanHint = false
         promotedRootToDeepScan = false
-        slicingRemovals = false
+        slice = nil
+        orderedPaths = []
         earlierSliceFailed = false
     }
 

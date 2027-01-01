@@ -10,6 +10,7 @@ struct DirectoryRowOrder: Equatable {
     let comparators: [KeyPathComparator<SearchResult>]
     private let locale = Locale.current
     var allocationAscending: Bool?
+    var allocation = AllocationMeasure.estimated
 
     func sortPage(_ rows: inout [SearchResult]) {
         guard let ascending = allocationAscending else {
@@ -17,7 +18,7 @@ struct DirectoryRowOrder: Equatable {
             return
         }
         if rows.count > Self.eligibleCounts.upperBound {
-            Self.sortLargeAllocationPage(&rows, ascending: ascending)
+            sortLargeAllocationPage(&rows, ascending: ascending)
             return
         }
         guard rows.count >= Self.indexedAllocationSortMinimum, comparators.count == 2 else {
@@ -25,7 +26,7 @@ struct DirectoryRowOrder: Equatable {
             return
         }
 
-        var keys = rows.indices.map { (size: rows[$0].displayAllocatedSize, path: rows[$0].id, index: $0) }
+        var keys = rows.indices.map { (size: allocation.bytes(rows[$0]), path: rows[$0].id, index: $0) }
         keys.sort {
             if $0.size != $1.size { return ascending ? $0.size < $1.size : $0.size > $1.size }
             return $0.path < $1.path
@@ -43,8 +44,8 @@ struct DirectoryRowOrder: Equatable {
         rows = keys.map { rows[$0.index] }
     }
 
-    private static func sortLargeAllocationPage(_ rows: inout [SearchResult], ascending: Bool) {
-        var keys = rows.indices.map { (size: rows[$0].displayAllocatedSize, index: $0) }
+    private func sortLargeAllocationPage(_ rows: inout [SearchResult], ascending: Bool) {
+        var keys = rows.indices.map { (size: allocation.bytes(rows[$0]), index: $0) }
         keys.sort {
             if $0.size != $1.size { return ascending ? $0.size < $1.size : $0.size > $1.size }
             return rows[$0.index].id < rows[$1.index].id
@@ -140,38 +141,5 @@ struct DirectoryRowOrder: Equatable {
 
     private func strictlyOrdered(_ rows: [SearchResult]) -> Bool {
         !zip(rows, rows.dropFirst()).contains { comparators.compare($0, $1) == .orderedSame }
-    }
-}
-
-extension SelfTest {
-    static func verifyWideAllocationOrder() throws {
-        let mixedNames = ["file2", "File10", "résumé", "re\u{0301}sume\u{0301}", "目录12", "目录3", "Ａ", "a"]
-        let wide = (0..<4_096).map { index in
-            let name = mixedNames[index % mixedNames.count]
-            let metadata = FileMetadata(
-                path: "/wide-sort/" + name, identity: FileIdentity(deviceID: 1, fileID: UInt64(index + 1)),
-                physicalDeviceID: 1, kind: .directory, logicalSize: 0, allocatedSize: 0, dataAllocatedSize: 0,
-                linkCount: 1, cloneID: nil, cloneReferenceCount: 0, flags: 0, extendedFlags: 0,
-                modificationSeconds: 1, modificationNanoseconds: 0
-            )
-            let totals = DirectoryTotals(
-                logicalSize: Int64(index), allocatedSize: Int64((index / mixedNames.count) % 3),
-                fileCount: 1, directoryCount: 0
-            )
-            return SearchResult(metadata: metadata, totals: totals)
-        }
-        for ascending in [false, true] {
-            let reference = [DirectorySort.allocated.comparator(ascending: ascending),
-                             KeyPathComparator<SearchResult>(\.metadata.path)]
-            let order = DirectoryRowOrder(comparators: reference, allocationAscending: ascending)
-            let expected = wide.sorted(using: reference)
-            guard order.sortedPage(wide) == expected else {
-                throw Failure("Wide allocation sort changed localized path order or stable ties")
-            }
-            var local = wide
-            _ = order.sort(&local, previous: [], priorOrder: nil)
-            guard local == expected else { throw Failure("Local wide allocation order differs from remote") }
-        }
-        print("WIDE_ALLOCATION_ORDER PASS (localized names, mixed sizes, stable ties and both directions)")
     }
 }

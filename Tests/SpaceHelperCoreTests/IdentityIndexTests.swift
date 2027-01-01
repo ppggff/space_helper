@@ -2,6 +2,70 @@ import XCTest
 @testable import SpaceHelperCore
 
 final class IdentityIndexTests: XCTestCase {
+    func testColdSlotsPreserveTombstonesCopiesAndGrowth() {
+        func key(_ row: UInt32) -> FileIdentity { .init(deviceID: 3, fileID: UInt64(row)) }
+        let index = IdentityIndex()
+        index.reserveCapacity(131072, identityAt: key)
+        index.set(0..<70_000, identityAt: key)
+        for i: UInt32 in 0..<500 { index.removeValue(forKey: key(i), identityAt: key) }
+        let bytes = index.bytes
+        index.pack()
+        XCTAssertLessThan(index.bytes, bytes)
+        let copy = index.copy()
+        for i: UInt32 in 0..<70_000 {
+            XCTAssertEqual(index.id(for: key(i), identityAt: key), i < 500 ? nil : i)
+        }
+        index.removeValue(forKey: key(65000), identityAt: key)
+        index.set(25, for: key(25), identityAt: key)
+        XCTAssertEqual(index.id(for: key(25), identityAt: key), 25)
+        XCTAssertNil(copy.id(for: key(25), identityAt: key))
+        XCTAssertEqual(copy.id(for: key(65000), identityAt: key), 65000)
+        index.set(70_000..<120_000, identityAt: key)
+        XCTAssertNil(index.id(for: key(65000), identityAt: key))
+        XCTAssertEqual(index.id(for: key(119999), identityAt: key), 119999)
+        XCTAssertEqual(index.count, 119500)
+    }
+
+    func testMappedTableUsesTheRowCountAndKeepsEveryEntryAcrossWrapAndGrowth() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let root = try XCTUnwrap(DirectoryScanner().metadata(at: folder.path))
+        var keys = [root.identity]
+        var records = [root]
+        for i in 1..<6_600 {
+            let key = FileIdentity(deviceID: 7, fileID: UInt64(i))
+            keys.append(key)
+            records.append(FileMetadata(path: root.path + "/\(i)", identity: key, physicalDeviceID: 7, kind: .file,
+                                        logicalSize: 0, allocatedSize: 0, dataAllocatedSize: 0, linkCount: 1, cloneID: nil,
+                                        cloneReferenceCount: 0, flags: 0, extendedFlags: 0,
+                                        modificationSeconds: 0, modificationNanoseconds: 0))
+        }
+        let file = folder.appendingPathComponent("rows.shidx")
+        let store = IndexStore(rootPath: root.path, records: records)
+        try writeBinary(SnapshotStore().makeSnapshot(from: store, fsEventsUUID: nil), to: file)
+        let table = IdentityIndex()
+        table.load(from: try MappedBinaryBase(url: file))
+        let initial = table.capacity
+        XCTAssertLessThan(initial, 16_384)
+        XCTAssertNotEqual(initial.nonzeroBitCount, 1)
+        let frozen = table.copy()
+        func identity(_ id: UInt32) -> FileIdentity { keys[Int(id)] }
+        for i in stride(from: 1, to: keys.count, by: 3) {
+            table.removeValue(forKey: keys[i], identityAt: identity)
+        }
+        for i in keys.count..<14_000 {
+            keys.append(FileIdentity(deviceID: 8, fileID: UInt64(i)))
+            table.set(UInt32(i), for: keys[i], identityAt: identity)
+        }
+        XCTAssertGreaterThan(table.capacity, initial)
+        for i in keys.indices {
+            let removed = i < records.count && i % 3 == 1
+            XCTAssertEqual(table.id(for: keys[i], identityAt: identity), removed ? nil : UInt32(i))
+            XCTAssertEqual(frozen.id(for: keys[i], identityAt: identity), i < records.count ? UInt32(i) : nil)
+        }
+    }
+
     func testDeletionChurnCompactsWithoutGrowingTheTable() {
         let table = IdentityIndex()
         func key(_ row: UInt32) -> FileIdentity { FileIdentity(deviceID: 1, fileID: UInt64(row) + 1) }

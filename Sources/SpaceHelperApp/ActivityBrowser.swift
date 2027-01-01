@@ -108,6 +108,7 @@ struct ActivityBrowser: View {
     @Environment(\.interfaceLanguage) private var language
     @Bindable var model: IndexViewModel
     @State var directory: String
+    var scope: ((String) -> DiskScope)?
     @State private var trail = DirectoryTrail()
     @Environment(\.dismiss) private var dismiss
     @State private var statuses: [String: ActivityPathStatus] = [:]
@@ -130,17 +131,22 @@ struct ActivityBrowser: View {
     private struct RemoteSelection: Equatable {
         let directory: String
         let interval: ChangeInterval
+        let byPath: Bool
         let date: Date?
+        let disks: [String]
     }
 
     private struct HistorySelection: Equatable {
         let directory: String
         let interval: ChangeInterval
         let changes: [String: Int64]
+        let disks: [String]
     }
 
     var body: some View {
-        let remote = model.backgroundID != nil && model.isMonitoring
+        let counting = scope?(directory)
+        let queries = counting?.queries ?? model.queries
+        let remote = model.isConnected || counting?.isMerged == true || counting?.holder != nil
         let report = remote ? remoteReport : model.historyReport(at: directory, now: model.lastReportDate ?? Date())
         let changes = report?.children ?? [:]
         let rows = Self.ordered(changes, by: sort)
@@ -148,7 +154,7 @@ struct ActivityBrowser: View {
             HStack {
                 Text(language.text("全部变化")).font(zoom.formTitle).fixedSize()
                 Spacer(minLength: zoom.points(6))
-                IntervalPicker(interval: $model.changeInterval)
+                IntervalPicker(interval: $model.changeInterval, byPath: $model.changesByPath)
                     .sheetHeaderControl(zoom)
                 Button(language.text("完成")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -160,7 +166,7 @@ struct ActivityBrowser: View {
             if let report { summary(report) }
             FileListSectionHeading(title: language.text("增长与缩小"), count: language.text("\(rows.count) 项"))
             if rows.isEmpty {
-                Text(language.text("没有已记录的子项变化")).font(zoom.formDetail).foregroundStyle(.secondary)
+                Text(language.text((counting?.holder ?? model).isRestoringHistory ? "正在载入历史" : "没有已记录的子项变化")).font(zoom.formDetail).foregroundStyle(.secondary)
             } else {
                 let change = FileColumn("change", 90)
                 FileListTable(id: "all-changes", sizes: [change], title: {
@@ -182,13 +188,13 @@ struct ActivityBrowser: View {
         .padding(zoom.points(FileListLayout.containerInset))
         .frame(minWidth: zoom.points(520), idealWidth: zoom.points(640), minHeight: zoom.points(410), idealHeight: zoom.points(540), alignment: .topLeading)
         .background(.quaternary.opacity(0.1))
-        .task(id: RemoteSelection(directory: directory, interval: model.changeInterval, date: model.lastReportDate)) {
+        .task(id: RemoteSelection(directory: directory, interval: model.changeInterval, byPath: model.changesByPath, date: model.lastReportDate, disks: counting?.identity ?? [])) {
             guard remote else { return }
-            let report = await model.historyForBrowser(directory: directory)
+            let report = await queries.activityReport(directory: directory, interval: model.changeInterval.seconds)
             if !Task.isCancelled { remoteReport = report }
         }
-        .task(id: HistorySelection(directory: directory, interval: model.changeInterval, changes: changes)) {
-            let resolved = await model.activityPaths(rows.map(\.key), includeHistory: true)
+        .task(id: HistorySelection(directory: directory, interval: model.changeInterval, changes: changes, disks: counting?.identity ?? [])) {
+            let resolved = await queries.activityPaths(rows.map(\.key), includeHistory: true, interval: model.changeInterval.seconds)
             if !Task.isCancelled { statuses = resolved }
         }
     }
@@ -230,6 +236,7 @@ struct ActivityBrowser: View {
         let resolution = report.resolution == 3600 ? language.text(" · 按小时汇总") :
             report.resolution == 60 ? language.text(" · 按分钟汇总") : ""
         var notes = [language.text("统计起点 \(from)") + resolution, language.text("净速率") + " · " + language.text("最近 60 秒")]
+        if report.replayed == true { notes.append(language.text("净变化已计入日志补录。补录时刻不代表文件实际变化的时间。")) }
         if !report.complete {
             notes.append([report.gap ? language.text("含监控中断") : nil,
                           report.incompleteCoverage ? language.text("含未覆盖路径") : nil,
@@ -239,24 +246,38 @@ struct ActivityBrowser: View {
         let labels = ["coverage": language.text("权限补读"), "replay": language.text("启动补放"),
                       "calibration": language.text("校准"), "recovery": language.text("恢复重扫"),
                       "allocationProbe": language.text("复测发现"), "restricted": language.text("受限目录")]
-        if report.possiblySharedAllocationDelta != 0 {
-            notes.append(language.text("涉及可能共享块的文件 \(language.signedBytes(report.possiblySharedAllocationDelta))"))
-            notes.append(language.text("共享文件按路径记录，物理空间变化请查看磁盘统计。"))
-        }
-        for key in report.sources.keys.sorted() where key != ActivityReport.sharedAllocationKey {
+        notes += Self.sharingNotes(net: report.net, sources: report.sources, byPath: report.byPath == true, language: language)
+        for key in report.sources.keys.sorted()
+        where key != ActivityReport.sharedAllocationKey && key != ActivityReport.duplicateAllocationKey {
             guard let value = report.sources[key], value != 0 else { continue }
             notes.append((labels[key] ?? language.text("其他")) + " " + language.signedBytes(value))
         }
         return notes
     }
 
+    /// Gives the other measure, and what neither can tell.
+    static func sharingNotes(net: Int64, sources: [String: Int64], byPath: Bool, language: InterfaceLanguage) -> [String] {
+        let duplicate = sources[ActivityReport.duplicateAllocationKey] ?? 0
+        let uncertain = (sources[ActivityReport.sharedAllocationKey] ?? 0) - duplicate
+        var notes: [String] = []
+        if duplicate != 0 {
+            notes.append(byPath ? language.text("实际占用变化 \(language.signedBytes(net - duplicate))")
+                         : language.text("按路径统计为 \(language.signedBytes(net + duplicate))"))
+        }
+        if uncertain != 0 {
+            notes.append(language.text("可能还与其他文件共享的部分 \(language.signedBytes(uncertain))，按全部大小计入"))
+        }
+        return notes
+    }
+
     private func browseDirectory(_ path: String) {
         guard path != directory else { return }
-        model.checkDirectoryOpen(path) {
+        let proceed = {
             remoteReport = nil
             trail.visit(directory)
             trail.visit(path)
             directory = path
         }
+        model.checkDirectoryOpen(path, proceed: proceed)
     }
 }

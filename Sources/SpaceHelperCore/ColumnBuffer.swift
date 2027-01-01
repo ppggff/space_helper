@@ -1,8 +1,8 @@
 import Darwin
 
-/// Keeps small integer columns in an Array. Large columns use an anonymous
+/// Keeps small fixed-size columns in an Array. Large columns use an anonymous
 /// mapping so their pages can be returned when the last snapshot releases them.
-struct ColumnBuffer<Element: FixedWidthInteger & BitwiseCopyable>: RandomAccessCollection, MutableCollection {
+struct ColumnBuffer<Element: BitwiseCopyable>: RandomAccessCollection, MutableCollection {
     private final class Mapping {
         let pointer: UnsafeMutablePointer<Element>
         let capacity: Int
@@ -43,14 +43,16 @@ struct ColumnBuffer<Element: FixedWidthInteger & BitwiseCopyable>: RandomAccessC
         }
     }
 
-    private static var mappingThreshold: Int { (512 * 1024) / MemoryLayout<Element>.stride }
+    private static var defaultMappingBytes: Int { 512 * 1024 }
+    private static var mappingThreshold: Int { defaultMappingBytes / MemoryLayout<Element>.stride }
     private var array: [Element] = []
     private var mapping: Mapping?
 
     init() {}
 
-    init(repeating value: Element, count: Int) {
-        if count >= Self.mappingThreshold, let destination = Mapping(capacity: count) {
+    init(repeating value: Element, count: Int, minimumMappingBytes: Int = Self.defaultMappingBytes) {
+        if count >= minimumMappingBytes / MemoryLayout<Element>.stride,
+           let destination = Mapping(capacity: count) {
             destination.pointer.initialize(repeating: value, count: count)
             destination.count = count
             mapping = destination
@@ -183,3 +185,6 @@ struct ColumnBuffer<Element: FixedWidthInteger & BitwiseCopyable>: RandomAccessC
         }
     }
 }
+
+// As with Array, a writer must detach a shared mapping before changing it.
+extension ColumnBuffer: @unchecked Sendable where Element: Sendable {}

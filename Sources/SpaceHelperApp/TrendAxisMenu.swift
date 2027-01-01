@@ -90,7 +90,6 @@ struct TrendAxisMenu: View {
         .help(title + " · " + kind.label(initialMB, language: language))
         .popover(isPresented: $editing) {
             TrendAxisEditor(kind: kind, title: title, initialMB: $initialMB)
-                .scaleAppSheet()
         }
     }
 }
@@ -118,8 +117,8 @@ private struct TrendAxisEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: zoom.points(10)) {
-            Text(title).font(zoom.formTitle)
+        VStack(alignment: .leading, spacing: zoom.points(8)) {
+            Text(title).font(zoom.formDetail.bold())
             HStack {
                 if kind == .folder { Text("±") }
                 TextField(title, text: $draft)
@@ -131,7 +130,7 @@ private struct TrendAxisEditor: View {
             }
             Text(language.text(customMB == nil ? "请输入 1 至 1,000,000,000 之间的整数。"
                                : "超出范围时自动扩大，回落后最多收窄至初始范围。"))
-                .font(zoom.formDetail).foregroundStyle(.secondary)
+                .font(zoom.caption2).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
@@ -141,8 +140,9 @@ private struct TrendAxisEditor: View {
                     .disabled(customMB == nil)
             }
         }
-        .frame(width: zoom.points(230))
-        .padding(zoom.points(12))
+        .frame(width: zoom.points(200))
+        .padding(zoom.points(10))
+        .scalePanelPopover(zoom)
         .onAppear { focused = true }
     }
 

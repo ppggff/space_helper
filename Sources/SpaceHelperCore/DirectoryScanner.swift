@@ -238,12 +238,21 @@ public struct DirectoryScanner {
     }
     var scanFocus: ScanFocus?
     var cancellation: ScanCancellation?
+    /// Set to scan a part of the index with this root. A disk can be mounted at
+    /// that part while the scan waits, and then only its mount point is read.
+    var indexRoot: String?
+    /// Limits a scan to these children of its root.
+    var selectedChildren: Set<String>?
+    var groupCalibrationReads = false
+    var groupedReadObserver: ((Int) -> Void)?
+    private var relistedParent: ((ScanDirectory) -> Void)?
     public let excludedPaths: Set<String>
     private let exclusionScopes: [(path: String, prefix: String)]
     let includedRoots: Set<String>
     private let inclusionAncestors: Set<String>
     var scanStartedObserver: (() -> Void)?
     var scanFinishedObserver: (() -> Void)?
+    var inlineReadStartedObserver: ((String) -> Void)?
     var deferredReadFinishedObserver: ((String) -> Void)?
 
     public init(excludedPaths: Set<String> = [], includedRoots: Set<String> = []) {
@@ -293,6 +302,7 @@ public struct DirectoryScanner {
         includedRoots: Set<String> = [],
         scanStartedObserver: (() -> Void)?,
         scanFinishedObserver: (() -> Void)?,
+        inlineReadStartedObserver: ((String) -> Void)? = nil,
         deferredReadFinishedObserver: ((String) -> Void)? = nil
     ) {
         self.excludedPaths = Set(excludedPaths.map(PathRules.normalize))
@@ -309,6 +319,7 @@ public struct DirectoryScanner {
         inclusionAncestors = ancestors
         self.scanStartedObserver = scanStartedObserver
         self.scanFinishedObserver = scanFinishedObserver
+        self.inlineReadStartedObserver = inlineReadStartedObserver
         self.deferredReadFinishedObserver = deferredReadFinishedObserver
     }
 
@@ -374,6 +385,7 @@ public struct DirectoryScanner {
 
     public func readDirectory(at path: String) throws -> [FileMetadata] {
         let normalized = PathRules.normalize(path)
+        inlineReadStartedObserver?(normalized)
         let collector = EntryCollector(parentPath: normalized)
         let result = normalized.withCString {
             SHReadDirectory($0, entryCallback, Unmanaged.passUnretained(collector).toOpaque())
@@ -440,13 +452,26 @@ public struct DirectoryScanner {
         -> (index: IndexStore, progress: ScanProgress) {
         let store = IndexStore(rootPath: root)
         store.beginReplaceAll(publishingPartialTotals: false)
-        let progress = try scanIndexed(root: store.rootPath, directoryDelay: directoryDelay, onRoot: { record, estimatedRows in
+        var scanner = self
+        var relisted: [ScanDirectory] = []
+        scanner.relistedParent = { relisted.append($0) }
+        let progress = try scanner.scanIndexed(root: store.rootPath, directoryDelay: directoryDelay, onRoot: { record, estimatedRows in
             store.appendInitialScanRoot(record, estimatedRows: estimatedRows, indexIdentities: false)
         }) { batch, parent in
             store.appendInitialIndexedBatch(batch, parent: parent, indexIdentities: false)
         }
         let started = ContinuousClock.now
         store.finishScanRebuildingIdentities()
+        // A fallback listing replaced the children. Refresh the earlier
+        // parent row too, but never apply metadata from a replacement inode.
+        for directory in relisted {
+            if cancellation?.isCancelled == true { throw ScanError.cancelled }
+            guard let fresh = try metadata(atNormalizedPath: directory.path),
+                  fresh.kind == .directory, fresh.identity == directory.identity else {
+                throw ScanError.posix(operation: "recheck directory", path: directory.path, code: ESTALE)
+            }
+            store.apply(fresh)
+        }
         let issues = retainingScanIssues(progress.issues, in: store)
         let finalization = started.duration(to: .now).timeInterval
         return (store, ScanProgress(issues: issues, directoriesVisited: progress.directoriesVisited,
@@ -483,6 +508,9 @@ public struct DirectoryScanner {
             throw ScanError.posix(operation: "scan root", path: root, code: ENOTDIR)
         }
         onRoot(rootMetadata)
+        if let indexRoot, let index = try metadata(at: indexRoot), index.identity.deviceID != rootMetadata.identity.deviceID {
+            return ScanProgress(issues: [], directoriesVisited: 0, elapsed: started.duration(to: .now).timeInterval)
+        }
         scanStartedObserver?()
         let workerCount = directoryDelay > 0 ? 1 : resolvedWorkerCount(for: root)
         let work = DirectoryWork(root: rootMetadata, focus: scanFocus, estimatedDirectories: estimatedRows / 4,
@@ -499,8 +527,9 @@ public struct DirectoryScanner {
         if root == "/" { exclusionParents.formUnion(StartupLayout.duplicateParents) }
         let rootIsExcluded = excludedPaths.contains { PathRules.contains(root, under: $0) }
         func exclusionCheck(in parent: String) -> ((String) -> Bool)? {
-            guard rootIsExcluded || exclusionParents.contains(parent) else { return nil }
-            return { path in self.isExcluded(path) || (root == "/" && StartupLayout.duplicateRoots.contains(path)) }
+            let selected = parent == root ? selectedChildren : nil
+            guard rootIsExcluded || selected != nil || exclusionParents.contains(parent) else { return nil }
+            return { path in selected?.contains(path) == false || self.isExcluded(path) || (root == "/" && StartupLayout.duplicateRoots.contains(path)) }
         }
         let nativeStop = cancellation == nil && shouldStop != nil ? batchStopCallback : nil
         let readers = ScanReaders()
@@ -511,7 +540,7 @@ public struct DirectoryScanner {
             if let cancellation { SHDirectoryReaderSetCancellation(reader, cancellation.state) }
             readers.pointers.append(reader)
         }
-        let read: (Int) -> Void = { index in
+        let read: (Int, Bool) -> Void = { index, rootOnly in
             let reader = readers.pointers[index]
             let collector = BatchCollector(handler: { batch, path, parent, isFinal in
                 if batch == nil && onDirectoryFinished == nil { return nil }
@@ -539,12 +568,40 @@ public struct DirectoryScanner {
                 if !collector.completed, let onDirectoryFinished {
                     writer.withLock { onDirectoryFinished(directory.path) }
                 }
-                next = work.finish(issue, takingNext: !stopped(), worker: index)
+                next = work.finish(issue, takingNext: !rootOnly && !stopped(), worker: index)
             }
         }
-        if workerCount == 1 { read(0) }
-        else { DispatchQueue.concurrentPerform(iterations: workerCount, execute: read) }
+        // A split calibration already limits root discovery to the selected
+        // siblings. Read that root first, then try to share APFS metadata
+        // pages across the admitted siblings. This never expands the segment.
+        var group: OpaquePointer?
+        var grouped: [ScanDirectory] = []
+        defer { SHCalibrationGroupDestroy(group) }
+        if groupCalibrationReads, let selectedChildren, let cancellation {
+            read(0, true)
+            let children = work.pendingChildren()
+            if children.count == selectedChildren.count,
+               let candidate = SHCalibrationGroupCreate(cancellation.state) {
+                if children.allSatisfy({ child in
+                    SHCalibrationGroupAdd(candidate, child.path, child.identity.deviceID, child.identity.fileID) != 0
+                }), SHCalibrationGroupRead(candidate, workerCount) != 0 {
+                    group = candidate
+                    grouped = children
+                    for reader in readers.pointers { SHDirectoryReaderSetGroup(reader, candidate) }
+                    groupedReadObserver?(children.count)
+                } else {
+                    SHCalibrationGroupDestroy(candidate)
+                }
+            }
+        }
+        if workerCount == 1 { read(0, false) }
+        else { DispatchQueue.concurrentPerform(iterations: workerCount) { read($0, false) } }
         if stopped() { throw ScanError.cancelled }
+        if let group {
+            for (index, child) in grouped.enumerated() where SHCalibrationGroupRelisted(group, index) != 0 {
+                relistedParent?(child)
+            }
+        }
         scanFinishedObserver?()
         return ScanProgress(
             issues: work.issues,

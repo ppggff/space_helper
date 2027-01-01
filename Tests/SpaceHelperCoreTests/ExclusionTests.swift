@@ -31,7 +31,7 @@ final class ExclusionTests: XCTestCase {
             XCTAssertNotNil(store.record(at: changed.path))
             XCTAssertNil(store.record(at: ignored.path))
         }
-        try controller.rebuild()
+        XCTAssertTrue(controller.calibrateFully())
         XCTAssertNil(controller.withStore { $0.record(at: sibling.path) })
     }
 

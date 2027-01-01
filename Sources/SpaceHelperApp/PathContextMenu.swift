@@ -100,8 +100,10 @@ private struct FolderSpaceDetailView: View {
                 ProgressView().controlSize(zoom.smallControl)
                     .accessibilityLabel(language.text("正在读取文件夹空间详情"))
             } else if let totals {
-                Text(language.text("按路径分配 \(language.bytes(totals.allocatedSize))"))
-                Text(language.text("去重后占用 \(language.bytes(totals.uniqueAllocatedSize))"))
+                let estimate = language.text("去重估算 \(language.bytes(totals.uniqueAllocatedSize))")
+                let byPath = language.text("按路径分配 \(language.bytes(totals.allocatedSize))")
+                Text(model.allocationMeasure == .estimated ? estimate : byPath)
+                Text(model.allocationMeasure == .estimated ? byPath : estimate)
                 Text(language.text("预计可释放 \(language.bytes(totals.freeableSize))"))
                 Text(language.text("根据已索引文件估算")).font(zoom.formDetail).foregroundStyle(.secondary)
             } else {

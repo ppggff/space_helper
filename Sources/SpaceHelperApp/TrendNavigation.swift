@@ -132,6 +132,7 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
     let kind: TrendAxisRange
     let initialMB: Binding<Int>?
     var canSelect = true
+    var diskMenu: DiskCurveMenu?
     @State private var liveAxis: TrendAxis?
     @ViewBuilder var summary: () -> Summary
     @ViewBuilder var plot: (TrendAxis?) -> Plot
@@ -149,6 +150,7 @@ struct TrendChartFrame<Summary: View, Plot: View>: View {
             HStack(alignment: .top, spacing: zoom.points(6)) {
                 summary()
                     .frame(maxWidth: .infinity, alignment: .leading)
+                diskMenu
                 TrendNavigation(viewport: $inspection.viewport, live: window, earliest: bounds.lowerBound,
                                 rangeMode: canSelect ? $inspection.selectingRange : nil,
                                 hasSelectedRange: inspection.hasRange,

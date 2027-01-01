@@ -26,8 +26,12 @@ struct SnapshotResidentColumn {
         }
     }
 
-    private var bytes = Data()
+    // Anonymous pages for large payloads can be unmapped as soon as the
+    // last reader lets go. Heap Data may remain charged after trimming.
+    private var bytes = ColumnBuffer<UInt8>()
     private var groups = [SHCompactIntegerGroup]()
+
+    var payloadBytes: Int { bytes.count + groups.count * MemoryLayout<SHCompactIntegerGroup>.stride }
 
     /// Only a complete snapshot block can precede more rows, so an
     /// unchanged prefix ends at a group boundary even when the tail changed.
@@ -38,7 +42,9 @@ struct SnapshotResidentColumn {
         var result = Self()
         result.groups = Array(groups.prefix(end))
         // A short surviving prefix should not retain the old column's storage.
-        result.bytes = bytes.subdata(in: 0..<groups[end].offset)
+        bytes.withUnsafeBufferPointer {
+            result.bytes.append(contentsOf: UnsafeBufferPointer(rebasing: $0.prefix(groups[end].offset)))
+        }
         return result
     }
 
@@ -88,7 +94,8 @@ struct SnapshotResidentColumn {
                     default: scratch.storeBytes(of: element, toByteOffset: offset, as: UInt64.self)
                     }
                 }
-                bytes.append(contentsOf: scratch.prefix((end - start) * width))
+                let payload = UnsafeRawBufferPointer(rebasing: scratch.prefix((end - start) * width))
+                bytes.append(contentsOf: payload.bindMemory(to: UInt8.self))
             }
         }
     }

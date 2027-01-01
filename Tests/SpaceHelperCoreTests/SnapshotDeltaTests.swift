@@ -2,6 +2,16 @@ import CryptoKit
 import XCTest
 @testable import SpaceHelperCore
 
+private extension SnapshotDeltaLog {
+    var frames: [SnapshotDelta] {
+        get throws {
+            var frames: [SnapshotDelta] = []
+            try forEachFrame { frames.append($0) }
+            return frames
+        }
+    }
+}
+
 final class SnapshotDeltaTests: XCTestCase {
     private let snapshots = SnapshotStore()
     private var directory: URL!
@@ -28,12 +38,23 @@ final class SnapshotDeltaTests: XCTestCase {
                      flags: 0, extendedFlags: 0, modificationSeconds: 1, modificationNanoseconds: 0)
     }
 
-    private func makeBase(count: Int = 11000) throws -> IndexStore {
-        let items = (1...count).map { record("file-\($0)", fileID: UInt64($0 + 10)) }
+    /// `varied` sizes keep the file large enough for a longer log.
+    private func makeBase(count: Int = 11000, varied: Bool = false) throws -> IndexStore {
+        let items = (1...count).map { index in
+            record("file-\(index)", fileID: UInt64(index + 10),
+                   bytes: varied && index > 1_000 ? (UInt64(index) &* 0x9E37_79B9_7F4A_7C15) >> 24 : 1)
+        }
         let store = IndexStore(rootPath: root, records: [record("", directory: true)] + items, lastEventID: 45)
         try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
         XCTAssertLessThan(store.mappedByteCount, SnapshotDelta.minimumBaseBytes)
         return store
+    }
+
+    /// More work than the log of this base accepts, so the next save rewrites it.
+    private func exceedLog(_ store: IndexStore) {
+        for index in 0..<16_385 {
+            XCTAssertTrue(store.insert(record("filler-\(index)", fileID: UInt64(200_000 + index))))
+        }
     }
 
     private func reopen() throws -> IndexStore {
@@ -44,6 +65,45 @@ final class SnapshotDeltaTests: XCTestCase {
         let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: volume)
         controller.configurePersistence(at: url, options: PersistenceOptions(interval: interval))
         return controller
+    }
+
+    func testAdjacentMovesKeepLiveSiblingLinksAcrossBatchesAndCheckpoints() throws {
+        let original = try makeBase(count: 2_048)
+        let expected = try reopen()
+        let store = try reopen()
+        let writer = controller(store)
+        let folder = record("other", fileID: 500_000, directory: true)
+        for index in [store, expected, original] { XCTAssertTrue(index.insert(folder)) }
+        let items = (1...768).map { i in
+            record((i.isMultiple(of: 4) ? "other/" : "") + "rename-\(i)", fileID: UInt64(10 + i), bytes: UInt64(i))
+        }
+        let prepared = try XCTUnwrap(store.prepareUpdates(items, movingFiles: true) { $0 })
+        let fresh = try XCTUnwrap(original.prepareUpdates(items, movingFiles: true) { $0 })
+        let hints = try XCTUnwrap(prepared.moveHints())
+        let otherHints = try XCTUnwrap(fresh.moveHints())
+        var siblings: IndexStore.EventParent?, otherSiblings: IndexStore.EventParent?
+        // Invalidate a prepared link before the batch. Unlink must validate
+        // it even when the previous sibling was just moved elsewhere.
+        for index in [store, expected, original] {
+            XCTAssertTrue(index.apply(record("intermediate", fileID: 50)))
+            XCTAssertTrue(index.remove(at: root + "/file-770"))
+        }
+        for item in items.reversed() {
+            let parent = PathRules.parentOfNormalizedPath(item.path)
+            XCTAssertTrue(store.applyEvent(item, parentPath: parent, siblings: &siblings, previous: prepared, moves: hints))
+            XCTAssertTrue(original.applyEvent(item, parentPath: parent, siblings: &otherSiblings, previous: fresh, moves: otherHints))
+            XCTAssertTrue(expected.apply(item))
+        }
+        for path in [root, folder.path] {
+            XCTAssertEqual(store.directoryContents(at: path), expected.directoryContents(at: path))
+            XCTAssertEqual(original.directoryContents(at: path), expected.directoryContents(at: path))
+        }
+        XCTAssertEqual(store.totals, expected.totals)
+        store.setLastEventID(88)
+        writer.stop()
+        let reloaded = try reopen()
+        XCTAssertEqual(reloaded.records, expected.records)
+        XCTAssertEqual(reloaded.lastEventID, 88)
     }
 
     func testPreparedReplacementsAndRenamesKeepSiblingOrderAndReplay() throws {
@@ -72,6 +132,36 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertEqual(restored.lastEventID, 88)
         XCTAssertTrue(restored.records == reference.records)
         XCTAssertEqual(restored.totals, reference.totals)
+    }
+
+    func testRenumberingTheDeviceKeepsTheLaterCheckpoint() throws {
+        let store = try makeBase(count: 40_000, varied: true)
+        let base = try Data(contentsOf: url)
+        let writer = controller(store)
+        XCTAssertTrue(store.apply(record("file-7", fileID: 17, bytes: 4_096)))
+        XCTAssertTrue(store.apply(record("added", fileID: 90_000, bytes: 8_192)))
+        store.remove(at: root + "/file-9")
+        store.setLastEventID(77)
+        writer.stop()
+        XCTAssertEqual(try Data(contentsOf: url), base)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+        let before = try snapshots.load(from: url, expectedRoot: root)
+        let device = try XCTUnwrap(DirectoryScanner().metadata(at: root))
+
+        let opened = try snapshots.open(url, expectedRoot: root)
+        let after = snapshots.restore(try XCTUnwrap(snapshots.relocating(opened, to: opened.store.rootPath, at: url)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
+        XCTAssertEqual(after.checkpointID, before.checkpointID)
+        XCTAssertEqual(after.lastEventID, 77)
+        let records = after.store.records, expected = before.store.records
+        XCTAssertEqual(Set(records.keys), Set(expected.keys))
+        XCTAssertEqual(records[root + "/file-7"]?.allocatedSize, 4_096)
+        XCTAssertNotNil(records[root + "/added"])
+        XCTAssertNil(records[root + "/file-9"])
+        XCTAssertTrue(records.values.allSatisfy {
+            $0.identity.deviceID == device.identity.deviceID && $0.physicalDeviceID == device.physicalDeviceID
+        })
+        XCTAssertEqual(after.store.totals(at: root), before.store.totals(at: root))
     }
 
     func testPreparedRenameFollowsAMovedParentAndReusedSourcePath() throws {
@@ -470,7 +560,7 @@ final class SnapshotDeltaTests: XCTestCase {
         store.removeBatch([root + "/after/sub/child-2"] + (1...7).map { root + "/absent-\($0)" })
         store.setLastEventID(123)
         try writer.stopForTermination()
-        let delta = try XCTUnwrap(SnapshotDelta.read(beside: url))
+        let delta = try XCTUnwrap(SnapshotDeltaLog.read(beside: url)).last
         let removed = delta.mutations.compactMap { mutation -> String? in
             if case let .remove(path) = mutation { return path }
             return nil
@@ -484,6 +574,74 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertNil(restored.record(at: root + "/after/sub/child-3"))
         XCTAssertTrue(restored.records == store.records)
         XCTAssertEqual(restored.totals, store.totals)
+    }
+
+    private func writeLog(_ mutations: [IndexStore.SaveChanges.Mutation], onto base: IndexStore, records: Int) throws {
+        let checkpoint = SnapshotDelta(baseHeader: try MappedBinaryBase(url: url).header, mutations: mutations, eventID: 99,
+                                       calibrationDate: nil, savedAt: Date(), coverage: base.coverage, recordCount: records)
+        XCTAssertTrue(try PendingDelta(checkpoint).write(beside: url))
+    }
+
+    /// The index opens with its base and every read sees a complete state of the replay.
+    func testReadsRunWhileCheckpointsAreReplayed() throws {
+        // The log may take a quarter of the size of its base.
+        let base = try makeBase(count: 60_000, varied: true)
+        let added = 4_000
+        // Enough work for a pause, which needs a few milliseconds.
+        let removed = 3_000
+        try writeLog((0..<added).map { .insert(record("new-\($0)", fileID: UInt64(100_000 + $0))) }
+                        + (1...removed).map { .remove(root + "/file-\($0)") }, onto: base,
+                     records: base.recordCount + added - removed)
+        let opened = try snapshots.open(url, expectedRoot: root)
+        let controller = IndexController(rootPath: root, store: opened.store, savedFSEventsUUID: opened.fsEventsUUID)
+        func read() -> (records: Int, files: Int64) {
+            controller.withPresentationStore { ($0.recordCount, $0.totals(at: root)!.fileCount) }
+        }
+        XCTAssertEqual(read().records, base.recordCount)
+        let lock = NSLock(), group = DispatchGroup()
+        var isRunning = true, seen = Set<Int>()
+        DispatchQueue.global(qos: .userInitiated).async(group: group) {
+            while lock.withLock({ isRunning }) {
+                let state = read()
+                XCTAssertEqual(Int64(state.records - 1), state.files)
+                lock.withLock { _ = seen.insert(state.records) }
+            }
+        }
+        let snapshot = controller.restore(opened)
+        lock.withLock { isRunning = false }
+        group.wait()
+        let final = base.recordCount + added - removed
+        XCTAssertFalse(seen.subtracting([base.recordCount, final]).isEmpty)
+        XCTAssertEqual(read().records, final)
+        XCTAssertEqual(snapshot.lastEventID, 99)
+        let loaded = try reopen()
+        controller.withStore {
+            XCTAssertTrue($0.records == loaded.records)
+            XCTAssertEqual($0.totals, loaded.totals)
+        }
+    }
+
+    func testAFailedReplayReturnsReadersToTheBase() throws {
+        let base = try makeBase()
+        try writeLog((1...600).map { .remove(root + "/file-\($0)") } + [.remove(root + "/unknown")], onto: base,
+                     records: base.recordCount - 601)
+        let opened = try snapshots.open(url, expectedRoot: root)
+        let controller = IndexController(rootPath: root, store: opened.store, savedFSEventsUUID: opened.fsEventsUUID)
+        let (revision, page) = controller.withPresentationStore { ($0.revision, $0.trackDirectoryPage(at: root)) }
+        XCTAssertEqual(controller.restore(opened).lastEventID, 0)
+        // What a search during the replay leaves behind.
+        opened.store.insert(record("passing-1", fileID: 90_000))
+        XCTAssertEqual(opened.store.activeNameSearch("passing").results.count, 1)
+        opened.store.discardInvalidDelta(returningTo: try MappedBinaryBase(url: url))
+        XCTAssertEqual(opened.store.activeNameSearch("passing").results.count, 0)
+        XCTAssertEqual(opened.store.activeNameSearch("passing-1").results.count, 0)
+        controller.withPresentationStore { store in
+            XCTAssertGreaterThan(store.revision, revision)
+            XCTAssertNil(store.directoryRowChanges(at: root, since: page), "A page outlived the discarded replay")
+            XCTAssertEqual(store.lastEventID, 0)
+            XCTAssertTrue(store.records == base.records)
+            XCTAssertEqual(store.totals, base.totals)
+        }
     }
 
     func testSnapshotRecoveryDiagnosticsExplainFallbackWithoutPaths() throws {
@@ -509,7 +667,7 @@ final class SnapshotDeltaTests: XCTestCase {
         func write(_ ops: [IndexStore.SaveChanges.Mutation]) throws {
             let checkpoint = SnapshotDelta(baseHeader: header, mutations: ops, eventID: 99, calibrationDate: nil,
                                            savedAt: Date(), coverage: base.coverage, recordCount: base.recordCount)
-            XCTAssertTrue(try checkpoint.write(beside: url))
+            XCTAssertTrue(try PendingDelta(checkpoint).write(beside: url))
         }
         try write([.remove(root + "/file-1"), .remove(root + "/private-name")])
         let fallback = try load()
@@ -558,7 +716,7 @@ final class SnapshotDeltaTests: XCTestCase {
                                           mutations: [.remove(root + "/file-1"), .remove(root + "/absent")],
                                           eventID: 99, calibrationDate: nil, savedAt: Date(),
                                           coverage: baseStore.coverage, recordCount: store.recordCount)
-        XCTAssertTrue(try invalidReplay.write(beside: url))
+        XCTAssertTrue(try PendingDelta(invalidReplay).write(beside: url))
         let pristine = try reopen()
         XCTAssertNotNil(pristine.record(at: root + "/file-1"))
         XCTAssertEqual(pristine.lastEventID, 0)
@@ -935,7 +1093,7 @@ final class SnapshotDeltaTests: XCTestCase {
         let c = controller(store)
         let interim = record("in-earlier-checkpoint", fileID: 34_999)
         XCTAssertTrue(store.insert(interim))
-        XCTAssertTrue(try XCTUnwrap(store.checkpointDelta(volumeUUID: volume)).write(beside: url))
+        XCTAssertTrue(try XCTUnwrap(store.freezeCheckpointDelta(volumeUUID: volume)).write(beside: url))
         XCTAssertEqual(try reopen().record(at: interim.path), interim)
         XCTAssertTrue(store.remove(at: interim.path))
         for index in 0..<9_000 {
@@ -958,7 +1116,7 @@ final class SnapshotDeltaTests: XCTestCase {
         try c.stopForTermination()
 
         XCTAssertEqual(try Data(contentsOf: url), base)
-        XCTAssertEqual(try SnapshotDelta.read(beside: url)?.mutations.count, 6)
+        XCTAssertEqual(try SnapshotDeltaLog.read(beside: url)?.frames.map(\.mutations.count), [1, 4])
         let restored = try reopen()
         XCTAssertNil(restored.record(at: interim.path))
         XCTAssertEqual(restored.records, store.records)
@@ -988,7 +1146,7 @@ final class SnapshotDeltaTests: XCTestCase {
         store.setLastEventID(250)
         try controller.stopForTermination()
         XCTAssertEqual(try Data(contentsOf: url), base)
-        let delta = try XCTUnwrap(SnapshotDelta.read(beside: url))
+        let delta = try XCTUnwrap(SnapshotDeltaLog.read(beside: url)).last
         XCTAssertLessThanOrEqual(delta.mutations.count, 6)
         let restored = try reopen()
         XCTAssertTrue(restored.records == store.records)
@@ -1015,8 +1173,8 @@ final class SnapshotDeltaTests: XCTestCase {
         try controller.stopForTermination()
 
         XCTAssertEqual(try Data(contentsOf: url), base)
-        let delta = try XCTUnwrap(SnapshotDelta.read(beside: url))
-        XCTAssertEqual(delta.mutations.count, 6)
+        let delta = try XCTUnwrap(SnapshotDeltaLog.read(beside: url)).last
+        XCTAssertEqual(delta.mutations.count, 3)
         let restored = try reopen()
         XCTAssertEqual(restored.records, store.records)
         XCTAssertEqual(restored.totals, store.totals)
@@ -1024,7 +1182,11 @@ final class SnapshotDeltaTests: XCTestCase {
     }
 
     func testFullSavePublishesReplayedUpdatesButKeepsFrozenDiskCursor() throws {
-        try checkFullSaveReplay(updateCount: 64)
+        try checkReplay(updateCount: 64, full: true)
+    }
+
+    func testReloadPublishesReplayedUpdatesButKeepsFrozenDiskCursor() throws {
+        try checkReplay(updateCount: 64, full: false)
     }
 
     func testBackgroundSaveSealsCoalescedUpdatesAtBothReplayBoundaries() throws {
@@ -1058,6 +1220,14 @@ final class SnapshotDeltaTests: XCTestCase {
     }
 
     func testBackgroundCheckpointReportsOverflowWithoutPublishingStaleData() throws {
+        try checkOverflow(full: true)
+    }
+
+    func testReloadReportsOverflowWithoutPublishingStaleData() throws {
+        try checkOverflow(full: false)
+    }
+
+    private func checkOverflow(full: Bool) throws {
         let live = try makeBase()
         let log = directory.appendingPathComponent("save-overflow.jsonl")
         let recorder = try DiagnosticsRecorder(url: log)
@@ -1066,6 +1236,7 @@ final class SnapshotDeltaTests: XCTestCase {
         try withCheckpointDirectoryLock(url) {
             controller.withStore {
                 XCTAssertTrue($0.insert(record("trigger", fileID: 100_000)))
+                if full { exceedLog($0) }
                 $0.setLastEventID(61)
             }
             controller.configurePersistence(at: url, options: PersistenceOptions(interval: 3600, overlayLimit: 1))
@@ -1088,10 +1259,11 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertFalse(controller.currentStatus().isSaving)
         recorder.flush()
         let entries = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
-        let save = try XCTUnwrap(entries.first { $0.contains("\"category\":\"save\"") })
+        let save = try XCTUnwrap(entries.first { $0.contains("\"category\":\"\(full ? "save" : "overlay_reload")\"") })
         XCTAssertTrue(save.contains("\"installReason\":\"journalOverflow\""))
         XCTAssertTrue(save.contains("\"installed\":\"false\""))
         XCTAssertTrue(save.contains("\"journalWork\":\"16385\""))
+        XCTAssertEqual(save.contains("\"fullReason\":\"changeLimit\""), full)
         XCTAssertEqual(try reopen().lastEventID, 61)
         controller.withStore {
             XCTAssertEqual($0.lastEventID, 75)
@@ -1104,13 +1276,15 @@ final class SnapshotDeltaTests: XCTestCase {
     }
 
     func testSingleChangeAlsoReplaysOffTheIndexQueue() throws {
-        try checkFullSaveReplay(updateCount: 1)
+        try checkReplay(updateCount: 1, full: true)
+        try checkReplay(updateCount: 1, full: false)
     }
 
-    private func checkFullSaveReplay(updateCount: Int) throws {
-        let store = try makeBase()
+    private func checkReplay(updateCount: Int, full: Bool) throws {
+        let store = try makeBase(varied: true)
+        let base = try Data(contentsOf: url)
         let lastPath = root + "/file-\(updateCount)"
-        let log = directory.appendingPathComponent("background-replay.jsonl")
+        let log = directory.appendingPathComponent("background-replay-\(full).jsonl")
         let recorder = try DiagnosticsRecorder(url: log)
         let controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: volume, diagnostics: recorder)
         defer { controller.stop() }
@@ -1119,9 +1293,15 @@ final class SnapshotDeltaTests: XCTestCase {
                 for i in 1...256 {
                     XCTAssertTrue(live.insert(record("new-\(i)", fileID: UInt64(30000 + i))))
                 }
+                if full { exceedLog(live) }
+                // Leaves the log well below the overlay that asks for a reload.
+                for i in 0..<1_000 {
+                    XCTAssertTrue(live.insert(record("temporary", fileID: UInt64(40_000 + i))))
+                    XCTAssertTrue(live.remove(at: root + "/temporary"))
+                }
                 live.setLastEventID(70)
             }
-            controller.configurePersistence(at: url, options: PersistenceOptions(interval: 3600, overlayLimit: 200))
+            controller.configurePersistence(at: url, options: PersistenceOptions(interval: 3600, overlayLimit: 1_000))
             let deadline = Date().addingTimeInterval(5)
             while !controller.currentStatus().isSaving && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
             XCTAssertTrue(controller.currentStatus().isSaving)
@@ -1137,7 +1317,8 @@ final class SnapshotDeltaTests: XCTestCase {
         XCTAssertFalse(controller.currentStatus().isSaving)
         recorder.flush()
         let entries = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
-        let save = try XCTUnwrap(entries.first(where: { $0.contains("\"category\":\"save\"") }))
+        let save = try XCTUnwrap(entries.first { $0.contains("\"category\":\"\(full ? "save" : "overlay_reload")\"") })
+        XCTAssertEqual(try Data(contentsOf: url) == base, !full)
         XCTAssertTrue(save.contains("\"backgroundReplayCount\":\"\(updateCount)\""))
         XCTAssertTrue(save.contains("\"installed\":\"true\""))
         XCTAssertTrue(save.contains("\"installReason\":\"installed\""))
@@ -1168,6 +1349,7 @@ final class SnapshotDeltaTests: XCTestCase {
             try withCheckpointDirectoryLock(url) {
                 c.withStore { store in
                     XCTAssertTrue(store.insert(fresh))
+                    exceedLog(store)
                     store.setLastEventID(70)
                 }
                 c.configurePersistence(at: url, options: PersistenceOptions(interval: 0.1, overlayLimit: 1))
@@ -1348,5 +1530,419 @@ extension SnapshotDeltaTests {
                 .map(\.path).sorted()
             XCTAssertEqual(store.activeNameSearch(query).results.map(\.id), expected, query)
         }
+    }
+}
+
+extension SnapshotDeltaTests {
+    private func checkpoint(_ store: IndexStore, eventID: UInt64) throws -> Bool {
+        store.setLastEventID(eventID)
+        return try XCTUnwrap(store.freezeCheckpointDelta(volumeUUID: volume)).write(beside: url)
+    }
+
+    private func matches(_ store: IndexStore, line: UInt = #line) throws {
+        let restored = try reopen()
+        XCTAssertTrue(restored.records == store.records, line: line)
+        XCTAssertEqual(restored.totals, store.totals, line: line)
+        XCTAssertEqual(restored.lastEventID, store.lastEventID, line: line)
+    }
+
+    func testEachCheckpointAppendsOnlyItsOwnChanges() throws {
+        let store = try makeBase()
+        for index in 0..<200 {
+            XCTAssertTrue(store.insert(record("early-\(index)", fileID: UInt64(50_000 + index))))
+        }
+        XCTAssertTrue(try checkpoint(store, eventID: 60))
+        let first = try Data(contentsOf: sidecar)
+        XCTAssertTrue(store.remove(at: root + "/early-7"))
+        XCTAssertTrue(store.move(from: root + "/early-8", to: root + "/renamed", metadata: record("renamed", fileID: 50_008)))
+        XCTAssertTrue(try checkpoint(store, eventID: 61))
+        XCTAssertTrue(try checkpoint(store, eventID: 62))
+        let all = try Data(contentsOf: sidecar)
+        XCTAssertEqual(all.prefix(first.count), first)
+        XCTAssertLessThan(all.count - first.count, 4_096)
+        XCTAssertEqual(try SnapshotDeltaLog.read(beside: url)?.frames.map(\.mutations.count), [200, 2, 0])
+        try matches(store)
+
+        // A reopened index continues the same file.
+        let resumed = try reopen()
+        XCTAssertTrue(resumed.insert(record("after-restart", fileID: 70_000)))
+        XCTAssertTrue(try checkpoint(resumed, eventID: 63))
+        XCTAssertEqual(try Data(contentsOf: sidecar).prefix(all.count), all)
+        XCTAssertEqual(try SnapshotDeltaLog.read(beside: url)?.frames.last?.mutations.count, 1)
+        try matches(resumed)
+    }
+
+    func testInterruptedAppendFallsBackToThePreviousCheckpoint() throws {
+        let store = try makeBase()
+        XCTAssertTrue(store.remove(at: root + "/file-1"))
+        XCTAssertTrue(try checkpoint(store, eventID: 60))
+        let first = try Data(contentsOf: sidecar)
+        XCTAssertTrue(store.remove(at: root + "/file-2"))
+        XCTAssertTrue(try checkpoint(store, eventID: 61))
+        let both = try Data(contentsOf: sidecar)
+        var flipped = both
+        flipped[both.count - 1] ^= 1
+        let torn = [both.prefix(first.count + 3), both.prefix(first.count + 40), both.dropLast(),
+                    first + Data(count: 500), first + Data(repeating: 0xFF, count: 60), flipped]
+        for bytes in torn {
+            try Data(bytes).write(to: sidecar)
+            let log = try DiagnosticsRecorder(url: directory.appendingPathComponent("torn.jsonl"))
+            let restored = try snapshots.load(from: url, expectedRoot: root, diagnostics: log).store
+            log.flush()
+            XCTAssertTrue(try String(contentsOf: log.url, encoding: .utf8).contains("snapshot_delta_tail_discarded"))
+            XCTAssertEqual(restored.lastEventID, 60)
+            XCTAssertNil(restored.record(at: root + "/file-1"))
+            XCTAssertNotNil(restored.record(at: root + "/file-2"))
+            XCTAssertTrue(restored.remove(at: root + "/file-3"))
+            XCTAssertTrue(try checkpoint(restored, eventID: 62))
+            XCTAssertEqual(try SnapshotDeltaLog.read(beside: url)?.discardedBytes, 0)
+            XCTAssertEqual(try Data(contentsOf: sidecar).prefix(first.count), first)
+            try matches(restored)
+
+            // A failed append cuts the damaged tail off without adding a frame.
+            try Data(bytes).write(to: sidecar)
+            let retried = try reopen()
+            let handle = try FileHandle(forWritingTo: sidecar)
+            try handle.truncate(atOffset: UInt64(first.count))
+            try handle.close()
+            XCTAssertTrue(retried.remove(at: root + "/file-4"))
+            XCTAssertTrue(try checkpoint(retried, eventID: 63))
+            try matches(retried)
+        }
+    }
+
+    func testMovesAndHardLinksSpanCheckpoints() throws {
+        let store = try makeBase()
+        XCTAssertTrue(store.insert(record("folder", fileID: 60_000, directory: true)))
+        for index in 0..<40 { XCTAssertTrue(store.insert(record("folder/\(index)", fileID: UInt64(60_001 + index)))) }
+        XCTAssertTrue(store.insert(record("folder/link-a", fileID: 61_000, bytes: 9, links: 2)))
+        XCTAssertTrue(try checkpoint(store, eventID: 60))
+        XCTAssertTrue(store.insert(record("link-b", fileID: 61_000, bytes: 9, links: 2)))
+        XCTAssertTrue(store.move(from: root + "/folder", to: root + "/moved",
+                                 metadata: record("moved", fileID: 60_000, directory: true)))
+        XCTAssertTrue(try checkpoint(store, eventID: 61))
+        try matches(store)
+        XCTAssertTrue(store.remove(at: root + "/moved/link-a"))
+        XCTAssertTrue(store.apply(record("link-b", fileID: 61_000, bytes: 9)))
+        XCTAssertTrue(store.remove(at: root + "/moved"))
+        XCTAssertTrue(try checkpoint(store, eventID: 62))
+        XCTAssertEqual(try SnapshotDeltaLog.read(beside: url)?.frames.count, 3)
+        try matches(store)
+    }
+
+    func testChangingTheDestinationNeverExtendsTheWrongLog() throws {
+        let store = try makeBase()
+        let c = controller(store)
+        let other = directory.appendingPathComponent("other.shidx")
+        for (index, destination) in [url, other, url, other].enumerated() {
+            XCTAssertTrue(c.withStore { $0.remove(at: root + "/file-\(2 * index + 1)") })
+            try c.saveSnapshot(to: destination)
+            XCTAssertTrue(c.withStore { $0.remove(at: root + "/file-\(2 * index + 2)") })
+            try c.flushCheckpoint()
+            let restored = try snapshots.store(from: snapshots.load(from: destination, expectedRoot: root))
+            XCTAssertTrue(restored.records == store.records)
+            XCTAssertEqual(restored.totals, store.totals)
+        }
+        c.stop()
+    }
+
+    func testRejectedAppendKeepsChangesForTheNextCheckpoint() throws {
+        let store = try makeBase()
+        XCTAssertTrue(store.remove(at: root + "/file-1"))
+        XCTAssertTrue(try checkpoint(store, eventID: 60))
+        let first = try Data(contentsOf: sidecar)
+
+        // Freeze without writing, as when preserving history fails first.
+        XCTAssertTrue(store.apply(record("file-2", fileID: 12, bytes: 5)))
+        XCTAssertNotNil(store.freezeCheckpointDelta(volumeUUID: volume))
+        XCTAssertTrue(store.apply(record("file-2", fileID: 12, bytes: 6)))
+        XCTAssertTrue(store.insert(record("later", fileID: 80_000)))
+        XCTAssertTrue(try checkpoint(store, eventID: 61))
+        XCTAssertEqual(try SnapshotDeltaLog.read(beside: url)?.last.mutations.count, 2)
+        try matches(store)
+
+        // Another writer's file must not be extended.
+        let valid = try Data(contentsOf: sidecar)
+        try first.write(to: sidecar, options: .atomic)
+        XCTAssertTrue(store.remove(at: root + "/file-4"))
+        XCTAssertFalse(try checkpoint(store, eventID: 62))
+        XCTAssertEqual(try Data(contentsOf: sidecar), first)
+        try FileManager.default.removeItem(at: sidecar)
+        XCTAssertFalse(try checkpoint(store, eventID: 62))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
+        try valid.write(to: sidecar)
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
+        XCTAssertTrue(store.remove(at: root + "/file-5"))
+        XCTAssertTrue(try checkpoint(store, eventID: 63))
+        try matches(store)
+    }
+
+    func testLogWorkAcrossCheckpointsAndRestartsRequiresAFullSave() throws {
+        // Removing a directory costs as much work as it has entries.
+        let sizes = ["first": 9_000, "second": 7_382, "last": 1]
+        var rows = [record("", directory: true)]
+        for (index, (name, count)) in sizes.sorted(by: { $0.key < $1.key }).enumerated() {
+            rows.append(record(name, fileID: UInt64(2 + index), directory: true))
+            for item in 0..<count { rows.append(record("\(name)/\(item)", fileID: UInt64(20_000 * (index + 1) + item))) }
+        }
+        let store = IndexStore(rootPath: root, records: rows, lastEventID: 45)
+        try snapshots.save(snapshots.makeSnapshot(from: store, fsEventsUUID: volume), to: url)
+        XCTAssertTrue(store.remove(at: root + "/first"))
+        XCTAssertTrue(try checkpoint(store, eventID: 60))
+        let resumed = try reopen()
+        XCTAssertTrue(resumed.remove(at: root + "/second"))
+        XCTAssertTrue(try checkpoint(resumed, eventID: 61))
+        try matches(resumed)
+        let again = try reopen()
+        XCTAssertNotNil(again.freezeCheckpointDelta(volumeUUID: volume))
+        XCTAssertTrue(again.remove(at: root + "/last/0"))
+        XCTAssertNil(again.freezeCheckpointDelta(volumeUUID: volume))
+        XCTAssertEqual(IndexStore.checkpointWorkLimit(records: 1_000), 16_384)
+        XCTAssertEqual(IndexStore.checkpointWorkLimit(records: 8_000_000), 200_000)
+        XCTAssertEqual(IndexStore.overlayLimit(records: 1_000), 100_000)
+        XCTAssertEqual(IndexStore.overlayLimit(records: 8_000_000), 400_000)
+    }
+
+    func testCumulativeFormatIsReadAndReplacedByTheNextCheckpoint() throws {
+        let store = try makeBase()
+        let reference = try reopen()
+        XCTAssertTrue(reference.remove(at: root + "/file-1"))
+        XCTAssertTrue(reference.insert(record("old-format", fileID: 90_000)))
+        let previous = SnapshotDelta(baseHeader: try MappedBinaryBase(url: url).header,
+                                     mutations: [.remove(root + "/file-1"), .insert(record("old-format", fileID: 90_000))],
+                                     eventID: 77, calibrationDate: nil, savedAt: Date(),
+                                     coverage: store.coverage, recordCount: reference.recordCount)
+        let payload = try JSONEncoder().encode(previous)
+        try (Data("SHDELTA1".utf8) + Data(SHA256.hash(data: payload)) + payload).write(to: sidecar)
+        let restored = try reopen()
+        XCTAssertEqual(restored.lastEventID, 77)
+        XCTAssertTrue(restored.records == reference.records)
+        XCTAssertTrue(restored.remove(at: root + "/file-2"))
+        XCTAssertTrue(try checkpoint(restored, eventID: 78))
+        XCTAssertEqual(try Data(contentsOf: sidecar).prefix(8), Data("SHDELTA2".utf8))
+        XCTAssertEqual(try SnapshotDeltaLog.read(beside: url)?.frames.map(\.mutations.count), [3])
+        try matches(restored)
+    }
+
+    func testStopDuringAnAppendDoesNotRepeatOrLoseChanges() throws {
+        for (index, (termination, trailing)) in [(false, false), (false, true), (true, false), (true, true)].enumerated()
+            .flatMap({ [$0, ($0.offset + 4, $0.element)] }) {
+            let store = try makeBase()
+            let c = controller(store, interval: 0.1)
+            try? FileManager.default.removeItem(at: sidecar)
+            let stopped = expectation(description: "Stopped")
+            try withCheckpointDirectoryLock(url) {
+                c.withStore { store in
+                    XCTAssertTrue(store.insert(record("in-flight", fileID: 95_000)))
+                    store.setLastEventID(70)
+                }
+                // The stop also has to leave a reload behind that follows the append.
+                c.configurePersistence(at: url, options: PersistenceOptions(interval: 0.1, overlayLimit: index < 4 ? nil : 1))
+                let deadline = Date().addingTimeInterval(5)
+                while !c.currentStatus().isSaving && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+                XCTAssertTrue(c.currentStatus().isSaving)
+                if trailing {
+                    c.withStore { store in
+                        XCTAssertTrue(store.remove(at: root + "/in-flight"))
+                        store.setLastEventID(71)
+                    }
+                }
+                DispatchQueue.global().async {
+                    do { if termination { try c.stopForTermination() } else { c.stop() } }
+                    catch { XCTFail("Stop failed: \(error)") }
+                    stopped.fulfill()
+                }
+            }
+            wait(for: [stopped], timeout: 10)
+            let counts = try XCTUnwrap(SnapshotDeltaLog.read(beside: url)).frames.map(\.mutations.count).filter { $0 > 0 }
+            XCTAssertEqual(counts, trailing ? [1, 1] : [1])
+            XCTAssertEqual(try reopen().lastEventID, trailing ? 71 : 70)
+            try matches(store)
+        }
+    }
+
+    private func settle(_ c: IndexController, until done: () -> Bool, line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(20)
+        while !done() || c.currentStatus().isSaving, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertTrue(done(), line: line)
+    }
+
+    private func diagnosed(_ log: URL, _ category: String) throws -> [[String: String]] {
+        try String(contentsOf: log, encoding: .utf8).split(separator: "\n").compactMap {
+            let entry = try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+            return entry?["category"] as? String == category ? entry?["details"] as? [String: String] : nil
+        }
+    }
+
+    /// Temporary files cost memory, never another copy of the base.
+    func testTemporaryFilesNeverRewriteTheBase() throws {
+        let store = try makeBase(varied: true)
+        let base = try Data(contentsOf: url)
+        let expected = store.records
+        let log = directory.appendingPathComponent("churn.jsonl")
+        let recorder = try DiagnosticsRecorder(url: log)
+        let c = IndexController(rootPath: root, store: store, savedFSEventsUUID: volume, diagnostics: recorder)
+        defer { c.stop() }
+        let rounds = 20
+        for round in 1...rounds {
+            c.withStore { store in
+                for index in 0..<2_500 {
+                    let item = record("temporary-\(index)", fileID: UInt64(300_000 + round * 10_000 + index))
+                    XCTAssertTrue(store.insert(item))
+                    XCTAssertTrue(store.remove(at: item.path))
+                }
+                store.setLastEventID(UInt64(100 + round))
+            }
+            XCTAssertGreaterThan(c.withStore { $0.overlayMutationCount }, 2_000)
+            // The rows are not on disk, so no event may check them.
+            c.configurePersistence(at: url, options: PersistenceOptions(interval: 3600, overlayLimit: 2_000))
+            settle(c, until: { c.withStore { $0.overlayMutationCount } < 100 })
+        }
+        XCTAssertEqual(try Data(contentsOf: url), base)
+        XCTAssertTrue(c.withStore { $0.records } == expected)
+        try matches(store)
+        recorder.flush()
+        let saves = try diagnosed(log, "save")
+        XCTAssertFalse(saves.contains { $0["format"] == "full" })
+        let bytes = saves.compactMap { $0["bytes"].flatMap(Int.init) }
+        XCTAssertEqual(bytes.count, saves.count)
+        XCTAssertEqual(bytes.reduce(0, +), try Data(contentsOf: sidecar).count)
+        XCTAssertLessThan(bytes.reduce(0, +), rounds * 1_024)
+        XCTAssertGreaterThanOrEqual(try diagnosed(log, "overlay_reload").filter { $0["installed"] == "true" }.count, rounds)
+    }
+
+    /// Quick incremental saves are the routine case and must not be lost
+    /// when busy hours rotate the detailed log away.
+    func testIncrementalSavesStayInThePreservedLog() throws {
+        let store = try makeBase()
+        let log = directory.appendingPathComponent("monitor.jsonl")
+        let recorder = DiagnosticsRecorder(rotatingAt: log, limitBytes: 1, enabled: true, preserveIncidents: true)
+        let c = IndexController(rootPath: root, store: store, savedFSEventsUUID: volume, diagnostics: recorder)
+        c.configurePersistence(at: url, options: PersistenceOptions(interval: 3600))
+        for index in 0..<3 {
+            c.withStore { XCTAssertTrue($0.insert(record("kept-\(index)", fileID: UInt64(60_000 + index)))) }
+            try c.flushCheckpoint()
+        }
+        c.stop()
+        recorder.flush()
+        let kept = try diagnosed(directory.appendingPathComponent("incidents-monitor.jsonl"), "save")
+        XCTAssertEqual(kept.prefix(3).map { $0["format"] }, Array(repeating: "delta", count: 3))
+    }
+
+    func testLogThatFillsTheOverlayRewritesTheBaseInsteadOfReloadingAgain() throws {
+        let store = try makeBase(varied: true)
+        let log = directory.appendingPathComponent("floor.jsonl")
+        let recorder = try DiagnosticsRecorder(url: log)
+        let c = IndexController(rootPath: root, store: store, savedFSEventsUUID: volume, diagnostics: recorder)
+        defer { c.stop() }
+        c.withStore { store in
+            for index in 0..<400 { XCTAssertTrue(store.insert(record("kept-\(index)", fileID: UInt64(60_000 + index)))) }
+        }
+        c.configurePersistence(at: url, options: PersistenceOptions(interval: 3600, overlayLimit: 300))
+        settle(c, until: { c.withStore { $0.overlayMutationCount } == 0 })
+        recorder.flush()
+        XCTAssertEqual(try diagnosed(log, "save").map { $0["format"] }, ["delta", "full"])
+        XCTAssertEqual(try diagnosed(log, "save").last?["fullReason"], "overlayLimit")
+        XCTAssertEqual(try diagnosed(log, "overlay_reload").count, 1)
+        try matches(store)
+    }
+
+    func testUnreadableLogIsReplacedByAFullSave() throws {
+        let store = try makeBase()
+        XCTAssertTrue(store.insert(record("first", fileID: 60_000)))
+        XCTAssertTrue(try checkpoint(store, eventID: 60))
+        // Appending still works, only reading the log back does not.
+        XCTAssertEqual(chmod(sidecar.path, 0o200), 0)
+        let log = directory.appendingPathComponent("unreadable.jsonl")
+        let recorder = try DiagnosticsRecorder(url: log)
+        let c = IndexController(rootPath: root, store: store, savedFSEventsUUID: volume, diagnostics: recorder)
+        defer { c.stop() }
+        c.withStore { store in
+            XCTAssertTrue(store.insert(record("second", fileID: 60_001)))
+            store.setLastEventID(61)
+        }
+        c.configurePersistence(at: url, options: PersistenceOptions(interval: 3600, overlayLimit: 1))
+        settle(c, until: { c.withStore { $0.overlayMutationCount } == 0 })
+        recorder.flush()
+        XCTAssertEqual(try diagnosed(log, "overlay_reload").map { $0["installReason"] }, ["reloadFailed"])
+        XCTAssertEqual(try diagnosed(log, "save").map { $0["format"] }, ["delta", "full"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
+        try matches(store)
+    }
+
+    func testReloadIgnoresALogThatHasMovedOn() throws {
+        let store = try makeBase()
+        XCTAssertTrue(store.insert(record("first", fileID: 60_000)))
+        let frozen = try XCTUnwrap(store.freezeCheckpointDelta(volumeUUID: volume))
+        XCTAssertTrue(try frozen.write(beside: url))
+        let base = try XCTUnwrap(store.base)
+        XCTAssertNotNil(try IndexStore.reload(frozen.delta, onto: base, beside: url))
+        XCTAssertTrue(store.insert(record("second", fileID: 60_001)))
+        XCTAssertTrue(try checkpoint(store, eventID: 61))
+        XCTAssertNil(try IndexStore.reload(frozen.delta, onto: base, beside: url))
+        try FileManager.default.removeItem(at: sidecar)
+        XCTAssertNil(try IndexStore.reload(frozen.delta, onto: base, beside: url))
+    }
+
+    /// A reload takes far longer than the append before it, so a stop or an
+    /// explicit save is likely to interrupt it.
+    func testInterruptedReloadStillRecordsTheAppend() throws {
+        for (index, interrupt) in [{ $0.stop() }, { try? $0.flushCheckpoint() }, { try? $0.stopForTermination() }]
+            .enumerated() as EnumeratedSequence<[(IndexController) -> Void]> {
+            let store = try makeBase(varied: true)
+            try? FileManager.default.removeItem(at: sidecar)
+            let log = directory.appendingPathComponent("interrupted-\(index).jsonl")
+            let recorder = try DiagnosticsRecorder(url: log)
+            let c = IndexController(rootPath: root, store: store, savedFSEventsUUID: volume, diagnostics: recorder)
+            let done = expectation(description: "Interrupted")
+            try withCheckpointDirectoryLock(url) {
+                c.withStore { store in
+                    for index in 0..<200 { XCTAssertTrue(store.insert(record("new-\(index)", fileID: UInt64(60_000 + index)))) }
+                    store.setLastEventID(70)
+                }
+                c.configurePersistence(at: url, options: PersistenceOptions(interval: 3600, overlayLimit: 200))
+                XCTAssertTrue(c.currentStatus().isSaving)
+                // Queued ahead of anything the worker sends after its append.
+                DispatchQueue.global().async { interrupt(c); done.fulfill() }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            wait(for: [done], timeout: 10)
+            settle(c, until: { !c.currentStatus().isSaving })
+            c.stop()
+            recorder.flush()
+            let saves = try diagnosed(log, "save")
+            XCTAssertEqual(saves.first?["changes"], "200", "\(index)")
+            XCTAssertEqual(saves.compactMap { $0["bytes"].flatMap(Int.init) }.reduce(0, +), try Data(contentsOf: sidecar).count, "\(index)")
+            XCTAssertEqual(saves.count, try XCTUnwrap(SnapshotDeltaLog.read(beside: url)).frameCount, "\(index)")
+            try matches(store)
+        }
+    }
+}
+
+extension SnapshotDeltaTests {
+    func testLowSpaceDoesNotTruncatePublishedDeltaOrAdvanceCursor() throws {
+        let store = try makeBase()
+        let original = try Data(contentsOf: url)
+        let owner = controller(store)
+        XCTAssertTrue(store.apply(record("file-1", fileID: 11, bytes: 700)))
+        store.setLastEventID(110)
+        try owner.stopForTermination()
+        let good = try Data(contentsOf: sidecar)
+        let next = try reopen()
+        XCTAssertTrue(next.apply(record("file-2", fileID: 12, bytes: 900)))
+        next.setLastEventID(111)
+        let pending = try XCTUnwrap(next.freezeCheckpointDelta(volumeUUID: volume))
+        XCTAssertThrowsError(try pending.write(beside: url, space: .init { _ in CheckpointSpace.reserve })) {
+            XCTAssertEqual(CheckpointIssue($0), .lowSpace)
+        }
+        XCTAssertNil(pending.written)
+        XCTAssertEqual(try Data(contentsOf: sidecar), good)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertEqual(try reopen().lastEventID, 110)
+        XCTAssertTrue(try pending.write(beside: url))
+        let restored = try reopen()
+        XCTAssertEqual(restored.lastEventID, 111)
+        XCTAssertEqual(restored.record(at: root + "/file-2")?.allocatedSize, 900)
     }
 }

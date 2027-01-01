@@ -1,19 +1,34 @@
 #!/usr/bin/env python3
 """Exercise the full desktop model and the user agent against a generated sandbox of files."""
+from datetime import datetime
 import json
 import os
 import plistlib
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import uuid
 
 PROJECT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT / "Scripts/MonitorQA"))
-from build import dependencies, replace  # noqa: E402
+
+
+def replace(path, before, after):
+    text = path.read_text()
+    if text.count(before) != 1:
+        raise ValueError(f"Unexpected source in {path.name}: {before}")
+    path.write_text(text.replace(before, after))
+
+
+def dependencies(target):
+    cache = PROJECT / ".build"
+    scratch = target / ".build"
+    scratch.mkdir()
+    for name in ("checkouts", "artifacts", "repositories"):
+        shutil.copytree(cache / name, scratch / name, symlinks=True)
+    (scratch / "workspace-state.json").write_text(
+        (cache / "workspace-state.json").read_text().replace(str(cache) + "/", str(scratch) + "/"))
 
 
 def prepare(temp):
@@ -35,8 +50,6 @@ def prepare(temp):
         }
         if CommandLine.arguments.dropFirst().first == "--test-api" {''')
     # Inject an isolated test double only in the generated tree. Never modify system privacy settings.
-    replace(temp / "Sources/SpaceHelperProtocol/MonitorProtocol.swift", '"/private/var/audit"',
-            f'"{temp}/sample/second/denied"')
     replace(app / "DailyHost.swift", "private let restricted = RestrictedSampler()",
             '''private let restricted = RestrictedSampler { tree, reply in
             guard tree.path == qaRoot + "/second/denied" else { throw ServiceFailure.invalid }
@@ -55,9 +68,10 @@ def prepare(temp):
             'access && settingsURL.path.hasPrefix(qaRoot + "/")')
     replace(app / "DailyHost.swift", 'let host = DailyHost(settingsURL: settings)',
             '''guard settings.path.hasPrefix(qaRoot + "/") else { throw ServiceFailure.invalid }
-        let host = DailyHost(settingsURL: settings, probe: { .granted })''')
+        let host = DailyHost(settingsURL: settings, probe: { .init(status: .granted) },
+                             mountedDisks: { DailySmoke.mounts() }, allowsDiskImages: true)''')
     replace(app / "DailyHost.swift", '        let latency = options?.fileEventLatencyMS',
-            '''        guard active.allSatisfy({ [qaRoot + "/first", qaRoot + "/second", qaRoot + "/retry"].contains($0.path) }) else {
+            '''        guard active.allSatisfy({ [qaRoot + "/first", qaRoot + "/first/external", qaRoot + "/second", qaRoot + "/retry"].contains($0.path) }) else {
             throw ServiceFailure.invalid
         }
         let latency = options?.fileEventLatencyMS''')
@@ -116,6 +130,72 @@ def run(temp, name):
 
     settings = state / "settings.json"
 
+    def wait_for_disk_log(mount, expected, started, finished):
+        # A client probe forces a refresh. Read the files before reconnecting
+        # so a broken background poll cannot be rescued by the test client.
+        deadline = time.monotonic() + 30
+        while True:
+            entries = []
+            for log in (state / "DiskHistory").glob("*/connections.jsonl"):
+                for line in log.read_bytes().splitlines(keepends=True):
+                    if line.endswith(b"\n"):
+                        entries.append((log, json.loads(line)))
+            events = [entry["event"] for _, entry in entries]
+            if events != expected[:len(events)]:
+                raise RuntimeError("Unexpected disk history: " + repr(events))
+            if events == expected:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Missing disk event with the client closed: " + expected[-1])
+            time.sleep(0.25)
+        if len({log for log, _ in entries}) != 1 or any(
+                entry["path"] != str(mount) or entry.get("name") != "External" or
+                entry.get("since") or entry.get("isFirstSight") for _, entry in entries):
+            raise RuntimeError("Unexpected disk identity or interruption in disk history")
+        # hdiutil brackets the OS transition. The persisted timestamp has
+        # whole-second precision and the service checks disks every ten seconds.
+        observed = datetime.fromisoformat(entries[-1][1]["time"].replace("Z", "+00:00")).timestamp()
+        if not int(started) <= observed <= finished + 10:
+            raise RuntimeError("Disk event timestamp outside the polling window: " + expected[-1])
+        print(f"DAILY PASS {expected[-1]} without client, {observed - finished:+.2f}s from hdiutil exit", flush=True)
+
+    def external_disk():
+        # No client runs while the agent discovers the disk and saves its first checkpoint.
+        original = settings.read_bytes()
+        image = fixture / "external.dmg"
+        mount = fixture / "first/external"
+        mount.mkdir()
+        subprocess.run(["hdiutil", "create", "-size", "40m", "-fs", "APFS", "-volname", "External",
+                        "-quiet", image], check=True)
+        attaching = time.time()
+        subprocess.run(["hdiutil", "attach", image, "-mountpoint", mount, "-nobrowse", "-quiet"], check=True)
+        attached = time.time()
+        try:
+            if not mount.is_mount():
+                raise RuntimeError("Expected the temporary disk to be mounted")
+            (mount / "proof.dat").write_bytes(b"x" * 131072)
+            deadline = time.monotonic() + 45
+            while True:
+                items = json.loads((state / "datasets.json").read_bytes())["datasets"]
+                disk = next((item for item in items if item["mountPath"] == str(mount)), None)
+                if disk and (state / "locations" / (disk["id"] + ".shidx")).is_file():
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Service did not index the mounted disk without the client")
+                time.sleep(0.25)
+            wait_for_disk_log(mount, ["connected"], attaching, attached)
+            call("external")
+        finally:
+            detaching = time.time()
+            if mount.is_mount():
+                subprocess.run(["hdiutil", "detach", mount, "-quiet"], check=True)
+        wait_for_disk_log(mount, ["connected", "disconnected"], detaching, time.time())
+        call("disconnected")
+        if settings.read_bytes() != original:
+            raise RuntimeError("Service changed the user's disk choices")
+        if mount.exists():
+            mount.rmdir()
+
     def restricted(enabled):
         values = json.loads(settings.read_bytes())
         values["restrictedMonitoring"] = enabled
@@ -147,6 +227,7 @@ def run(temp, name):
             if not records or (prefix == "monitor-" and any(row["category"] == "ui_content" for row in records)):
                 raise RuntimeError("Unexpected log ownership: " + prefix)
         print("DAILY PASS log ownership", flush=True)
+        external_disk()
         restricted(True)
         call("restricted")
         (fixture / "grow").touch()
@@ -177,6 +258,7 @@ def run(temp, name):
 
 
 if __name__ == "__main__":
+    (PROJECT / "build").mkdir(exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="daily-qa.", dir=PROJECT / "build"))
     try:
         run(directory, prepare(directory))

@@ -32,11 +32,13 @@ enum DirectorySort: String, Codable, Sendable {
 
     var label: String.LocalizationValue { String.LocalizationValue(rawValue) }
 
-    func comparator(ascending: Bool) -> KeyPathComparator<SearchResult> {
+    func comparator(ascending: Bool, allocation: AllocationMeasure = .estimated) -> KeyPathComparator<SearchResult> {
         let order: SortOrder = ascending ? .forward : .reverse
         switch self {
         case .name: return KeyPathComparator(\.metadata.name, order: order)
-        case .allocated, .change: return KeyPathComparator(\.displayAllocatedSize, order: order)
+        case .allocated, .change:
+            return allocation == .estimated ? KeyPathComparator(\.displayUniqueAllocatedSize, order: order)
+                : KeyPathComparator(\.displayAllocatedSize, order: order)
         case .logical: return KeyPathComparator(\.displayLogicalSize, order: order)
         case .files: return KeyPathComparator(\.displayFileCount, order: order)
         }
@@ -122,6 +124,8 @@ struct DirectoryNavigationHistory: Codable, Equatable {
 
 struct LocationViewPreferences: Codable, Equatable {
     var changeInterval = ChangeInterval.minute
+    var changesByPath = false
+    var allocationMeasure = AllocationMeasure.estimated
     var sortField = DirectorySort.allocated
     var ascending = false
     var directoryPath: String?
@@ -129,6 +133,44 @@ struct LocationViewPreferences: Codable, Equatable {
     var fuzzySearch = false
     var searchScope = FileSearchScope.location
     var stoppedAt: Date?
+    var secondDisk = SecondDisk.automatic
+    /// The page also counts the other disks below the open folder.
+    var includesOtherDisks = false
+}
+
+/// The other disk in the box that shows the available space.
+enum SecondDisk: Codable, Hashable {
+    /// The one with the smallest available share.
+    case automatic
+    case hidden
+    case volume(String)
+}
+
+extension LocationViewPreferences {
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        // Earlier versions offered a range since the monitor started. A range
+        // this version lacks must not make every other setting unreadable.
+        changeInterval = ChangeInterval(rawValue: try data.decode(String.self, forKey: .changeInterval)) ?? .day
+        changesByPath = try data.decodeIfPresent(Bool.self, forKey: .changesByPath) ?? false
+        allocationMeasure = (try? data.decode(AllocationMeasure.self, forKey: .allocationMeasure)) ?? .estimated
+        sortField = try data.decode(DirectorySort.self, forKey: .sortField)
+        ascending = try data.decode(Bool.self, forKey: .ascending)
+        directoryPath = try data.decodeIfPresent(String.self, forKey: .directoryPath)
+        directoryHistory = try data.decodeIfPresent(DirectoryNavigationHistory.self, forKey: .directoryHistory)
+        fuzzySearch = try data.decode(Bool.self, forKey: .fuzzySearch)
+        searchScope = try data.decode(FileSearchScope.self, forKey: .searchScope)
+        stoppedAt = try data.decodeIfPresent(Date.self, forKey: .stoppedAt)
+        secondDisk = (try? data.decodeIfPresent(SecondDisk.self, forKey: .secondDisk)) ?? .automatic
+        includesOtherDisks = (try? data.decodeIfPresent(Bool.self, forKey: .includesOtherDisks)) ?? false
+    }
+}
+
+struct ChangeSummary: Equatable, Sendable {
+    let interval: ChangeInterval
+    let byPath: Bool
+    /// For a page that counts the disk, not only lists it.
+    var merged = false
 }
 
 struct DirectoryPresentation: Sendable {
@@ -137,8 +179,8 @@ struct DirectoryPresentation: Sendable {
     let uncoveredPaths: [String]
     let changes: [String: Int64]
     let interval: ChangeInterval
-    fileprivate let revision: UInt64?
-    fileprivate let order: DirectoryRowOrder?
+    let revision: UInt64?
+    let order: DirectoryRowOrder?
 }
 
 struct SwipeDestination: Sendable {
@@ -146,6 +188,7 @@ struct SwipeDestination: Sendable {
     let content: DirectoryPresentation
     let report: ActivityReport
     fileprivate let sourceIdentity: [String]
+    fileprivate let destinationSession: UUID?
     fileprivate let order: DirectoryRowOrder
 }
 
@@ -194,6 +237,62 @@ final class IndexViewModel {
     private(set) var viewPreferences: LocationViewPreferences {
         didSet { if viewPreferences != oldValue { preferenceUpdates.send(viewPreferences) } }
     }
+    var secondDisk: SecondDisk {
+        get { viewPreferences.secondDisk }
+        set { viewPreferences.secondDisk = newValue }
+    }
+    var includesOtherDisks: Bool {
+        get { viewPreferences.includesOtherDisks }
+        set { viewPreferences.includesOtherDisks = newValue }
+    }
+    // Navigation, sorting, search and preferences belong to this location. Only
+    // the reader changes when its browser crosses a mount point.
+    private var browseMounts = [String: IndexViewModel]()
+
+    func setBrowseMounts(_ mounts: [String: IndexViewModel]) {
+        let changed = Set(browseMounts.keys).union(mounts.keys).filter { browseMounts[$0] !== mounts[$0] }
+        guard !changed.isEmpty else { return }
+        let removed = changed.filter { browseMounts[$0] != nil }
+        browseMounts = mounts
+        directoryCache.removeAll { cached in changed.contains { PathRules.contains(cached.path, under: $0) } }
+        let lost = removed.filter { PathRules.contains(currentDirectoryPath, under: $0) }.min { $0.count < $1.count }
+        let destination = lost.flatMap(PathRules.parent(of:)) ?? currentDirectoryPath
+        if !removed.isEmpty {
+            let valid = directoryHistory.paths.filter { path in !removed.contains { PathRules.contains(path, under: $0) } }
+            directoryHistory.retain(valid, current: destination)
+            if viewPreferences.directoryHistory != nil { viewPreferences.directoryHistory = directoryHistory }
+        }
+        if lost != nil {
+            endRapidFileVisit()
+            showDirectory(destination)
+            directoryCache.removeAll { cached in removed.contains { PathRules.contains(cached.path, under: $0) } }
+        } else if changed.contains(where: { PathRules.contains(currentDirectoryPath, under: $0) }) {
+            invalidateContentRequest()
+            resetDirectoryChangeTracking()
+            presentDirectory(currentDirectoryPath)
+            refresh()
+        } else if let openingDirectory, changed.contains(where: { PathRules.contains(openingDirectory, under: $0) }) {
+            invalidateContentRequest()
+            isLoading = false
+        }
+    }
+
+    func mountedIndex(at path: String) -> IndexViewModel? {
+        browseMounts.keys.filter { PathRules.contains(path, under: $0) }
+            .max { $0.count < $1.count }.flatMap { browseMounts[$0] }
+    }
+
+    private func pageMount(at path: String) -> IndexViewModel? {
+        !query.isEmpty && searchScope == .location ? nil : mountedIndex(at: path)
+    }
+
+    private var browsingMount: IndexViewModel? { pageMount(at: currentDirectoryPath) }
+    var directorySource: IndexViewModel { browsingMount ?? self }
+
+    private func queries(at path: String) -> any DirectoryQueries {
+        (mountedIndex(at: path) ?? self).queries(byPath: changesByPath)
+    }
+
     var fuzzySearch: Bool {
         get { viewPreferences.fuzzySearch }
         set { viewPreferences.fuzzySearch = newValue }
@@ -209,27 +308,74 @@ final class IndexViewModel {
         get { viewPreferences.changeInterval }
         set {
             guard changeInterval != newValue else { return }
+            hasDirectoryReport = false
             viewPreferences.changeInterval = newValue
-            if connectedID != nil { refresh() } else { updateChangeMetrics() }
+            if connectedID != nil || browsingMount != nil { refresh() } else { updateChangeMetrics() }
+        }
+    }
+    var allocationMeasure: AllocationMeasure {
+        get { viewPreferences.allocationMeasure }
+        set {
+            guard allocationMeasure != newValue else { return }
+            viewPreferences.allocationMeasure = newValue
+            directoryCache.removeAll()
+            mapCache = nil
+            refresh()
+        }
+    }
+
+    /// Changes count what happened on disk, or the full size of every path.
+    var changesByPath: Bool {
+        get { viewPreferences.changesByPath }
+        set {
+            guard changesByPath != newValue else { return }
+            hasDirectoryReport = false
+            hasRootRate = false
+            viewPreferences.changesByPath = newValue
+            directoryCache.removeAll()
+            if connectedID != nil || browsingMount != nil { refresh() } else { updateChangeMetrics() }
         }
     }
     // Folder dashboards already display the shared volume sample. Keep a local
     // fallback for startup, missing capacity and standalone model clients.
     weak var capacityHistory: VolumeHistoryModel?
+    /// Set when the location is not on the startup disk.
+    var volumeUUID: String?
+    /// The root of the stored index if the location shows only a part of it. Then this model
+    /// never opens the index for writing, and asks its owner through `send`.
+    var dataPath: String?
+    /// Changes with each start, for clients that keep parts of an answer.
+    private(set) var sessionID = UUID()
+    /// Set when the start gave way to an eject request or lost its disk.
+    private(set) var retryTime: Date?
+    var availability = LocationAvailability.connected {
+        didSet {
+            guard availability != oldValue, !isMonitoring, !isStopping else { return }
+            statusMessage = availability.statusMessage ?? (controller == nil ? "未启动" : "已停止")
+            if availability != .connected { errorText = nil }
+        }
+    }
     private(set) var availableCapacity: Int64 = 0 { didSet { catalogUpdates.send(()) } }
     private(set) var totalCapacity: Int64 = 0 { didSet { catalogUpdates.send(()) } }
     private(set) var sessionChangeBytes: Int64 = 0
     private(set) var intervalChangeBytes: Int64 = 0
+    /// The change of the whole root while another location lists it. Nil until it is known.
+    var summaryChangeBytes: Int64? { diskSummary?.net }
+    private(set) var diskSummary: DiskSummary?
+    @ObservationIgnored private var summary: ChangeSummary?
+    @ObservationIgnored private var summaryTask: Task<Void, Never>?
     private(set) var shortHistoryAvailable = true
-    var intervalAvailable: Bool { shortHistoryAvailable || (changeInterval.seconds ?? 0) > 60 }
+    private var hasDirectoryReport = false
+    var intervalAvailable: Bool { hasDirectoryReport && !directorySource.isRestoringHistory && (directorySource.shortHistoryAvailable || changeInterval.seconds > 60) }
     private(set) var directoryRatePerSecond: Double = 0
+    private(set) var hasRootRate = false { didSet { catalogUpdates.send(()) } }
     private(set) var changeRatePerSecond: Double = 0 { didSet { catalogUpdates.send(()) } }
     private(set) var directoryTrend: ActivityTrend?
     private(set) var directoryChanges: [String: Int64] = [:] {
         didSet { updateChangeOrder() }
     }
     private(set) var hasFullChangeHistory = false
-    private var directoryHistory = DirectoryNavigationHistory()
+    var directoryHistory = DirectoryNavigationHistory()
     var directoryTrail: DirectoryTrail { directoryHistory.trail }
     var directoryNavigationHistory: DirectoryNavigationHistory { directoryHistory }
     var previousDirectoryPath: String? { directoryHistory.back.last }
@@ -262,8 +408,9 @@ final class IndexViewModel {
         // Register the input even on a cache hit. A new page invalidates the
         // summary before SwiftUI draws it, without a second state update.
         let rows = results
-        if let cache = mapCache, cache.minimum == minimumAllocated { return cache.summary }
-        let summary = SpaceMapSummary(rows: rows, minimumAllocated: minimumAllocated)
+        let measure = allocationMeasure
+        if let cache = mapCache, cache.minimum == minimumAllocated, cache.summary.measure == measure { return cache.summary }
+        let summary = SpaceMapSummary(rows: rows, minimumAllocated: minimumAllocated, measure: measure)
         mapCache = (minimumAllocated, summary)
         return summary
     }
@@ -273,6 +420,13 @@ final class IndexViewModel {
     @ObservationIgnored var confirmLargeDirectory: ((String, Int) async -> Bool)?
     @ObservationIgnored private var directoryCheck: Task<Void, Never>?
     private(set) var openingDirectory: String?
+    private(set) var checkingDirectory = false
+    /// A chosen folder that has not been shown yet. While the service starts, that can take a while.
+    @ObservationIgnored private var pendingVisit: RemoteVisit?
+    /// The service answers from the saved index and has not finished starting.
+    private(set) var isShowingSavedIndex = false
+    /// No change is known yet, which is not the same as no change.
+    private(set) var isRestoringHistory = false
     private(set) var directoryOpenFailed = false
     private(set) var rapidFileVisit: RapidFileVisit?
     private var magnitudeAscending: Bool?
@@ -293,7 +447,7 @@ final class IndexViewModel {
     var isMonitoring: Bool { phase.isMonitoring }
     var stoppedAt: Date? { isMonitoring ? nil : viewPreferences.stoppedAt }
     var canBrowseIndex: Bool { isMonitoring || controller != nil && recordsCount > 0 }
-    var changeReferenceDate: Date? { stoppedAt }
+    var changeReferenceDate: Date? { directorySource.stoppedAt }
     var isStarting: Bool { phase == .starting }
     var isStopping: Bool { phase == .stopping }
     var canStartMonitoring: Bool { phase == .idle }
@@ -316,19 +470,27 @@ final class IndexViewModel {
     var scanErrorCount: Int { max(issueCount - permissionIssueCount, errorText == nil ? 0 : 1) }
     private(set) var coverageRevision: UInt64 = 0
     private(set) var hasIncompleteSubtrees = false
+    private(set) var indexHealth = IndexHealth() {
+        didSet { catalogUpdates.send(()) }
+    }
+    var pendingVerificationSince: Date? { indexHealth.pending }
     private(set) var launchAtLogin = false
 
     var backgroundID: UUID?
     private var connectedID: UUID? { isMonitoring ? backgroundID : nil }
+    var isConnected: Bool { connectedID != nil }
     private var remoteSession: UUID?
     @ObservationIgnored private var remoteDirectoryToken: UUID?
-    private(set) var restrictedSizes: [RestrictedRoot: TreeSize] = [:]
+    @ObservationIgnored private var mountedCursor: (session: UUID?, revision: UInt64)?
+    @ObservationIgnored private var locationSummaryTask: Task<Void, Never>?
+    @ObservationIgnored private var lastLocationSummary = Date.distantPast
+    var restrictedSizes: [RestrictedRoot: TreeSize] = [:]
     private(set) var restrictedCandidatesForDisplay: Set<RestrictedRoot> = []
     private(set) var restrictedFailures: [RestrictedRoot: RestrictedFailure] = [:]
     private var remoteEarliest: Date?
     private var remoteHistory: ActivityReport?
     private var remoteHistoryTask: Task<Void, Never>?
-    private var controller: IndexController?
+    var controller: IndexController?
     private let diagnosticRecorder: DiagnosticsRecorder?
     private var diagnostics: DiagnosticsRecorder? {
         diagnosticRecorder?.isEnabled == true ? diagnosticRecorder : nil
@@ -336,7 +498,9 @@ final class IndexViewModel {
     private var lastRecordedCatchUp: Bool?
     private(set) var windowVisible = true
     private var lastStatusPoll = Date.distantPast
-    private(set) var cachedMonitoringStatus: (status: MonitoringStatus, sampledUptime: TimeInterval)?
+    private(set) var cachedMonitoringStatus: (status: MonitoringStatus, sampledUptime: TimeInterval)? {
+        didSet { publishIfChanged(IndexHealth(cachedMonitoringStatus?.status), at: \.indexHealth) }
+    }
     private var refreshTimer: Timer?
     private var pollingGeneration: UInt64?
     private var startupTask: Task<Void, Never>?
@@ -365,42 +529,84 @@ final class IndexViewModel {
     private var configuredExcludedPaths: Set<String>
     private let persistsPreferences: Bool
     private var lowIOCalibration = true
-    private var historyURL: URL?
+    var historyURL: URL?
     private var legacyHistoryURL: URL?
-    private var calibrationJournal = CalibrationJournal()
-    private var lastAutomaticLocalCalibration = Date.distantPast
-    private var activity: SpaceActivity?
+    var activity: SpaceActivity?
     @ObservationIgnored private var queryCache = DirectoryQueryCache()
 
-    var queries: DirectoryQueries {
-        DirectoryQueries(rootPath: rootPath, connectedID: connectedID, controller: controller,
-                         activity: activity, stoppedAt: stoppedAt, configuredExcludedPaths: configuredExcludedPaths,
-                         cache: queryCache)
+    var queries: any DirectoryQueries { queries(byPath: changesByPath) }
+    func queries(byPath: Bool) -> any DirectoryQueries {
+        if let id = connectedID { return RemoteDirectoryQueries(id: id, rootPath: rootPath, byPath: byPath, send: send) }
+        var queries = localQueries
+        queries.byPath = byPath
+        return queries
+    }
+    @ObservationIgnored let mergedPages = MergedPages()
+    var diskReadKey: String { volumeUUID ?? rootPath }
+
+    /// The first matches by path in the whole location, for another page.
+    func search(_ text: String, fuzzy: Bool) async throws -> [SearchResult] {
+        if let id = connectedID {
+            let page = try await send(.init(op: .page, id: id, directory: rootPath, search: text, fuzzy: fuzzy, omitPageHistory: true))
+            guard page.root == rootPath, let rows = page.rows else { throw ServiceFailure.busy }
+            return rows
+        }
+        guard let controller else { throw ServiceFailure.busy }
+        let permit = try await controller.acquireIndexRead(.page)
+        defer { withExtendedLifetime(permit) {} }
+        let root = rootPath
+        let work = Task.detached(priority: .userInitiated) {
+            controller.withPresentationStore { store in
+                DirectoryRows.read(in: store, directory: root, since: nil, search: FileSearchQuery(text, fuzzy: fuzzy),
+                                   scope: store.rootPath == root ? nil : root)?.results
+            }
+        }
+        guard let rows = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() }) else {
+            throw CancellationError()
+        }
+        return rows
+    }
+
+    /// The search results together with those of other disks.
+    func tableResults(adding others: [SearchResult]) -> [SearchResult] {
+        guard !others.isEmpty else { return tableResults }
+        // Select the same path prefix as a single index before applying the column sort.
+        let page = (results + others).sorted { $0.id < $1.id }.prefix(IndexStore.activeSearchLimit)
+        return directoryOrder.sortedPage(Array(page))
+    }
+
+    @ObservationIgnored var send: @Sendable (DailyRequest) async throws -> DailyResponse = { try await DailyConnection.send($0) }
+
+    var localQueries: LocalDirectoryQueries {
+        LocalDirectoryQueries(rootPath: rootPath, controller: controller, activity: activity, stoppedAt: stoppedAt,
+                              configuredExcludedPaths: configuredExcludedPaths, cache: queryCache, byPath: changesByPath)
     }
 
     private var changeMetricsTask: Task<Void, Never>?
     private(set) var lastReportDate: Date?
     private(set) var activitySources: [String: Int64] = [:]
+    /// The measure of the published amounts. It follows `changesByPath` once
+    /// the next report arrives.
+    private(set) var activityByPath = false
     private(set) var pastCoverageIncomplete = false
     private(set) var activityCorrection: Int64 = 0
     private(set) var activityLimited = false
     private(set) var activityGap = false
+    private(set) var activityReplayed = false
     private(set) var activityResolution = 1
     private(set) var uncoveredPaths: [String] = []
 
-    @ObservationIgnored private var monitoringSession: MonitoringSession?
+    @ObservationIgnored private(set) var maintenance: MonitoringMaintenance?
     // Archive, write and delete in submission order for this location. The
     // queue may wait for the index, so callers from the window only enqueue.
-    private let historyQueue = DispatchQueue(label: "com.spacehelper.location-history", qos: .utility)
+    let historyQueue = DispatchQueue(label: "com.spacehelper.location-history", qos: .utility)
     private var historyGeneration: UInt64 = 0
     var trendIdentity: [String] {
-        [rootPath, currentDirectoryPath, changeInterval.rawValue, String(generation), String(historyGeneration)]
+        var identity = [rootPath, currentDirectoryPath, changeInterval.rawValue, String(changesByPath), String(generation), String(historyGeneration)]
+        if let owner = browsingMount { identity += [owner.sessionID.uuidString, String(owner.historyGeneration)] }
+        return identity
     }
-    private var historyIsDirty = false
     private var historyWriter = ChangeHistoryStore.Writer()
-    private var observedHistoryRevision: UInt64 = 0
-    private var historySaveInProgress = false
-    private var lastHistorySave = Date.distantPast
 
     var volumeUsageRatio: Double {
         guard totalCapacity > 0 else { return 0 }
@@ -428,9 +634,17 @@ final class IndexViewModel {
     var errorMessage: String? { errorText.map(InterfaceLanguage.simplifiedChinese.text) }
 
     static func monitoringStatusMessage(for status: MonitoringStatus) -> String.LocalizationValue {
+        if status.isRootUnavailable { return "监控位置不可用" }
+        if status.indexWriteIssue == .lowSpace || status.historyWriteIssue == .lowSpace || status.calibrationWriteIssue == .lowSpace {
+            return "存储空间不足，尚未保存"
+        }
+        if status.calibrationWriteIssue != nil { return "校准进度未保存" }
+        if status.indexWriteIssue != nil || status.historyWriteIssue != nil { return "保存失败，正在等待重试" }
         if status.recoveryRetryDelay != nil { return "等待文件事件平稳后恢复" }
         if status.isRebuilding { return "正在重新扫描" }
         if status.isWaitingForStartupHistory { return "正在核对启动历史" }
+        if status.pendingVerificationSince != nil { return "监控中 · 部分数据待核对" }
+        if let minutes = status.backlogMinutes { return "正在补齐变化 · 落后 \(minutes) 分钟" }
         guard status.eventQueueCaughtUp else {
             return status.hasIncompleteSubtrees ? "补扫中 · \(status.totalIssueCount) 个路径未覆盖" : "正在补齐变化"
         }
@@ -448,10 +662,6 @@ final class IndexViewModel {
             return "无权读取监控位置 \(issue.path)（\(issue.code)）"
         }
         return "扫描失败 \(issue.path)（\(String(cString: strerror(issue.code)))，\(issue.code)）"
-    }
-
-    private var calibrationBaseDays: Int {
-        CalibrationJournal.baseDays(interval: calibrationInterval)
     }
 
     init(
@@ -485,6 +695,9 @@ final class IndexViewModel {
     func updateSettings(calibrationMinutes: Double, historyRetentionDays: Int, lowIOCalibration: Bool) {
         calibrationInterval = max(86_400, calibrationMinutes * 60)
         self.lowIOCalibration = lowIOCalibration
+        maintenance?.calibrationInterval = calibrationInterval
+        maintenance?.lowIOCalibration = lowIOCalibration
+        if maintenance != nil { publishCalibrationSchedule() }
         let retention = TimeInterval(max(1, historyRetentionDays) * 86400)
         guard retention != historyRetentionInterval else { return }
         historyRetentionInterval = retention
@@ -528,6 +741,7 @@ final class IndexViewModel {
         controller = nil
         phase = .starting
         statusMessage = "正在初始化索引"
+        retryTime = nil
         cachedMonitoringStatus = nil
         lastStatusPoll = .distantPast
         if persistsPreferences {
@@ -536,6 +750,7 @@ final class IndexViewModel {
         query = ""
         generation &+= 1
         queryGeneration &+= 1
+        sessionID = UUID()
         let generation = generation
         let normalized = PathRules.normalize(rootPath)
         let snapshotURL = snapshotURLOverride ?? Self.snapshotURL(for: normalized)
@@ -549,10 +764,8 @@ final class IndexViewModel {
         historyURL = files.history
         legacyHistoryURL = files.legacy
         let startingHistoryGeneration = historyGeneration
-        historyIsDirty = false
         historyWriter = ChangeHistoryStore.Writer()
-        observedHistoryRevision = 0
-        monitoringSession = nil
+        maintenance = nil
         shortHistoryAvailable = true
         rootPath = normalized
         let withinRoot: (String) -> Bool = { path in
@@ -582,10 +795,17 @@ final class IndexViewModel {
         displayedRowOrder = nil
         requiredBrowseRevision = 0
         lastRevision = nil
+        mountedCursor = nil
+        remoteDirectoryToken = nil
+        lastLocationSummary = .distantPast
         lastCalibrationDate = nil
         isCalibrating = false
         isLoading = true
         errorText = nil
+        isShowingSavedIndex = false
+        isRestoringHistory = false
+        pendingVisit = nil
+        openingDirectory = nil
         if backgroundID != nil {
             self.activity = nil
             remoteSession = nil
@@ -602,29 +822,41 @@ final class IndexViewModel {
         let latency = fseventsLatency
         let historyPollMaximumDelay = historyPollMaximumDelay
         let reuseSnapshotExclusions = reuseSnapshotExclusions
+        let volumeUUID = volumeUUID
         let historyQueue = historyQueue
         let writer = historyWriter
         let load = Task.detached(priority: windowVisible ? .userInitiated : .utility) {
-            historyQueue.sync {
-                let session = MonitoringSession(root: normalized, files: files, activity: activity, writer: writer,
+            try historyQueue.sync {
+                let session = try DatasetOwner.shared.open(root: normalized, volumeUUID: volumeUUID, files: files, activity: activity, writer: writer,
                     exclusions: scannerExclusions, scopeExclusions: selfExclusions,
                     reuseSnapshotExclusions: reuseSnapshotExclusions, latency: latency,
                     historyPollMaximumDelay: historyPollMaximumDelay, recorder: recorder)
                 return (session, session.loadCalibration())
             }
         }
-        drainStartup = { _ = await load.value }
+        // A session that was opened but never started has to make way for the next one.
+        drainStartup = { try? await load.value.0.close() }
         startupTask = Task {
-            let (session, savedJournal) = await load.value
+            let loaded = await load.result
             guard self.generation == generation, !Task.isCancelled else { return }
-            self.monitoringSession = session
+            let session: MonitoringSession, savedJournal: CalibrationJournal
+            switch loaded {
+            case .success(let value): (session, savedJournal) = value
+            case .failure(let error):
+                startupTask = nil
+                drainStartup = nil
+                failStart(controller: nil, generation: generation, error: error)
+                return
+            }
+            let maintenance = MonitoringMaintenance(session: session, root: normalized, journal: savedJournal,
+                calibrationInterval: calibrationInterval, lowIOCalibration: lowIOCalibration, historyQueue: historyQueue, sampleSystemLoad: true)
+            self.maintenance = maintenance
             let controller = session.controller
             self.controller = controller
-            calibrationJournal = savedJournal
-            lastLocalCalibrationDate = savedJournal.localRecords.values.map(\.date).max()
-            nextFullCalibrationDate = savedJournal.nextFullCalibrationDate
+            publishCalibrationSchedule()
             if historyGeneration != startingHistoryGeneration { activity.clear() }
             activity.setRetention(days: Int(historyRetentionInterval / 86400))
+            let mountedPaths = (requestedHistory?.paths ?? []).union([initialDirectory]).filter { mountedIndex(at: $0) != nil }
             let activation = Task.detached(priority: windowVisible ? .userInitiated : .utility) {
                 () -> (status: MonitoringStatus, calibrationBaseline: Int64?, directory: String?, history: DirectoryNavigationHistory?) in
                 try session.start(onInitialProgress: {
@@ -657,7 +889,7 @@ final class IndexViewModel {
                 }
                 // Validate each saved path once without holding the index queue during disk reads.
                 let indexed = candidates.isEmpty ? [] : controller.withStore { store in
-                    candidates.filter { store.record(at: $0)?.kind == .directory }
+                    candidates.filter { store.record(at: $0)?.kind == .directory || mountedPaths.contains($0) }
                 }
                 let scanner = DirectoryScanner()
                 let valid = Set(indexed.filter { (try? scanner.metadata(at: $0))?.kind == .directory })
@@ -703,11 +935,16 @@ final class IndexViewModel {
     // Drop all callbacks before handing the writer to the shutdown queue.
     // A read-only client has no session and never writes the agent's files.
     private func beginShutdown(_ next: MonitoringPhase) {
+        // Quit takes over the same session and retries synchronously. Wake
+        // any sleeping stop task so a full disk cannot stall the quit panel.
+        if next == .terminating, maintenance != nil { stoppingTask?.cancel() }
         phase = next
         generation &+= 1
         startupTask?.cancel()
         drainStartup = nil
         savedResultsTask?.cancel()
+        locationSummaryTask?.cancel()
+        locationSummaryTask = nil
         invalidateContentRequest()
         refreshTimer?.invalidate()
         refreshTimer = nil
@@ -715,11 +952,13 @@ final class IndexViewModel {
         replacementStatusMessage = nil
         isLoading = false
         isCalibrating = false
+        isShowingSavedIndex = false
+        isRestoringHistory = false
     }
 
     private func shutdownWork(keepingIndex: Bool, stoppedAt: Date?) -> @Sendable () throws -> Void {
-        let session = monitoringSession
-        let journal = calibrationJournal
+        let session = maintenance?.session
+        let journal = maintenance?.finish()
         let recorder = diagnosticRecorder
         return {
             defer { recorder?.flush() }
@@ -747,6 +986,12 @@ final class IndexViewModel {
             await starting?()
             try result.get()
         }
+    }
+
+    /// A location sharing this index may reopen its stopped snapshot as soon
+    /// as the writer has finished. It need not wait for the owner's UI refresh.
+    func waitForPendingStop() async {
+        _ = await stoppingTask?.value
     }
 
     func stopMonitoring(keepingResults: Bool = false, at stopDate: Date = Date()) {
@@ -778,9 +1023,9 @@ final class IndexViewModel {
             restrictedSizes = [:]
             restrictedCandidatesForDisplay = []
             restrictedFailures = [:]
-            stopping = Task.detached(priority: .utility) {
+            stopping = Task.detached(priority: .utility) { [send] in
                 do {
-                    _ = try await DailyConnection.send(.init(op: .synchronize))
+                    _ = try await send(.init(op: .synchronize))
                     return nil
                 } catch {
                     var status = MonitoringStatus()
@@ -791,16 +1036,25 @@ final class IndexViewModel {
         } else {
             let finish = shutdownWork(keepingIndex: keepingResults, stoppedAt: keepingResults ? stopDate : nil)
             let queue = historyQueue
-            stopping = Task.detached(priority: .utility) {
-                let result = Result { try queue.sync(execute: finish) }
+            stopping = Task.detached(priority: .utility) { [weak self] in
+                var result = Result { try queue.sync(execute: finish) }
                 await starting?()
-                var status = controller?.currentStatus()
-                if case .failure(let error) = result {
-                    var failure = status ?? MonitoringStatus()
-                    failure.lastError = error.localizedDescription
-                    status = failure
+                // Stay in .stopping until the write barrier succeeds. Readers,
+                // deletion and replacement writers all wait for this task.
+                var delay = 2
+                while case .failure(let error) = result {
+                    let message = error.localizedDescription
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generation == token, self.isStopping else { return }
+                        self.statusMessage = "保存失败，正在等待重试"
+                        self.errorText = String.LocalizationValue(message)
+                    }
+                    do { try await Task.sleep(for: .seconds(delay)) }
+                    catch { return nil }
+                    delay = min(delay * 2, 60)
+                    result = Result { try queue.sync(execute: finish) }
                 }
-                return status
+                return controller?.currentStatus()
             }
         }
         stoppingTask = stopping
@@ -812,38 +1066,41 @@ final class IndexViewModel {
                 remoteSession = nil
                 remoteEarliest = nil
             }
-            monitoringSession = nil
+            maintenance = nil
             finishStop(generation: token, status: status, keepingResults: keepingResults && (!remote || status == nil))
         }
     }
 
-    func loadSavedResults() {
-        guard windowVisible, canStartMonitoring, controller == nil, savedResultsTask == nil,
+    func loadSavedResults(forBrowser: Bool = false) {
+        guard windowVisible || summary != nil || forBrowser, canStartMonitoring, controller == nil, savedResultsTask == nil,
               let snapshotURL = snapshotURLOverride, FileManager.default.fileExists(atPath: snapshotURL.path) else { return }
-        let root = rootPath
+        let root = rootPath, dataPath = dataPath ?? rootPath
         let generation = generation
         let snapshotDate = viewPreferences.stoppedAt
         let requestedDirectory = viewPreferences.directoryPath
         let requestedHistory = viewPreferences.directoryHistory
+        let mountedPaths = (requestedHistory?.paths ?? []).union([requestedDirectory ?? root]).filter { mountedIndex(at: $0) != nil }
         let scopeExclusions = configuredExcludedPaths
         let retentionDays = Int(historyRetentionInterval / 86_400)
+        let volumeUUID = volumeUUID
         let historyQueue = historyQueue
         let files = MonitoringFiles(snapshot: snapshotURL)
         isLoading = true
         let recorder = diagnostics
         let read = Task.detached(priority: .userInitiated) {
             guard let saved = try? historyQueue.sync(execute: {
-                try files.readStopped(root: root, stoppedAt: snapshotDate, retentionDays: retentionDays,
-                                      scopeExclusions: scopeExclusions, diagnostics: recorder)
+                try files.readStopped(root: dataPath, stoppedAt: snapshotDate, retentionDays: retentionDays,
+                                      scopeExclusions: scopeExclusions, volumeUUID: volumeUUID, diagnostics: recorder)
             }), !Task.isCancelled else {
-                return nil as (IndexController, SpaceActivity, Date?, String, DirectoryNavigationHistory)?
+                return nil as (IndexController, SpaceActivity, Date?, String, DirectoryNavigationHistory, MonitoringStatus)?
             }
+            let status = saved.controller.currentStatus()
             return saved.controller.withStore { store in
-                let directory = requestedDirectory.flatMap { store.record(at: $0)?.kind == .directory ? $0 : nil } ?? root
+                let directory = requestedDirectory.flatMap { mountedPaths.contains($0) || store.record(at: $0)?.kind == .directory ? $0 : nil } ?? root
                 var navigation = requestedHistory ?? DirectoryNavigationHistory()
-                let validPaths = Set(navigation.paths.filter { store.record(at: $0)?.kind == .directory })
+                let validPaths = Set(navigation.paths.filter { mountedPaths.contains($0) || store.record(at: $0)?.kind == .directory })
                 navigation.retain(validPaths, current: directory)
-                return (saved.controller, saved.activity, saved.date, directory, navigation)
+                return (saved.controller, saved.activity, saved.date, directory, navigation, status)
             }
         }
         savedResultsTask = Task { [weak self] in
@@ -851,19 +1108,59 @@ final class IndexViewModel {
             guard let self, self.generation == generation, !Task.isCancelled else { return }
             self.savedResultsTask = nil
             self.isLoading = false
-            guard let (controller, activity, date, directory, navigation) = result, self.canStartMonitoring else { return }
+            guard let (controller, activity, date, directory, navigation, status) = result, self.canStartMonitoring else { return }
             self.controller = controller
             self.activity = activity
+            self.publishCoverageStatus(status)
             self.shortHistoryAvailable = activity.shortHistoryAvailable
             self.directoryHistory = navigation
             self.currentDirectoryPath = directory
-            if self.errorText == nil { self.statusMessage = "已停止" }
+            if self.errorText == nil { self.statusMessage = self.availability.statusMessage ?? "已停止" }
             if self.viewPreferences.stoppedAt == nil { self.viewPreferences.stoppedAt = date }
             self.refresh()
+            self.updateSummary()
         }
     }
 
     func coverageIssues() async -> [ScanIssue] { await queries.coverageIssues() }
+
+    /// Keeps the totals and the change in this range current while the model is hidden.
+    func summarize(_ value: ChangeSummary?) {
+        guard summary != value else { return }
+        let sameAmount = summary?.interval == value?.interval && summary?.byPath == value?.byPath && value?.merged != true
+        summary = value
+        summaryTask?.cancel()
+        summaryTask = nil
+        if !sameAmount { publishIfChanged(nil, at: \.diskSummary) }
+        guard value != nil else { return }
+        loadSavedResults()
+        updateSummary()
+    }
+
+    private func updateSummary() {
+        guard let summary, summaryTask == nil, !isRestoringHistory else { return }
+        let root = rootPath, now = stoppedAt ?? Date()
+        let remote = connectedID, activity = activity, send = send
+        guard remote != nil || activity != nil else { return }
+        summaryTask = Task { [weak self] in
+            let report: ActivityReport?
+            if let remote {
+                report = (try? await send(.init(op: .activity, id: remote, directory: root, interval: summary.interval.seconds,
+                                                changesByPath: summary.byPath)))?.history
+            } else {
+                let job = Task.detached(priority: .utility) { () -> ActivityReport? in
+                    guard let permit = try? await WorkBudget.shared.acquire(.page) else { return nil }
+                    defer { withExtendedLifetime(permit) {} }
+                    return activity?.report(directory: root, interval: summary.interval.seconds, now: now,
+                                            includeTrend: summary.merged, byPath: summary.byPath, root: root)
+                }
+                report = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+            }
+            guard let self, !Task.isCancelled, self.summary == summary else { return }
+            self.summaryTask = nil
+            self.publishIfChanged(report.map { DiskSummary($0, complete: summary.merged) }, at: \.diskSummary)
+        }
+    }
 
     func setWindowVisible(_ visible: Bool) {
         guard windowVisible != visible else { return }
@@ -893,14 +1190,16 @@ final class IndexViewModel {
         if !allowPreview || !isScanningFirstIndex { await startupTask?.value }
         while let check = directoryCheck { await check.value }
         await contentTask?.value
+        await locationSummaryTask?.value
     }
 
     var monitoringStatus: MonitoringStatus? { controller?.currentStatus() ?? cachedMonitoringStatus?.status }
 
     private func updateBrowsedDirectory() {
         guard let controller, isMonitoring else { return }
-        if startupTask != nil { controller.prioritizeInitialDirectory(currentDirectoryPath) }
-        let path = isMonitoring && windowVisible && query.isEmpty && startupTask == nil ? currentDirectoryPath : nil
+        let own = mountedIndex(at: currentDirectoryPath) == nil
+        if startupTask != nil && own { controller.prioritizeInitialDirectory(currentDirectoryPath) }
+        let path = own && windowVisible && query.isEmpty && startupTask == nil ? currentDirectoryPath : nil
         controller.setBrowsedDirectory(path) { [weak self, weak controller] revision in
             Task { @MainActor in
                 guard let self, let controller, self.controller === controller, self.windowVisible,
@@ -917,13 +1216,18 @@ final class IndexViewModel {
         let field = sortField == .change ? DirectorySort.allocated : sortField
         let ascending = sortField != .change && self.ascending
         return DirectoryRowOrder(comparators: [
-            field.comparator(ascending: ascending), KeyPathComparator<SearchResult>(\.metadata.path)
-        ], allocationAscending: field == .allocated ? ascending : nil)
+            field.comparator(ascending: ascending, allocation: allocationMeasure), KeyPathComparator<SearchResult>(\.metadata.path)
+        ], allocationAscending: field == .allocated ? ascending : nil, allocation: allocationMeasure)
     }
 
     private func refreshContent(userInitiated: Bool) {
-        if let id = connectedID { refreshRemote(id: id, requested: userInitiated); return }
         updateBrowsedDirectory()
+        if let owner = browsingMount {
+            refreshLocationSummary()
+            if windowVisible { refreshPage(from: owner, requested: userInitiated) }
+            return
+        }
+        if connectedID != nil { refreshPage(from: self, requested: userInitiated); return }
         guard let controller, startupTask == nil || isPresentingPreviousIndex else {
             isLoading = isMonitoring
             return
@@ -936,7 +1240,7 @@ final class IndexViewModel {
         let directory = currentDirectoryPath
         let query = query
         let fuzzy = fuzzySearch
-        let searchDirectory = searchScope == .directory ? directory : nil
+        let searchDirectory = searchScope == .directory ? directory : dataPath == nil ? nil : root
         let rootOrdered = query.isEmpty && directory == root && (sortField == .change || sortField == .allocated && !ascending)
         let order = directoryOrder
         let window = windowVisible
@@ -949,7 +1253,8 @@ final class IndexViewModel {
         contentTask?.cancel()
         if userInitiated && window { isLoading = true }
         contentTask = Task.detached(priority: window ? .userInitiated : .utility) {
-            guard !Task.isCancelled else { return }
+            guard let permit = try? await controller.acquireIndexRead(.page) else { return }
+            defer { withExtendedLifetime(permit) {} }
             let fileQuery = window && !query.isEmpty ? FileSearchQuery(query, fuzzy: fuzzy) : nil
             func readSnapshot(since token: IndexStore.DirectoryPageToken?) -> ContentSnapshot? {
                 let queuedAt = ProcessInfo.processInfo.systemUptime
@@ -968,7 +1273,7 @@ final class IndexViewModel {
                     let changes = page.changedPaths
                     if let recorder, let strategy = page.strategy, let scanned = page.scannedIndex {
                         var event = DiagnosticsEvent(category: "name_search")
-                        event.revision = store.revision
+                        event.revision = store.presentationRevision
                         event.durationMilliseconds = (ProcessInfo.processInfo.systemUptime - readStarted) * 1000
                         event.queueWaitMilliseconds = (readStarted - queuedAt) * 1000
                         event.records = store.recordCount
@@ -984,8 +1289,8 @@ final class IndexViewModel {
                     }
                     return ContentSnapshot(
                         requestUptime: requestStarted,
-                        revision: store.revision,
-                        recordsCount: store.recordCount,
+                        revision: store.presentationRevision,
+                        recordsCount: store.recordCount(under: root),
                         rootTotals: store.totals(at: root) ?? .zero,
                         coveragePaths: window ? store.uncoveredPaths(under: directory) : [],
                         currentTotals: window ? store.totals(at: directory) : nil,
@@ -1056,12 +1361,26 @@ final class IndexViewModel {
     }
 
     func directEntryCount(at path: String) async throws -> Int {
-        try await queries.directEntryCount(at: path)
+        let owner = mountedIndex(at: path) ?? self
+        let byPath = changesByPath
+        let count = try await mergedPages.slots.window(.seconds(5)).one(owner.diskReadKey) { [weak self] in
+            if owner !== self, !owner.isMonitoring { await owner.prepareSavedReader() }
+            try Task.checkCancellation()
+            return try await owner.queries(byPath: byPath).directEntryCount(at: path)
+        }
+        guard owner === (mountedIndex(at: path) ?? self) else { throw ServiceFailure.busy }
+        return count
+    }
+
+    private func prepareSavedReader() async {
+        loadSavedResults(forBrowser: true)
+        await savedResultsTask?.value
     }
 
     private func cancelDirectoryCheck() {
         directoryCheck?.cancel()
         directoryCheck = nil
+        checkingDirectory = false
     }
 
     // Only explicit window visits ask for approval. A poll, startup restore,
@@ -1074,17 +1393,28 @@ final class IndexViewModel {
             invalidateContentRequest()
             isLoading = false
         }
-        let token = generation, source = currentDirectoryPath, search = query
+        let token = generation, source = currentDirectoryPath, search = query, owner = mountedIndex(at: path)
+        checkingDirectory = true
         directoryCheck = Task { [weak self] in
             guard let self else { return }
-            defer { if !Task.isCancelled { directoryCheck = nil } }
+            defer {
+                if !Task.isCancelled {
+                    directoryCheck = nil
+                    checkingDirectory = false
+                }
+            }
             @MainActor func stillCurrent() -> Bool {
                 !Task.isCancelled && generation == token && windowVisible &&
-                    currentDirectoryPath == source && query == search
+                    currentDirectoryPath == source && query == search && mountedIndex(at: path) === owner
             }
             do {
-                let count = try await directEntryCount(at: path)
-                guard stillCurrent() else { return }
+                var known: Int?
+                while known == nil {
+                    do { known = try await directEntryCount(at: path) }
+                    catch is IndexOpening { try await Task.sleep(for: IndexOpening.retryDelay) }
+                    guard stillCurrent() else { return }
+                }
+                let count = known ?? 0
                 // A zero count can also mean an empty folder or incomplete coverage.
                 // Only discard a visit on confirmed absence or replacement by a file.
                 if count == 0, let historyDirection {
@@ -1094,7 +1424,14 @@ final class IndexViewModel {
                     case .missing: break
                     case .indexed(let record) where record.kind != .directory: break
                     case .indexed: proceed(); return
-                    case .unindexed, nil: directoryOpenFailed = true; return
+                    // The visit itself tells a missing folder from an index that is still opening.
+                    case .unindexed, nil:
+                        while isConnected && !hasDirectoryContents {
+                            try await Task.sleep(for: IndexOpening.retryDelay)
+                            guard stillCurrent() else { return }
+                        }
+                        if isConnected { proceed() } else { directoryOpenFailed = true }
+                        return
                     }
                     var history = directoryHistory
                     history.retain(history.paths.subtracting([path]), current: source)
@@ -1122,48 +1459,18 @@ final class IndexViewModel {
             guard let count = try? await directEntryCount(at: path), count < Self.largeDirectoryThreshold,
                   source == trendIdentity, !Task.isCancelled else { return nil }
         }
-        if let id = connectedID {
-            let order = directoryOrder, identity = trendIdentity, interval = changeInterval
-            guard windowVisible, query.isEmpty,
-                  let page = try? await DailyConnection.send(.init(op: .page, id: id, directory: path, interval: interval.seconds)),
-                  let rows = page.rows, let report = page.history, !Task.isCancelled,
-                  identity == trendIdentity, order == directoryOrder, connectedID == id else { return nil }
-            let content = DirectoryPresentation(rows: order.sortedPage(rows), totals: page.directoryTotals,
-                                                uncoveredPaths: page.uncovered, changes: report.children,
-                                                interval: interval, revision: page.revision, order: order)
-            return SwipeDestination(path: path, content: content, report: report, sourceIdentity: identity, order: order)
+        guard windowVisible, query.isEmpty, PathRules.contains(path, under: rootPath) else { return nil }
+        let identity = trendIdentity, interval = changeInterval, order = directoryOrder
+        let controller = controller, activity = activity
+        let owner = mountedIndex(at: path)
+        let source = queries(at: path), cached = directoryPresentation(for: path)
+        let preview = try? await mergedPages.slots.window(.seconds(5)).one(owner?.diskReadKey ?? diskReadKey) {
+            await source.preview(directory: path, interval: interval, order: order, cached: cached)
         }
-        guard let controller, let activity, windowVisible, query.isEmpty,
-              PathRules.contains(path, under: rootPath) else { return nil }
-        let identity = trendIdentity
-        let interval = changeInterval
-        let order = directoryOrder
-        let cached = directoryPresentation(for: path)
-        let referenceDate = stoppedAt
-        let job = Task.detached(priority: .userInitiated) { () -> SwipeDestination? in
-            guard !Task.isCancelled else { return nil }
-            let snapshot = controller.withPresentationStore { store -> ([SearchResult], DirectoryTotals?, [String], UInt64, Bool)? in
-                guard !Task.isCancelled else { return nil }
-                if let cached, cached.revision == store.revision, cached.order == order {
-                    return (cached.rows, cached.totals, cached.uncoveredPaths, store.revision, true)
-                }
-                guard let rows = store.directoryContents(at: path, isCancelled: { Task.isCancelled }) else { return nil }
-                return (rows, store.totals(at: path), store.uncoveredPaths(under: path), store.revision, false)
-            }
-            guard let snapshot, !Task.isCancelled else { return nil }
-            let rows = snapshot.4 ? snapshot.0 : order.sortedPage(snapshot.0)
-            let totals = snapshot.1
-            let coverage = snapshot.2
-            guard !Task.isCancelled else { return nil }
-            let report = activity.report(directory: path, interval: interval.seconds, now: referenceDate ?? Date())
-            let content = DirectoryPresentation(rows: rows, totals: totals, uncoveredPaths: coverage,
-                                                changes: report.children, interval: interval, revision: snapshot.3, order: order)
-            return SwipeDestination(path: path, content: content, report: report, sourceIdentity: identity, order: order)
-        }
-        let destination = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
-        guard !Task.isCancelled, self.controller === controller, self.activity === activity,
-              identity == trendIdentity, order == directoryOrder, windowVisible, query.isEmpty else { return nil }
-        return destination
+        guard let preview, !Task.isCancelled, self.controller === controller, self.activity === activity,
+              owner === mountedIndex(at: path), identity == trendIdentity, order == directoryOrder, windowVisible, query.isEmpty else { return nil }
+        return SwipeDestination(path: path, content: preview.content, report: preview.report,
+                                sourceIdentity: identity, destinationSession: owner?.sessionID, order: order)
     }
 
     func openDirectory(_ path: String, locating item: String? = nil) {
@@ -1198,6 +1505,7 @@ final class IndexViewModel {
 
     func openPreparedDirectory(_ destination: SwipeDestination) {
         guard windowVisible, query.isEmpty, destination.sourceIdentity == trendIdentity,
+              destination.destinationSession == mountedIndex(at: destination.path)?.sessionID,
               destination.order == directoryOrder else { return }
         navigate(to: destination.path, locating: nil, prepared: destination)
     }
@@ -1256,12 +1564,15 @@ final class IndexViewModel {
 
     private func commitVisit(_ path: String, locating item: String?, prepared: SwipeDestination?,
                              history: DirectoryNavigationHistory, interval: ChangeInterval?, onArrival: (() -> Void)?) {
-        if let id = connectedID, prepared == nil, path != currentDirectoryPath,
+        let owner = mountedIndex(at: path)
+        if (connectedID != nil || owner != nil), prepared == nil, path != currentDirectoryPath,
            windowVisible, query.isEmpty, hasDirectoryContents {
             // Keep the outgoing page visible until its replacement rows arrive.
             // Superseded requests never enter navigation history.
             let visit = RemoteVisit(path: path, item: item, history: history, interval: interval, onArrival: onArrival)
-            refreshRemote(id: id, requested: true, visit: visit)
+            pendingVisit = visit
+            isLoading = true
+            refreshPage(from: owner ?? self, requested: true, visit: visit)
             return
         }
         directoryHistory = history
@@ -1329,7 +1640,9 @@ final class IndexViewModel {
     private func invalidateContentRequest() {
         cancelDirectoryCheck()
         remoteDirectoryToken = nil
+        mountedCursor = nil
         openingDirectory = nil
+        pendingVisit = nil
         directoryOpenFailed = false
         queryGeneration &+= 1
         contentTask?.cancel()
@@ -1380,6 +1693,12 @@ final class IndexViewModel {
         return changeOrder(of: presentation.rows, changes: presentation.changes) ?? presentation.rows
     }
 
+    func orderedRows(_ rows: [SearchResult], changes: [String: Int64]) -> [SearchResult] {
+        let sorted = directoryOrder.sortedPage(rows)
+        guard tableSortField == .change else { return sorted }
+        return changeOrder(of: sorted, changes: changes) ?? sorted
+    }
+
     private func changeOrder(of rows: [SearchResult], changes: [String: Int64]) -> [SearchResult]? {
         guard !changes.isEmpty else { return nil }
         var changed: [(offset: Int, delta: Int64)] = []
@@ -1423,14 +1742,14 @@ final class IndexViewModel {
     }
 
     func calibrateCurrentDirectory() {
-        calibrate(scope: .directory(currentDirectoryPath))
+        (mountedIndex(at: currentDirectoryPath) ?? self).calibrate(scope: .directory(currentDirectoryPath))
     }
 
     func calibrate() {
         calibrate(scope: .full)
     }
 
-    private func calibrate(scope: CalibrationScope) {
+    private func calibrate(scope: CalibrationScope, automatic: Bool = false) {
         if let id = connectedID {
             guard canCalibrate else { return }
             let target: String?
@@ -1438,9 +1757,8 @@ final class IndexViewModel {
             remoteCommand(.init(op: .calibrate, id: id, directory: target))
             return
         }
-        guard let controller, canCalibrate else { return }
+        guard let maintenance, canCalibrate else { return }
         let generation = generation
-        let root = rootPath
         switch scope {
         case .full:
             statusMessage = "正在完整校准"
@@ -1448,46 +1766,36 @@ final class IndexViewModel {
             statusMessage = "正在刷新 \(PathRules.name(of: path))"
         }
         isCalibrating = true
-        let delay = lowIOCalibration ? 0.005 : 0
-        Task.detached(priority: .utility) {
-            let result = CalibrationResult.run(controller: controller, scope: scope, root: root, delay: delay)
-            await self.finishCalibrate(
-                controller: controller, generation: generation, scope: scope,
-                result: result
-            )
+        Task {
+            let result = await maintenance.calibrate(scope, automatic: automatic)
+            guard self.generation == generation else { return }
+            isCalibrating = false
+            if let result { finishCalibrate(result) }
         }
     }
 
-    private func finishCalibrate(
-        controller: IndexController,
-        generation: UInt64,
-        scope: CalibrationScope,
-        result: CalibrationResult
-    ) {
+    private func activeStatusMessage(for status: MonitoringStatus) -> String.LocalizationValue {
+        let isIdle = status.eventQueueCaughtUp && status.backlogMinutes == nil && !status.isRebuilding && status.recoveryRetryDelay == nil
+        return isCalibrating && isIdle ? "监控中 · 正在校准" : Self.monitoringStatusMessage(for: status)
+    }
+
+    private func finishCalibrate(_ result: CalibrationResult) {
         let status = result.status
-        guard self.generation == generation, self.controller === controller else { return }
-        isCalibrating = false
         lastCalibrationDate = status.lastCalibrationDate
         lastCalibrationDurationMilliseconds = status.lastRebuildDurationMilliseconds
         lastCalibrationDirectoryCount = status.lastRebuildDirectoryCount
         lastCalibrationDirectoriesPerSecond = status.lastRebuildDurationMilliseconds > 0
             ? Double(status.lastRebuildDirectoryCount) * 1000 / status.lastRebuildDurationMilliseconds
             : 0
-        if calibrationJournal.apply(result, scope: scope, baseDays: calibrationBaseDays) {
-            lastLocalCalibrationDate = calibrationJournal.localRecords.values.map(\.date).max()
-            nextFullCalibrationDate = calibrationJournal.nextFullCalibrationDate
-            monitoringSession?.saveCalibration(calibrationJournal)
-        }
+        publishCalibrationSchedule()
         statusMessage = !result.installed ? "校准失败" : result.calibration == nil ? "校准未覆盖全部路径" : "校准完成"
         errorText = result.error.map(InterfaceLanguage.message(for:)) ?? Self.monitoringErrorText(for: status)
         refresh()
     }
 
-    private func restoreCalibrationBaseline(from status: MonitoringStatus, allocated: Int64?, now: Date) {
-        guard calibrationJournal.restoreBaseline(status: status, allocated: allocated,
-                                                  interval: calibrationInterval, now: now) else { return }
-        nextFullCalibrationDate = calibrationJournal.nextFullCalibrationDate
-        monitoringSession?.saveCalibration(calibrationJournal)
+    private func publishCalibrationSchedule() {
+        publishIfChanged(maintenance?.journal.lastLocalCalibrationDate, at: \.lastLocalCalibrationDate)
+        publishIfChanged(maintenance?.journal.nextFullCalibrationDate, at: \.nextFullCalibrationDate)
     }
 
     private func finishStart(status: MonitoringStatus, calibrationBaseline: Int64?) {
@@ -1498,7 +1806,8 @@ final class IndexViewModel {
         let message = Self.monitoringStatusMessage(for: status)
         if isPresentingPreviousIndex { replacementStatusMessage = message }
         else { statusMessage = message }
-        restoreCalibrationBaseline(from: status, allocated: calibrationBaseline, now: Date())
+        maintenance?.restoreBaseline(status: status, allocated: calibrationBaseline, now: Date())
+        publishCalibrationSchedule()
         if persistsPreferences {
             UserDefaults.standard.set(true, forKey: "restoreMonitoring")
         }
@@ -1506,15 +1815,21 @@ final class IndexViewModel {
         refresh()
     }
 
-    private func failStart(controller: IndexController, generation: UInt64, error: Error) {
+    private func failStart(controller: IndexController?, generation: UInt64, error: Error) {
         guard self.generation == generation, self.controller === controller else { return }
         isPresentingPreviousIndex = false
         phase = .idle
         isLoading = false
-        monitoringSession = nil
+        maintenance = nil
         self.controller = nil
-        statusMessage = "启动失败"
-        errorText = InterfaceLanguage.message(for: error)
+        nextFullCalibrationDate = nil
+        retryTime = DatasetOwner.retryDelay(after: error).map { Date().addingTimeInterval($0) }
+        if case MonitoringError.ejectRequested = error {
+            statusMessage = availability.statusMessage ?? "监控位置不可用"
+        } else {
+            statusMessage = "启动失败"
+            errorText = InterfaceLanguage.message(for: error)
+        }
         if viewPreferences.stoppedAt != nil { loadSavedResults() }
     }
 
@@ -1523,34 +1838,31 @@ final class IndexViewModel {
         cachedMonitoringStatus = status.map { ($0, ProcessInfo.processInfo.systemUptime) }
         stoppingTask = nil
         phase = .idle
-        statusMessage = "已停止"
+        statusMessage = availability.statusMessage ?? "已停止"
         lastCalibrationDate = status?.lastCalibrationDate
-        errorText = status.flatMap(Self.monitoringErrorText)
+        nextFullCalibrationDate = nil
+        errorText = availability == .connected ? status.flatMap(Self.monitoringErrorText) : nil
         if keepingResults {
             if controller != nil { refresh() }
             else { loadSavedResults() }
         }
     }
 
-    private func applyContent(_ snapshot: ContentSnapshot, order: DirectoryRowOrder, controller: IndexController?, generation: UInt64, queryGeneration: UInt64) {
+    private func applyContent(_ snapshot: ContentSnapshot, order: DirectoryRowOrder, controller: IndexController?, generation: UInt64,
+                              queryGeneration: UInt64, mounted: Bool = false) {
         guard self.generation == generation,
               self.queryGeneration == queryGeneration,
               snapshot.directoryPath == currentDirectoryPath,
               self.controller === controller else { return }
         let publishStarted = ProcessInfo.processInfo.systemUptime
         contentTask = nil
-        lastRevision = snapshot.revision
-        publishIfChanged(snapshot.recordsCount, at: \.recordsCount)
-        publishIfChanged(snapshot.rootTotals, at: \.totals)
-        publishIfChanged(snapshot.calibrationDate, at: \.lastCalibrationDate)
-        if isPresentingPreviousIndex, startupTask == nil {
-            // finishStart issued a new query generation against the replacement.
-            isPresentingPreviousIndex = false
-            if let replacementStatusMessage { statusMessage = replacementStatusMessage }
-            replacementStatusMessage = nil
-        }
-        if !isPresentingPreviousIndex {
-            updateChangeMetrics()
+        if !mounted {
+            lastRevision = snapshot.revision
+            publishIfChanged(snapshot.recordsCount, at: \.recordsCount)
+            publishIfChanged(snapshot.rootTotals, at: \.totals)
+            publishIfChanged(snapshot.calibrationDate, at: \.lastCalibrationDate)
+            finishIndexReplacement()
+            if !isPresentingPreviousIndex { updateChangeMetrics() }
         }
         if !windowVisible {
             publishIfChanged(false, at: \.isLoading)
@@ -1584,9 +1896,16 @@ final class IndexViewModel {
             if let scanned = snapshot.scannedSearchIndex { event.details["fullSearch"] = String(scanned) }
             diagnostics.record(event, preserve: queryMilliseconds >= 500)
         }
-        if query.isEmpty && snapshot.revision < requiredBrowseRevision {
+        if !mounted && query.isEmpty && snapshot.revision < requiredBrowseRevision {
             refreshContent(userInitiated: false)
         }
+    }
+
+    private func finishIndexReplacement() {
+        guard isPresentingPreviousIndex, startupTask == nil else { return }
+        isPresentingPreviousIndex = false
+        if let replacementStatusMessage { statusMessage = replacementStatusMessage }
+        replacementStatusMessage = nil
     }
 
     private func publishIfChanged<Value: Equatable>(_ value: Value, at keyPath: ReferenceWritableKeyPath<IndexViewModel, Value>) {
@@ -1596,8 +1915,9 @@ final class IndexViewModel {
 
     func historyReport(at directory: String, interval: ChangeInterval? = nil, now: Date = Date()) -> ActivityReport? {
         guard PathRules.contains(directory, under: rootPath) else { return nil }
-        if connectedID != nil { return directory == currentDirectoryPath ? remoteHistory : nil }
-        return activity?.report(directory: directory, interval: (interval ?? changeInterval).seconds, now: stoppedAt ?? now)
+        if connectedID != nil || mountedIndex(at: directory) != nil { return directory == currentDirectoryPath ? remoteHistory : nil }
+        return activity?.report(directory: directory, interval: (interval ?? changeInterval).seconds, now: stoppedAt ?? now,
+                                byPath: changesByPath, root: rootPath)
     }
 
     func trendHistoryStart(now: Date) -> Date? {
@@ -1605,37 +1925,57 @@ final class IndexViewModel {
     }
 
     func indexedDirectoryTotals(at path: String) async -> DirectoryTotals? {
-        if let id = connectedID {
-            return try? await DailyConnection.send(.init(op: .page, id: id, directory: path, visible: false)).directoryTotals
+        let controller = controller
+        let owner = mountedIndex(at: path)
+        let source = queries(at: path)
+        guard var totals = try? await mergedPages.slots.window(.seconds(5)).one(owner?.diskReadKey ?? diskReadKey, {
+            await source.directoryTotals(at: path)
+        }) else { return nil }
+        if includesOtherDisks {
+            for (mount, source) in browseMounts where mount != path && PathRules.contains(mount, under: path) {
+                if source.recordsCount > 0 && !source.isScanningFirstIndex { totals = totals + source.totals }
+            }
         }
-        guard let controller, PathRules.contains(path, under: rootPath) else { return nil }
-        let totals = await Task.detached(priority: .userInitiated) {
-            controller.withPresentationStore { $0.totals(at: path) }
-        }.value
-        return self.controller === controller ? totals : nil
+        return self.controller === controller && owner === mountedIndex(at: path) ? totals : nil
     }
 
     func activityPaths(_ paths: [String], includeHistory: Bool) async -> [String: ActivityPathStatus] {
-        await queries.activityPaths(paths, includeHistory: includeHistory, interval: changeInterval.seconds)
+        let interval = changeInterval.seconds, identity = trendIdentity
+        let groups = Dictionary(grouping: paths) { (mountedIndex(at: $0) ?? self).diskReadKey }
+        let requests = groups.map { (key: $0.key, paths: $0.value, source: queries(at: $0.value[0])) }
+        let owners = requests.map { mountedIndex(at: $0.paths[0]) }
+        let replies = try? await mergedPages.slots.window(.seconds(5)).read(requests, key: { $0.key },
+            missing: { [String: ActivityPathStatus]() }) { group in
+                await group.source.activityPaths(group.paths, includeHistory: includeHistory, interval: interval)
+            }
+        guard identity == trendIdentity, let replies else { return [:] }
+        var result = [String: ActivityPathStatus]()
+        for (index, states) in replies.enumerated() {
+            for (path, state) in states where mountedIndex(at: path) === owners[index] { result[path] = state }
+        }
+        return result
     }
 
     func updateChangeMetrics() {
-        guard let activity, changeMetricsTask == nil else { return }
+        guard let activity, changeMetricsTask == nil, browsingMount == nil else { return }
         let referenceDate = stoppedAt
         let directory = currentDirectoryPath
-        let interval = changeInterval
+        let interval = changeInterval, byPath = changesByPath
         let visible = windowVisible
         let historyGeneration = historyGeneration
-        let now = referenceDate ?? Date()
-        let job = Task.detached(priority: visible ? .userInitiated : .utility) {
-            activity.report(directory: directory, interval: interval.seconds, summaryOnly: !visible, now: now)
+        let now = referenceDate ?? Date(), root = rootPath
+        let job = Task.detached(priority: visible ? .userInitiated : .utility) { () -> ActivityReport? in
+            guard let permit = try? await WorkBudget.shared.acquire(.page) else { return nil }
+            defer { withExtendedLifetime(permit) {} }
+            return activity.report(directory: directory, interval: interval.seconds, summaryOnly: !visible, now: now, byPath: byPath, root: root)
         }
         changeMetricsTask = Task { [weak self] in
-            let report = await job.value
+            let report = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
             guard let self else { return }
             self.changeMetricsTask = nil
-            guard self.activity === activity, self.currentDirectoryPath == directory,
-                  self.stoppedAt == referenceDate, self.changeInterval == interval, self.windowVisible == visible,
+            guard let report, !Task.isCancelled else { return }
+            guard self.activity === activity, self.currentDirectoryPath == directory, self.browsingMount == nil,
+                  self.stoppedAt == referenceDate, self.changeInterval == interval, self.changesByPath == byPath, self.windowVisible == visible,
                   self.historyGeneration == historyGeneration else {
                 self.updateChangeMetrics()
                 return
@@ -1646,17 +1986,23 @@ final class IndexViewModel {
     }
 
     private func applyChangeMetrics(_ report: ActivityReport) {
-        publishIfChanged(report.rootSession, at: \.sessionChangeBytes)
-        publishIfChanged(report.rootRate, at: \.changeRatePerSecond)
+        if browsingMount == nil {
+            publishIfChanged(report.rootSession, at: \.sessionChangeBytes)
+            publishIfChanged(report.rootRate, at: \.changeRatePerSecond)
+            publishIfChanged(true, at: \.hasRootRate)
+        }
         guard windowVisible else { return }
+        publishIfChanged(true, at: \.hasDirectoryReport)
         publishIfChanged(report.directoryRate, at: \.directoryRatePerSecond)
         publishIfChanged(report.net, at: \.intervalChangeBytes)
         publishIfChanged(report.children, at: \.directoryChanges)
         publishIfChanged(report.correction, at: \.activityCorrection)
         publishIfChanged(report.limited, at: \.activityLimited)
         publishIfChanged(report.sources, at: \.activitySources)
+        publishIfChanged(report.byPath == true, at: \.activityByPath)
         publishIfChanged(report.incompleteCoverage, at: \.pastCoverageIncomplete)
         publishIfChanged(report.gap, at: \.activityGap)
+        publishIfChanged(report.replayed == true, at: \.activityReplayed)
         publishIfChanged(report.resolution, at: \.activityResolution)
         publishIfChanged(report.trend, at: \.directoryTrend)
         publishIfChanged(report.complete, at: \.hasFullChangeHistory)
@@ -1668,6 +2014,7 @@ final class IndexViewModel {
     }
 
     private func resetDirectoryChangeTracking() {
+        hasDirectoryReport = false
         directoryRatePerSecond = 0
         intervalChangeBytes = 0
         directoryChanges = [:]
@@ -1678,10 +2025,12 @@ final class IndexViewModel {
         activityCorrection = 0
         activityLimited = false
         activityGap = false
+        activityReplayed = false
         activityResolution = 1
     }
 
     private func resetChangeTracking() {
+        hasRootRate = false
         resetDirectoryChangeTracking()
         hasDirectoryContents = false
         locatedPath = nil
@@ -1693,6 +2042,7 @@ final class IndexViewModel {
         permissionIssueCount = 0
         coverageRevision = 0
         hasIncompleteSubtrees = false
+        indexHealth = IndexHealth()
         uncoveredPaths = []
     }
 
@@ -1705,39 +2055,31 @@ final class IndexViewModel {
         let now = Date()
         // Fence outstanding saves first. No I/O or index-queue wait on the
         // main actor, and any newly captured archive follows the deletion.
-        if let monitoringSession {
-            monitoringSession.clearHistory(now: now)
+        if let maintenance {
+            maintenance.clearHistory(now: now)
         } else {
             if let current { historyWriter.clear(current, starting: now, legacy: legacy) }
             activity?.clear(now: now)
         }
-        observedHistoryRevision = activity?.persistenceRevision ?? 0
-        historyIsDirty = false
         updateChangeMetrics()
     }
 
-    private func persistChangeHistory() {
-        guard startupTask == nil, historyIsDirty, !historySaveInProgress,
-              Date().timeIntervalSince(lastHistorySave) >= 60,
-              let history = monitoringSession?.historyCheckpoint() else { return }
-        historyIsDirty = false
-        historySaveInProgress = true
-        lastHistorySave = Date()
-        let generation = generation
-        let historyGeneration = historyGeneration
-        historyQueue.async { [weak self] in
-            let saved = (try? history.save(periodic: true)) != nil
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                historySaveInProgress = false
-                if !saved, self.generation == generation, self.historyGeneration == historyGeneration {
-                    historyIsDirty = true
-                }
-            }
-        }
-    }
-
     func updateVolumeCapacity() {
+        // Another disk, or the startup disk, can be at the path.
+        guard availability == .connected else { return }
+        if let volumeUUID {
+            // A menu refresh must not stat the path, including a missing
+            // mount now backed by the startup disk.
+            let sample = capacityHistory?.reports[.hour]?.latest
+            let disk = PassiveMounts.lastKnown.first {
+                $0.volumeUUID == volumeUUID && PathRules.contains(rootPath, under: $0.path)
+            }
+            guard let free = sample?.available ?? disk?.space?.available,
+                  let total = sample?.capacity ?? disk?.space?.capacity else { return }
+            publishIfChanged(free, at: \.availableCapacity)
+            publishIfChanged(total, at: \.totalCapacity)
+            return
+        }
         guard let attributes = try? FileManager.default.attributesOfFileSystem(forPath: rootPath) else { return }
         let available = (attributes[FileAttributeKey(rawValue: "NSFileSystemFreeSize")] as? NSNumber)?.int64Value ?? 0
         let total = (attributes[FileAttributeKey(rawValue: "NSFileSystemSize")] as? NSNumber)?.int64Value ?? 0
@@ -1746,9 +2088,16 @@ final class IndexViewModel {
     }
 
     private func poll() {
-        if let id = connectedID {
-            if contentTask == nil { refreshRemote(id: id, requested: false) }
-            return
+        updateSummary()
+        if contentTask == nil, let waiting = pendingVisit, windowVisible, connectedID == nil,
+           let owner = mountedIndex(at: waiting.path) {
+            refreshPage(from: owner, requested: true, visit: waiting)
+        }
+        if let owner = browsingMount {
+            refreshLocationSummary()
+            if windowVisible && contentTask == nil { refreshPage(from: owner, requested: false) }
+        } else if connectedID != nil {
+            if contentTask == nil { refreshPage(from: self, requested: false) }
         }
         guard let controller, !isStopping else { return }
         if windowVisible, !isStarting, !isCalibrating, !isPresentingPreviousIndex,
@@ -1772,7 +2121,8 @@ final class IndexViewModel {
         }
     }
 
-    private func publishCoverageStatus(_ status: MonitoringStatus) {
+    func publishCoverageStatus(_ status: MonitoringStatus) {
+        publishIfChanged(IndexHealth(status), at: \.indexHealth)
         publishIfChanged(status.totalIssueCount, at: \.issueCount)
         publishIfChanged((status.issueCounts[EPERM] ?? 0) + (status.issueCounts[EACCES] ?? 0), at: \.permissionIssueCount)
         publishIfChanged(status.hasIncompleteSubtrees, at: \.hasIncompleteSubtrees)
@@ -1783,7 +2133,7 @@ final class IndexViewModel {
                            controller: IndexController, generation: UInt64) {
         guard self.generation == generation, self.controller === controller else { return }
         pollingGeneration = nil
-        if lastRevision != revision, contentTask == nil { refreshContent(userInitiated: false) }
+        if lastRevision != revision, contentTask == nil, browsingMount == nil { refreshContent(userInitiated: false) }
         guard let status else { return }
         cachedMonitoringStatus = (status, sampledUptime)
         // Retry binding the current path if its vnode was moved or replaced.
@@ -1800,46 +2150,27 @@ final class IndexViewModel {
             updateVolumeCapacity()
         }
         updateChangeMetrics()
-        if historyRevision > observedHistoryRevision {
-            historyIsDirty = true
-            observedHistoryRevision = historyRevision
-        }
-        persistChangeHistory()
-        if !isCalibrating && !isPresentingPreviousIndex {
-            publishIfChanged(Self.monitoringStatusMessage(for: status), at: \.statusMessage)
-        }
+        let now = Date()
+        if startupTask == nil { maintenance?.saveHistoryIfDue(revision: historyRevision, now: now) }
+        maintenance?.observe(status)
+        if !isPresentingPreviousIndex { publishIfChanged(activeStatusMessage(for: status), at: \.statusMessage) }
         publishIfChanged(status.lastCalibrationDate, at: \.lastCalibrationDate)
         publishCoverageStatus(status)
         publishIfChanged(Self.monitoringErrorText(for: status), at: \.errorText)
-        let now = Date()
-        if status.readyForAutomaticCalibration, canCalibrate,
-           contentTask == nil, lastRevision == revision {
-            // Use the root totals already published for this revision. Waiting for
-            // startup history must not turn a recent scan into an immediate rebuild.
-            restoreCalibrationBaseline(from: status, allocated: totals.allocatedSize, now: now)
-            guard calibrationInterval.isFinite else { return }
-            if calibrationJournal.fullDue(at: now, interval: calibrationInterval) {
-                calibrate()
-            } else {
-                scheduleAutomaticLocalCalibration(now: now, controller: controller)
-            }
+        // Use the root totals already published for this revision.
+        if canCalibrate, contentTask == nil || browsingMount != nil, lastRevision == revision {
+            calibrateIfDue(status: status, allocated: totals.allocatedSize, now: now)
         }
     }
 
-    private func scheduleAutomaticLocalCalibration(now: Date, controller: IndexController) {
-        guard calibrationJournal.shouldCheckLocal(at: now, lastCheck: lastAutomaticLocalCalibration) else { return }
-        lastAutomaticLocalCalibration = now
-        let root = rootPath
-        let journal = calibrationJournal
+    private func calibrateIfDue(status: MonitoringStatus, allocated: Int64, now: Date) {
+        guard let maintenance else { return }
         let generation = generation
         Task {
-            let path = await Task.detached(priority: .utility) { () -> String? in
-                journal.nextLocalPath(controller: controller, root: root, now: now)
-            }.value
-            guard self.generation == generation, self.controller === controller, let path else { return }
-            if canCalibrate {
-                calibrate(scope: .directory(path))
-            }
+            let scope = await maintenance.dueCalibration(status: status, allocated: allocated, now: now)
+            guard self.generation == generation else { return }
+            publishCalibrationSchedule()
+            if let scope { calibrate(scope: scope, automatic: true) }
         }
     }
 
@@ -1848,7 +2179,7 @@ final class IndexViewModel {
         let hidden = !windowVisible
         let interval: TimeInterval
         if hidden {
-            interval = 5
+            interval = MaintenancePower.current.conserve ? 30 : 15
         } else {
             interval = query.isEmpty ? 1 : 0.2
         }
@@ -1857,7 +2188,7 @@ final class IndexViewModel {
                 self?.poll()
             }
         }
-        if hidden { timer.tolerance = 0.5 }
+        if hidden { timer.tolerance = 2 }
         RunLoop.main.add(timer, forMode: .common)
         refreshTimer = timer
     }
@@ -1900,1671 +2231,6 @@ extension SearchResult {
     }
 }
 
-fileprivate extension IndexViewModel {
-    static func verifyLargeDirectoryConfirmation() async throws {
-        let root = "/fixture", wide = root + "/wide", limit = largeDirectoryThreshold
-        func item(_ path: String, _ id: Int, _ kind: ItemKind) -> FileMetadata {
-            FileMetadata(path: path, identity: .init(deviceID: 1, fileID: UInt64(id)), physicalDeviceID: 1,
-                         kind: kind, logicalSize: 1, allocatedSize: 1, dataAllocatedSize: 1, linkCount: 1, cloneID: nil,
-                         cloneReferenceCount: 1, flags: 0, extendedFlags: 0, modificationSeconds: 1, modificationNanoseconds: 0)
-        }
-        let files = (0..<limit).map { item(wide + "/row-\($0)", $0 + 3, .file) }
-        let store = IndexStore(rootPath: root, records: [item(root, 1, .directory), item(wide, 2, .directory)] + files)
-        var checked = 0
-        let partial = store.directoryContents(at: wide, isCancelled: {
-            checked += 1
-            return checked >= 3
-        })
-        guard partial == nil, checked == 3 else {
-            throw SelfTest.Failure("Cancelled directory enumeration returned a partial listing")
-        }
-        let model = IndexViewModel(snapshotURL: URL(fileURLWithPath: root + "/test.shidx"))
-        model.rootPath = root
-        model.controller = IndexController(rootPath: root, store: store, savedFSEventsUUID: nil)
-        model.activity = SpaceActivity(root: root)
-        var prompts = [Int]()
-        var accept = false
-        model.confirmLargeDirectory = { path, count in
-            prompts.append(count)
-            return path == wide && accept
-        }
-        guard await model.prepareSwipe(to: wide) == nil, prompts.isEmpty else {
-            throw SelfTest.Failure("Swipe preview opened a large folder before release")
-        }
-        let visit = RapidFileVisit(directory: root, interval: .minute, threshold: .mb500, direction: .all,
-                                   depth: .smart, sort: .init(), topRow: nil, openedRow: wide)
-        model.openRapidFiles(visit)
-        await model.waitForContent()
-        guard prompts == [limit], model.currentDirectoryPath == root, model.rapidFileVisit == nil, !model.canGoBack else {
-            throw SelfTest.Failure("Cancelled large directory changed browsing state")
-        }
-        accept = true
-        model.openDirectory(wide)
-        await model.waitForContent()
-        guard model.results.count == limit, prompts == [limit, limit] else {
-            throw SelfTest.Failure("Approved large directory did not open exactly once")
-        }
-        model.goBack()
-        await model.waitForContent()
-        accept = false
-        model.goForward()
-        await model.waitForContent()
-        guard prompts == [limit, limit, limit], model.currentDirectoryPath == root, model.nextDirectoryPath == wide else {
-            throw SelfTest.Failure("Cancelled history navigation lost its target or counted descendants")
-        }
-        let missing = root + "/deleted"
-        model.directoryHistory.forward.append(missing)
-        model.goForward()
-        await model.waitForContent()
-        guard prompts.count == 4, model.currentDirectoryPath == root, model.nextDirectoryPath == wide else {
-            throw SelfTest.Failure("Skipping a deleted folder bypassed or consumed the next confirmation")
-        }
-        accept = true
-        model.goForward()
-        await model.waitForContent()
-        model.directoryHistory.back.append(contentsOf: [missing, wide + "/row-0"])
-        model.goBack()
-        await model.waitForContent()
-        guard model.currentDirectoryPath == root, model.nextDirectoryPath == wide, !model.canGoBack else {
-            throw SelfTest.Failure("Back did not skip missing and replaced folders")
-        }
-        model.directoryHistory.back.append(missing)
-        model.goBack()
-        await model.waitForContent()
-        guard !model.canGoBack, model.nextDirectoryPath == wide,
-              model.viewPreferences.directoryHistory == model.directoryHistory else {
-            throw SelfTest.Failure("Exhausted history retained a deleted destination")
-        }
-        print("HISTORY_SKIP PASS (missing, replaced, exhausted, cancel and forward)")
-        print("LARGE_DIRECTORY PASS (direct count, boundary, swipe, cancel, accept, forward history)")
-    }
-
-    static func verifyRestrictedCounts() throws {
-        let model = IndexViewModel(snapshotURL: FileManager.default.temporaryDirectory.appendingPathComponent("counts.shidx"))
-        var status = MonitoringStatus()
-        status.issueCounts = [EACCES: 7, EPERM: 4, EIO: 1]
-        status.totalIssueCount = 12
-        model.publishCoverageStatus(status)
-        guard model.scanErrorCount == 1, model.restrictedCounts(in: .simplifiedChinese) == "受限 11 · 已补充 0" else {
-            throw SelfTest.Failure("Restricted count included non-permission errors")
-        }
-        model.restrictedSizes = [
-            RestrictedRoot(path: "/fixture/empty", inode: 1, device: 1): TreeSize(bytes: 0, files: 0),
-            RestrictedRoot(path: "/fixture/partial", inode: 2, device: 1): TreeSize(bytes: 4096, files: 1, partialGeneration: 1)
-        ]
-        guard model.issueCount == 12,
-              model.restrictedCounts(in: .simplifiedChinese) == "受限 11 · 已补充 2",
-              model.restrictedCounts(in: .english) == "Restricted 11 · Measured 2",
-              model.restrictedSummary(in: .simplifiedChinese).contains("部分计入 1") else {
-            throw SelfTest.Failure("Restricted totals must include zero-byte and partial measurements")
-        }
-        model.restrictedSizes.removeAll()
-        guard model.restrictedCounts(in: .english) == "Restricted 11 · Measured 0" else {
-            throw SelfTest.Failure("Cleared measurements still appear in the footer")
-        }
-        status.issueCounts[EIO] = nil
-        status.totalIssueCount = 11
-        model.publishCoverageStatus(status)
-        guard model.scanErrorCount == 0 else { throw SelfTest.Failure("Permissions counted as scan errors") }
-        model.reportConfigurationError("fixture")
-        guard model.scanErrorCount == 1 else { throw SelfTest.Failure("A global error must be discoverable") }
-        print("RESTRICTED_COUNTS PASS (uncovered, denied, zero-byte, partial and cleared measurements)")
-    }
-
-    func checkHistoryResponsiveness() async throws {
-        guard let historyURL else { throw SelfTest.Failure("Missing history URL") }
-        var enqueued = false
-        try await checkIndexContention("history checkpoint and clear") {
-            historyIsDirty = true
-            lastHistorySave = .distantPast
-            persistChangeHistory()
-            enqueued = !historyIsDirty
-            clearChangeHistory()
-        }
-        let historyQueue = historyQueue
-        await Task.detached { historyQueue.sync {} }.value
-        guard enqueued, !FileManager.default.fileExists(atPath: historyURL.path) else {
-            throw SelfTest.Failure("Queued checkpoint did not precede clearing history")
-        }
-        let folder = results.first(where: { $0.metadata.kind == .directory })?.id
-        var responsive = false
-        try await checkIndexContention("directory navigation and stop") {
-            if let folder {
-                openDirectory(folder)
-                let moved = currentDirectoryPath == folder && canGoBack
-                goBack()
-                responsive = moved && currentDirectoryPath == rootPath && canGoForward
-            }
-            stopMonitoring()
-        }
-        guard responsive, isStopping, statusText == "正在停止并保存",
-              !canStartMonitoring, !canStopMonitoring else {
-            throw SelfTest.Failure("Index contention delayed directory navigation or the stopping status")
-        }
-        print("DIRECTORY_NAVIGATION PASS (immediate path, cached rows, rapid changes, endpoints and busy index)")
-    }
-
-    private func checkIndexContention(_ operation: String, perform: () -> Void) async throws {
-        guard let controller else { throw SelfTest.Failure("Missing index during \(operation)") }
-        let release = DispatchSemaphore(value: 0)
-        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global(qos: .utility).async {
-                controller.withStore { _ in
-                    ready.resume()
-                    _ = release.wait(timeout: .now() + 2)
-                }
-            }
-        }
-        let started = ContinuousClock.now
-        perform()
-        let elapsed = started.duration(to: .now)
-        release.signal()
-        guard elapsed < .milliseconds(750) else {
-            throw SelfTest.Failure("\(operation) blocked the main actor for \(elapsed)")
-        }
-    }
-}
-
-@MainActor
-enum SelfTest {
-    struct Failure: Error, CustomStringConvertible {
-        let description: String
-        init(_ description: String) { self.description = description }
-    }
-
-    private static func verifyDetailTables() throws {
-        let now = Date()
-        var probes: [AllocationProbeRow] = []
-        for i in 0...100 {
-            let last: Date? = i == 0 ? nil : now.addingTimeInterval(Double(i))
-            let next = now.addingTimeInterval(-Double(i))
-            let row = AllocationProbeRow(path: "/fixture/item-\(i)", logical: UInt64(100 - i),
-                                         allocated: UInt64(i), lastAttempt: last, nextAttempt: next,
-                                         unreadable: i == 100)
-            probes.append(row)
-        }
-        func ordered(_ field: AllocationProbeList.Column, ascending: Bool) -> [AllocationProbeRow] {
-            AllocationProbeList.ordered(probes, by: .init(field: field, ascending: ascending))
-        }
-        guard ordered(.name, ascending: true) == probes,
-              ordered(.logical, ascending: false) == probes,
-              ordered(.allocated, ascending: false).prefix(80).last == probes[21],
-              ordered(.last, ascending: false).last == probes[0],
-              ordered(.last, ascending: true).first == probes[1],
-              ordered(.next, ascending: true).first == probes[100],
-              ordered(.status, ascending: false).first == probes[100] else {
-            throw Failure("Probe sorting lost numeric, chronological or missing-value order")
-        }
-        let changes: [String: Int64] = ["/item-2": -90, "/item-10": 10, "/item-3": -5]
-        var sort = FileListSort<ActivityBrowser.Column>(field: .magnitude, ascending: false)
-        func values() -> [Int64] { ActivityBrowser.ordered(changes, by: sort).map(\.value) }
-        guard values() == [-90, 10, -5] else { throw Failure("Default activity order changed") }
-        sort.select(.change, ascendingFirst: false)
-        guard values() == [10, -5, -90] else { throw Failure("Signed growth order") }
-        sort.select(.change, ascendingFirst: false)
-        guard values() == [-90, -5, 10] else { throw Failure("Signed shrinkage order") }
-        sort.select(.name, ascendingFirst: true)
-        guard values() == [-90, -5, 10] else { throw Failure("Activity name order") }
-        print("DETAIL_SORT PASS (probe columns, pagination boundary, missing dates, signed changes and names)")
-    }
-
-    private static func verifyRapidMinimum() throws {
-        guard RapidChangeThreshold.presets == [100, 250, 500, 1_000, 2_000],
-              let threshold = RapidChangeThreshold(rawValue: 100),
-              threshold.includes(100_000_000, direction: .growth),
-              threshold.includes(-100_000_000, direction: .shrinkage),
-              !threshold.includes(-100_000_000, direction: .growth),
-              !threshold.includes(99_999_999, direction: .all),
-              RapidChangeThreshold(rawValue: 0)?.includes(1, direction: .all) == true,
-              RapidChangeThreshold(rawValue: 0)?.includes(0, direction: .all) == false,
-              RapidChangeThreshold(rawValue: Int.max) == nil,
-              MinimumMegabytes.parse(" 137 ") == 137,
-              ["", "-1", "1.5", "1000000001", "1GB"].allSatisfy({ MinimumMegabytes.parse($0) == nil })
-        else { throw Failure("Rapid change size threshold or custom input validation failed") }
-        print("RAPID_MINIMUM PASS (presets, inclusive growth and shrinkage, custom input and limits)")
-    }
-
-    private static func verifyDirectoryOrdering(directory: FileMetadata) throws {
-        func row(_ i: Int, size: Int64) -> SearchResult {
-            let name = "item-\(i)"
-            let record = directory.replacing(path: PathRules.join(directory.path, name), name: name)
-            return SearchResult(metadata: record, totals: DirectoryTotals(logicalSize: size, allocatedSize: size,
-                                                                          fileCount: size, directoryCount: 0))
-        }
-        let source = (0..<300).map { row($0, size: Int64($0)) }
-        let a = SearchResult(metadata: directory.replacing(path: "/a/z", name: "z"), totals: source[1].totals)
-        let b = SearchResult(metadata: directory.replacing(path: "/b/a", name: "a"), totals: source[2].totals)
-        let rapid = RapidChangePage(rows: [b, a], changes: [a.id: -200, b.id: 100])
-        guard b.rapidGrowthNeedsReview(3), !b.rapidGrowthNeedsReview(2),
-              !a.rapidGrowthNeedsReview(-200), !SearchResult(metadata: a.metadata, totals: nil).rapidGrowthNeedsReview(1)
-        else { throw Failure("Rapid growth review must require a known size below a positive change") }
-        guard rapid.growth == 100, rapid.shrinkage == -200, rapid.listed == -100,
-              rapid.ordered(by: .init()).rows == [a, b],
-              rapid.ordered(by: .init(field: .name, ascending: true)).rows == [a, b],
-              rapid.ordered(by: .init(field: .allocated, ascending: false)).rows == [b, a] else {
-            throw Failure("Rapid change order lost magnitude, relative path or allocated size")
-        }
-        let model = IndexViewModel(snapshotURL: FileManager.default.temporaryDirectory.appendingPathComponent("rapid-order.shidx"))
-        let origin = model.currentDirectoryPath
-        let original = model.viewPreferences
-        let presentation = DirectoryPresentation(rows: [b, source[0], a], totals: nil, uncoveredPaths: [],
-                                                 changes: rapid.changes, interval: model.changeInterval,
-                                                 revision: nil, order: nil)
-        model.openRapidFiles(.init(directory: origin, interval: model.changeInterval, threshold: .mb500,
-                                   direction: .all, depth: .smart, sort: .init(), topRow: nil, openedRow: origin, mode: .analysis))
-        guard model.tableRows(for: presentation) == [a, b, source[0]] else {
-            throw Failure("Temporary file list must rank large decreases before smaller increases")
-        }
-        model.sort(by: .change)
-        guard model.tableRows(for: presentation) == [source[0], b, a] else {
-            throw Failure("Temporary file list did not reverse magnitude order")
-        }
-        var restoredMode: DirectoryTableMode?
-        model.returnToRapidChanges { restoredMode = $0.mode }
-        guard restoredMode == .analysis, model.viewPreferences == original, model.rapidFileVisit == nil else {
-            throw Failure("Temporary file list changed the saved directory preferences")
-        }
-        print("RAPID_FILE_RETURN PASS (magnitude, reverse, unchanged preferences)")
-        let mapRows = SpaceMapSummary(rows: source, minimumAllocated: 0).ordered
-        guard SpaceMapDetailsView.ordered(mapRows, by: .init(field: .allocated, ascending: false)) == mapRows,
-              SpaceMapDetailsView.ordered(mapRows, by: .init(field: .allocated)) == source,
-              SpaceMapDetailsView.ordered(mapRows, by: .init(field: .name)) == source else {
-            throw Failure("Space map detail order lost sizes or natural names")
-        }
-        for field in [DirectorySort.name, .allocated, .logical, .files] {
-            for ascending in [false, true] {
-                let comparators = [field.comparator(ascending: ascending), KeyPathComparator<SearchResult>(\.metadata.path)]
-                let order = DirectoryRowOrder(comparators: comparators)
-                var previous = source
-                let token = order.sort(&previous, previous: [], priorOrder: nil)
-                guard token == order else { throw Failure("Expected a strict directory order") }
-                var edited = Array(source.dropFirst(4).reversed())
-                edited[0] = row(299, size: 4)
-                edited.append(row(301, size: 5))
-                let expected = edited.sorted(using: comparators)
-                let replacements = [row(299, size: 4), row(301, size: 5)]
-                let paths = Set(source.prefix(4).map(\.id) + replacements.map(\.id))
-                guard order.applying(paths: paths, replacements: replacements, to: previous) == expected else {
-                    throw Failure("Incremental directory rows differ for \(field)")
-                }
-                _ = order.sort(&edited, previous: previous, priorOrder: token)
-                guard edited == expected else { throw Failure("Sparse directory sort differs for \(field)") }
-            }
-        }
-        // Introduce equal keys, then reverse the source order. The next
-        // refresh must recover the stable input order within the tied group.
-        let order = DirectoryRowOrder(comparators: [DirectorySort.allocated.comparator(ascending: true)])
-        var previous = source
-        let token = order.sort(&previous, previous: [], priorOrder: nil)
-        let equalKey = row(301, size: 3)
-        guard order.applying(paths: [equalKey.id], replacements: [equalKey], to: previous) == nil else {
-            throw Failure("An incremental tie needs a full directory read")
-        }
-        var tied = source + [equalKey]
-        let expected = tied.sorted(using: order.comparators)
-        let tiedToken = order.sort(&tied, previous: previous, priorOrder: token)
-        guard tiedToken == nil, tied == expected else { throw Failure("Directory sort tie insertion failed") }
-        var reversed = Array(tied.reversed())
-        let reversedExpected = reversed.sorted(using: order.comparators)
-        _ = order.sort(&reversed, previous: tied, priorOrder: tiedToken)
-        guard reversed == reversedExpected else { throw Failure("Directory sort lost stable ties") }
-    }
-
-    private static func verifyDirectoryBatch() throws {
-        let rows = [ItemKind.directory, .file, .symlink, .other].enumerated().map { index, kind in
-            let item = FileMetadata(path: "/fixture/目录-\(index)", identity: .init(deviceID: -7, fileID: .max),
-                                    physicalDeviceID: .max, kind: kind, logicalSize: 32, allocatedSize: 16,
-                                    dataAllocatedSize: 12, linkCount: .max, cloneID: index == 1 ? 0 : nil,
-                                    cloneReferenceCount: 3, flags: .max, extendedFlags: 42,
-                                    modificationSeconds: -42, modificationNanoseconds: 33)
-            return SearchResult(metadata: item, totals: index == 0 ?
-                DirectoryTotals(logicalSize: 10, allocatedSize: 20, fileCount: 3, directoryCount: 4,
-                                uniqueAllocatedSize: 5, freeableSize: 6) : nil)
-        }
-        let encoded = try JSONEncoder().encode(DailyDirectoryBatch(rows))
-        let batch = try JSONDecoder().decode(DailyDirectoryBatch.self, from: encoded)
-        guard try batch.unpack() == rows else { throw Failure("Directory batch changed metadata or totals") }
-        var damaged = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
-        for bytes in [batch.fields.dropLast(), batch.fields + Data([0])] {
-            damaged["fields"] = bytes.base64EncodedString()
-            let invalid = try JSONDecoder().decode(DailyDirectoryBatch.self, from: JSONSerialization.data(withJSONObject: damaged))
-            guard (try? invalid.unpack()) == nil else { throw Failure("Malformed directory batch accepted") }
-        }
-        print("DIRECTORY_BATCH PASS (metadata, totals, truncated and trailing data)")
-    }
-
-    private static func verifyDirectorySwipeBoundaries() throws {
-        let root = "/fixture"
-        let parent = root + "/parent"
-        let leaf = parent + "/leaf"
-        let model = IndexViewModel(snapshotURL: URL(fileURLWithPath: root + "/index.shidx"))
-        model.rootPath = root
-        model.openDirectory(parent)
-        model.openDirectory(leaf)
-        model.openDirectory(root)
-        model.goBack()
-        guard model.currentDirectoryPath == leaf, model.nextDirectoryPath == root else {
-            throw Failure("Could not reproduce a visit to the root after the deepest directory")
-        }
-        guard model.directorySwipeDestination(.forward) == nil,
-              model.directorySwipeDestination(.back) == parent else {
-            throw Failure("Swiping beyond the deepest directory offered a jump to the root")
-        }
-        for (direction, expected) in [(DirectorySwipeGesture.Direction.back, parent), (.back, root),
-                                      (.forward, parent), (.forward, leaf)] {
-            guard model.directorySwipeDestination(direction) == expected else {
-                throw Failure("Directory swipe did not target the adjacent breadcrumb")
-            }
-            model.openDirectory(expected)
-            if expected == root {
-                guard model.previousDirectoryPath != nil, model.directorySwipeDestination(.back) == nil else {
-                    throw Failure("Swiping beyond the root offered a previously visited directory")
-                }
-            }
-        }
-        guard model.directorySwipeDestination(.forward) == nil, !model.hasDirectoryContents else {
-            throw Failure("Directory swipes ignored the final level or required loaded contents")
-        }
-        let jump = IndexViewModel(snapshotURL: URL(fileURLWithPath: root + "/jump.shidx"))
-        jump.rootPath = root
-        jump.openDirectory(leaf)
-        guard jump.directorySwipeDestination(.back, usingHistory: true) == root,
-              jump.directorySwipeDestination(.back) == parent else {
-            throw Failure("Rapid and breadcrumb navigation did not distinguish a deep jump")
-        }
-        jump.followHistory(.back)
-        guard jump.currentDirectoryPath == root, jump.directorySwipeDestination(.forward, usingHistory: true) == leaf,
-              jump.directorySwipeDestination(.forward) == parent else {
-            throw Failure("A rapid history swipe lost its forward destination")
-        }
-        jump.goForward()
-        jump.goBack()
-        jump.openDirectory(parent)
-        guard jump.currentDirectoryPath == parent, !jump.canGoForward else {
-            throw Failure("A new click retained the old forward branch")
-        }
-        print("RAPID_SWIPE_HISTORY PASS (deep jump, forward, branch, independent breadcrumbs)")
-        print("DIRECTORY_SWIPE_BOUNDARIES PASS (root, deepest level and repeated visits)")
-    }
-
-    private static func verifyDaemonRegistration() throws {
-        for old in [SMAppService.Status.notRegistered, .notFound, .enabled, .requiresApproval] {
-            var status = old
-            var calls = 0
-            for _ in 0..<2 {
-                try DailyConnection.ensureDaemon(status: { status }) {
-                    calls += 1
-                    status = .enabled
-                }
-            }
-            guard calls == (old == .notRegistered || old == .notFound ? 1 : 0) else {
-                throw Failure("Unexpected daemon registration count")
-            }
-        }
-        var waiting = false
-        try DailyConnection.ensureDaemon(status: { waiting ? .requiresApproval : .notRegistered }) {
-            waiting = true
-            throw ServiceFailure.disconnected
-        }
-        guard waiting else { throw Failure("Expected pending administrator approval") }
-        do {
-            try DailyConnection.ensureDaemon(status: { .notRegistered }) { throw ServiceFailure.disconnected }
-            throw Failure("Registration failure was ignored")
-        } catch ServiceFailure.disconnected {}
-        print("DAEMON_REGISTRATION PASS (upgrade, already active, pending, error)")
-    }
-
-    static func run() async throws {
-        try verifyDaemonRegistration()
-        try await verifyMonitorHandoff()
-        try await verifyMonitoringLocations()
-        try verifyByteLabels()
-        try verifyDirectoryBatch()
-        try verifyDirectorySwipeBoundaries()
-        try VolumeHistory.verifyPersistence()
-        try CapacityReconciliation.verify()
-        try AllocationProbes.verifyRoundBudget()
-        try SpaceMapSummary.verifyMinimumSize()
-        try await IndexViewModel.verifyLargeDirectoryConfirmation()
-        try IndexViewModel.verifyRestrictedCounts()
-        try RestrictedGuidance.verifyRouting()
-        try FileColumnWidths.verify()
-        try verifyDetailTables()
-        try verifyRapidMinimum()
-        try await verifyDirectoryQueries()
-        try verifyTrendInspection()
-        var swipe = DirectorySwipeGesture()
-        swipe.add(horizontal: 2, vertical: 5, naturalScrolling: true)
-        swipe.add(horizontal: 13, vertical: 3, naturalScrolling: true)
-        guard swipe.displacement == 15, swipe.direction == nil else {
-            throw Failure("A short swipe should move the panel without navigating")
-        }
-        swipe.add(horizontal: 14, vertical: 2, naturalScrolling: true)
-        guard swipe.displacement == 29, swipe.direction == .back else {
-            throw Failure("A horizontal swipe with a diagonal start was missed")
-        }
-        swipe.add(horizontal: -21, vertical: 0, naturalScrolling: true)
-        guard swipe.displacement == 0, swipe.direction == nil else { throw Failure("Reversing a swipe did not cancel navigation") }
-        var forward = DirectorySwipeGesture()
-        forward.add(horizontal: 32, vertical: 4, naturalScrolling: false)
-        guard forward.direction == .forward else { throw Failure("Swipe direction depended on natural scrolling") }
-        var vertical = DirectorySwipeGesture()
-        vertical.add(horizontal: 28, vertical: 35, naturalScrolling: true)
-        vertical.add(horizontal: 90, vertical: -12, naturalScrolling: true)
-        guard vertical.displacement == 0, vertical.direction == nil else {
-            throw Failure("Vertical scrolling moved the directory panel")
-        }
-        var diagonal = DirectorySwipeGesture()
-        diagonal.add(horizontal: 35, vertical: 1, naturalScrolling: true)
-        diagonal.add(horizontal: 3, vertical: 50, naturalScrolling: true)
-        guard diagonal.displacement == 38, diagonal.direction == .back else {
-            throw Failure("A vertical drift cancelled a horizontal swipe")
-        }
-        let frames: [DashboardPane: CGRect] = [
-            .map: CGRect(x: 0, y: 0, width: 300, height: 420),
-            .changes: CGRect(x: 308, y: 0, width: 240, height: 230),
-            .directory: CGRect(x: 308, y: 238, width: 240, height: 182)
-        ]
-        for (pane, frame) in frames {
-            guard DashboardSwipeInput.pane(at: CGPoint(x: frame.midX, y: frame.midY), frames: frames) == pane else {
-                throw Failure("Swipe did not route to its starting panel")
-            }
-        }
-        let divider = CGPoint(x: 304, y: 110)
-        let overlap: [DashboardPane: CGRect] = [.map: frames[.map]!, .changes: frames[.map]!]
-        guard DashboardSwipeInput.pane(at: divider, frames: frames) == nil,
-              DashboardSwipeInput.pane(at: CGPoint(x: 150, y: 100), frames: overlap) == nil else {
-            throw Failure("A gesture in a divider or an ambiguous panel range was accepted")
-        }
-        let router = DashboardSwipeInput.Region()
-        var routed: [DashboardSwipeEvent] = []
-        router.report = { routed.append($0) }
-        router.route(phase: .began, startingIn: .changes, horizontal: 2, vertical: 0, naturalScrolling: true)
-        router.route(phase: .changed, startingIn: .map, horizontal: 40, vertical: 0, naturalScrolling: true)
-        router.route(phase: .ended, startingIn: .directory, horizontal: 0, vertical: 0, naturalScrolling: true)
-        guard routed.isEmpty else { throw Failure("Chart swipes entered directory navigation") }
-        let verticalStart = router.route(phase: .began, startingIn: .directory, horizontal: 0, vertical: 12, naturalScrolling: true)
-        let verticalDrift = router.route(phase: .changed, startingIn: .directory, horizontal: 36, vertical: 1, naturalScrolling: true)
-        router.route(phase: .ended, startingIn: nil, horizontal: 0, vertical: 0, naturalScrolling: true)
-        guard !verticalStart, !verticalDrift, routed.isEmpty else {
-            throw Failure("Vertical scrolling activated a page preview")
-        }
-        router.route(phase: .began, startingIn: .map, horizontal: 2, vertical: 0, naturalScrolling: true)
-        let claimed = router.route(phase: .changed, startingIn: .changes, horizontal: 40, vertical: 0, naturalScrolling: true)
-        let finished = router.route(phase: .ended, startingIn: .directory, horizontal: 0, vertical: 0, naturalScrolling: true)
-        guard claimed, finished, routed.count == 3, case .began? = routed.first?.update,
-              routed.allSatisfy({ $0.pane == .map }),
-              routed.contains(where: { if case .moved(42) = $0.update { true } else { false } }),
-              case .ended(.back)? = routed.last?.update else {
-            throw Failure("A swipe stopped belonging to the panel where it began")
-        }
-        var horizontalChartScroll = TrendScrollIntent()
-        var verticalChartScroll = TrendScrollIntent()
-        guard horizontalChartScroll.advance(horizontal: 2, vertical: 3) == nil,
-              horizontalChartScroll.advance(horizontal: 15, vertical: 1) == 17,
-              horizontalChartScroll.advance(horizontal: -8, vertical: 20) == -8,
-              verticalChartScroll.advance(horizontal: 1, vertical: 7) == nil,
-              verticalChartScroll.advance(horizontal: 20, vertical: 0) == nil else {
-            throw Failure("Chart scrolling did not lock horizontal and vertical gestures separately")
-        }
-        let liveEnd = Date(timeIntervalSince1970: 360_000)
-        let liveRange = (liveEnd - 60)...liveEnd
-        let earliest = liveEnd - 3600
-        var viewport = TrendViewport()
-        viewport.pan(0.5, live: liveRange, earliest: earliest)
-        guard viewport.historical == (liveEnd - 90)...(liveEnd - 30) else { throw Failure("The chart did not pan into history") }
-        viewport.zoom(by: 2, anchor: 0.25, live: liveRange, earliest: earliest)
-        let zoomed = (liveEnd - 82.5)...(liveEnd - 52.5)
-        guard viewport.window(live: (liveEnd - 55)...(liveEnd + 5), earliest: earliest) == zoomed else {
-            throw Failure("The chart zoom moved its anchor or resumed following new live samples")
-        }
-        viewport.pan(1000, live: liveRange, earliest: earliest)
-        guard viewport.historical == earliest...(earliest + 30) else { throw Failure("The chart panned past retained history") }
-        viewport.reset()
-        guard viewport.window(live: liveRange, earliest: earliest) == nil else { throw Failure("The chart did not resume live tracking") }
-        print("TREND_NAVIGATION PASS (pan, anchored zoom, history bounds, live reset and scroll axes)")
-        let probeCases: [([Int32], DiskAccessStatus)] = [
-            ([0, ENOENT], .granted), ([ENOENT, ENOENT], .inconclusive),
-            ([0, EIO], .inconclusive), ([EIO, 0], .inconclusive),
-            ([0, EPERM], .denied), ([EACCES], .denied)
-        ]
-        for (codes, expected) in probeCases {
-            var iterator = codes.makeIterator()
-            let actual = DiskAccessSettings.probe(paths: codes.map { _ in "/fixture" }) { _ in iterator.next()! }
-            guard actual == expected else { throw Failure("Unexpected protected-file probe result") }
-        }
-        guard DiskAccessSettings.openProtectedFile("/") != 0 else { throw Failure("A directory cannot verify protected-file access") }
-
-        var sparseTracker = ChangeTracker(minimumSampleInterval: 60, maximumSamples: 10_080, maximumAge: 604_800, sparseDirectories: true)
-        let start = Date()
-        sparseTracker.record(ChangeSample(date: start, allocatedSize: 300, directories: ["a": 100, "b": 200]))
-        sparseTracker.record(ChangeSample(date: start.addingTimeInterval(61), allocatedSize: 150, directories: ["a": 150]))
-        guard sparseTracker.storedSamples.last?.directories == ["a": 150, "b": -1],
-              sparseTracker.netChange(for: .session, now: start.addingTimeInterval(61)) == -150,
-              sparseTracker.directoryChanges(for: .session, now: start.addingTimeInterval(61)) == ["a": 50] else {
-            throw Failure("SpaceHelperApp sparse history self-test failed")
-        }
-        var prunedTracker = ChangeTracker(minimumSampleInterval: 0, maximumSamples: 2, sparseDirectories: true)
-        prunedTracker.record(ChangeSample(date: start, allocatedSize: 300, directories: ["a": 100, "b": 200]))
-        prunedTracker.record(ChangeSample(date: start.addingTimeInterval(1), allocatedSize: 350, directories: ["a": 150, "b": 200]))
-        prunedTracker.record(ChangeSample(date: start.addingTimeInterval(2), allocatedSize: 350, directories: ["a": 150, "b": 200]))
-        guard prunedTracker.storedSamples.first?.directories == ["a": 150, "b": 200],
-              prunedTracker.directoryChanges(for: .session, now: start.addingTimeInterval(2)) == ["a": 50, "b": 0] else {
-            throw Failure("SpaceHelperApp sparse history pruning self-test failed: samples=\(prunedTracker.storedSamples) changes=\(prunedTracker.directoryChanges(for: .session, now: start.addingTimeInterval(2)))")
-        }
-        var steady = ChangeTracker()
-        for second in 0...120 {
-            steady.record(ChangeSample(date: start.addingTimeInterval(Double(second)), allocatedSize: Int64(second * 4096), directories: [:]))
-        }
-        guard steady.netChange(for: .minute, now: start.addingTimeInterval(120)) == 245_760,
-              steady.ratePerSecond(now: start.addingTimeInterval(120)) == 4096,
-              steady.ratePerSecond(now: start.addingTimeInterval(180)) == 0 else {
-            throw Failure("SpaceHelperApp rolling minute self-test failed")
-        }
-        let highlights = ChangeView.highlights(["e": -1, "c": -2, "d": -2, "z": 6, "a": 5, "b": 5, "zero": 0])
-        guard highlights.map(\.path) == ["z", "a", "d", "c"] else { throw Failure("Changed extrema ordering") }
-        var partial = CalibrationJournal()
-        for day in [0, 3, 6] {
-            let date = start.addingTimeInterval(Double(day * 86_400))
-            guard partial.fullDue(at: date, interval: 259200) else { throw Failure("Partial calibration never retries") }
-            partial.recordPartial(date: date, baseDays: 3)
-            guard partial.lastFullCalibrationDate == nil, !partial.fullDue(at: date + 300, interval: 259200) else {
-                throw Failure("Partial calibration advanced the full watermark or retried too soon")
-            }
-        }
-        var journal = CalibrationJournal()
-        journal.recordFull(previousAllocated: 100, currentAllocated: 100, baseDays: 3, date: start)
-        guard journal.nextFullCalibrationDate == start.addingTimeInterval(3 * 86_400) else {
-            throw Failure("SpaceHelperApp initial calibration schedule self-test failed")
-        }
-        journal.recordFull(previousAllocated: 100, currentAllocated: 100, baseDays: 3, date: start)
-        guard journal.nextFullCalibrationDate == start.addingTimeInterval(6 * 86_400) else {
-            throw Failure("SpaceHelperApp calibration extension self-test failed")
-        }
-        journal.recordFull(previousAllocated: 100, currentAllocated: 200_000_000, baseDays: 6, date: start)
-        guard journal.nextFullCalibrationDate == start.addingTimeInterval(3 * 86_400) else {
-            throw Failure("SpaceHelperApp calibration shortening self-test failed")
-        }
-        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("space-helper-app-selftest-\(UUID().uuidString)")
-        let root = workspace.appendingPathComponent("fixture")
-        let snapshotURL = workspace.appendingPathComponent("index.shidx")
-        defer { try? FileManager.default.removeItem(at: workspace) }
-        try FileManager.default.createDirectory(at: root.appendingPathComponent("folder"), withIntermediateDirectories: true)
-        try Data("alpha".utf8).write(to: root.appendingPathComponent("alpha.txt"))
-        try Data("beta".utf8).write(to: root.appendingPathComponent("folder/beta.bin"))
-        let model = IndexViewModel(snapshotURL: snapshotURL, calibrationInterval: .infinity)
-        defer { model.prepareForTermination() }
-        model.rootPath = root.path
-        model.startMonitoring()
-        guard model.isStarting, !model.canStartMonitoring, !model.canStopMonitoring,
-              model.statusText == "正在初始化索引" else {
-            throw Failure("Start did not immediately lock the monitoring button and publish its status")
-        }
-        model.startMonitoring()
-        model.query = "alpha"
-        model.refresh()
-        await model.waitForContent()
-        guard model.recordsCount == 4,
-              model.results.count == 1,
-              model.results.first?.metadata.name == "alpha.txt",
-              model.isMonitoring, model.canStopMonitoring, !model.isStarting,
-              model.lastQueryDurationMilliseconds > 0,
-              model.lastQueryEndToEndMilliseconds >= model.lastQueryDurationMilliseconds,
-              model.lastCalibrationDate != nil,
-              model.errorMessage == nil else {
-            throw Failure("SpaceHelperApp search self-test failed")
-        }
-        let searchResultCount = model.results.count
-
-        model.query = ""
-        model.refresh()
-        guard await wait(until: { !model.isLoading && model.results.count == 2 }),
-              let folder = model.results.first(where: { $0.metadata.name == "folder" }) else {
-            throw Failure("SpaceHelperApp directory listing self-test failed")
-        }
-        try verifyDirectoryOrdering(directory: folder.metadata)
-        let fullPage = try await model.queries.readForClient(.init(op: .page), directory: folder.id, response: DailyResponse())
-        let rowsOnly = try await model.queries.readForClient(.init(op: .page, omitPageHistory: true), directory: folder.id,
-                                                     response: DailyResponse())
-        let deferredReport = try await model.queries.readForClient(.init(op: .activity), directory: folder.id,
-                                                           response: DailyResponse())
-        guard rowsOnly.rows?.map(\.id) == [folder.id + "/beta.bin"],
-              rowsOnly.rows == fullPage.rows, rowsOnly.directoryTotals == fullPage.directoryTotals,
-              rowsOnly.history == nil, let history = fullPage.history, let deferredHistory = deferredReport.history,
-              history.net == deferredHistory.net, history.children == deferredHistory.children else {
-            throw Failure("Daily directory rows and deferred history disagree with the combined page")
-        }
-        guard let upcoming = await model.prepareSwipe(to: folder.id),
-              upcoming.content.rows.map(\.metadata.name) == ["beta.bin"],
-              model.currentDirectoryPath == root.path, model.results.contains(folder),
-              model.directoryPresentation(for: folder.id) == nil else {
-            throw Failure("Preparing an uncached swipe changed the current directory")
-        }
-        model.open(folder)
-        guard model.currentDirectoryPath == folder.id, model.canGoBack, model.results.isEmpty,
-              !model.hasDirectoryContents else {
-            throw Failure("An uncached directory did not navigate immediately with its own loading state")
-        }
-        model.goBack()
-        guard model.currentDirectoryPath == root.path, model.canGoForward,
-              model.hasDirectoryContents, model.results.contains(folder) else {
-            throw Failure("Back navigation waited for a read or hid an available snapshot")
-        }
-        model.goBack()
-        guard model.currentDirectoryPath == root.path else { throw Failure("Back wrapped at the first page") }
-        model.goForward()
-        model.goForward()
-        guard model.currentDirectoryPath == folder.id, !model.canGoForward else {
-            throw Failure("Forward navigation waited for data or wrapped at the last page")
-        }
-        guard await wait(until: { !model.isLoading && model.currentDirectoryPath == folder.metadata.path }),
-              model.results.map(\.metadata.name) == ["beta.bin"] else {
-            throw Failure("SpaceHelperApp directory navigation self-test failed")
-        }
-        let browseResultCount = model.results.count
-        guard model.canGoBack, !model.canGoForward else { throw Failure("Missing initial back history") }
-        model.goBack()
-        guard await wait(until: { model.canGoForward }), model.currentDirectoryPath == root.path, !model.canGoBack else {
-            throw Failure("Back navigation did not restore the root")
-        }
-        model.goForward()
-        guard model.canGoBack, model.currentDirectoryPath == folder.id, !model.canGoForward,
-              model.results.map(\.metadata.name) == ["beta.bin"] else {
-            throw Failure("Forward navigation did not restore the folder")
-        }
-        model.goBack()
-        guard await wait(until: { model.canGoForward }) else { throw Failure("Missing forward history") }
-        model.openDirectory(folder.id)
-        guard await wait(until: { model.canGoBack }), !model.canGoForward else {
-            throw Failure("Opening a directory did not discard the forward branch")
-        }
-        model.goToParent()
-        guard await wait(until: { !model.isLoading && model.currentDirectoryPath == root.path && model.results.count == 2 }) else {
-            throw Failure("SpaceHelperApp parent navigation self-test failed")
-        }
-        guard model.mapSummary(minimumAllocated: .max).visible.isEmpty,
-              model.mapSummary(minimumAllocated: 0).visible.count == 2 else {
-            throw Failure("Changing the map minimum reused the previous filter")
-        }
-        let mapUpdates = ChangeCount { _ = model.mapSummary(minimumAllocated: 0) }
-        try Data("gamma".utf8).write(to: root.appendingPathComponent("gamma.txt"))
-        guard await wait(until: { model.recordsCount == 5 && model.sessionChangeBytes > 0 && model.directoryChanges[root.appendingPathComponent("gamma.txt").path] != nil && model.directoryTrend != nil }),
-              model.availableCapacity > 0 else {
-            throw Failure("SpaceHelperApp change tracking self-test failed: records=\(model.recordsCount) session=\(model.sessionChangeBytes) changes=\(model.directoryChanges) trend=\(model.directoryTrend?.points.count ?? 0) capacity=\(model.availableCapacity)")
-        }
-
-        guard mapUpdates.count > 0, model.mapSummary(minimumAllocated: 0).ordered.count == 3 else {
-            throw Failure("A warm map summary missed a directory change")
-        }
-
-        model.openDirectory(folder.id)
-        guard let destination = await model.prepareSwipe(to: root.path), destination.report.trend != nil else {
-            throw Failure("Missing trend for prepared parent page")
-        }
-        let trendUpdates = ChangeCount { _ = model.directoryTrend }
-        let rowUpdates = ChangeCount { _ = model.results }
-        model.openPreparedDirectory(destination)
-        // Clearing and refilling either nonempty value would require two writes.
-        guard trendUpdates.count <= 1, rowUpdates.count <= 1, model.directoryTrend == destination.report.trend,
-              model.currentDirectoryPath == root.path, model.results.count == 3,
-              model.currentDirectoryTotals == destination.content.totals,
-              model.directoryChanges == destination.report.children else {
-            throw Failure("Swipe published a blank or mismatched dashboard before the destination was ready")
-        }
-        print("SWIPE_PRESENTATION PASS (uncached preparation, rows and trend committed together)")
-        for query in ["missing", "beta", "alpha"] {
-            model.query = query
-            model.refresh()
-        }
-        guard await wait(until: { !model.isLoading && model.results.map(\.metadata.name) == ["alpha.txt"] }) else {
-            throw Failure("SpaceHelperApp stale query self-test failed")
-        }
-        try? await Task.sleep(for: .milliseconds(200))
-        guard model.results.map(\.metadata.name) == ["alpha.txt"] else {
-            throw Failure("SpaceHelperApp applied a stale query result")
-        }
-        model.calibrate()
-        guard await wait(until: { !model.isCalibrating && model.statusText == "校准完成" }),
-              model.lastCalibrationDurationMilliseconds > 0,
-              model.lastCalibrationDate != nil,
-              model.results.map(\.metadata.name) == ["alpha.txt"] else {
-            throw Failure("SpaceHelperApp calibration self-test failed")
-        }
-        model.query = ""
-        model.refresh()
-        guard await wait(until: { !model.isLoading && model.results.count == 3 }),
-              let folder = model.results.first(where: { $0.metadata.name == "folder" }) else {
-            throw Failure("SpaceHelperApp local calibration listing self-test failed")
-        }
-        model.open(folder)
-        guard await wait(until: { !model.isLoading && model.currentDirectoryPath == folder.metadata.path }) else {
-            throw Failure("SpaceHelperApp local calibration navigation self-test failed")
-        }
-        model.calibrateCurrentDirectory()
-        guard await wait(until: { !model.isCalibrating && model.statusText == "校准完成" }),
-              model.lastLocalCalibrationDate != nil,
-              model.lastCalibrationDirectoryCount > 0 else {
-            throw Failure("SpaceHelperApp local calibration self-test failed")
-        }
-        var presentationStatus = MonitoringStatus()
-        guard InterfaceLanguage.simplifiedChinese.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "正在补齐变化" else {
-            throw Failure("SpaceHelperApp queue status presentation self-test failed")
-        }
-        presentationStatus.eventQueueCaughtUp = true
-        guard InterfaceLanguage.simplifiedChinese.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "监控中" else {
-            throw Failure("SpaceHelperApp caught-up presentation self-test failed")
-        }
-        presentationStatus.totalIssueCount = 12
-        presentationStatus.hasIncompleteSubtrees = true
-        guard InterfaceLanguage.simplifiedChinese.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "监控中 · 12 个路径未覆盖",
-              IndexViewModel.indexedSpaceDetail(issueCount: 12, hasIncompleteSubtrees: true) == "按路径 · 12 个路径未覆盖" else {
-            throw Failure("SpaceHelperApp incomplete coverage presentation self-test failed")
-        }
-        presentationStatus.eventQueueCaughtUp = false
-        guard InterfaceLanguage.simplifiedChinese.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "补扫中 · 12 个路径未覆盖" else {
-            throw Failure("SpaceHelperApp rescan status presentation self-test failed")
-        }
-        presentationStatus.isWaitingForStartupHistory = true
-        guard InterfaceLanguage.simplifiedChinese.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "正在核对启动历史",
-              InterfaceLanguage.english.text(IndexViewModel.monitoringStatusMessage(for: presentationStatus)) == "Verifying Startup History" else {
-            throw Failure("SpaceHelperApp startup history status presentation self-test failed")
-        }
-        let summary = "SELFTEST records=\(model.recordsCount) results=\(searchResultCount) monitoring=\(model.isMonitoring) browse=\(browseResultCount)"
-
-        model.stopMonitoring()
-        guard await wait(until: { !model.isStopping }), model.results.isEmpty else {
-            throw Failure("SpaceHelperApp stop self-test failed")
-        }
-        model.startMonitoring()
-        guard await wait(until: { !model.isLoading && model.recordsCount == 5 && model.results.count == 3 }),
-              model.lastCalibrationDate != nil,
-              model.lastLocalCalibrationDate != nil else {
-            throw Failure("SpaceHelperApp snapshot restart self-test failed: records=\(model.recordsCount) results=\(model.results.map(\.metadata.name)) loading=\(model.isLoading) calibration=\(String(describing: model.lastCalibrationDate)) error=\(String(describing: model.errorMessage))")
-        }
-        model.changeInterval = .day
-        guard await wait(until: { model.directoryTrend != nil }) else {
-            throw Failure("SpaceHelperApp persistent history self-test failed")
-        }
-        model.changeInterval = .minute
-        try await model.checkHistoryResponsiveness()
-        guard await wait(until: { !model.isStopping }) else {
-            throw Failure("SpaceHelperApp final stop self-test failed")
-        }
-        try await verifyCalibrationRestore(snapshotURL: snapshotURL, root: root)
-        try Data("broken".utf8).write(to: snapshotURL)
-        let historyURL = ChangeHistoryStore.activityURL(for: snapshotURL)
-        try Data("broken".utf8).write(to: historyURL)
-        model.startMonitoring()
-        guard await wait(until: { !model.isLoading && model.recordsCount == 5 && model.results.count == 3 }) else {
-            throw Failure("SpaceHelperApp corrupt snapshot recovery self-test failed")
-        }
-        model.stopMonitoring()
-        guard await wait(until: { !model.isStopping }) else {
-            throw Failure("SpaceHelperApp corrupt snapshot stop self-test failed")
-        }
-        try await runCatalogTest(firstRoot: root)
-        print(summary)
-    }
-
-    private static func verifyByteLabels() throws {
-        let sizes: [Int64] = [.min, -1, 0, 1, 999, 1_000, 1_024, 999_999, 1_000_000, 1 << 40, .max]
-        for pass in 0...1 {
-            for size in sizes {
-                for language in InterfaceLanguage.allCases {
-                    let style = ByteCountFormatStyle(style: .file, spellsOutZero: false).locale(language.locale)
-                    let first = language.bytes(size)
-                    guard first == max(0, size).formatted(style), language.bytes(size) == first else {
-                        throw Failure("Cached capacity label differs from the system formatter")
-                    }
-                }
-            }
-            if pass == 0 {
-                for i in 1...520 {
-                    for language in InterfaceLanguage.allCases { _ = language.bytes(Int64(i * 4_096)) }
-                }
-            }
-        }
-        print("BYTE_LABELS PASS (language, size boundaries and eviction)")
-    }
-
-    private static func verifyCalibrationRestore(snapshotURL: URL, root: URL) async throws {
-        let now = Date()
-        let old = now.addingTimeInterval(-4 * 86_400)
-        var status = MonitoringStatus()
-        status.isWatching = true
-        status.lastCalibrationDate = old
-        var journal = CalibrationJournal()
-        guard journal.restorableFullDate(from: status, at: now) == nil else {
-            throw Failure("An index still replaying events established a calibration baseline")
-        }
-        status.isCaughtUp = true
-        status.eventQueueCaughtUp = true
-        for invalid in [nil, now.addingTimeInterval(60)] {
-            status.lastCalibrationDate = invalid
-            guard journal.restorableFullDate(from: status, at: now) == nil else {
-                throw Failure("A missing or future date postponed a calibration")
-            }
-        }
-        status.lastCalibrationDate = old
-        for flag in [\MonitoringStatus.isWaitingForStartupHistory, \.hasIncompleteSubtrees, \.isRebuilding] {
-            status[keyPath: flag] = true
-            guard journal.restorableFullDate(from: status, at: now) == nil else {
-                throw Failure("An unverified calibration baseline was accepted")
-            }
-            status[keyPath: flag] = false
-        }
-        guard let date = journal.restorableFullDate(from: status, at: now), date == old else {
-            throw Failure("Lost the original snapshot calibration date")
-        }
-        journal.recordFull(previousAllocated: 1, currentAllocated: 1, baseDays: 3, date: date)
-        guard journal.fullDue(at: now, interval: 259_200),
-              journal.restorableFullDate(from: status, at: now) == nil,
-              CalibrationJournal(lastPartialCalibrationDate: now).restorableFullDate(from: status, at: now) == nil,
-              CalibrationJournal(nextFullCalibrationDate: now).restorableFullDate(from: status, at: now) == nil else {
-            throw Failure("Restoring a baseline displaced an existing or overdue calibration")
-        }
-
-        // Reopen a current checkpoint with no scheduling journal and automatic calibration enabled.
-        let url = snapshotURL.deletingLastPathComponent().appendingPathComponent("without-journal.shidx")
-        let snapshots = SnapshotStore()
-        try snapshots.save(snapshots.load(from: snapshotURL, expectedRoot: root.path), to: url)
-        let saved = try snapshots.load(from: url, expectedRoot: root.path)
-        let restored = IndexViewModel(snapshotURL: url)
-        defer { restored.prepareForTermination() }
-        restored.rootPath = root.path
-        restored.startMonitoring()
-        guard let original = snapshots.store(from: saved).lastCalibrationDate,
-              await wait(until: { !restored.isLoading && restored.nextFullCalibrationDate != nil }),
-              restored.nextFullCalibrationDate == original.addingTimeInterval(3 * 86_400),
-              restored.lastCalibrationDate == original, !restored.isCalibrating,
-              restored.lastCalibrationDirectoryCount == 0 else {
-            throw Failure("Opening a recent snapshot without its journal triggered another full scan")
-        }
-        print("CALIBRATION_RESTORE PASS (history, coverage, retries, overdue and missing journal)")
-    }
-
-    private static func verifyHistoryCheckpoints(in folder: URL) throws {
-        let url = folder.appendingPathComponent("history.activity.json")
-        let recent = ChangeHistoryStore.recentURL(for: url)
-        let writer = ChangeHistoryStore.Writer()
-        let now = Date(timeIntervalSince1970: 360_030)
-        let activity = SpaceActivity(root: "/r", now: now)
-        for i in 1...24 {
-            activity.importLegacy(path: "/r", delta: 10, date: now - Double(i * 3600))
-        }
-        let revision = activity.persistenceRevision
-        func archive(_ time: Date) -> ActivityArchive {
-            activity.archive(scope: ["volume"], eventID: 1, records: 1, allocated: 240, now: time)
-        }
-        try writer.save(archive(now), to: url, periodic: true)
-        let original = try Data(contentsOf: url)
-        _ = activity.report(directory: "/r", interval: 60, now: now)
-        guard activity.persistenceRevision == revision else { throw Failure("Browsing dirtied activity") }
-        activity.importLegacy(path: "/r", delta: 5, date: now)
-        try writer.save(archive(now + 1), to: url, periodic: true)
-        let tail = try Data(contentsOf: recent)
-        guard try Data(contentsOf: url) == original, tail.count < original.count,
-              let combined = ChangeHistoryStore.load(from: url)?.activity else { throw Failure("Activity checkpoint rewrote closed hours") }
-        func total(_ saved: ActivityArchive) -> Int64 {
-            let copy = SpaceActivity(root: "/r", now: now + 10)
-            copy.restore(saved, scope: ["volume"], eventID: 1, records: 1, allocated: 240)
-            return copy.report(directory: "/r", interval: 172800, now: now + 10).net
-        }
-        guard total(combined) == 245 else { throw Failure("Activity lost sealed hours") }
-        try Data("invalid".utf8).write(to: recent)
-        guard let fallback = ChangeHistoryStore.load(from: url)?.activity, total(fallback) == 240 else {
-            throw Failure("Bad activity tail corrupted the base")
-        }
-        try writer.save(archive(now + 3600), to: url, periodic: true)
-        guard !FileManager.default.fileExists(atPath: recent.path) else { throw Failure("Hour rollover retained the old tail") }
-        try writer.save(archive(now + 3601), to: url, periodic: false)
-        try tail.write(to: recent)
-        guard let final = ChangeHistoryStore.load(from: url)?.activity, final.hour == archive(now + 3601).hour else {
-            throw Failure("Stale tail shadowed final history")
-        }
-        ChangeHistoryStore.delete(at: url)
-        guard !FileManager.default.fileExists(atPath: recent.path) else { throw Failure("Activity tail not cleared") }
-        print("HISTORY_CHECKPOINT PASS base=\(original.count) recent=\(tail.count)")
-    }
-
-    private static func verifyMonitoringLocations() async throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("space-helper-scopes-\(UUID())")
-            .resolvingSymlinksInPath()
-        let settings = folder.appendingPathComponent("state/settings.json")
-        let legacySettings = folder.appendingPathComponent("legacy/settings.json")
-        let parent = folder.appendingPathComponent("project")
-        let child = parent.appendingPathComponent("ui")
-        let second = folder.appendingPathComponent("notes")
-        let outside = folder.appendingPathComponent("ignored")
-        defer { try? FileManager.default.removeItem(at: folder) }
-        for directory in [child, second, outside] {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try Data("example".utf8).write(to: directory.appendingPathComponent("file"))
-        }
-        try FileManager.default.createDirectory(at: legacySettings.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try verifyHistoryCheckpoints(in: folder)
-        let rootID = UUID()
-        let oldSettings: [String: Any] = [
-            "locations": [
-                ["id": rootID.uuidString, "path": "/", "kind": "startupVolume", "isEnabled": true, "excludedPaths": []],
-                ["id": UUID().uuidString, "path": outside.path, "kind": "customDirectory", "isEnabled": true, "excludedPaths": []]
-            ],
-            "selectedID": rootID.uuidString, "activeIDs": [rootID.uuidString],
-            "showWindowAtLaunch": true, "calibrationMinutes": 4320, "historyRetentionDays": 7
-        ]
-        try JSONSerialization.data(withJSONObject: oldSettings).write(to: legacySettings)
-        let legacy = MonitoringCatalog(settingsURL: legacySettings, migrateLegacyDefaults: false,
-                                       diskAccessProbe: { .denied }, mountedDisks: { [.startup] })
-        defer { legacy.prepareForTermination() }
-        guard legacy.fileMonitoringRequested, legacy.enabledFileLocations.map(\.id) == [rootID],
-              legacy.selectedID == rootID, legacy.selectedModel.rootPath == "/",
-              legacy.mountedDiskLocations.map(\.id) == [MountedDisk.startup.location.id],
-              legacy.fileLocations.count == 2 else {
-            throw Failure("Legacy monitoring lost the root index identity or enabled an idle location")
-        }
-        let copiedSettings = legacySettings.deletingLastPathComponent().appendingPathComponent("future.json")
-        var future = oldSettings
-        future["interfaceScale"] = 107
-        try JSONSerialization.data(withJSONObject: future).write(to: copiedSettings)
-        let compatible = MonitoringCatalog(settingsURL: copiedSettings, migrateLegacyDefaults: false,
-                                           diskAccessProbe: { .denied }, mountedDisks: { [.startup] })
-        compatible.appearance = .dark
-        compatible.prepareForTermination()
-        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: copiedSettings)) as? [String: Any]
-        guard compatible.interfaceScale == .actual, (saved?["locations"] as? [Any])?.count == 2 else {
-            throw Failure("An unsupported display preference erased the monitoring locations")
-        }
-        let broken = Data("{".utf8)
-        try broken.write(to: copiedSettings)
-        let protected = MonitoringCatalog(settingsURL: copiedSettings, migrateLegacyDefaults: false,
-                                          diskAccessProbe: { .denied }, mountedDisks: { [.startup] })
-        protected.appearance = .dark
-        protected.prepareForTermination()
-        guard try Data(contentsOf: copiedSettings) == broken else { throw Failure("Unreadable settings were overwritten") }
-
-        var probes = 0
-        var access = DiskAccessStatus.granted
-        var mounted = [MountedDisk.startup]
-        let catalog = MonitoringCatalog(settingsURL: settings, migrateLegacyDefaults: false, diskAccessProbe: {
-            probes += 1
-            return access
-        }, mountedDisks: { mounted })
-        defer { catalog.prepareForTermination() }
-        let automaticDiskID = catalog.selectedID
-        guard catalog.fileLocations.isEmpty, catalog.selectedLocation.kind == .startupVolume,
-              catalog.currentModel?.isMonitoring == false, catalog.currentModel?.totalCapacity ?? 0 > 0,
-              !catalog.startFolderMonitoring(), probes == 0,
-              !FileManager.default.fileExists(atPath: catalog.snapshotURL(for: automaticDiskID).path),
-              await wait(until: { !catalog.volumeHistory.reports.isEmpty }) else {
-            throw Failure("Automatic disk information required file access or did not report capacity")
-        }
-        let removable = MountedDisk(path: outside.path, name: "Test Disk", volumeUUID: "temporary-disk")
-        mounted.append(removable)
-        catalog.refreshMountedDisks()
-        guard catalog.mountedDiskLocations.contains(where: { $0.id == removable.location.id }), catalog.fileLocations.isEmpty else {
-            throw Failure("Newly mounted disks did not appear separately from file locations")
-        }
-        catalog.select(removable.location.id)
-        guard catalog.selectedID == automaticDiskID else {
-            throw Failure("The monitoring location selector accepted a disk")
-        }
-        catalog.statusItemPreferences.selectedIcon = .ring
-        catalog.statusItemPreferences.display = .iconOnly
-        catalog.statusItemPreferences.diskID = removable.location.id
-        guard catalog.statusItemReadings.usage != nil else {
-            throw Failure("The ring did not read the selected mounted disk")
-        }
-        mounted.removeLast()
-        catalog.refreshMountedDisks()
-        guard catalog.statusItemReadings.usage == nil else {
-            throw Failure("An unmounted disk was silently replaced by startup disk readings")
-        }
-        catalog.statusItemPreferences = StatusItemPreferences()
-        guard catalog.selectedID == automaticDiskID, catalog.model(for: removable.location.id) == nil else {
-            throw Failure("Removing a discovered disk did not restore the startup disk selection")
-        }
-        let parentID = try catalog.addLocation(path: parent.path, name: "开发", selectAfterAdding: false)
-        guard catalog.selectedID == parentID else {
-            throw Failure("The first folder added in settings did not replace the disk overview")
-        }
-        catalog.setLocationEnabled(false, id: parentID)
-        guard catalog.selectedID == automaticDiskID else {
-            throw Failure("Disabling the last folder did not restore the disk overview")
-        }
-        catalog.setLocationEnabled(true, id: parentID)
-        guard catalog.selectedID == parentID else {
-            throw Failure("Re-enabling the only folder did not restore its dashboard")
-        }
-        let childID = try catalog.addLocation(path: child.path, name: "界面项目")
-        let secondID = try catalog.addLocation(path: second.path)
-        catalog.setLocationEnabled(false, id: secondID)
-        catalog.select(automaticDiskID)
-        guard catalog.selectedID == parentID, catalog.enabledFileLocations.map(\.id) == [parentID, childID],
-              let first = catalog.model(for: parentID), let nested = catalog.model(for: childID),
-              let disabled = catalog.model(for: secondID), !first.isMonitoring,
-              catalog.startFolderMonitoring(), probes == 1 else {
-            throw Failure("Global monitoring did not start with an enabled folder selected")
-        }
-        catalog.select(childID)
-        guard catalog.selectedID == childID,
-              await wait(until: { first.canStopMonitoring && nested.canStopMonitoring && nested.results.count == 1 }),
-              !disabled.isMonitoring else {
-            throw Failure("Global monitoring did not respect enabled locations")
-        }
-        access = .inconclusive
-        _ = catalog.verifyDiskAccess()
-        guard catalog.fileMonitoringRequested, await wait(until: { !first.isStopping && !nested.isStopping }),
-              !first.isMonitoring, !nested.isMonitoring else { throw Failure("Permission pause lost user intent") }
-        access = .granted
-        _ = catalog.verifyDiskAccess()
-        guard await wait(until: { first.canStopMonitoring && nested.canStopMonitoring && nested.results.count == 1 && nested.monitoringStatus?.eventQueueCaughtUp == true }) else {
-            throw Failure("Permission recheck did not resume monitoring")
-        }
-        try Data(repeating: 1, count: 65536).write(to: child.appendingPathComponent("file-new"))
-        for _ in 0..<80 where nested.directoryRatePerSecond <= 0 {
-            try await Task.sleep(for: .milliseconds(100))
-            nested.refresh()
-            await nested.waitForContent()
-        }
-        guard nested.intervalChangeBytes > 0, nested.directoryRatePerSecond > 0, nested.results.count == 2 else {
-            throw Failure("Missing activity before stop rows=\(nested.results.count) net=\(nested.intervalChangeBytes) rate=\(nested.directoryRatePerSecond)")
-        }
-        let rows = nested.results
-        let totals = nested.totals
-        catalog.stopFolderMonitoring()
-        guard await wait(until: { !first.isStopping && !nested.isStopping && !nested.isLoading }),
-              let stoppedAt = nested.stoppedAt, first.stoppedAt == stoppedAt,
-              nested.results == rows, nested.totals == totals, !nested.isMonitoring,
-              !catalog.fileMonitoringRequested, catalog.activeCapacityIDs.contains(automaticDiskID) else {
-            throw Failure("Global stop lost saved results or affected the disk")
-        }
-        try Data("change while stopped".utf8).write(to: child.appendingPathComponent("later"))
-        let restored = MonitoringCatalog(settingsURL: settings, migrateLegacyDefaults: false,
-                                         diskAccessProbe: { .denied }, mountedDisks: { [.startup] })
-        defer { restored.prepareForTermination() }
-        restored.restoreMonitoring()
-        guard await wait(until: { restored.currentModel?.canBrowseIndex == true && restored.currentModel?.isLoading == false }),
-              !restored.fileMonitoringRequested, restored.currentModel?.stoppedAt == stoppedAt,
-              restored.currentModel?.results == rows, restored.currentModel?.totals == totals,
-              restored.currentModel?.isMonitoring == false else {
-            throw Failure("Opening stopped results from disk required authorization or lost the stop checkpoint")
-        }
-        guard await wait(until: {
-            restored.currentModel?.intervalChangeBytes == nested.intervalChangeBytes &&
-            restored.currentModel?.directoryRatePerSecond == nested.directoryRatePerSecond &&
-            restored.currentModel?.sessionChangeBytes == nested.sessionChangeBytes
-        }), nested.intervalChangeBytes > 0 else { throw Failure("Stopped activity changed after reopening") }
-        _ = catalog.verifyDiskAccess()
-        guard !catalog.fileMonitoringRequested, !nested.isMonitoring else { throw Failure("User stop was overridden") }
-        restored.currentModel?.query = "file"
-        restored.currentModel?.refresh()
-        guard await wait(until: { restored.currentModel?.isLoading == false }),
-              restored.currentModel?.results.map(\.id) == rows.map(\.id) else {
-            throw Failure("Searching the stopped index did not return the last result: \(restored.currentModel?.results.map(\.id) ?? [])")
-        }
-        print("MONITORING_LOCATIONS PASS (automatic capacity, global file controls, disabled folders and persisted stopped results)")
-    }
-
-    @MainActor
-    private final class ChangeCount {
-        private(set) var count = 0
-        private let read: () -> Void
-
-        init(_ read: @escaping () -> Void) {
-            self.read = read
-            observe()
-        }
-
-        private func observe() {
-            withObservationTracking(read) { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.count += 1
-                    self?.observe()
-                }
-            }
-        }
-    }
-
-    private static func checkCatalogPresentation(_ catalog: MonitoringCatalog, backgroundID: UUID) async throws {
-        catalog.setWindowSection(nil)
-        var publications = 0
-        let subscription = catalog.objectWillChange.sink { publications += 1 }
-        defer { subscription.cancel() }
-        catalog.selectedModel.reportConfigurationError("hidden")
-        try await Task.sleep(for: .milliseconds(100))
-        guard publications == 0 else { throw Failure("Hidden window received a model update") }
-
-        catalog.setWindowSection(.settings)
-        publications = 0
-        catalog.selectedModel.reportConfigurationError("first")
-        catalog.selectedModel.reportConfigurationError("second")
-        guard await wait(until: { publications > 0 }), publications == 1 else {
-            throw Failure("Settings did not receive the completed model update")
-        }
-        guard !catalog.selectedModel.windowVisible else { throw Failure("Settings requested the monitoring presentation") }
-        catalog.setWindowSection(.monitoring)
-        publications = 0
-        let selectedModel = catalog.selectedModel
-        let selectedUpdates = ChangeCount { _ = selectedModel.errorText }
-        let rowUpdates = ChangeCount { _ = selectedModel.results }
-        let trendUpdates = ChangeCount { _ = selectedModel.directoryTrend }
-        catalog.selectedModel.reportConfigurationError("reopened")
-        guard catalog.selectedModel.windowVisible, selectedUpdates.count == 1 else {
-            throw Failure("Reopened monitoring window missed a model update")
-        }
-        guard let background = catalog.model(for: backgroundID), backgroundID != catalog.selectedID else {
-            throw Failure("Missing second location for presentation test")
-        }
-        var statusUpdates = 0
-        let status = catalog.statusItemUpdates.sink { statusUpdates += 1 }
-        defer { status.cancel() }
-        publications = 0
-        background.reportConfigurationError("background only")
-        guard await wait(until: { statusUpdates > 0 }), selectedUpdates.count == 1, publications == 0 else {
-            throw Failure("Background location refreshed the folder window or missed the menu bar")
-        }
-        statusUpdates = 0
-        background.reportConfigurationError("background first")
-        catalog.selectedModel.reportConfigurationError("selected next")
-        guard await wait(until: { statusUpdates > 0 }), selectedUpdates.count == 2, publications == 0 else {
-            throw Failure("Selected folder updates were lost or sent through the catalog twice")
-        }
-        guard rowUpdates.count == 0, trendUpdates.count == 0 else {
-            throw Failure("A status-only update invalidated directory rows or trend data")
-        }
-        catalog.setWindowSection(.settings)
-        publications = 0
-        background.reportConfigurationError("background settings")
-        guard await wait(until: { publications > 0 }) else {
-            throw Failure("Settings missed a background model update")
-        }
-        catalog.setWindowSection(.monitoring)
-    }
-
-    private static func runCatalogTest(firstRoot: URL) async throws {
-        let secondRoot = firstRoot.deletingLastPathComponent().appendingPathComponent("space-helper-catalog-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: secondRoot) }
-        try FileManager.default.createDirectory(at: secondRoot, withIntermediateDirectories: true)
-        try Data("second".utf8).write(to: secondRoot.appendingPathComponent("second.txt"))
-        let settingsURL = firstRoot.deletingLastPathComponent().appendingPathComponent("space-helper-settings-\(UUID().uuidString)/settings.json")
-        defer { try? FileManager.default.removeItem(at: settingsURL.deletingLastPathComponent()) }
-        // 注入固定探测结果，避免自检依赖宿主是否已授予完全磁盘访问。
-        var hostDiskAccess = DiskAccessStatus.denied
-        let catalog = MonitoringCatalog(
-            settingsURL: settingsURL,
-            migrateLegacyDefaults: false,
-            diskAccessProbe: { hostDiskAccess },
-            mountedDisks: { [] }
-        )
-        defer { catalog.prepareForTermination() }
-        guard catalog.locations.isEmpty, catalog.currentModel == nil else {
-            throw Failure("SpaceHelperApp installed a default monitoring location")
-        }
-        let disabledRoot = firstRoot.deletingLastPathComponent().appendingPathComponent("space-helper-disabled-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: disabledRoot) }
-        try FileManager.default.createDirectory(at: disabledRoot, withIntermediateDirectories: false)
-        let disabledID = try catalog.addLocation(path: disabledRoot.path)
-        catalog.setLocationEnabled(false, id: disabledID)
-        let one = 1, many = 2
-        guard catalog.interfaceLanguage == .simplifiedChinese, catalog.appearance == .system, catalog.appIcon == .ember,
-              InterfaceLanguage.english.text("\(one) 项") == "1 item",
-              InterfaceLanguage.english.text("\(many) 项") == "2 items",
-              InterfaceLanguage.simplifiedChinese.text("\(one) 项") == "1 项" else {
-            throw Failure("SpaceHelperApp interface language resources self-test failed")
-        }
-        do {
-            try catalog.addLocation(path: firstRoot.path, name: "  工作目录  ")
-            let selected = catalog.selectedID
-            let backgroundID = try catalog.addLocation(path: secondRoot.path, selectAfterAdding: false)
-            try await checkCatalogPresentation(catalog, backgroundID: backgroundID)
-            guard catalog.selectedID == selected,
-                  catalog.selectedLocation.displayName(in: .simplifiedChinese) == "工作目录" else {
-                throw Failure("Adding a named location did not preserve the dashboard selection or trim the name")
-            }
-        } catch {
-            throw Failure("SpaceHelperApp add location self-test failed: \(error)")
-        }
-        guard let firstID = catalog.locations.first(where: { $0.path == firstRoot.path })?.id,
-              let secondID = catalog.locations.first(where: { $0.path == secondRoot.path })?.id,
-              let disabledIDForTests = catalog.fileLocations.first(where: { !$0.isEnabled })?.id,
-              let firstModel = catalog.model(for: firstID),
-              let disabledModel = catalog.model(for: disabledIDForTests) else {
-            throw Failure("SpaceHelperApp location identity self-test failed")
-        }
-        // Clearing history from settings must also work before this location has started in the current run.
-        let inactiveSnapshot = catalog.snapshotURL(for: disabledIDForTests)
-        let inactiveHistory = ChangeHistoryStore.activityURL(for: inactiveSnapshot)
-        let legacyHistory = ChangeHistoryStore.legacyURL(for: inactiveSnapshot)
-        let selectedHistory = ChangeHistoryStore.activityURL(for: catalog.snapshotURL(for: firstID))
-        for url in [inactiveHistory, legacyHistory, selectedHistory] {
-            try ChangeHistoryStore.saveSync(StoredChangeHistory(), to: url)
-        }
-        disabledModel.clearChangeHistory()
-        guard catalog.selectedID == firstID,
-              await wait(until: {
-                  !FileManager.default.fileExists(atPath: inactiveHistory.path)
-                      && !FileManager.default.fileExists(atPath: legacyHistory.path)
-              }),
-              FileManager.default.fileExists(atPath: selectedHistory.path) else {
-            throw Failure("Clearing inactive location history affected the wrong location")
-        }
-        ChangeHistoryStore.delete(at: selectedHistory)
-        catalog.select(disabledIDForTests)
-        guard catalog.selectedID == firstID, !catalog.enabledFileLocations.contains(where: { $0.id == disabledIDForTests }) else {
-            throw Failure("A disabled folder appeared in the main window")
-        }
-        catalog.select(firstID)
-        catalog.startFolderMonitoring()
-        guard !catalog.selectedModel.isMonitoring,
-              !catalog.fullDiskAccessAcknowledged,
-              catalog.diskAccessStatus == .denied else {
-            throw Failure("SpaceHelperApp missing full disk access start self-test failed")
-        }
-        hostDiskAccess = .inconclusive
-        catalog.startFolderMonitoring()
-        guard !catalog.selectedModel.isMonitoring, catalog.diskAccessStatus == .inconclusive else {
-            throw Failure("SpaceHelperApp inconclusive disk access start self-test failed")
-        }
-        hostDiskAccess = .granted
-        catalog.startFolderMonitoring()
-        guard catalog.selectedModel.isStarting, !catalog.selectedModel.isStopping,
-              catalog.fullDiskAccessAcknowledged, catalog.diskAccessStatus == .granted else {
-            throw Failure("SpaceHelperApp verified full disk access self-test failed")
-        }
-        guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 5 }) else {
-            throw Failure("SpaceHelperApp first location self-test failed: records=\(catalog.selectedModel.recordsCount) loading=\(catalog.selectedModel.isLoading) monitoring=\(catalog.selectedModel.isMonitoring) status=\(catalog.selectedModel.statusText) error=\(String(describing: catalog.selectedModel.errorMessage))")
-        }
-        catalog.select(secondID)
-        guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 2 }) else {
-            throw Failure("SpaceHelperApp second location self-test failed")
-        }
-        try catalog.addLocation(path: firstRoot.path, name: "项目目录", selectAfterAdding: false)
-        guard catalog.locations.count == 3, catalog.model(for: firstID) === firstModel,
-              firstModel.isMonitoring, catalog.selectedID == secondID else {
-            throw Failure("Naming an existing location replaced or restarted its monitor")
-        }
-        guard catalog.fileEventLatency == .standard else { throw Failure("File event latency did not default to 200 ms") }
-        let secondModel = catalog.selectedModel
-        catalog.fileEventLatency = .responsive
-        guard firstModel.fseventsLatency == 0.12, secondModel.fseventsLatency == 0.12,
-              !firstModel.isMonitoring, !secondModel.isMonitoring, !disabledModel.isMonitoring else {
-            throw Failure("File event latency did not restart both active locations")
-        }
-        guard await wait(until: {
-            firstModel.canCalibrate && secondModel.canCalibrate && firstModel.recordsCount == 5 && secondModel.recordsCount == 2
-        }), !disabledModel.isMonitoring else {
-            throw Failure("Changing file event latency did not restore the active locations")
-        }
-        firstModel.calibrate()
-        guard firstModel.isCalibrating, !catalog.selectedModel.isCalibrating, catalog.selectedID == secondID,
-              await wait(until: { !firstModel.isCalibrating && firstModel.statusText == "校准完成" }) else {
-            throw Failure("Calibrating a settings target affected the dashboard location")
-        }
-        catalog.setExcludedPaths([firstRoot.appendingPathComponent("folder").path], id: firstID)
-        catalog.select(firstID)
-        guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 3 && !catalog.selectedModel.isStopping }) else {
-            throw Failure("SpaceHelperApp location exclusion self-test failed: records=\(catalog.selectedModel.recordsCount)")
-        }
-        catalog.setExcludedPaths([], id: firstID)
-        guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 5 }) else {
-            throw Failure("Removed exclusion did not restore existing files")
-        }
-        let settingsBefore = try? FileManager.default.attributesOfItem(atPath: settingsURL.path)
-        for index in 0..<8 {
-            catalog.selectedModel.query = "no-match-\(index)"
-            catalog.selectedModel.refresh()
-            guard await wait(until: { !catalog.selectedModel.isLoading }) else { throw Failure("Query timeout") }
-        }
-        let settingsAfter = try? FileManager.default.attributesOfItem(atPath: settingsURL.path)
-        guard let before = settingsBefore?[.systemFileNumber] as? NSNumber,
-              before == settingsAfter?[.systemFileNumber] as? NSNumber,
-              settingsBefore?[.modificationDate] as? Date == settingsAfter?[.modificationDate] as? Date else {
-            throw Failure("Searching rewrote settings")
-        }
-        catalog.setExcludedPaths([firstRoot.appendingPathComponent("folder").path], id: firstID)
-        catalog.setLocationEnabled(false, id: firstID)
-        guard await wait(until: { !firstModel.isStopping }), !firstModel.isMonitoring else {
-            throw Failure("Queued rule change restarted a disabled location")
-        }
-        catalog.setLocationEnabled(true, id: firstID)
-        catalog.select(firstID)
-        guard await wait(until: { !catalog.selectedModel.isLoading && catalog.selectedModel.recordsCount == 3 }) else {
-            throw Failure("Could not restart the first location")
-        }
-        let selectedModel = catalog.selectedModel
-        catalog.interfaceLanguage = .english
-        catalog.appearance = .dark
-        catalog.appIcon = .signal
-        guard catalog.selectedModel === selectedModel, selectedModel.isMonitoring else {
-            throw Failure("Changing language or appearance restarted monitoring")
-        }
-        try await verifyLiveDiagnostics(catalog: catalog, settingsURL: settingsURL)
-        let volumeLog = catalog.diagnosticsDirectory.appendingPathComponent("volume-capacity.jsonl")
-        let eventLog = catalog.diagnosticsDirectory.appendingPathComponent("monitor-\(firstID.uuidString).jsonl")
-        let probe = firstRoot.appendingPathComponent("diagnostic-probe.txt")
-        try Data("diagnostic".utf8).write(to: probe)
-        guard await wait(until: {
-            (try? String(contentsOf: volumeLog, encoding: .utf8).contains("availableBytes")) == true
-                && (try? String(contentsOf: eventLog, encoding: .utf8).contains("receivedThroughEventID")) == true
-        }), catalog.selectedModel === selectedModel, selectedModel.isMonitoring else {
-            throw Failure("Enabling diagnostics in settings failed during live monitoring")
-        }
-        try FileManager.default.removeItem(at: probe)
-        guard await wait(until: { selectedModel.recordsCount == 3 }) else {
-            throw Failure("Diagnostic probe cleanup was not indexed")
-        }
-        for number in 1...14 { catalog.rememberSearch("search-\(number)") }
-        catalog.rememberSearch("  search-7  ")
-        catalog.rememberSearch("   ")
-        let expectedSearchHistory = ["search-7"] + (3...14).reversed().filter { $0 != 7 }.map { "search-\($0)" }
-        guard catalog.searchHistory == expectedSearchHistory else {
-            throw Failure("Recent searches did not trim, deduplicate or respect the history limit")
-        }
-        guard catalog.dashboardView.rapidChangeDepth == .smart, catalog.dashboardView.rapidChangeDirection == .all,
-              catalog.dashboardView.stableTrendAxis,
-              catalog.dashboardView.folderRangeMB == 100, catalog.dashboardView.diskRangeMB == 1_000,
-              catalog.dashboardView[.map] == .directory, catalog.dashboardView[.directory] == .directory,
-              catalog.dashboardView[.changes] == .disk else {
-            throw Failure("The initial dashboard did not combine folder contents with the disk trend")
-        }
-        catalog.dashboardView[.map] = .disk
-        catalog.dashboardView.stableTrendAxis = false
-        catalog.dashboardView.folderRangeMB = 137
-        catalog.dashboardView.diskRangeMB = 0
-        catalog.dashboardView[.changes] = .directory
-        catalog.dashboardView.directoryMode = .analysis
-        catalog.dashboardView.analysisSort.select(.allocated)
-        catalog.dashboardView.rapidChangeDirection = .shrinkage
-        catalog.dashboardView.rapidChangeDepth = .three
-        catalog.dashboardView.rapidChangeSort.select(.name)
-        guard let customThreshold = RapidChangeThreshold(rawValue: 137) else {
-            throw Failure("A custom rapid change threshold was rejected")
-        }
-        catalog.rapidChangeThreshold = customThreshold
-        catalog.spaceMapMinimumMB = 10
-        let expectedDashboardView = catalog.dashboardView
-        catalog.setExcludedPaths([], id: firstID)
-        guard await wait(until: { selectedModel.canCalibrate && selectedModel.recordsCount == 5 }) else {
-            throw Failure("Could not restore the browse fixture before testing view preferences")
-        }
-        let browsePath = firstRoot.appendingPathComponent("folder").path
-        let nestedDirectory = URL(fileURLWithPath: browsePath).appendingPathComponent("nested")
-        let discardedHistory = firstRoot.appendingPathComponent("discarded")
-        for directory in [nestedDirectory, discardedHistory] {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        }
-        guard await wait(until: { selectedModel.recordsCount == 7 }) else {
-            throw Failure("Could not index the navigation history fixtures")
-        }
-        selectedModel.openDirectory(discardedHistory.path)
-        selectedModel.openDirectory(firstRoot.path)
-        selectedModel.openDirectory(browsePath)
-        selectedModel.openDirectory(nestedDirectory.path)
-        guard await wait(until: { selectedModel.canGoBack }) else {
-            throw Failure("Could not navigate to the end of the breadcrumb")
-        }
-        selectedModel.goBack()
-        selectedModel.changeInterval = .sixHours
-        selectedModel.sort(by: .logical)
-        selectedModel.sort(by: .logical)
-        // NSMenu routes actions through NSApp, even in the command-line self-test.
-        _ = NSApplication.shared
-        let scope = FileSearchScope.directory
-        guard scope.summary(count: 0, loading: true, language: .simplifiedChinese) == "此目录及子目录 · 正在搜索…",
-              scope.summary(count: 0, loading: false, language: .simplifiedChinese) == "此目录及子目录 · 已显示 0 项",
-              scope.summary(count: 9, loading: false, language: .english).hasSuffix("Showing 9"),
-              scope.summary(count: IndexStore.activeSearchLimit, loading: false, language: .simplifiedChinese)
-                == "此目录及子目录 · 已显示 100 项（上限）" else {
-            throw Failure("Search summary did not reflect the current page")
-        }
-        let menu = SearchScopeMenu(model: selectedModel, language: .simplifiedChinese)
-        let items = menu.items
-        selectedModel.refresh()
-        await selectedModel.waitForContent()
-        guard items.map(\.title) == ["整个监控位置", "此目录及子目录"],
-              items.allSatisfy({ $0.submenu == nil && $0.isEnabled }),
-              items.map(\.state) == [.on, .off],
-              menu.items.elementsEqual(items, by: { $0 === $1 }) else {
-            throw Failure("Search scopes were nested or changed during a content refresh")
-        }
-        menu.performActionForItem(at: 1)
-        let reopened = SearchScopeMenu(model: selectedModel, language: .english)
-        guard selectedModel.searchScope == .directory, reopened.items.map(\.state) == [.off, .on] else {
-            throw Failure("Search scope selection was not applied")
-        }
-        selectedModel.fuzzySearch = true
-        selectedModel.query = "temporary-query"
-        let removedDirectory = secondRoot.appendingPathComponent("removed")
-        try FileManager.default.createDirectory(at: removedDirectory, withIntermediateDirectories: false)
-        catalog.select(secondID)
-        guard await wait(until: { secondModel.results.contains { $0.id == removedDirectory.path } }) else {
-            throw Failure("The directory to remove was not available to browse")
-        }
-        secondModel.openDirectory(removedDirectory.path)
-        secondModel.changeInterval = .hour
-        catalog.select(firstID)
-        catalog.prepareForTermination()
-        for directory in [removedDirectory, discardedHistory] {
-            try FileManager.default.removeItem(at: directory)
-        }
-        try? await Task.sleep(for: .milliseconds(100))
-        // 这里验证设置与快照恢复，不验证宿主权限，因此同样注入固定结果
-        let restored = MonitoringCatalog(
-            settingsURL: settingsURL,
-            migrateLegacyDefaults: false,
-            diskAccessProbe: { hostDiskAccess },
-            mountedDisks: { [] }
-        )
-        defer { restored.prepareForTermination() }
-        guard restored.locations.count == 3, restored.fullDiskAccessAcknowledged,
-              restored.interfaceLanguage == .english, restored.appearance == .dark, restored.appIcon == .signal,
-              restored.diagnosticsEnabled,
-              restored.searchHistory == expectedSearchHistory,
-              restored.selectedID == firstID, restored.dashboardView == expectedDashboardView,
-              !restored.dashboardView.stableTrendAxis, restored.dashboardView.folderRangeMB == 137,
-              restored.dashboardView.diskRangeMB == 0,
-              restored.rapidChangeThreshold == customThreshold, restored.spaceMapMinimumMB == 10,
-              restored.selectedModel.changeInterval == .sixHours,
-              restored.selectedModel.tableSortField == .logical, restored.selectedModel.tableAscending,
-              restored.selectedModel.searchScope == .directory, restored.selectedModel.fuzzySearch,
-              restored.selectedModel.query.isEmpty,
-              restored.fileEventLatency == .responsive, restored.selectedModel.fseventsLatency == 0.12 else {
-            throw Failure("SpaceHelperApp settings restore self-test failed")
-        }
-        restored.clearSearchHistory()
-        let settings = try JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
-        guard restored.searchHistory.isEmpty, settings?["searchHistory"] == nil else {
-            throw Failure("Clearing recent searches did not clear the saved history")
-        }
-        restored.diagnosticsEnabled = false
-        try await restored.clearDiagnostics()
-        guard !FileManager.default.fileExists(atPath: volumeLog.path),
-              !FileManager.default.fileExists(atPath: eventLog.path),
-              FileManager.default.fileExists(atPath: selectedHistory.path) else {
-            throw Failure("Clearing diagnostic logs failed or removed change history")
-        }
-        restored.restoreMonitoring()
-        restored.select(firstID)
-        guard restored.selectedLocation.displayName(in: .english) == "项目目录",
-              await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 6 }),
-              restored.selectedModel.currentDirectoryPath == browsePath,
-              restored.selectedModel.canGoBack, restored.selectedModel.canGoForward,
-              restored.selectedModel.previousDirectoryPath == firstRoot.path,
-              restored.selectedModel.nextDirectoryPath == nestedDirectory.path,
-              restored.selectedModel.directoryTrail.paths(from: firstRoot.path, through: browsePath)
-                == [firstRoot.path, browsePath, nestedDirectory.path] else {
-            throw Failure("SpaceHelperApp restored first location self-test failed")
-        }
-        restored.selectedModel.goForward()
-        guard await wait(until: { restored.selectedModel.canGoBack }),
-              restored.selectedModel.currentDirectoryPath == nestedDirectory.path else {
-            throw Failure("Forward navigation did not follow the restored history")
-        }
-        restored.selectedModel.goBack()
-        guard await wait(until: { restored.selectedModel.canGoBack }) else {
-            throw Failure("Back navigation did not follow the restored history")
-        }
-        restored.selectedModel.goBack()
-        guard await wait(until: { restored.selectedModel.canGoForward }),
-              restored.selectedModel.currentDirectoryPath == firstRoot.path, !restored.selectedModel.canGoBack,
-              restored.selectedModel.viewPreferences.directoryPath == nil,
-              restored.selectedModel.viewPreferences.directoryHistory?.forward.last == browsePath,
-              restored.selectedModel.directoryTrail.paths(from: firstRoot.path, through: firstRoot.path)
-                == [firstRoot.path, browsePath, nestedDirectory.path] else {
-            throw Failure("Returning to the root lost history or kept a deleted entry")
-        }
-        restored.select(secondID)
-        guard await wait(until: { !restored.selectedModel.isLoading && restored.selectedModel.recordsCount == 2 }),
-              restored.selectedModel.currentDirectoryPath == secondRoot.path,
-              restored.selectedModel.viewPreferences.directoryPath == nil,
-              restored.selectedModel.changeInterval == .hour,
-              restored.selectedModel.searchScope == .location, !restored.selectedModel.fuzzySearch,
-              restored.selectedModel.tableSortField == .allocated, !restored.selectedModel.tableAscending else {
-            throw Failure("SpaceHelperApp restored second location self-test failed")
-        }
-        restored.setExcludedPaths([secondRoot.appendingPathComponent("second.txt").path], id: secondID)
-        hostDiskAccess = .denied
-        guard await wait(until: { restored.diskAccessStatus == .denied && !restored.selectedModel.isStopping }),
-              !restored.selectedModel.isMonitoring else { throw Failure("Rule restart skipped the permission check") }
-
-        let removedSnapshot = restored.snapshotURL(for: disabledIDForTests)
-        let removedHistory = ChangeHistoryStore.activityURL(for: removedSnapshot)
-        let recent = ChangeHistoryStore.recentURL(for: removedHistory)
-        try Data("fixture".utf8).write(to: recent)
-        try restored.removeLocation(disabledIDForTests)
-        guard await wait(until: { !FileManager.default.fileExists(atPath: recent.path) }),
-              FileManager.default.fileExists(atPath: secondRoot.path) else {
-            throw Failure("Removal left the recent checkpoint or deleted a monitored folder")
-        }
-        do {
-            try restored.addLocation(path: "/")
-            throw Failure("The disk root was added as a folder location")
-        } catch MonitorLocationError.filesystemRoot {}
-
-    }
-
-    private static func verifyLiveDiagnostics(catalog: MonitoringCatalog, settingsURL: URL) async throws {
-        let endpoint = try LiveDiagnostics.endpoint(for: settingsURL)
-        defer {
-            catalog.setLiveDiagnosticsEnabled(false)
-            try? FileManager.default.removeItem(at: endpoint.appendingPathExtension("lock"))
-        }
-        func send(_ op: String, enabled: Bool? = nil) async throws -> [String: Any] {
-            let data = try await Task.detached {
-                try LiveDiagnostics.request(LiveDiagnosticsRequest(op: op, enabled: enabled), at: endpoint)
-            }.value
-            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                throw Failure("Invalid live diagnostics response")
-            }
-            return object
-        }
-        guard !catalog.liveDiagnosticsEnabled, (try? await send("status")) == nil else {
-            throw Failure("Live diagnostics must start disabled")
-        }
-        catalog.setLiveDiagnosticsEnabled(true)
-        let initial = try await send("status")
-        guard initial["ok"] as? Bool == true, let result = initial["result"] as? [String: Any],
-              result["pid"] as? Int32 == getpid(),
-              let locations = result["locations"] as? [[String: Any]],
-              let selected = locations.first(where: { $0["id"] as? String == catalog.selectedID.uuidString }),
-              let sample = selected["sample"] as? [String: Any],
-              sample["historyPollMaximumSeconds"] as? Double == 3,
-              sample["sampleAgeSeconds"] as? Double != nil else {
-            throw Failure("Live diagnostics did not report the running monitor and its cached state")
-        }
-        guard try await send("restart")["ok"] as? Bool == false,
-              try await send("setRecording")["ok"] as? Bool == false,
-              !catalog.diagnosticsEnabled,
-              try await send("setRecording", enabled: true)["ok"] as? Bool == true,
-              catalog.diagnosticsEnabled else {
-            throw Failure("Live diagnostics command scope or recording control failed")
-        }
-        catalog.setLiveDiagnosticsEnabled(false)
-        guard !FileManager.default.fileExists(atPath: endpoint.path), (try? await send("status")) == nil else {
-            throw Failure("Disabling live diagnostics left a reachable listener")
-        }
-        print("LIVE_DIAGNOSTICS PASS (running monitor, cached state, recording control, disable)")
-    }
-
-    static func benchmark(root rootPath: String) async throws {
-        let root = URL(fileURLWithPath: rootPath).standardizedFileURL
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw Failure("UI benchmark root is not a directory")
-        }
-        // Keep the snapshot and all sidecars together on the benchmark volume.
-        let workspace = root.deletingLastPathComponent()
-            .appendingPathComponent(".space-helper-ui-benchmark-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: workspace) }
-        let snapshotURL = workspace.appendingPathComponent("index.shidx")
-        let model = IndexViewModel(snapshotURL: snapshotURL)
-        defer { model.prepareForTermination() }
-        model.rootPath = root.path
-
-        let started = ContinuousClock.now
-        model.startMonitoring()
-        guard await wait(until: { !model.isLoading }, timeoutSeconds: 180),
-              model.recordsCount > 0,
-              model.errorMessage == nil,
-              model.results.contains(where: { $0.metadata.kind == .directory }) else {
-            throw Failure("UI benchmark initialization failed")
-        }
-        let readyMilliseconds = milliseconds(since: started)
-
-        for query in ["missing-1", "missing-2", "file-0002", "file-0001"] {
-            model.query = query
-            model.refresh()
-        }
-        let searchStarted = ContinuousClock.now
-        guard await wait(until: { !model.isLoading && model.results.count == 100 }, timeoutSeconds: 30),
-              model.results.allSatisfy({ $0.metadata.name.contains("file-0001") }) else {
-            throw Failure("UI benchmark search failed")
-        }
-        let searchMilliseconds = milliseconds(since: searchStarted)
-        let searchResultCount = model.results.count
-        try? await Task.sleep(for: .milliseconds(200))
-        guard model.results.allSatisfy({ $0.metadata.name.contains("file-0001") }) else {
-            throw Failure("UI benchmark applied a stale result")
-        }
-
-        model.query = ""
-        model.refresh()
-        guard await wait(until: { !model.isLoading }, timeoutSeconds: 30),
-              let directory = model.results.first(where: { $0.metadata.kind == .directory }) else {
-            throw Failure("UI benchmark root listing failed")
-        }
-        let browseStarted = ContinuousClock.now
-        model.open(directory)
-        guard await wait(until: { !model.isLoading && model.currentDirectoryPath == directory.metadata.path && !model.results.isEmpty }, timeoutSeconds: 30) else {
-            throw Failure("UI benchmark directory navigation failed")
-        }
-        let browseMilliseconds = milliseconds(since: browseStarted)
-        let recordCount = model.recordsCount
-
-        let stopStarted = ContinuousClock.now
-        model.stopMonitoring()
-        guard await wait(until: { !model.isStopping }, timeoutSeconds: 180), model.errorMessage == nil else {
-            throw Failure("UI benchmark stop failed")
-        }
-        print("UIBENCH records=\(recordCount) ready_ms=\(readyMilliseconds) search_ms=\(searchMilliseconds) browse_ms=\(browseMilliseconds) stop_ms=\(milliseconds(since: stopStarted)) search_results=\(searchResultCount)")
-    }
-
-    private static func wait(until condition: () -> Bool, timeoutSeconds: Int = 10) async -> Bool {
-        for _ in 0..<(timeoutSeconds * 1000) {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(1))
-        }
-        return condition()
-    }
-
-    private static func milliseconds(since start: ContinuousClock.Instant) -> Double {
-        let components = start.duration(to: .now).components
-        return (Double(components.seconds) + Double(components.attoseconds) / 1_000_000_000_000_000_000) * 1000
-    }
-}
-
 // MARK: - Signed daily monitor client and read-only service queries
 
 extension IndexViewModel {
@@ -3588,17 +2254,35 @@ extension IndexViewModel {
         return language.text("已补充 \(restrictedSizes.count) 项 · \(language.bytes(bytes))")
     }
 
+    /// Answers for a location that shares this index.
+    func answer(_ request: DailyRequest, for folder: String) async throws -> DailyResponse {
+        var response = DailyResponse(session: sessionID, root: folder)
+        response.granted = true
+        if isStarting {
+            response.warming = true
+            guard isPresentingPreviousIndex, !isScanningFirstIndex,
+                  [.page, .directoryCount, .paths, .activity, .chart].contains(request.op) else { return response }
+        }
+        var queries = localQueries
+        queries.rootPath = folder
+        return try await queries.answer(request, response: response, diagnostics: diagnostics, maintenance: maintenance,
+            calibrate: { calibrate(scope: $0.map(CalibrationScope.directory) ?? .full) }, clear: clearChangeHistory)
+    }
+
     func historyForBrowser(directory: String) async -> ActivityReport? {
-        guard let id = connectedID else { return historyReport(at: directory) }
-        return try? await DailyConnection.send(.init(op: .activity, id: id, directory: directory,
-                                                    interval: changeInterval.seconds)).history
+        let owner = mountedIndex(at: directory)
+        let source = queries(at: directory), interval = changeInterval.seconds
+        let report = try? await mergedPages.slots.window(.seconds(5)).one(owner?.diskReadKey ?? diskReadKey) {
+            await source.activityReport(directory: directory, interval: interval)
+        }
+        return owner === mountedIndex(at: directory) ? report : nil
     }
 
     private func remoteCommand(_ request: DailyRequest) {
         let token = generation
         Task {
             do {
-                _ = try await DailyConnection.send(request)
+                _ = try await send(request)
                 if generation == token { refresh() }
             } catch {
                 if generation == token { errorText = InterfaceLanguage.message(for: error) }
@@ -3606,11 +2290,12 @@ extension IndexViewModel {
         }
     }
 
-    private nonisolated static func sortedPage(_ request: DailyRequest, order: DirectoryRowOrder,
-                                               previous: [SearchResult]) async throws -> (DailyResponse, Double, Double) {
+    private nonisolated static func sortedPage(_ request: DailyRequest, order: DirectoryRowOrder, previous: [SearchResult],
+                                               send: @Sendable (DailyRequest) async throws -> DailyResponse)
+        async throws -> (DailyResponse, Double, Double) {
         let clock = ProcessInfo.processInfo
         let started = clock.systemUptime
-        var page = try await DailyConnection.send(request)
+        var page = try await send(request)
         let received = clock.systemUptime
         try Task.checkCancellation()
         if let paths = page.changedPaths {
@@ -3635,13 +2320,14 @@ extension IndexViewModel {
 
     private func requestRemoteHistory(id: UUID, path: String, interval: ChangeInterval, session: UUID?) {
         remoteHistoryTask?.cancel()
-        let token = generation
+        let token = generation, byPath = changesByPath
         remoteHistoryTask = Task { [weak self] in
-            let reply = try? await DailyConnection.send(.init(op: .activity, id: id, directory: path, interval: interval.seconds))
+            let reply = try? await self?.send(.init(op: .activity, id: id, directory: path, interval: interval.seconds,
+                                                changesByPath: byPath))
             guard let self, !Task.isCancelled else { return }
             remoteHistoryTask = nil
             guard generation == token, connectedID == id, windowVisible, currentDirectoryPath == path,
-                  changeInterval == interval, remoteSession == session, reply?.session == session,
+                  changeInterval == interval, changesByPath == byPath, remoteSession == session, reply?.session == session,
                   reply?.root == rootPath, let history = reply?.history else { return }
             remoteHistory = history
             lastReportDate = Date()
@@ -3649,13 +2335,97 @@ extension IndexViewModel {
         }
     }
 
-    private func refreshRemote(id: UUID, requested: Bool, visit: RemoteVisit? = nil) {
+    /// Both the background service and an in-process monitor already implement
+    /// this read protocol. A browser never opens a second copy of the dataset.
+    private var pageSender: @Sendable (DailyRequest) async throws -> DailyResponse {
+        if connectedID != nil { return send }
+        let root = rootPath
+        return { [weak self] request in
+            guard let self else { throw ServiceFailure.busy }
+            if await !self.isMonitoring { await self.prepareSavedReader() }
+            return try await self.answer(request, for: root)
+        }
+    }
+
+    /// Keep the enclosing monitor's own totals, rate and status up to date at
+    /// the hidden-window cadence. Its rows must not replace the mounted page.
+    private func refreshLocationSummary() {
+        guard isMonitoring, !isStopping, locationSummaryTask == nil,
+              Date().timeIntervalSince(lastLocationSummary) >= 5 else { return }
+        lastLocationSummary = Date()
+        let request = DailyRequest(op: .page, id: connectedID ?? sessionID, directory: rootPath,
+                                   visible: false, interval: changeInterval.seconds, changesByPath: changesByPath)
+        let token = generation
+        locationSummaryTask = Task { [weak self, pageSender] in
+            let page = try? await pageSender(request)
+            guard let self, !Task.isCancelled, generation == token else { return }
+            locationSummaryTask = nil
+            guard browsingMount != nil, let page, page.root == rootPath,
+                  let status = page.status, let revision = page.revision else { return }
+            if connectedID != nil { applyRemoteStatus(page, status: status) }
+            lastRevision = revision
+            publishIfChanged(page.records, at: \.recordsCount)
+            publishIfChanged(page.rootTotals ?? .zero, at: \.totals)
+            if let history = page.history {
+                publishIfChanged(history.rootSession, at: \.sessionChangeBytes)
+                publishIfChanged(history.rootRate, at: \.changeRatePerSecond)
+                publishIfChanged(true, at: \.hasRootRate)
+            }
+            finishIndexReplacement()
+        }
+    }
+
+    private func applyRemoteStatus(_ page: DailyResponse, status: MonitoringStatus) {
+        if remoteSession != page.session {
+            directoryCache.removeAll()
+        } else if restrictedSizes != (page.supplements ?? [:]) {
+            let next = page.supplements ?? [:]
+            let changed = Set(restrictedSizes.keys).union(next.keys).filter { self.restrictedSizes[$0] != next[$0] }
+            directoryCache.removeAll { cached in
+                changed.contains { PathRules.contains($0.path, under: cached.path) ||
+                    PathRules.contains(cached.path, under: $0.path) }
+            }
+        }
+        publishIfChanged(page.supplements ?? [:], at: \.restrictedSizes)
+        publishIfChanged(page.restrictedCandidates ?? [], at: \.restrictedCandidatesForDisplay)
+        publishIfChanged(page.restrictedFailures ?? [:], at: \.restrictedFailures)
+        remoteSession = page.session
+        remoteEarliest = page.earliest
+        DailyConnection.pid = page.process
+        isShowingSavedIndex = page.warming
+        publishIfChanged(page.historyPending == true, at: \.isRestoringHistory)
+        if isStarting && !page.warming { phase = .running }
+        isCalibrating = page.isCalibrating ?? status.isRebuilding
+        viewPreferences.stoppedAt = nil
+        cachedMonitoringStatus = (status, ProcessInfo.processInfo.systemUptime)
+        if page.warming {
+            statusMessage = status.isRebuilding ? "正在重新扫描 · 显示上次索引" : "正在更新索引 · 显示已保存的数据"
+        } else {
+            publishCoverageStatus(status)
+            statusMessage = activeStatusMessage(for: status)
+            nextFullCalibrationDate = page.nextCalibration
+            lastLocalCalibrationDate = page.lastLocalCalibration
+        }
+        errorText = Self.monitoringErrorText(for: status)
+        lastCalibrationDate = status.lastCalibrationDate
+        lastCalibrationDurationMilliseconds = status.lastRebuildDurationMilliseconds
+        lastCalibrationDirectoryCount = status.lastRebuildDirectoryCount
+        if lastCalibrationDurationMilliseconds > 0 {
+            lastCalibrationDirectoriesPerSecond = Double(lastCalibrationDirectoryCount) * 1000 / lastCalibrationDurationMilliseconds
+        }
+    }
+
+    private func refreshPage(from owner: IndexViewModel, requested: Bool, visit: RemoteVisit? = nil) {
         guard !isStopping else { return }
         let started = ProcessInfo.processInfo.systemUptime
         let token = generation
         let order = directoryOrder
         let path = visit?.path ?? currentDirectoryPath
-        let root = rootPath
+        let mounted = owner !== self
+        let root = owner.rootPath
+        let id = owner.connectedID ?? owner.sessionID
+        let send = owner.pageSender
+        let visibleRoot = rootPath
         let window = windowVisible
         let base = !requested && window && query.isEmpty && hasDirectoryContents ? remoteDirectoryToken : nil
         let previous = base == nil ? [] : results
@@ -3664,21 +2434,32 @@ extension IndexViewModel {
             remoteHistoryTask?.cancel()
             remoteHistoryTask = nil
         }
-        let request = DailyRequest(op: .page, id: id, directory: path, search: query, fuzzy: fuzzySearch,
-                                   scoped: searchScope == .directory, visible: window, interval: interval.seconds,
-                                   omitPageHistory: visit != nil || remoteHistoryTask != nil,
-                                   knownRevision: requested ? nil : lastRevision, knownSession: remoteSession,
-                                   knownSupplements: restrictedSizes, directoryToken: base,
+        let searchRoot = !query.isEmpty && searchScope == .location && mountedIndex(at: path) != nil
+        let request = DailyRequest(op: .page, id: id, directory: searchRoot ? root : path, search: query, fuzzy: fuzzySearch,
+                                   scoped: searchScope == .directory, visible: window, interval: interval.seconds, changesByPath: changesByPath,
+                                   omitPageHistory: !mounted && (visit != nil || remoteHistoryTask != nil),
+                                   knownRevision: requested ? nil : mounted ? mountedCursor?.revision : lastRevision,
+                                   knownSession: mounted ? mountedCursor?.session : remoteSession,
+                                   knownSupplements: owner.restrictedSizes, directoryToken: base,
                                    queryID: diagnostics == nil ? nil : UUID())
         queryGeneration &+= 1
         let serial = queryGeneration
         contentTask?.cancel()
-        openingDirectory = visit?.path
-        if requested && window { isLoading = true }
-        contentTask = Task { [weak self] in
+        if !query.isEmpty { pendingVisit = nil }
+        openingDirectory = (visit ?? pendingVisit)?.path
+        if requested && window && pendingVisit == nil { isLoading = true }
+        let readKey = owner.diskReadKey, slots = mergedPages.slots
+        contentTask = Task { [weak self, weak owner, send] in
             do {
-                let (page, ipcMilliseconds, sortMilliseconds) = try await Self.sortedPage(request, order: order, previous: previous)
+                let (page, ipcMilliseconds, sortMilliseconds) = try await slots.window(.seconds(5)).one(readKey) {
+                    try await Self.sortedPage(request, order: order, previous: previous, send: send)
+                }
                 guard let self, !Task.isCancelled, generation == token, queryGeneration == serial else { return }
+                guard let owner, (pageMount(at: path) ?? self) === owner, owner.rootPath == root else {
+                    invalidateContentRequest()
+                    isLoading = false
+                    return
+                }
                 if let diagnostics, ipcMilliseconds + sortMilliseconds >= 250 {
                     var event = DiagnosticsEvent(category: "daily_page")
                     event.durationMilliseconds = ipcMilliseconds + sortMilliseconds
@@ -3689,11 +2470,23 @@ extension IndexViewModel {
                     diagnostics.record(event, preserve: true)
                 }
                 contentTask = nil
-                openingDirectory = nil
-                if page.warming {
+                if let visit {
+                    pendingVisit = page.warming && page.directoryTotals == nil ? visit : nil
+                }
+                openingDirectory = pendingVisit?.path
+                if visit != nil, pendingVisit != nil {
                     isLoading = false
-                    directoryOpenFailed = visit != nil
-                    statusMessage = "正在初始化索引"
+                    return
+                }
+                // The shown folder comes first, so it keeps up while the other one waits.
+                defer {
+                    if visit == nil, contentTask == nil, windowVisible, let waiting = pendingVisit {
+                        refreshPage(from: mountedIndex(at: waiting.path) ?? self, requested: true, visit: waiting)
+                    }
+                }
+                if page.warming && page.revision == nil {
+                    isLoading = false
+                    if !mounted { statusMessage = "正在初始化索引" }
                     return
                 }
                 guard page.root == root, let status = page.status, let revision = page.revision else {
@@ -3711,51 +2504,32 @@ extension IndexViewModel {
                     remoteHistory = nil
                     resetDirectoryChangeTracking()
                     commitDirectoryPath(visit.path)
+                    updateBrowsedDirectory()
                     locatedPath = visit.item
                 }
-                if remoteSession != page.session {
-                    directoryCache.removeAll()
-                } else if restrictedSizes != (page.supplements ?? [:]) {
-                    let next = page.supplements ?? [:]
-                    let changed = Set(restrictedSizes.keys).union(next.keys).filter { self.restrictedSizes[$0] != next[$0] }
-                    directoryCache.removeAll { cached in
-                        changed.contains { PathRules.contains($0.path, under: cached.path) ||
-                            PathRules.contains(cached.path, under: $0.path) }
+                if mounted {
+                    if let prior = mountedCursor, prior.session != page.session {
+                        directoryCache.removeAll { PathRules.contains($0.path, under: root) }
                     }
-                }
-                publishIfChanged(page.supplements ?? [:], at: \.restrictedSizes)
-                publishIfChanged(page.restrictedCandidates ?? [], at: \.restrictedCandidatesForDisplay)
-                publishIfChanged(page.restrictedFailures ?? [:], at: \.restrictedFailures)
-                remoteSession = page.session
-                remoteEarliest = page.earliest
-                DailyConnection.pid = page.process
-                if isStarting { phase = .running }
-                isCalibrating = status.isRebuilding
-                viewPreferences.stoppedAt = nil
-                cachedMonitoringStatus = (status, ProcessInfo.processInfo.systemUptime)
-                publishCoverageStatus(status)
-                statusMessage = Self.monitoringStatusMessage(for: status)
-                errorText = Self.monitoringErrorText(for: status)
-                lastCalibrationDate = status.lastCalibrationDate
-                nextFullCalibrationDate = page.nextCalibration
-                lastLocalCalibrationDate = page.lastLocalCalibration
-                lastCalibrationDurationMilliseconds = status.lastRebuildDurationMilliseconds
-                lastCalibrationDirectoryCount = status.lastRebuildDirectoryCount
-                if lastCalibrationDurationMilliseconds > 0 {
-                    lastCalibrationDirectoriesPerSecond = Double(lastCalibrationDirectoryCount) * 1000 / lastCalibrationDurationMilliseconds
+                    mountedCursor = (page.session, revision)
+                } else {
+                    mountedCursor = nil
+                    applyRemoteStatus(page, status: status)
                 }
                 if let history = page.history {
                     remoteHistory = history
                     lastReportDate = Date()
                     applyChangeMetrics(history)
                 }
-                if window && page.directoryTotals == nil && path != root && status.eventQueueCaughtUp {
+                if window && request.search.isEmpty && !page.warming && page.directoryTotals == nil && path != root && status.eventQueueCaughtUp {
                     showDirectory(root)
                     return
                 }
                 guard let sorted = page.rows else {
-                    publishIfChanged(page.records, at: \.recordsCount)
-                    publishIfChanged(page.rootTotals ?? .zero, at: \.totals)
+                    if !mounted {
+                        publishIfChanged(page.records, at: \.recordsCount)
+                        publishIfChanged(page.rootTotals ?? .zero, at: \.totals)
+                    }
                     isLoading = false
                     return
                 }
@@ -3767,11 +2541,11 @@ extension IndexViewModel {
                                                readDurationMilliseconds: (ProcessInfo.processInfo.systemUptime - started) * 1000)
                 if !request.search.isEmpty {
                     let search = FileSearchQuery(request.search, fuzzy: request.fuzzy)
-                    for row in sorted { snapshot.searchHighlights[row.id] = search.highlight(for: row.metadata, relativeTo: root) }
+                    for row in sorted { snapshot.searchHighlights[row.id] = search.highlight(for: row.metadata, relativeTo: visibleRoot) }
                 }
-                applyContent(snapshot, order: order, controller: nil, generation: token, queryGeneration: serial)
+                applyContent(snapshot, order: order, controller: controller, generation: token, queryGeneration: serial, mounted: mounted)
                 if let visit {
-                    if page.history == nil {
+                    if !mounted && page.history == nil && !isRestoringHistory {
                         requestRemoteHistory(id: id, path: path, interval: interval, session: page.session)
                     }
                     visit.onArrival?()
@@ -3780,9 +2554,14 @@ extension IndexViewModel {
                 guard let self, !Task.isCancelled, generation == token, queryGeneration == serial else { return }
                 contentTask = nil
                 openingDirectory = nil
-                if visit != nil { directoryOpenFailed = true }
-                if isStarting { phase = .running }
+                if visit != nil || pendingVisit != nil { directoryOpenFailed = true }
+                pendingVisit = nil
                 isLoading = false
+                if mounted {
+                    directoryOpenFailed = true
+                    return
+                }
+                if isStarting { phase = .running }
                 statusMessage = "正在等待监控状态"
                 errorText = InterfaceLanguage.message(for: error)
             }
