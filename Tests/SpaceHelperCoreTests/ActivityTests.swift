@@ -64,6 +64,36 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(restored.timelineRead(now: start + 40).gaps.map(\.end), [start + 5, start + 12])
     }
 
+    func testLiveRateNeedsAContinuousMinuteEvenForMenuOnlyReports() throws {
+        let start = Date(timeIntervalSince1970: 360_000)
+        let h = SpaceActivity(root: "/r", now: start)
+        func read(_ t: Double, summary: Bool = true) -> ActivityReport {
+            h.report(directory: "/r", interval: 3600, summaryOnly: summary, now: start + t, includeTrend: false)
+        }
+        XCTAssertNil(read(59).rateWindowStart)
+        XCTAssertEqual(read(60).rateWindowStart, start)
+        XCTAssertEqual(read(60).rootRate, 0)
+        h.noteDeliveryGap(since: start + 61, confirmedAt: nil)
+        XCTAssertNil(read(125).rateWindowStart)
+        h.noteDeliveryGap(since: start + 61, confirmedAt: start + 130)
+        h.record(["/r/a": 120], source: .live, now: start + 161)
+        XCTAssertNil(read(189).rateWindowStart)
+        XCTAssertEqual(read(190).rateWindowStart, start + 130)
+        XCTAssertEqual(read(190).rootRate, 2)
+        XCTAssertTrue(read(190, summary: false).gap)
+        XCTAssertEqual(read(190, summary: false).rateWindowStart, start + 130)
+        let data = try JSONEncoder().encode(read(190))
+        XCTAssertEqual(try JSONDecoder().decode(ActivityReport.self, from: data).rateWindowStart, start + 130)
+        let saved = h.archive(scope: [], eventID: 1, records: 2, allocated: 120, now: start + 192)
+        let resumed = SpaceActivity(root: "/r", now: start + 195)
+        XCTAssertEqual(resumed.restore(saved, scope: [], eventID: 1, records: 2, allocated: 120), .exact)
+        resumed.record(["/r/b": 20], source: .replay, now: start + 210)
+        resumed.caughtUp(now: start + 215)
+        XCTAssertTrue(resumed.verifyRestartReplay(now: start + 215))
+        XCTAssertNil(resumed.report(directory: "/r", interval: 60, now: start + 265).rateWindowStart)
+        XCTAssertEqual(resumed.report(directory: "/r", interval: 60, now: start + 275).rateWindowStart, start + 215)
+    }
+
     func testPendingGapSnapshotMergesOnlyThroughReadTime() {
         let start = Date(timeIntervalSince1970: 360_000)
         let h = SpaceActivity(root: "/r", now: start)

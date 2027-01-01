@@ -330,7 +330,7 @@ final class IndexViewModel {
         set {
             guard changesByPath != newValue else { return }
             hasDirectoryReport = false
-            hasRootRate = false
+            rootRateWindowStart = nil
             viewPreferences.changesByPath = newValue
             directoryCache.removeAll()
             if connectedID != nil || browsingMount != nil { refresh() } else { updateChangeMetrics() }
@@ -368,7 +368,12 @@ final class IndexViewModel {
     private var hasDirectoryReport = false
     var intervalAvailable: Bool { hasDirectoryReport && !directorySource.isRestoringHistory && (directorySource.shortHistoryAvailable || changeInterval.seconds > 60) }
     private(set) var directoryRatePerSecond: Double = 0
-    private(set) var hasRootRate = false { didSet { catalogUpdates.send(()) } }
+    private(set) var rootRateWindowStart: Date? {
+        didSet {
+            // A sliding timestamp alone does not change the graphic.
+            if (oldValue == nil) != (rootRateWindowStart == nil) { catalogUpdates.send(()) }
+        }
+    }
     private(set) var changeRatePerSecond: Double = 0 { didSet { catalogUpdates.send(()) } }
     private(set) var directoryTrend: ActivityTrend?
     private(set) var directoryChanges: [String: Int64] = [:] {
@@ -1989,7 +1994,7 @@ final class IndexViewModel {
         if browsingMount == nil {
             publishIfChanged(report.rootSession, at: \.sessionChangeBytes)
             publishIfChanged(report.rootRate, at: \.changeRatePerSecond)
-            publishIfChanged(true, at: \.hasRootRate)
+            publishIfChanged(report.rateWindowStart, at: \.rootRateWindowStart)
         }
         guard windowVisible else { return }
         publishIfChanged(true, at: \.hasDirectoryReport)
@@ -2030,7 +2035,7 @@ final class IndexViewModel {
     }
 
     private func resetChangeTracking() {
-        hasRootRate = false
+        rootRateWindowStart = nil
         resetDirectoryChangeTracking()
         hasDirectoryContents = false
         locatedPath = nil
@@ -2369,7 +2374,7 @@ extension IndexViewModel {
             if let history = page.history {
                 publishIfChanged(history.rootSession, at: \.sessionChangeBytes)
                 publishIfChanged(history.rootRate, at: \.changeRatePerSecond)
-                publishIfChanged(true, at: \.hasRootRate)
+                publishIfChanged(history.rateWindowStart, at: \.rootRateWindowStart)
             }
             finishIndexReplacement()
         }

@@ -124,8 +124,16 @@ struct ReadingQuality: Equatable, Sendable {
         }.min { $0.rawValue < $1.rawValue }
     }
 
-    var rateUnavailable: Bool {
-        notices.contains { [.unavailable, .offline, .pending, .saved, .rebuilding, .failed, .waitingForChanges].contains($0.issue) }
+    var rateUnavailable: Bool { blocksRate(completeSince: nil) }
+
+    func blocksRate(completeSince start: Date?) -> Bool {
+        notices.contains { notice in
+            if notice.issue == .pending {
+                guard let start, let since = notice.since else { return true }
+                return since > start
+            }
+            return [.unavailable, .offline, .saved, .rebuilding, .failed, .waitingForChanges].contains(notice.issue)
+        }
     }
     var hasWarning: Bool { notices.contains { $0.issue.warning } }
     var hasOmissions: Bool { notices.contains { $0.issue == .omitted } }

@@ -681,6 +681,25 @@ private extension IndexViewModel {
         if case .unavailable = HistoricalOccupancy(page) {} else { XCTFail("Interrupted history cannot report zero") }
     }
 
+    func testMenuRateRecoversWithFreshCoverageWhileVerificationNoticeStays() {
+        let start = Date(timeIntervalSince1970: 360_000)
+        var quality = ReadingQuality(basis: .estimated)
+        quality.add(.pending, source: "Data", since: start)
+        var readings = StatusItemReadings(folderName: "Data", rate: 125, folderQuality: quality)
+        XCTAssertNil(readings.displayedRate)
+        readings.rateWindowStart = start - 1
+        XCTAssertNil(readings.displayedRate)
+        readings.rateWindowStart = start + 1
+        XCTAssertEqual(readings.displayedRate, 125)
+        XCTAssertTrue(readings.summary(in: .english).contains("Pending verification"))
+        XCTAssertEqual(quality.primary(), .pending)
+        readings.rate = 0
+        XCTAssertEqual(readings.displayedRate, 0)
+        quality.add(.offline, source: "Data")
+        readings.folderQuality = quality
+        XCTAssertNil(readings.displayedRate)
+    }
+
     func testMenuKeepsCapacityIndependentAndDoesNotReportUnverifiedRateAsZero() throws {
         _ = NSApplication.shared
         var prefs = StatusItemPreferences()

@@ -9,7 +9,7 @@ struct AllocationMeasureMenu: View {
     var title: String?
 
     var body: some View {
-        Menu {
+        let menu = Menu {
             Picker(language.text("当前占用统计"), selection: $model.allocationMeasure) {
                 ForEach(AllocationMeasure.allCases, id: \.self) { measure in
                     Text(language.text(measure.label)).tag(measure)
@@ -17,10 +17,25 @@ struct AllocationMeasureMenu: View {
             }
             .pickerStyle(.inline)
         } label: {
-            Text(verbatim: title ?? language.text(model.allocationMeasure.label))
+            if let title {
+                HStack(spacing: zoom.points(3)) {
+                    Text(verbatim: title)
+                    Image(systemName: "chevron.down").imageScale(.small)
+                }
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            } else {
+                Text(verbatim: language.text(model.allocationMeasure.label))
+            }
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.visible)
+        Group {
+            if title != nil {
+                // The native borderless menu draws its own primary-colored title.
+                menu.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+            } else {
+                menu.menuStyle(.borderlessButton).menuIndicator(.visible)
+            }
+        }
         .font(zoom.caption2)
         .foregroundStyle(.secondary)
         .controlSize(zoom.smallControl)

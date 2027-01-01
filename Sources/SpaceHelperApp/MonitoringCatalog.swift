@@ -527,7 +527,9 @@ final class MonitoringCatalog: ObservableObject {
             if let model = models[folderID] {
                 if model.recordsCount > 0 {
                     readings.size = model.allocationMeasure.bytes(model.totals)
-                    if model.isMonitoring && model.hasRootRate && !model.isRestoringHistory && model.shortHistoryAvailable {
+                    if model.isMonitoring, !model.isRestoringHistory, model.shortHistoryAvailable,
+                       let start = model.rootRateWindowStart {
+                        readings.rateWindowStart = start
                         readings.rate = model.changeRatePerSecond
                     }
                 }

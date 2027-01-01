@@ -744,6 +744,9 @@ public struct ActivityReport: Codable, Sendable {
     public var correction: Int64 = 0
     public var rootSession: Int64 = 0
     public var rootRate: Double = 0
+    /// Only a full minute of continuous second buckets can support the live rate.
+    /// Older services omit this field. Never infer coverage from the selected chart range.
+    public var rateWindowStart: Date?
     public var directoryRate: Double = 0
     public var children: [String: Int64] = [:]
     public var trend: ActivityTrend?
@@ -2119,10 +2122,10 @@ public final class SpaceActivity: @unchecked Sendable {
     func readReport(directory: String, interval: TimeInterval, summaryOnly: Bool, now: Date, includeTrend: Bool, byPath: Bool = false,
                             root part: String? = nil, includeBucket: ((ActivityBucket) -> Void)? = nil) -> ActivityReport {
         let (rawSeconds, minutes, archivedHours, edges, sessionBytes, rawGaps, pendingGap, unavailable, currentIssues,
-             started, began, retentionDays, revision, cached) =
+             started, began, hasShortHistory, retentionDays, revision, cached) =
             lock.withLock { (self.seconds, self.minutes, self.hours, self.boundaries,
                              self.sessionBytes, self.gaps, self.uncertainRecoveryStart, self.unavailable,
-                             self.currentIssues, self.started, self.began, self.retentionDays, self.revision, self.liveCache) }
+                             self.currentIssues, self.started, self.began, self.hasShortHistory, self.retentionDays, self.revision, self.liveCache) }
         let gaps = Self.visibleGaps(rawGaps, pendingGap, through: now)
         // Decoding a rolling edge can touch 60 minute segments. Do that
         // on the reader's snapshot, outside the event ingestion lock.
@@ -2138,6 +2141,13 @@ public final class SpaceActivity: @unchecked Sendable {
             directoryRecent += (b.amount(directory) ?? 0) - b.correction(directory)
         }
         let observedSeconds = max(1, min(60, now.timeIntervalSince(started)))
+        // A replay can restore a net total but not when each change happened.
+        // Also check summary-only reports used while the window is closed.
+        let rateStart = now - 60
+        if hasShortHistory, started <= rateStart, began <= rateStart, pendingGap == nil,
+           !gaps.contains(where: { $0.start < now && max($0.end, $0.replayVerifiedAt ?? $0.end) > rateStart }) {
+            result.rateWindowStart = rateStart
+        }
         result.rootRate = Double(recent) / observedSeconds
         result.directoryRate = Double(directoryRecent) / observedSeconds
         result.rootSession = part == nil || part == root ? sessionBytes : 0

@@ -9,6 +9,7 @@ struct StatusItemReadings: Equatable {
     var folderName: String?
     var size: Int64?
     var rate: Double?
+    var rateWindowStart: Date?
     var folderQuality: ReadingQuality?
     var otherAlerts: [ReadingQuality.Notice] = []
 
@@ -18,7 +19,7 @@ struct StatusItemReadings: Equatable {
 
     var displayedRate: Double? {
         guard let quality = folderQuality else { return rate }
-        return quality.rateUnavailable ? nil : rate
+        return quality.blocksRate(completeSince: rateWindowStart) ? nil : rate
     }
 
     var usage: Int? {
