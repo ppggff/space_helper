@@ -16,7 +16,14 @@ enum DirectoryQueryFixture {
         let store = IndexStore(rootPath: "/r", records: [item("/r", 1), item("/r/a", 2), item("/r/a/b", 3),
                                                         item("/r/c", 4), item("/r/a/b/file", 5, 500)])
         let activity = SpaceActivity(root: "/r", now: start)
-        let controller = IndexController(rootPath: "/r", store: store)
+        // Some queueing tests deliberately hold one reader while acquiring
+        // another. Other suites can leave the shared budget at a single slot.
+        let controller = IndexController(rootPath: "/r", store: store, savedFSEventsUUID: nil,
+                                         scanner: DirectoryScanner(), snapshotStore: SnapshotStore(),
+                                         excludedPaths: [], latency: 0.05, diagnostics: nil,
+                                         workBudget: WorkBudget(), watcherFactory: { _, _, _, _ in
+                                             fatalError("Unexpected subscription in a query fixture")
+                                         })
         controller.observeActivity(activity)
         guard store.apply(item("/r/a/b/file", 5, 100)), store.apply(item("/r/c/file", 6, 200)) else {
             throw Failure("Failed to prepare query sample")

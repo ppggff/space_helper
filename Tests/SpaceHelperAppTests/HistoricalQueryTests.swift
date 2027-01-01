@@ -33,8 +33,14 @@ final class HistoricalQueryTests: XCTestCase {
         let task = Task { try await queries.historicalDirectory(directory: "/r", at: start, through: end) }
         let queued = await eventually { budget.counts.queued > 0 }
         XCTAssertTrue(queued)
-        let report = await queries.activityReport(directory: "/r", interval: 60)
-        XCTAssertEqual(report?.net, -200)
+        let read = Task { await queries.activityReport(directory: "/r", interval: 60) }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(5))
+            read.cancel()
+        }
+        defer { timeout.cancel() }
+        let report = await read.value
+        XCTAssertEqual(report?.net, -200, "Directory navigation should have its own permit")
         task.cancel()
         do { _ = try await task.value; XCTFail("A cancelled page was published") } catch is CancellationError {}
         XCTAssertEqual(budget.counts.queued, 0)
